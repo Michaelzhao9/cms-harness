@@ -67,6 +67,8 @@ pub struct System {
     /// When the server next looks for runs whose own database kept what the harness did not (`appdata::settle`):
     /// never until it starts, or a commit gets no answer.
     settle_at: Mutex<Option<std::time::Instant>>,
+    /// The second look `settle_soon` asks for, once the rows of that moment are old enough to be looked at.
+    settle_again: Mutex<Option<std::time::Instant>>,
 }
 
 impl System {
@@ -206,20 +208,30 @@ impl System {
             seen_routes: Mutex::new(None),
             asked: Mutex::default(),
             settle_at: Mutex::new(None),
+            settle_again: Mutex::new(None),
         }
     }
 
-    /// The server looks soon for runs whose own database kept what the harness did not (`appdata::settle`).
+    /// The server looks soon for runs whose own database kept what the harness did not (`appdata::settle`), and
+    /// again two minutes later: a look sees only rows over a minute old (`Driver::unsettled`), and the first may
+    /// come before those of a commit just lost, or of a stop just before this start, are.
     pub fn settle_soon(&self) {
-        *self.settle_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        *self.settle_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        *self.settle_again.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + std::time::Duration::from_secs(120));
     }
 
-    /// Looks for them, when it is time: soon after `settle_soon`, then every hour, and a minute after a look that
-    /// did not get through or left rows for the next.
+    /// Looks for them, when it is time: soon after `settle_soon` and two minutes on, then every hour, and a minute
+    /// after a look that did not get through or left rows for the next.
     pub fn settle_when_due(&self) {
         let now = std::time::Instant::now();
-        if !self.settle_at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at <= now) {
-            return;
+        {
+            let mut at = self.settle_at.lock().unwrap_or_else(|e| e.into_inner());
+            if !at.is_some_and(|at| at <= now) {
+                return;
+            }
+            // Empty while it looks: a `settle_soon` meanwhile is kept for the next tick.
+            *at = None;
         }
         let next = match crate::appdata::settle(self) {
             Ok((_, false)) => std::time::Duration::from_secs(3600),
@@ -229,7 +241,9 @@ impl System {
                 std::time::Duration::from_secs(60)
             }
         };
-        *self.settle_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + next);
+        let again = self.settle_again.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut at = self.settle_at.lock().unwrap_or_else(|e| e.into_inner());
+        *at = Some(next_look(now, next, *at, again));
     }
 
     /// `routes`, taking a reader only when they are read again: a request whose routes are fresh asks no
@@ -685,6 +699,12 @@ pub fn open_all(app: &App) -> Result<(), String> {
 /// serves anything: each system's throwaway copies of its own data removed (`appdata::sweep`), and a look soon at
 /// runs whose own database kept what the harness did not (`appdata::settle`). Never by a command, nor by a second
 /// harness on the same folder: a copy it would remove may be in use there.
+/// When the look after the one begun at `now` is due: `next` on, or sooner when a look was asked for meanwhile
+/// (`asked`) or a second one is still to come (`again`).
+fn next_look(now: std::time::Instant, next: std::time::Duration, asked: Option<std::time::Instant>, again: Option<std::time::Instant>) -> std::time::Instant {
+    [Some(now + next), asked, again.filter(|again| *again > now)].into_iter().flatten().min().unwrap_or(now + next)
+}
+
 pub fn starting(app: &App) {
     for sys in app.systems() {
         crate::appdata::sweep(&sys.home, &sys.name);
@@ -829,5 +849,23 @@ pub fn for_actor(app: &App, actor: &crate::auth::Actor, named: Option<&str>) -> 
         }
         None if actor.ends.is_none() => Ok(app.site()),
         None => Ok(reachable(app, actor).into_iter().next().unwrap_or_else(|| app.site())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_look_soon_after_a_lost_commit_is_followed_by_a_second_not_by_an_hour() {
+        let now = Instant::now();
+        let (hour, minute) = (Duration::from_secs(3600), Duration::from_secs(60));
+        // Nothing asked: an hour.
+        assert_eq!(super::next_look(now, hour, None, None), now + hour);
+        // The second look `settle_soon` asked for comes first; one already past is not waited for.
+        assert_eq!(super::next_look(now, hour, None, Some(now + 2 * minute)), now + 2 * minute);
+        assert_eq!(super::next_look(now, hour, None, Some(now)), now + hour);
+        // A look asked for while this one ran is not lost, nor put after the next.
+        assert_eq!(super::next_look(now, minute, Some(now + Duration::from_secs(5)), Some(now + 2 * minute)), now + Duration::from_secs(5));
     }
 }

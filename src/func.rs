@@ -42,6 +42,8 @@ pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS fn_log(id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), path TEXT NOT NULL,
   method TEXT NOT NULL, status INTEGER NOT NULL, ms INTEGER NOT NULL, error TEXT, logs TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS own_commits(id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS runs_to_check(id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), method TEXT NOT NULL,
+  path TEXT NOT NULL, ticket TEXT, state TEXT NOT NULL);
 ";
 
 /// The folder functions live in, at the site's root or inside any folder.
@@ -636,8 +638,9 @@ pub struct Outcome {
     pub wrote: bool,
     /// It is to be run again on the other connection, having done nothing yet.
     pub again: Again,
-    /// Its own database got the commit and did not say whether it kept it: the visitor is told so (`UNSURE`).
-    pub unsure: bool,
+    /// Its own database got the commit and did not say whether it kept it: the visitor is told so (`UNSURE`), and
+    /// `record` notes it for `appdata::settle` to find out. The commit's id, and its ticket (`Driver::ticket`).
+    pub unsure: Option<(String, Option<String>)>,
     /// Its line in the function log is written already, in the run's own commit (`record` writes no other).
     pub logged: bool,
 }
@@ -1899,16 +1902,15 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         Err(e) if keep => {
             whole.rollback();
             drop(moved.take());
-            let mut unsure = false;
+            let mut unsure = None;
             let said = match e {
                 crate::appdata::NotKept::Refused(e) => format!("系统自己的数据库没有确认提交，这次运行的其余改动都撤回了：{e}"),
-                crate::appdata::NotKept::Unknown(e) => {
+                crate::appdata::NotKept::Unknown(e, ticket) => {
                     // For whoever looks into it later: which run, and when. The harness asks again soon.
                     eprintln!("{} system {} function {name} ({} {}): its own database got the commit and did not say whether it kept it: {e}", crate::appdata::utc_now(), sys.name, call.method, call.path);
                     sys.settle_soon();
-                    unsure = true;
-                    let later = if both.is_some() { "harness 连得上它以后会查清楚：要是存下了，会在函数日志里另记一条。" } else { "" };
-                    format!("提交时和系统自己的数据库断了线，它有没有存下这次运行写进去的改动，现在不知道；其余的改动都撤回了。{later}再做一次之前先看一下系统自己的数据，免得同一件事做两次：{e}")
+                    unsure = Some((own_id, ticket));
+                    format!("提交时和系统自己的数据库断了线，它有没有存下这次运行写进去的改动，现在不知道；其余的改动都撤回了。harness 连得上它以后会查清楚，结果记在函数日志和后台的运维页上。再做一次之前先看一下系统自己的数据，免得同一件事做两次：{e}")
                 }
             };
             out = failed(said, std::mem::take(&mut out.logs));
@@ -2074,12 +2076,19 @@ fn evaluate(name: &str, modules: Vec<(String, Prepared)>, export: &str) -> Resul
 
 /// Writes a run down when there is something to see: it failed, or the script logged.
 pub fn record(conn: &Connection, call: &Call, out: &Outcome) {
-    if !out.unrecorded() {
+    if !out.unrecorded() && out.unsure.is_none() {
         return;
     }
-    // One commit: the line, and the oldest taken away past `LOG_ROWS`.
+    // One commit: the line, the oldest taken away past `LOG_ROWS`, and a run whose outcome is not known.
     let Ok(whole) = conn.savepoint("hc_fn_log") else { return };
-    if log_line(conn, call, out).is_ok() {
+    // Kept until a person has seen it, and asked after till then (`appdata::settle`): without a ticket there is
+    // nothing to ask by.
+    if let Some((id, ticket)) = &out.unsure {
+        let state = if ticket.is_some() { "asking" } else { "unknown" };
+        let _ = conn.execute("INSERT OR IGNORE INTO runs_to_check(id, method, path, ticket, state) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, call.method, call.path, ticket, state]);
+    }
+    // A run to check is kept even when its line could not be written.
+    if !out.unrecorded() || log_line(conn, call, out).is_ok() || out.unsure.is_some() {
         let _ = whole.release();
     }
 }

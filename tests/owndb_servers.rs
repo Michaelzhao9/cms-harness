@@ -126,6 +126,8 @@ enum Cut {
     Through(&'static [u8]),
     /// As `Through`, and from then on nothing passes on any connection: the server went away after the commit.
     Gone(&'static [u8]),
+    /// As `Ask`, and from then on nothing passes on any connection: the server went away before the commit.
+    Lost(&'static [u8]),
     /// The first message to the server that holds these bytes is not passed on: both ends are closed instead.
     Ask(&'static [u8]),
     /// Nothing passes either way, and nothing is closed: a server that stopped answering.
@@ -184,6 +186,10 @@ impl Proxy {
                                 }
                                 Cut::Ask(w) if !answers && holds(w) => {
                                     *now = Cut::Nothing;
+                                    break;
+                                }
+                                Cut::Lost(w) if !answers && holds(w) => {
+                                    *now = Cut::Silence;
                                     break;
                                 }
                                 _ => {}
@@ -761,6 +767,67 @@ async fn a_commit_that_cannot_be_asked_after_in_time_is_said_unsure_and_found_la
         let (left, _) = db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap();
         assert_eq!(left[0]["n"], 0, "{}", kind.name);
         assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), (0, false), "{}", kind.name);
+    }
+}
+
+/// A run that writes only to its own database, whose commit got no answer and could not be asked after in time: the
+/// look finds out later, by the ticket, whether it was kept, says it once, and keeps it for a person to see until
+/// they have. On MySQL the ticket is the row the look takes away once it is a minute old: it is asked after first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_commit_of_a_run_with_only_its_own_half_is_found_out_later_and_kept_for_a_person_to_see() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        assert_eq!(get(&app, "/api/count", None).await.0.as_u16(), 200, "{}", kind.name);
+        let to_check = || -> Vec<(String, String)> {
+            let site = app.site();
+            let conn = site.read();
+            let mut st = conn.prepare("SELECT path, state FROM runs_to_check ORDER BY rowid").unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        // Kept there, and then the server could not be reached.
+        proxy.set(Cut::Gone(b"COMMIT"));
+        let (status, _, body) = get(&app, "/api/add?t=kept", None).await;
+        assert_eq!((status.as_u16(), body["error"].as_str()), (500, Some(cms_harness::func::UNSURE)), "{}", kind.name);
+        assert_eq!(to_check(), [("/_server/_fn/add".to_string(), "asking".to_string())], "{}", kind.name);
+        // Never got there, and then the server could not be reached.
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        assert_eq!(get(&app, "/api/count", None).await.0.as_u16(), 200, "{}", kind.name);
+        proxy.set(Cut::Lost(b"COMMIT"));
+        let (status, _, _) = get(&app, "/api/add?t=undone", None).await;
+        assert_eq!(status.as_u16(), 500, "{}", kind.name);
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+        // The look comes once the rows are a minute old (time moved on there).
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        db.batch(match kind.name {
+            "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
+            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
+        })
+        .unwrap();
+        // A transaction the server still held open is ended at the first look, and is found undone at the next.
+        let mut looks = 0;
+        while to_check().iter().any(|(_, state)| state == "asking") {
+            looks += 1;
+            assert!(looks <= 3, "{}: {:?}", kind.name, to_check());
+            cms_harness::appdata::settle(&app.site()).unwrap();
+        }
+        let states: Vec<String> = to_check().into_iter().map(|(_, state)| state).collect();
+        assert_eq!(states, ["kept", "undone"], "{}", kind.name);
+        assert_eq!(rows(&app, "SELECT text FROM notes"), json!([{ "text": "kept" }]), "{}", kind.name);
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert!(log.contains("改动存下了") && log.contains("后来问清楚了"), "{}: {log}", kind.name);
+        // Said once: a later look says nothing more, and the rows stay until a person has seen them.
+        let said = log.matches("后来问清楚了").count();
+        cms_harness::appdata::settle(&app.site()).unwrap();
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert_eq!(log.matches("后来问清楚了").count(), said, "{}", kind.name);
+        assert_eq!(to_check().len(), 2, "{}", kind.name);
+        let (left, _) = db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap();
+        assert_eq!(left[0]["n"], 0, "{}", kind.name);
     }
 }
 

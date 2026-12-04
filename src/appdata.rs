@@ -1419,8 +1419,8 @@ pub enum NotKept {
     /// The database said no (a constraint checked at the end), or said afterwards that it undid it.
     Refused(String),
     /// The connection went before the database said, and it cannot say now: what was written may have been kept.
-    /// `settle` finds out later.
-    Unknown(String),
+    /// `settle` finds out later, by the ticket (`Driver::ticket`) when there is one.
+    Unknown(String, Option<String>),
 }
 
 impl<'a> Own<'a> {
@@ -1603,7 +1603,7 @@ impl<'a> Own<'a> {
                 Err(e) => match ticket.as_deref().and_then(|t| asked(&pool, t)) {
                     Some(true) => Ok(true),
                     Some(false) => Err(NotKept::Refused(e.said)),
-                    None => Err(NotKept::Unknown(e.said)),
+                    None => Err(NotKept::Unknown(e.said, ticket)),
                 },
             }
         };
@@ -1629,13 +1629,13 @@ fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
     said
 }
 
-/// Finds the runs whose own database kept what they wrote while the harness's half of them was not kept: the
-/// harness stopped between the two commits, its own commit failed after the database's, or the database's answer
-/// was lost and it had kept them after all (`NotKept::Unknown`). Each is said in the function log and the server's
-/// log; then the rows of those commits are forgotten, here and there. How many were found, and whether rows were
-/// left for the next look (its time ran out). The server does this (`System::settle_when_due`). Not for a SQLite
-/// file: its commit gets an answer, and the window a stop of the harness between the two commits leaves on it is
-/// not looked for (the README says so).
+/// Finds out what became of the runs whose own database's commit got no answer (`NotKept::Unknown`), and finds the
+/// runs whose own database kept what they wrote while the harness's half of them was not kept: the harness stopped
+/// between the two commits, or its own commit failed after the database's. Each is said once (`noted`), and kept
+/// for a person to see; then the rows of those commits are forgotten, here and there. How many runs were newly found
+/// kept by their own database alone, and whether anything was left for the next look (its time ran out, a ticket had no
+/// answer yet). The server does this (`System::settle_when_due`). Not for a SQLite file: its commit gets an answer,
+/// and the window a stop of the harness between the two commits leaves on it is not looked for (the README says so).
 pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     if kind(&sys.name) == "SQLite" {
         // Rows a server of 0.6 in development noted for SQLite too, where nothing reads them: taken away, a hundred
@@ -1646,7 +1646,32 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
     let mut app = connect_until(&sys.home, &sys.name, Some(until))?;
     app.stop_at(Some(until));
-    let mut found = 0;
+    // First the commits that got no answer, asked after by their tickets, and before `unsettled`: on MySQL it takes
+    // away the rows those tickets are, and one asked after then would be said undone. While one has no answer the
+    // rest waits for the next look; after an hour without one it is said not to be known. Read on a reader, and
+    // asked with no lock held here: the system's writes do not wait for the database.
+    let asking: Vec<(String, String, bool)> = {
+        let conn = sys.read();
+        let fail = |e: crate::db::Error| e.to_string();
+        let mut st = conn.prepare("SELECT id, ticket, at < datetime('now', '-1 hour') FROM runs_to_check WHERE state = 'asking' ORDER BY at LIMIT 1000").map_err(fail)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?
+    };
+    let (mut found, mut waiting) = (0, false);
+    for (id, ticket, old) in asking {
+        let state = match app.committed(&ticket) {
+            Some(true) => "kept",
+            Some(false) => "undone",
+            None if old => "unknown",
+            None => {
+                waiting = true;
+                continue;
+            }
+        };
+        found += usize::from(noted(&sys.conn(), &sys.name, &id, state, None) && state == "kept");
+    }
+    if waiting {
+        return Ok((found, true));
+    }
     // A thousand at a time, the oldest first, while the time lasts.
     loop {
         let rows = app.unsettled().map_err(|e| e.said)?;
@@ -1657,17 +1682,13 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
         {
             let conn = sys.conn();
             for r in rows.iter().filter(|r| r["run"].is_string()) {
-                let here = conn.query_row("SELECT count(*) FROM own_commits WHERE id = ?1", [r["id"].as_str().unwrap_or_default()], |r| r.get::<_, i64>(0));
+                let id = r["id"].as_str().unwrap_or_default();
+                let here = conn.query_row("SELECT count(*) FROM own_commits WHERE id = ?1", [id], |r| r.get::<_, i64>(0));
                 if here.map_or(true, |n| n > 0) {
                     continue;
                 }
-                found += 1;
-                let run = r["run"].as_str().unwrap_or_default();
-                let (method, path) = run.split_once(' ').unwrap_or(("", run));
                 let at = r["at"].as_str().unwrap_or_default();
-                eprintln!("system {}: the run {run} of {at} kept what it wrote to its own database, and not what it wrote to the harness's", sys.name);
-                let said = format!("{at} 的这次运行写进系统自己数据库的改动存下了，写进 harness 的改动（记录、会员、通知等）没有存下：harness 在两次提交之间停了，或者提交时和那个数据库断了线、它其实存下了。请对照系统自己的数据看要不要补上。");
-                let _ = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path, method, said.as_str()]);
+                found += usize::from(noted(&conn, &sys.name, id, "kept", Some((at.trim_end_matches(" UTC"), r["run"].as_str().unwrap_or_default()))));
             }
         }
         let marks = vec!["?"; ids.len()].join(", ");
@@ -1681,6 +1702,34 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
             return Ok((found, true));
         }
     }
+}
+
+/// What became of run `id`, said once: kept in `runs_to_check` until a person has seen it on the operations page
+/// (the function log keeps only its newest rows), and written to the server's log and the function log when it is
+/// new there. `state`: `kept` (its own database kept what it wrote; what it wrote to the harness's, if anything, was
+/// not), `undone` (nothing of it was kept) or `unknown` (it could not be found out). `found`: a run found by its
+/// row in `_hc_commits` (`at`, and `run` as method and path), which may have no row here yet. Whether it was new.
+fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, found: Option<(&str, &str)>) -> bool {
+    let changed = match found {
+        None => conn.query_row("UPDATE runs_to_check SET state = ?2, ticket = NULL WHERE id = ?1 AND state = 'asking' RETURNING at, method, path", [id, state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))),
+        Some((at, run)) => {
+            let (method, path) = run.split_once(' ').unwrap_or(("", run));
+            conn.query_row(
+                "INSERT INTO runs_to_check(id, at, method, path, state) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET state = ?5, ticket = NULL WHERE state <> ?5 RETURNING at, method, path",
+                crate::db::params![id, at, method, path, state],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+        }
+    };
+    let Ok((at, method, path)) = changed else { return false };
+    let (log, said) = match state {
+        "kept" => ("kept what it wrote to its own database, and not what it wrote to the harness's, if anything", format!("{at} 的这次运行写进系统自己数据库的改动存下了；写进 harness 的改动（记录、会员、通知等，如果有）没有存下。请对照系统自己的数据看要不要补上。")),
+        "undone" => ("had its commit lost, and its own database did not keep it: nothing of it was kept", format!("{at} 的这次运行提交时没有得到回答；后来问清楚了，系统自己的数据库没有存下，这次运行什么都没有留下。")),
+        _ => ("had its commit lost, and whether its own database kept it could not be found out", format!("{at} 的这次运行提交时没有得到回答，一个小时里也没能问清楚系统自己的数据库有没有存下：请对照系统自己的数据看一下。")),
+    };
+    eprintln!("system {system}: the run {method} {path} of {at} UTC {log}");
+    let _ = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path.as_str(), method.as_str(), said.as_str()]);
+    true
 }
 
 impl Drop for Own<'_> {

@@ -37,8 +37,39 @@ fn whole(user: &AdminUser) -> Result<(), Out> {
 pub async fn page(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     content::blocking(move || {
         let whole = may(&user)?.is_none();
-        let ctx = json!({ "error": content::said_error(&user, &q), "ops_v": *VERSION, "origin": app.origin, "whole": whole });
+        let to_check = if whole { to_check(&app).map_err(content::internal)? } else { vec![] };
+        let ctx = json!({ "error": content::said_error(&user, &q), "ops_v": *VERSION, "origin": app.origin, "whole": whole, "to_check": to_check });
         Ok(Out::Page(StatusCode::OK, "ops.html", content::shell(&app, &user, "ops", ctx)))
+    })
+    .await
+}
+
+/// The runs a person is to check, of every system (`appdata::settle`): the newest first.
+fn to_check(app: &Office) -> Result<Vec<Value>, String> {
+    let mut out = vec![];
+    for sys in app.systems() {
+        let conn = sys.read();
+        let fail = |e: crate::db::Error| e.to_string();
+        // ponytail: the newest 200 of a system; a system with more has a database to look at, not a list.
+        let mut st = conn.prepare("SELECT id, at, method, path, state FROM runs_to_check ORDER BY at DESC LIMIT 200").map_err(fail)?;
+        let rows = st.query_map([], |r| Ok(json!({ "system": sys.name, "id": r.get::<_, String>(0)?, "at": r.get::<_, String>(1)?, "method": r.get::<_, String>(2)?, "path": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)? })));
+        out.extend(rows.map_err(fail)?.collect::<Result<Vec<_>, _>>().map_err(fail)?);
+    }
+    out.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    Ok(out)
+}
+
+/// Takes a run off that list: a person has seen it.
+pub async fn checked(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    content::blocking(move || {
+        whole(&user)?;
+        let sys = app.system(posted.one("system")).ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, "没有这个系统。".into()))?;
+        sys.conn().execute("DELETE FROM runs_to_check WHERE id = ?1", [posted.one("id")]).map_err(|e| content::internal(e.to_string()))?;
+        Ok(Out::Go("/admin/ops#check".into()))
     })
     .await
 }

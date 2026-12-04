@@ -127,6 +127,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/ops", get(ops::page))
         .route("/admin/ops/data", get(ops::data))
         .route("/admin/ops/block", post(ops::block))
+        .route("/admin/ops/checked", post(ops::checked))
         .route("/admin/static/ops.css", get(ops::css))
         .route("/admin/static/ops.js", get(ops::js))
         .route("/admin/settings", get(settings::page))

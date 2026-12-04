@@ -2241,3 +2241,12 @@ AI 助理	AI assistant
 之前改过的 {} 处对不上这次认出来的：那一组页面或那一项已经不在了。改过的没有丢，还记在 _server/lens.json 里。	What was corrected before does not match what was recognized this time in {} place(s): that group of pages or that field is no longer there. The corrections are not lost; they are still kept in _server/lens.json.
 这里显示的字和文件里现在的不一样（页面的脚本动过它，或刚有别的修改）：没有写进去。请刷新预览再试。	What shows here is not what the file holds now (the page's script touched it, or another change just came in): nothing was written. Reload the preview and try again.
 这里显示的字和这条内容里现在存的不一样（也许显示时截短或改了写法，或页面的脚本动过它）：没有写进去。请刷新预览，或到这条内容里改。	What shows here is not what this entry holds now (shown cut short or rewritten, or the page's script touched it): nothing was written. Reload the preview, or change it in the entry.
+要核对的运行	Runs to check
+提交时和系统自己的数据库断了线，或者 harness 在两次提交之间停了：看过以后点“看过了”。	The connection to the system's own database was lost at a commit, or the harness stopped between its two commits. Press "Seen" once you have looked.
+结果	Outcome
+系统自己的数据库存下了；写进 harness 的部分没有存下。请对照数据看要不要补上。	The system's own database kept it; what it wrote to the harness was not kept. Check the data to see whether anything needs adding.
+系统自己的数据库没有存下：这次运行什么都没有留下。	The system's own database did not keep it: nothing of this run was kept.
+提交时没有得到回答，正在问它的数据库。	The commit got no answer; its database is being asked.
+问不清系统自己的数据库有没有存下：请对照数据看一下。	Whether the system's own database kept it could not be found out: check the data.
+看过了	Seen
+没有这个系统。	There is no such system.

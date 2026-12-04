@@ -412,6 +412,12 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
     }
     if alone {
         cms_harness::systems::starting(&app);
+    } else {
+        // Another server may share the folder: its files are left where they are, and the commits are looked for
+        // all the same (`System::settle_soon`), or none of a stop before this start would ever be found.
+        for sys in app.systems() {
+            sys.settle_soon();
+        }
     }
     match std::env::var("HC_END_SUBDOMAINS").ok().as_deref().map(str::trim) {
         None | Some("") => {}

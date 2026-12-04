@@ -59,7 +59,7 @@ pub(crate) fn respond_as(sys: &System, conn: &Connection, mode: Mode, call: Call
     }
     let resp = match (&out.error, mode) {
         // The script's own words go to the log (and to the builder in preview), never to a visitor.
-        (Some(_), Mode::Live) => said(500, if out.unsure { func::UNSURE } else { func::FAILED }),
+        (Some(_), Mode::Live) => said(500, if out.unsure.is_some() { func::UNSURE } else { func::FAILED }),
         (Some(e), Mode::Preview) => (500, json!({ "error": e, "logs": out.logs })),
         (None, _) => (out.status, out.body.clone()),
     };

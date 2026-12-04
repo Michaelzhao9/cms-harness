@@ -552,3 +552,18 @@ fn threads_toward_a_server_that_never_answers_stop_at_a_bound() {
     // Their sockets closed, the threads end.
     held.lock().unwrap().clear();
 }
+
+/// A run whose outcome a person is to check (`appdata::settle`) stays on the operations page until they say they
+/// have seen it: the function log keeps only its newest rows.
+#[tokio::test]
+async fn a_run_to_check_stays_on_the_operations_page_until_a_person_has_seen_it() {
+    let app = app();
+    let builder = admin_session(&app, "builder").await;
+    app.site().conn().execute("INSERT INTO runs_to_check(id, at, method, path, state) VALUES ('c1', '2026-12-04 10:00:00', 'POST', '/api/order', 'kept')", []).unwrap();
+    let (_, _, page) = get_with(&app, "/admin/ops", Some(&builder.0)).await;
+    assert!(page.contains("POST &#x2f;api&#x2f;order") && page.contains("系统自己的数据库存下了"), "{page}");
+    let (status, _, _) = post_form(&app, "/admin/ops/checked", Some(&builder), &[("system", "site"), ("id", "c1")]).await;
+    assert_eq!(status.as_u16(), 303);
+    let (_, _, page) = get_with(&app, "/admin/ops", Some(&builder.0)).await;
+    assert!(!page.contains("api&#x2f;order") && !page.contains("要核对的运行"), "{page}");
+}
