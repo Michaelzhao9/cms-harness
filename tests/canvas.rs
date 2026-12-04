@@ -364,6 +364,28 @@ async fn hand_edits_on_a_file_with_other_changes_wait_for_them() {
     assert!(live.contains("color:#123456") && live.contains("<p>新</p>"), "{live}");
 }
 
+/// A file whose draft, once its waiting hand edits are written into it, is what is live already: the release
+/// leaves the live copy where it is (it once put nothing live in its place, and the page was gone).
+#[tokio::test]
+async fn a_draft_that_hand_edits_make_equal_to_live_keeps_the_live_file() {
+    let (app, s, _) = setup().await;
+    post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#5"), ("prop", "color"), ("value", "#123456")]).await;
+    publish_all(&app);
+    let live = get_text(&app, "/").await;
+    assert!(live.contains("color:#123456"), "{live}");
+    // The page as it was before the edit, as a draft; the same edit made again on it.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": PAGE, "note": "原样", "replace_hand_edits": true }));
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#5"), ("prop", "color"), ("value", "#123456")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    ok(&app, &builder(), "publish", json!({ "targets": ["setting:canvas", "file:index.html"], "note": "一起" }));
+    let file = ok(&app, &reader(), "get_site_file", json!({ "path": "index.html" }));
+    assert_eq!(file["status"], "published", "{file}");
+    let again = get_text(&app, "/").await;
+    assert_eq!(again, live, "the live page as it was");
+    let versions = ok(&app, &reader(), "list_versions", json!({ "target": "file:index.html" }));
+    assert_eq!(versions.as_array().map(Vec::len), Some(2), "no version of it for a release that did not change it: {versions}");
+}
+
 /// A page whose list is drawn by its own script, again every second: only `<div id="app">` is in the template.
 const APP_PAGE: &str = "<!doctype html><html><head><title>面板</title></head><body><header><h1>面板</h1></header><div id=\"app\"></div><script src=\"/app.js\"></script></body></html>";
 const APP_JS: &str = "const rows = [{ name: '甲', state: '进行中' }, { name: '乙', state: '进行中' }];\nfunction draw() {\n  document.getElementById('app').innerHTML = `<ul class=\"list\">${rows.map((r) => `<li class=\"row\"><span class=\"name\">${r.name}</span> <b>${r.state}</b></li>`).join('')}</ul><button class=\"add\">新建一项</button>`;\n}\ndraw();\nsetInterval(draw, 1000);\n";

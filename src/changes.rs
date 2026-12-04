@@ -1324,6 +1324,11 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
             _ => slot(&tx, &target)?,
         };
         let s = s.ok_or_else(|| missing(&target))?;
+        // Nothing waits on it any more: writing hand edits into a file's draft made it what is live already, and
+        // `stage_file` took the draft away. Released, it would put nothing live in the place of its live copy.
+        if s.draft.is_none() && !s.draft_deleted {
+            continue;
+        }
         items.push((target, s));
     }
     items.sort_by_key(|(t, s)| rank(t, s.draft_deleted));
