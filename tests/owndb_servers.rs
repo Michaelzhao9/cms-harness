@@ -936,7 +936,7 @@ async fn a_commit_that_cannot_be_asked_after_in_time_is_said_unsure_and_found_la
 
 /// A run that writes only to its own database, whose commit got no answer and could not be asked after in time: the
 /// look finds out later, by the ticket, whether it was kept, says it once, and keeps it for a person to see until
-/// they have. On MySQL the ticket is the row the look takes away once it is a minute old: it is asked after first.
+/// they have. On MySQL the ticket is the row the look takes away once it is an hour old: it is asked after first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_commit_of_a_run_with_only_its_own_half_is_found_out_later_and_kept_for_a_person_to_see() {
     for kind in kinds() {
@@ -969,7 +969,7 @@ async fn a_lost_commit_of_a_run_with_only_its_own_half_is_found_out_later_and_ke
         let mut db = owndb::connect(&kind.url, "site").unwrap();
         db.batch(match kind.name {
             "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
-            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
+            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 HOUR",
         })
         .unwrap();
         // A transaction the server still held open is ended at the first look, and is found undone at the next.
@@ -1038,7 +1038,7 @@ async fn the_rows_of_commits_are_taken_away_as_fast_as_they_come() {
         db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES {}, {}", none.join(", "), both.join(", "))).unwrap();
         db.batch(match kind.name {
             "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
-            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
+            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 HOUR",
         })
         .unwrap();
         {
