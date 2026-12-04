@@ -700,9 +700,9 @@ draft until a person publishes it. What its routes add to the above:
   is taken for what a front end's files are: addresses to check, at most 400 a system, each cut to 500
   characters, kept in memory and never run or fetched. The assistant reads them as it reads the front end's
   files.
-- **Taken out** (`take-out`), a system carries its own tables and rows, its people with their password hashes, its
-  front end and the description: no function code, no key, nothing of the ledger, and not the harness's record of
-  which migrations were applied.
+- **Taken out** (`take-out`), a system carries its own tables and rows, its collections, its people with their
+  password hashes, its front end, its functions' code and the description, into a folder only its owner may open: no
+  key or secret, no session, nothing of the ledger, and not the harness's record of which migrations were applied.
 
 ## Outside services (外部服务)
 

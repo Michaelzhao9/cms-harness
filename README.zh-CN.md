@@ -429,7 +429,7 @@ harness 自己存的东西（账本、每个系统的 `data.db`）不管系统�
 
 **跑起来再对一遍。** 读代码找地址总有读不到的：打包压缩过的、地址运行时才拼出来的。所以还有一层是真的看它跑：在后台预览里打开这个前端、点一遍、把能做的操作做一遍，页面实际发出的每个请求（`fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`sendBeacon`、表单，连同发往别的服务器的）都会记下来，同一个接口的多次调用合成一条（`/api/orders/:id`）。`read_front_end` 的 `seen` 列出它们和草稿现在接不接得住；`check_end` 把接不住的列进 `problems`，写着“预览里实际请求过”，有一个没接住就不算通过。没人在预览里打开过时（`seen` 是 0），`check_end` 会直说它的“通过”只是照代码读的。记录只在内存里，重启后重新点一遍；换了前端会自动清掉，也可以带 `forget_seen: true` 手动清。
 
-**把系统拿出去。** `cms-harness take-out <系统> [目录]` 写出它已发布的页面（访客看到的样子）、其他网站文件和上传的文件、`data/app.db`（系统自己的表和行，不带 harness 记迁移的那张表）、`data/collections/`（每个集合的定义和线上的记录）、`data/people.json`（系统的账号、标签和 Argon2id 密码哈希）、`INTERFACE.md`（页面实际请求的地址，合上 `routes.json` 和 `_server/interface.md`；请求 `/api/v1/…`、`/account/…`、`/_fn/…`、`/_hc/…` 的都标成要替换的 harness 服务，写明它原来做什么），再加一份 `README.md`。账本、后台账号、登录会话、密钥、函数代码一样不带。
+**把系统拿出去。** `cms-harness take-out <系统> [目录]` 写出它已发布的页面（访客看到的样子）、其他网站文件和上传的文件、`data/app.db`（系统自己的表和行，不带 harness 记迁移的那张表）、`data/collections/`（每个集合的定义和线上的记录）、`data/people.json`（系统的账号、标签和 Argon2id 密码哈希）、`INTERFACE.md`（页面实际请求的地址，合上 `routes.json` 和 `_server/interface.md`；请求 `/api/v1/…`、`/account/…`、`/_fn/…`、`/_hc/…` 的都标成要替换的 harness 服务，写明它原来做什么），再加一份 `README.md`。函数的代码也带走（`back-end/_fn/…`），`HOST-API.md` 写明代码向运行它的程序要的每一样东西；`standalone/server.mjs` 是只要 Node 22 的后端，照样提供页面、在两个数据库上跑路由和函数。另外还有 `templates/`（页面的源文件；`site/` 里是拿出去那一刻页面的样子）、`held-back/`（从来不给访客的文件）、`data/collections.db`（集合做成的普通 SQLite 数据库，一个字段一列）和 `data/schema.json`，以及 `TEMPLATES.md`、`RULES.md`、`CONTENT-API.md`。账本、后台账号、登录会话、密钥一样不带。
 </details>
 
 <details>

@@ -230,7 +230,8 @@ async fn files_no_page_reaches_are_kept_but_held_back_until_made_public() {
     let dir = std::env::temp_dir().join(format!("hc-wrap-held-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
-    assert_eq!(std::fs::read(dir.join("site/studio/config.json")).unwrap(), b"{\"db_password\": \"x\"}", "the take-out folder has it as it came");
+    assert_eq!(std::fs::read(dir.join("held-back/studio/config.json")).unwrap(), b"{\"db_password\": \"x\"}", "the take-out folder has it as it came");
+    assert!(!dir.join("site/studio/config.json").exists(), "beside the site, not in it");
     let _ = std::fs::remove_dir_all(&dir);
     // Visitors get the files the pages use, and nothing of what no page reaches.
     assert_eq!(status_and_text(&app, "/studio/data/work.json").await.0, StatusCode::OK);
@@ -339,6 +340,32 @@ async fn a_project_that_routes_itself_answers_every_address_with_its_home_page()
     assert!(page.contains("id=\"root\"") && page.contains("src=\"/shop/assets/app.js\""), "{page}");
     assert_eq!(status_and_text(&app, "/shop/assets/missing.js").await.0, StatusCode::NOT_FOUND, "a file that is not there is still not there");
     assert_eq!(status_and_text(&app, "/elsewhere/orders").await.0, StatusCode::NOT_FOUND, "only inside the 端");
+}
+
+#[tokio::test]
+async fn a_wrapped_end_goes_out_as_it_came_and_its_deep_links_still_answer() {
+    let app = app();
+    let files: &[(&str, &[u8])] = &[
+        ("index.html", b"<div id=\"root\"></div><script type=\"module\" src=\"/assets/app.js\"></script>"),
+        ("assets/app.js", b"window.history.pushState({}, '', '/orders/12')"),
+    ];
+    wrap(&app, "shop", Some("商店"), files);
+    publish_all(&app);
+    // Served under its 端's folder, the live site moves its addresses there: in its answer only.
+    assert!(status_and_text(&app, "/shop/").await.1.contains("/shop/assets/app.js"));
+    let dir = std::env::temp_dir().join(format!("hc-wrap-end-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    for (path, bytes) in files {
+        assert_eq!(std::fs::read(dir.join("site/shop").join(path)).unwrap_or_default(), *bytes, "{path}: as it came, whatever the server's own settings");
+    }
+    // An address with no file of its own is the front end's to answer: its home page, as `200.html`.
+    assert_eq!(std::fs::read(dir.join("site/shop/200.html")).unwrap(), files[0].1);
+    let system: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("system.json")).unwrap()).unwrap();
+    assert_eq!(system["as_is"]["shop"]["routes_itself"], true, "{system}");
+    let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
+    assert!(readme.contains("location /shop/ { try_files $uri $uri.html $uri/index.html /shop/200.html; }"), "{readme}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

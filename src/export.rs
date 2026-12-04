@@ -110,13 +110,18 @@ pub async fn export(app: &Shared, sys: &crate::System, dir: &Path) -> Result<Sum
     site(app, &Source::Router, sys, dir).await
 }
 
-/// `export`, its pages and files drawn from `src`, and listed as `sys` has them.
+/// `export`, its pages and files drawn from `src`, and listed as `sys` has them. A take-out (`Source::Copy`) writes
+/// the files as they are stored instead of as they are served: a front end wrapped as it came goes out as it came,
+/// and a script the site transpiles keeps its source with the built script beside it (`built`).
 async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -> Result<Summary, String> {
     let site = sys.name == crate::systems::SITE;
-    let (pages, files, domains) = {
+    let take_out = matches!(src, Source::Copy(_));
+    let live = crate::site::Mode::Live;
+    let (pages, files, domains, surfaces) = {
         let conn = sys.conn();
         let ends = crate::ends::load(&conn, false);
         let answered = |path: &str| site || ends.iter().any(|e| path.trim_start_matches('/').split('/').next() == Some(e.name.as_str()));
+        let wrapped = |path: &str| take_out && crate::site::as_is(&conn, live, path.trim_start_matches('/')).is_some();
         // (path to fetch, host to send, path to write under `dir`)
         let mut pages: Vec<(String, Option<String>, String)> = vec![];
         let mut domains = vec![];
@@ -138,19 +143,30 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
                 }
             }
         }
-        // Not a file of the site: the back end's folder, a function's source, a file held back (copied below), or
-        // one only members may open.
+        // Where a site has no home page of its own the harness draws its welcome, which leads to its back office:
+        // not a page of the site. What a wrapped front end has goes out as its files, below.
+        let home = crate::site::exists(&conn, live, "index.html");
+        pages.retain(|(path, _, _)| (home || path != "/") && !wrapped(path));
+        // Not a file of the site: the back end's folder, a function's source, a file held back (a take-out puts
+        // those in a folder of their own), or one only members may open. A page's source is drawn, not served.
         let held = crate::changes::setting(&conn, crate::site::HELD_BACK, false);
         let files: Vec<String> = conn
-            .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path NOT LIKE '%.html' ORDER BY path")
+            .prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path")
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
             .map_err(|e| format!("读取站点文件失败：{e}"))?
             .into_iter()
+            .filter(|p| !p.ends_with(".html") || wrapped(p))
             .filter(|p| answered(p) && !crate::site::is_server_path(p) && !crate::func::is_fn_path(p) && !crate::ends::closed(&ends, p))
             .filter(|p| !held.as_array().is_some_and(|l| l.iter().any(|h| h.as_str() == Some(p.as_str()))))
             .collect();
-        (pages, files, domains)
+        // Each place a `200.html` answers what has no file of its own: the site, then each 端.
+        let surfaces: Vec<String> = site.then(String::new).into_iter().chain(ends.iter().map(|e| format!("{}/", e.name))).collect();
+        (pages, files, domains, surfaces)
     };
+    // A take-out's scripts the site transpiles go out as they came, with what the site served beside them as
+    // `<name>.js`; what names them is pointed there, so the site loads on a host that knows nothing of TypeScript.
+    let transpiled: Vec<&String> = if take_out { files.iter().filter(|p| is_transpiled(p)).collect() } else { vec![] };
+    let names: Vec<String> = transpiled.iter().filter_map(|p| p.rsplit('/').next().map(String::from)).collect();
     let mut summary = Summary { pages: 0, files: 0, uploads: 0, need_server: vec![], skipped: vec![] };
     for (path, host, to) in &pages {
         let (status, body) = src.get(app, path, host.as_deref()).await?;
@@ -162,39 +178,75 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         if text.contains("<form") || text.contains("/account/") {
             summary.need_server.push(to.clone());
         }
-        write(&page_file(dir, to), untrapped(&text).as_bytes())?;
+        write(&page_file(dir, to), built(&untrapped(&text), &names).as_bytes())?;
         summary.pages += 1;
     }
     // A language on its own domain is a site of its own (`<dir>/<domain>/`): it gets the shared files too.
     let roots: Vec<PathBuf> = std::iter::once(dir.to_path_buf()).chain(domains.iter().map(|d| dir.join(d))).collect();
     for path in files.iter().map(|p| format!("/{p}")).chain(site.then(|| "/robots.txt".to_string())) {
-        let (status, body) = src.get(app, &path, None).await?;
-        if status != StatusCode::OK {
-            summary.skipped.push(format!("{path}（{}）", status.as_u16()));
-            continue;
-        }
+        let rel = path.trim_start_matches('/');
+        let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), rel)? } else { None };
+        let body = match stored {
+            Some(bytes) => bytes,
+            None => {
+                let (status, body) = src.get(app, &path, None).await?;
+                if status != StatusCode::OK {
+                    summary.skipped.push(format!("{path}（{}）", status.as_u16()));
+                    continue;
+                }
+                body
+            }
+        };
+        let body = match take_out && !names.is_empty() && !is_transpiled(rel) && (crate::site::is_script(rel) || rel.ends_with(".html")) {
+            true => built(&String::from_utf8_lossy(&body), &names).into_owned().into_bytes(),
+            false => body,
+        };
+        // Hand edits made on a wrapped front end's page in the preview are the site's: the one stylesheet the
+        // live site adds to the page, at the same place (`pages::Visit::page`).
+        let body = match take_out && rel.ends_with(".html") {
+            true => with_hand_edits(&sys.conn(), rel, body),
+            false => body,
+        };
         for root in &roots {
-            write(&root.join(path.trim_start_matches('/')), &body)?;
+            write(&root.join(rel), &body)?;
         }
         summary.files += 1;
     }
-    // Files held back from visitors (no page reaches them; `site::held_back`) answer 404 through the router, and a
-    // static export, meant for a public host, leaves them out. A take-out hands back every file that came in: these
-    // are copied from storage as they are.
-    let held = match src {
-        Source::Copy(_) => crate::site::held_back_files(&sys.conn(), crate::site::Mode::Live)?,
-        Source::Router => vec![],
-    };
-    for (path, bytes) in held {
+    for path in transpiled {
+        let Some(source) = stored(&sys.conn(), path)? else { continue };
+        let body = crate::pages::transpiled(path, &String::from_utf8_lossy(&source))?;
+        let body = built(&body, &names).into_owned();
         for root in &roots {
-            write(&root.join(path.trim_start_matches('/')), &bytes)?;
+            write(&root.join(format!("{path}.js")), body.as_bytes())?;
         }
         summary.files += 1;
+    }
+    for surface in &surfaces {
+        let fallback = format!("{surface}{}", crate::site::FALLBACK);
+        let wrapped = { take_out.then(|| crate::site::as_is(&sys.conn(), live, surface)).flatten() };
+        let page = match wrapped {
+            // As it came: its own `200.html` (copied with its files), or the home page of one that routes itself.
+            Some((_, said)) => match files.contains(&fallback) || said["routes_itself"] != true {
+                true => None,
+                false => stored(&sys.conn(), &format!("{surface}index.html"))?,
+            },
+            // What the live site answers at an address with no file there: its `200.html`, when it has one.
+            None => {
+                let (status, body) = src.get(app, &format!("/{surface}__export_missing__"), None).await?;
+                (status == StatusCode::OK).then(|| built(&untrapped(&String::from_utf8_lossy(&body)), &names).into_owned().into_bytes())
+            }
+        };
+        if let Some(page) = page {
+            for root in &roots {
+                write(&root.join(&fallback), &page)?;
+            }
+            summary.pages += 1;
+        }
     }
     if site {
         // The site's own 404 page, for hosts that serve 404.html.
         let (_, body) = src.get(app, "/__export_missing__", None).await?;
-        let page = untrapped(&String::from_utf8_lossy(&body)).into_owned();
+        let page = built(&untrapped(&String::from_utf8_lossy(&body)), &names).into_owned();
         for root in &roots {
             write(&root.join("404.html"), page.as_bytes())?;
         }
@@ -207,7 +259,8 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             summary.files += 1;
         }
     }
-    // At the address its pages name them by (`System::upload_url`). Members' own (`m/`) are theirs, not the site's.
+    // At the address its pages and its records name them by (`System::upload_url`): on any host they are found where
+    // they were. Members' own (`m/`) are theirs, not the site's.
     let under = sys.upload_url().trim_start_matches('/').to_string();
     if let Ok(entries) = std::fs::read_dir(sys.uploads()) {
         for e in entries.flatten() {
@@ -221,6 +274,59 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         }
     }
     Ok(summary)
+}
+
+/// Whether the site transpiles the script at `path` before it serves it.
+fn is_transpiled(path: &str) -> bool {
+    [".jsx", ".ts", ".tsx"].iter().any(|e| path.ends_with(e))
+}
+
+/// The live site file at `path` as it is stored: a binary decoded. `None` when there is none.
+fn stored(conn: &crate::db::Connection, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(content) = crate::site::file(conn, crate::site::Mode::Live, path)? else { return Ok(None) };
+    match crate::site::is_binary(path) {
+        true => crate::site::decode_binary(&content).map(Some).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。")),
+        false => Ok(Some(content.into_bytes())),
+    }
+}
+
+/// `text` with every quoted address whose file name is one of `names` (scripts a take-out writes built beside
+/// their source as `<name>.js`) pointed at the built script.
+// ponytail: matched by file name, not by the address resolved: two scripts of one name in different folders are
+// both built, so either reading lands on a built script.
+fn built<'a>(text: &'a str, names: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for name in names {
+        let mut next = String::with_capacity(out.len());
+        let mut rest: &str = &out;
+        while let Some(at) = rest.find(name.as_str()) {
+            let end = at + name.len();
+            let before = rest[..at].chars().next_back();
+            let after = rest[end..].chars().next();
+            next.push_str(&rest[..end]);
+            if matches!(before, Some('/' | '"' | '\'' | '`')) && matches!(after, Some('"' | '\'' | '`' | '?' | '#')) {
+                next.push_str(".js");
+            }
+            rest = &rest[end..];
+        }
+        next.push_str(rest);
+        if next != *out {
+            out = std::borrow::Cow::Owned(next);
+        }
+    }
+    out
+}
+
+/// A wrapped front end's page `rel` as stored, with the hand edits the live site adds to it.
+fn with_hand_edits(conn: &crate::db::Connection, rel: &str, body: Vec<u8>) -> Vec<u8> {
+    let address = match rel.strip_suffix("index.html") {
+        Some(dir) => format!("/{dir}"),
+        None => format!("/{}", rel.trim_end_matches(".html")),
+    };
+    let Some(css) = crate::canvas::css(&crate::changes::setting(conn, crate::canvas::KEY, false), &address) else { return body };
+    let mut html = String::from_utf8_lossy(&body).into_owned();
+    html.insert_str(crate::canvas::sheet_at(&html), &format!("<style data-hc-canvas>{css}</style>"));
+    html.into_bytes()
 }
 
 /// System `sys` as it is live, on a copy of its database at `at`, made for a take-out to read: every 端's door
@@ -326,6 +432,12 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     };
     let live = live_copy(sys, copy)?;
     let site = site(app, &Source::Copy(&live), &live, &dir.join("site")).await?;
+    // Files no page reaches, which the site never handed to anyone (they often hold a password): beside `site/`,
+    // never in it, so putting `site/` on a host cannot publish them.
+    for (path, bytes) in crate::site::held_back_files(&live.conn(), crate::site::Mode::Live)? {
+        write(&dir.join("held-back").join(&path), &bytes)?;
+    }
+    let templates = templates(&live.conn(), &dir.join("templates"))?;
     let data = dir.join("data");
     std::fs::create_dir_all(&data).map_err(|e| format!("建不了 {}：{e}", data.display()))?;
     let conn = sys.conn();
@@ -342,9 +454,14 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         }
     };
     let defs = crate::changes::live_defs(&conn)?;
+    let mut all = vec![];
     for (name, def) in &defs {
-        write(&data.join("collections").join(format!("{name}.json")), &pretty(&json!({ "about": record_keys(), "definition": def, "records": records(&conn, name)? })))?;
+        let records = records(&conn, name)?;
+        write(&data.join("collections").join(format!("{name}.json")), &pretty(&json!({ "about": record_keys(), "definition": def, "records": records })))?;
+        all.push((name.as_str(), def, records));
     }
+    collections_db(&data.join("collections.db"), &all)?;
+    write(&data.join("schema.json"), &pretty(&definitions_schema()))?;
     write(&data.join("views.json"), &pretty(&views(&conn)?))?;
     let people = people(&conn)?;
     write(&data.join("people.json"), &pretty(&people))?;
@@ -375,12 +492,24 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
             continue;
         }
         let answer = match crate::appdata::find(&routes, method, &address) {
-            Some((r, _)) => format!("原来由 `back-end/routes.json` 的 `{} {}` 接住，交给函数 `{}`。", r.method, r.path, r.func),
+            Some((r, _)) => format!("原来由 `back-end/routes.json` 的 `{} {}` 接住：{}", r.method, r.path, route_does(r, &back_end)),
             None => "原来就没有东西接它：`back-end/routes.json` 里没有这个地址。".into(),
         };
         let at = a["host"].as_str().map(|h| format!("前端是向 `{h}` 请求它的。")).unwrap_or_default();
         let guess = if a["method_is"] == "guess" { "方法是猜的，打开文件确认一下。" } else { "" };
         own.push(Call { method: method.into(), address, files, near, answer: format!("{answer}{at}{guess}") });
+    }
+    // A 端's function answers at its own address (`/<端>/_fn/<name>`): the system's own back end, its code in
+    // `back-end/`, not a service of the harness.
+    let (fns, harness): (Vec<Call>, Vec<Call>) = harness.into_iter().partition(|c| crate::func::is_fn_path(c.address.trim_matches('/')));
+    for mut c in fns {
+        let rel = c.address.trim_matches('/');
+        let code = back_end.iter().filter(|f| f.rsplit_once('.').is_some_and(|(stem, _)| rel == stem || rel.starts_with(&format!("{stem}/")))).max_by_key(|f| f.len());
+        c.answer = match code {
+            Some(f) => format!("这个端的函数回答它，代码在 `back-end/{f}`：原来在 harness 里跑，你的后端要在这个地址上照 `HOST-API.md` 跑它。"),
+            None => "原来就没有函数接它：`back-end/` 里没有这个地址的函数。".into(),
+        };
+        own.push(c);
     }
     let unasked: Vec<&crate::appdata::Route> =
         routes.iter().filter(|r| !own.iter().any(|c| crate::appdata::find(std::slice::from_ref(*r), &c.method, &c.address).is_some())).collect();
@@ -405,17 +534,48 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     doc.extend(own.iter().map(|c| entry(c, "")));
     if !unasked.is_empty() {
         doc += "## 后端有、前端里没找到调用的地址\n\n可能是脚本拼出来的地址，也可能已经没人用了。\n\n";
-        doc.extend(unasked.iter().map(|r| format!("- `{} {}`：函数 `{}`\n", r.method, r.path, r.func)));
+        doc.extend(unasked.iter().map(|r| format!("- `{} {}`：{}\n", r.method, r.path, route_does(r, &back_end))));
+        doc += "\n";
+    }
+    for section in SECTIONS {
+        doc += &fill(section);
         doc += "\n";
     }
     if !written.trim().is_empty() {
         doc += &format!("## 原来写的接口说明\n\n{}\n", written.trim());
     }
     write(&dir.join("INTERFACE.md"), doc.as_bytes())?;
+    for (file, text) in DOCS {
+        write(&dir.join(file), fill(text).as_bytes())?;
+    }
+    write(&dir.join("standalone").join("server.mjs"), SERVER.as_bytes())?;
     let n_people = people["people"].as_array().map_or(0, Vec::len);
-    let said = Said { name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), back_end: &back_end, hosts: &hosts, held_back: &held_back, pending, site: &site };
+    let fallbacks: Vec<String> = files_in(&dir.join("site"))
+        .iter()
+        .filter_map(|f| f.strip_prefix(dir.join("site")).ok()?.to_str()?.strip_suffix(crate::site::FALLBACK).map(String::from))
+        .filter(|f| f.is_empty() || f.ends_with('/'))
+        .collect();
+    let said = Said {
+        name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), templates, back_end: &back_end,
+        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, pending, site: &site,
+    };
     write(&dir.join("README.md"), readme(&said).as_bytes())?;
     Ok(TakenOut { tables: tables.unwrap_or(0), collections: defs.len(), people: n_people, calls: own.len() + unasked.len(), harness: harness.len(), pending, site })
+}
+
+/// What route `r` of `back-end/routes.json` does, for `INTERFACE.md`: the function it runs and where that function's
+/// code is (`back`: the files under `back-end/`), or the signal it streams.
+fn route_does(r: &crate::appdata::Route, back: &[String]) -> String {
+    let code = |f: &str| match back.iter().find(|p| p.strip_prefix("_fn/").and_then(|p| p.rsplit_once('.')).is_some_and(|(stem, _)| stem == f)) {
+        Some(p) => format!("函数 `{f}`（代码在 `back-end/{p}`）"),
+        None => format!("函数 `{f}`（`back-end/_fn/` 里没有它）"),
+    };
+    match (&r.stream, &r.socket) {
+        (Some(s), _) => format!("事件流（SSE），推送函数里 `signal('{s}', …)` 发出的每条消息，格式见 `HOST-API.md`。"),
+        (_, Some(s)) if r.func.is_empty() => format!("WebSocket，把函数里 `signal('{s}', …)` 发出的消息发给每个连着的人，格式见 `HOST-API.md`。"),
+        (_, Some(s)) => format!("WebSocket，把函数里 `signal('{s}', …)` 发出的消息发给每个连着的人，进来的每条消息交给{}，格式见 `HOST-API.md`。", code(&r.func)),
+        _ => format!("交给{}，照 `HOST-API.md` 跑。", code(&r.func)),
+    }
 }
 
 /// Who may enter each 端, for `INTERFACE.md`: the harness kept the doors, and outside it the new back end must.
@@ -446,19 +606,23 @@ struct Said<'a> {
     member_files: usize,
     harness: usize,
     own: usize,
+    /// Page sources under `templates/`.
+    templates: usize,
     /// The files written under `back-end/`, as paths under it.
     back_end: &'a [String],
     /// The servers the front end was written for that the system answered in their place (`appdata::hosts`).
     hosts: &'a [String],
     /// Files kept but never served (`site::HELD_BACK`), as site paths.
     held_back: &'a [String],
+    /// The folders under `site/` with a `200.html` ("" for `site/` itself).
+    fallbacks: &'a [String],
     pending: usize,
     site: &'a Summary,
 }
 
 /// `README.md`: every file the take-out wrote, and what stayed behind.
 fn readme(s: &Said) -> String {
-    let Said { name, collections, people, member_files, harness, own, .. } = *s;
+    let Said { name, collections, people, member_files, harness, own, templates, .. } = *s;
     let tables = match s.tables {
         Some(n) => format!("- `data/app.db`：这个系统自己的数据表（{n} 张），一个 SQLite 文件。\n"),
         None => format!(
@@ -467,23 +631,36 @@ fn readme(s: &Said) -> String {
             crate::appdata::kind(name)
         ),
     };
+    let held = match s.held_back.is_empty() {
+        true => String::new(),
+        false => "- `held-back/`：和前端一起放进来、但没有页面用到、harness 从来没有给过访客的文件，见下面的“没有对外提供过的文件”。\n".into(),
+    };
     let mut out = format!(
         "# {name}\n\n从 harness 里拿出来的系统，可以完全独立运行。拿出来的是它线上的样子。\n\n\
-- `site/`：前端，就是访客看到的样子（页面、文件、上传的图片）。每个端在 `site/<端>/` 里，只有会员能进的端也在：公开的部分放到任何能放网站的地方就能打开，不公开的端要放在能把门的服务器后面，见 `INTERFACE.md` 的“谁能进哪个端”。\n\
+- `site/`：前端，就是访客看到的样子。放到任何能放网站的地方就能打开，见下面的“放到别的服务器上”。\n\
+  - 页面是拿出来的那一刻画好的样子，按一个没有登录的访客、不带查询参数画的：之后新加的记录没有页面，列表、翻页、搜索结果和会员看到的页面都停在那一刻。要让它们跟着数据变，用 `templates/` 里的源文件重新画（`TEMPLATES.md`）。\n\
+  - 其他文件（脚本、样式、图片）和放进来时一样。网站原来要先转译再发出去的脚本（`.ts`、`.tsx`、`.jsx`）原样在那里，转译好的放在旁边，名字后面加 `.js`（`app.tsx` 旁边是 `app.tsx.js`），页面和脚本里指向它的地方已经改成指向转译好的。\n\
+  - 每个端在 `site/<端>/` 里，只有会员能进的端也在：它们是按门开着的样子拿出来的，要放在能把门的服务器后面，见 `INTERFACE.md` 的“谁能进哪个端”。原样包进来的前端（`system.json` 的 `as_is`）就是放进来时的样子，是照放在一个域名的根上做的。\n\
+  - 上传的图片和文件在记录和页面里写着的地址上（`{}`）。页面里带 `?w=` 的图片地址原来由 harness 缩小到那个宽度；放到别的服务器上，问号后面会被忽略，给的是原图。\n\
+- `templates/`：页面的源文件（{templates} 个），和放进来时一样：页面、记录页（`_item.html`）、`200.html`、页面引进来的部分。写法和每个函数见 `TEMPLATES.md`。\n\
+{held}\
 {tables}\
 - `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是字段的定义，`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
+- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的地址。\n\
+- `data/schema.json`：集合定义的 JSON Schema。谁能看、谁能加、谁能改的规则的写法见 `RULES.md`；集合原来怎么查、怎么校验、怎么生成地址，见 `CONTENT-API.md`。\n\
 - `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
 - `data/people.json`：这个系统的人员（{people} 个账号），说明见下面。\n\
 - `data/member-files.json`、`data/member-files/`：会员自己上传的文件（{member_files} 个）。`data/member-files.json` 的 `files` 里每个文件有：`name`（在 `data/member-files/` 里的文件名）、`address`（记录里指向它的地址）、`owner`（上传它的会员的 `id`）、`bytes`、`created`、`records`（线上引用它的记录的 `id`）。它们不在 `site/` 里：原来只有几种人打得开（见 `INTERFACE.md`），放到公开的网站上就谁都能看了。\n\
 - `system.json`：这个系统的样子：端和它们的门、会员登录、语言、import map、定时任务、Webhook、外部服务、函数用的密钥的名字等等，`about` 逐项说明。\n\
-- `back-end/`：后端的说明文件，原来在后端的文件夹里（函数的代码不在这里）：\n"
+- `back-end/`：后端，原来在后端文件夹里的文件和每个函数的代码：\n",
+        s.site_upload_url()
     );
     for f in s.back_end {
         let what = match f.as_str() {
-            "routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`）。",
+            "routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`），哪些是事件流（`stream`）和 WebSocket（`socket`）。",
             "forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
             "server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是请求最大多少，`run` 是函数一次能跑多久、能读写几次数据。",
-            _ if f.starts_with("migrations/") => continue,
+            _ if f.starts_with("migrations/") || crate::func::is_fn_path(f) => continue,
             _ => "这个系统放在后端文件夹里的文件，原样。",
         };
         out += &format!("  - `back-end/{f}`：{what}\n");
@@ -491,17 +668,35 @@ fn readme(s: &Said) -> String {
     if s.back_end.iter().any(|f| f.starts_with("migrations/")) {
         out += &format!("  - `back-end/migrations/`：建这个系统自己的数据表的 SQL（{} 的写法），按文件名的顺序执行：数据表就是执行完的样子，换别的数据库重建表时照着它。\n", crate::appdata::kind(name));
     }
+    let fns: Vec<String> = s.back_end.iter().filter(|f| crate::func::is_fn_path(f)).map(|f| format!("`back-end/{f}`")).collect();
+    if !fns.is_empty() {
+        out += &format!("  - 函数的代码（{} 个文件）：{}。`back-end/_fn/` 里的由 `routes.json` 里的地址调用，`back-end/<端>/_fn/` 里的在 `/<端>/_fn/<名字>` 这个地址上回答；名字以 `_` 开头的是别的函数引进来的模块。它们用的 `db`、`sql`、`reply` 等等由运行它们的程序提供，见 `HOST-API.md`。\n", fns.len(), fns.join("、"));
+    }
     out += &format!(
-        "- `INTERFACE.md`：前端要向后端请求的地址，和谁能进哪个端。标着“harness 服务，需要替换”的 {harness} 个原来由 harness 回答，拿出去以后要你的后端接住；另外 {own} 个是这个系统自己的后端地址。\n\
+        "- `HOST-API.md`：函数的运行环境：每个函数能用的对象和调用、一次运行就是一个事务、各种上限，换一个程序跑这些函数要照着做到的。\n\
+- `TEMPLATES.md`、`RULES.md`、`CONTENT-API.md`：页面的写法，规则的写法，集合的接口。\n\
+- `INTERFACE.md`：前端要向后端请求的地址，谁能进哪个端，会员怎么登录，Webhook 发什么。标着“harness 服务，需要替换”的 {harness} 个原来由 harness 回答，拿出去以后要你的后端接住；另外 {own} 个是这个系统自己的后端地址。\n\
+- `standalone/server.mjs`：一个参考的后端，只要 Node 22，不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，照 `back-end/routes.json` 用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`。它做不到的，写在文件的开头。\n\
 - `README.md`：这个文件。\n\n\
 ## 人员\n\n`data/people.json` 里 `tags` 是这个系统可以给人的标签（角色），`people` 是每个账号，`about` 逐项说明：\n\n\
 - `id`：原来的编号，集合记录里指向某个人的字段存的就是它。\n\
-- `account`：登录用的账号（邮箱，或者一个名字），`name`：显示的名字。\n\
+- `account`：登录用的账号（邮箱，或者一个名字）。登录时 harness 先去掉账号前后的空格、转成小写再找：照样做，不然输入了大写字母的人登录不了。`name`：显示的名字。\n\
 - `tags`：这个人带的标签；`attributes`：给这个人记的其他属性。\n\
 - `status`：`active` 能登录，`disabled` 停用了不能登录。`created`：建账号的时间，`last_login`：最近一次登录。\n\
 - `end`：账号属于哪个端，空的是整个系统的。\n\
-- `password_hash`：{HASH}\n\n"
+- `password_hash`：{HASH}\n\n\
+登录的其他规矩（尝试次数、cookie、跨站检查）见 `INTERFACE.md` 的“会员登录”。\n\n"
     );
+    out += "## 放到别的服务器上\n\n`site/` 里的页面是 `<地址>.html` 或 `<地址>/index.html`，大多数放网站的地方不用设置就认得。";
+    if s.fallbacks.is_empty() {
+        out += "找不到的地址回答 `404.html`。\n\n";
+    } else {
+        out += "有 `200.html` 的地方（单页应用，或者网站自己设了），那里面找不到文件的地址都要回答它的 `200.html`，状态码 200。nginx 这样写：\n\n```nginx\n";
+        for f in s.fallbacks.iter().rev() {
+            out += &format!("location /{f} {{ try_files $uri $uri.html $uri/index.html /{f}200.html; }}\n");
+        }
+        out += "```\n\n";
+    }
     if !s.hosts.is_empty() {
         let list: Vec<String> = s.hosts.iter().map(|h| format!("`{h}`")).collect();
         out += &format!(
@@ -510,29 +705,129 @@ fn readme(s: &Said) -> String {
         );
     }
     if !s.held_back.is_empty() {
-        let list: Vec<String> = s.held_back.iter().map(|p| format!("`site/{p}`")).collect();
+        let list: Vec<String> = s.held_back.iter().map(|p| format!("`held-back/{p}`")).collect();
         out += &format!(
-            "## 没有对外提供过的文件
-
-{}：这些文件是和前端一起放进来的，但没有页面用到它们，harness 从来没有把它们给过访客（它们常常写着密码或密钥）。它们在 `site/` 里，是为了把放进来的东西都还给你；把 `site/` 放到公开的网站上之前，先把它们拿开，或者确认可以公开。
-
-",
+            "## 没有对外提供过的文件\n\n{}：这些文件是和前端一起放进来的，但没有页面用到它们，harness 从来没有把它们给过访客（它们常常写着密码或密钥）。为了把放进来的东西都还给你，它们在 `held-back/` 里，路径和原来在网站里的一样；它们不在 `site/` 里，把 `site/` 放到公开的网站上不会带上它们。\n\n",
             list.join("、")
         );
     }
     out += &format!(
         "## 没有拿出来的\n\n\
-- 函数的代码。\n\
-- 密钥：函数用的密钥、Webhook 的完整地址和签名用的字、外部服务的密钥都不在这里。`system.json` 里只有它们的名字、发到哪台服务器，你要换成自己的。\n\
+- 密钥：函数用的密钥的值、Webhook 的完整地址和签名用的字、外部服务的密钥都不在这里。`system.json` 里只有它们的名字、发到哪台服务器，你要换成自己的。\n\
+- 函数交给服务器去做的事：`waits`（一遍遍去问外部服务）的内容是加密存的，没有拿出来，`system.json` 里只有它们的名字；`ai.*` 是 harness 给会员的 AI 助手，要 harness 的模型，拿出去以后没有了。见 `HOST-API.md`。\n\
 - 还没发布的改动：{} 个改动还没发布，没有拿出来。\n\
 - 版本历史（每次发布前后的样子）和后台改数据表的记录：这是 harness 自己的账。\n\
 - 登录会话、登录失败的记录、函数和定时任务的运行记录、还没发出去的 Webhook 消息：harness 运行时的记录。\n\
-- 页面上手动做的调整（已经画进 `site/` 的页面里了），原样包进来的前端的记号，后台账号，harness 的 AI 助手的设置和技能。\n",
+- 缩小过的图片：harness 按 `?w=` 现做现存的，原图都在。\n\
+- 后台账号，harness 的 AI 助手的设置和技能。\n",
         s.pending
     );
     if !s.site.skipped.is_empty() {
         out += &format!("- 这些地址取的时候没有拿到页面或文件（括号里是回答的状态码）：{}。\n", s.site.skipped.join("、"));
     }
+    out
+}
+
+impl Said<'_> {
+    /// Where the system's uploads are, as its records and pages name them.
+    fn site_upload_url(&self) -> String {
+        match self.name {
+            crate::systems::SITE => "/uploads/".into(),
+            name => format!("/uploads/~{name}/"),
+        }
+    }
+}
+
+/// The documents every take-out carries, as `(file, text)`: how its functions run, how its pages are drawn, its
+/// rules, its collections' interface. Each names this program's limits by their constants (`limits`).
+const DOCS: [(&str, &str); 4] = [
+    ("HOST-API.md", include_str!("export/host-api.md")),
+    ("TEMPLATES.md", include_str!("export/templates.md")),
+    ("RULES.md", include_str!("export/rules.md")),
+    ("CONTENT-API.md", include_str!("export/content-api.md")),
+];
+
+/// What `INTERFACE.md` says of members' sign-in and of the webhooks, after what is particular to the system.
+const SECTIONS: [&str; 2] = [include_str!("export/accounts.md"), include_str!("export/webhooks.md")];
+
+/// The reference back end a take-out carries (`standalone/server.mjs`).
+const SERVER: &str = include_str!("export/server.mjs");
+
+/// A limit of this program as a take-out's documents say it: a count as it is, a duration in milliseconds, or in
+/// seconds where the document asks for them (`|s`).
+trait Limit {
+    fn said(&self, unit: &str) -> String;
+}
+
+macro_rules! counts {
+    ($($t:ty),*) => { $(impl Limit for $t { fn said(&self, _: &str) -> String { self.to_string() } })* };
+}
+counts!(usize, u32, u64, i64);
+
+impl Limit for std::time::Duration {
+    fn said(&self, unit: &str) -> String {
+        match unit {
+            "s" => self.as_secs().to_string(),
+            _ => self.as_millis().to_string(),
+        }
+    }
+}
+
+/// Every limit the documents name, by the path of its constant.
+macro_rules! limits {
+    ($($($seg:ident)::+),* $(,)?) => {
+        vec![$((stringify!($($seg)::+).replace(' ', ""), &crate::$($seg)::+ as &dyn Limit)),*]
+    };
+}
+
+fn limits() -> Vec<(String, &'static dyn Limit)> {
+    limits![
+        access::MAX_SUBMIT_BYTES, access::MEMBER_PER_HOUR, access::MEMBER_PER_MINUTE, access::PUBLIC_PER_HOUR,
+        api::MAX_STREAMS_EACH, api::MAX_STREAMS, api::STREAM_HOLD, api::STREAM_LIFE, api::STREAM_POLL,
+        auth::ADDRESS_FAILURES, auth::DEVICES, auth::DEVICE_DAYS, auth::EMAIL_CEILING, auth::MAX_FAILURES, auth::MAX_WAIT, auth::PAIR_MINUTES, auth::SLOW_STEP,
+        feed::KEEP_DAYS, feed::MAX_PAGE,
+        hooks::MAX_TEXT, hooks::MAX_WAITING, hooks::ROUND, hooks::TRIES,
+        members::MAX_SIGNUPS_ALL_PER_HOUR, members::MAX_SIGNUPS_PER_HOUR, members::MIN_PASSWORD, members::MIN_SET_PASSWORD,
+        rules::MAX_LEN, rules::MAX_LIST, rules::MAX_REACH,
+        schema::MAX_ITEMS, schema::MAX_RICHTEXT, schema::MAX_TEXT,
+        search::NEWEST, shield::RECORDS_PER_MINUTE,
+        site::FUEL, site::MAX_ASKS, site::MAX_PATH,
+        appdata::MAX_MANY, appdata::MAX_ROUTES, appdata::MAX_ROWS, appdata::MAX_TIME_MS, attach::MAX_FILES, calls::SHARE,
+        func::BODY, func::LOG_ROWS, func::MAX_BODY, func::MAX_CALLS, func::MAX_CHAIN, func::MAX_DEPTH, func::MAX_FILE_TEXT,
+        func::MAX_LOG_LINES, func::MAX_MODULES, func::MAX_MODULE_BYTES, func::MAX_NOTIFY, func::MAX_REPLY,
+        func::MAX_SERVICE_CALLS, func::MAX_SET_BODY, func::MAX_SIGNALS, func::MAX_SIGNAL_BYTES, func::MEMORY, func::STACK, func::TIME,
+        media::MAX_BYTES, members::MAX_ATTRIBUTES, query::GROUPS, query::MAX_GROUPS,
+        relay::AFTER_ANSWER, relay::AFTER_FAILED, relay::AFTER_FAULT, relay::MAX_ASKS, relay::MAX_SPEC, relay::MAX_WAITS,
+        services::LONGEST, services::MAX_ANSWER, services::MAX_SENT, services::TIMEOUT,
+        timers::MAX_AGAIN, timers::MAX_TIMERS, timers::ROUND, web::func::MAX_MESSAGE, web::func::MESSAGES_A_SECOND,
+    ]
+}
+
+/// `doc` with each limit it names (`{{module::CONST}}`, or `{{module::CONST|s}}` for seconds) put as the number this
+/// program has. What is not a limit (a template's own `{{ … }}`) is left as it is.
+fn fill(doc: &str) -> String {
+    let table = limits();
+    let mut out = String::with_capacity(doc.len());
+    let mut rest = doc;
+    while let Some(at) = rest.find("{{") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 2..];
+        let named = tail.find("}}").and_then(|end| {
+            let (name, unit) = tail[..end].split_once('|').unwrap_or((&tail[..end], ""));
+            table.iter().find(|(n, _)| n == name).map(|(_, v)| (v.said(unit), end))
+        });
+        match named {
+            Some((said, end)) => {
+                out.push_str(&said);
+                rest = &tail[end + 2..];
+            }
+            None => {
+                out.push_str("{{");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -552,6 +847,8 @@ fn record_keys() -> Value {
         "_submitted_at": "从网站上提交它的时间（UTC，ISO 8601），不是从网站上提交的是 null。",
         "_updated_at": "最后一次改动的时间（UTC，ISO 8601）。",
         "_i18n": "有翻译的记录才有：按语言代码放着译文，例如 {\"en\": {\"title\": \"…\", \"_slug\": \"…\"}}。",
+        "_page": "有的记录才有：在这条记录自己的页面上手动做的调整（按屏幕宽度分的样式），已经画进 site/ 里它的页面了；重画页面时照着它加样式。",
+        "富文本": "富文本里指向别的记录的链接已经换成了那条记录的页面地址（原来存的是只有 harness 认得的 /_r/<编号>）；那条记录没有对外的页面时，链接照旧是 /_r/<编号>。",
     })
 }
 
@@ -578,10 +875,116 @@ fn records(conn: &crate::db::Connection, name: &str) -> Result<Vec<Value>, Strin
             doc["_version"] = json!(r.get::<_, i64>(4)?);
             doc["_submitted_at"] = json!(r.get::<_, Option<String>>(5)?.map(|at| crate::query::iso(&at)));
             doc["_updated_at"] = json!(crate::query::iso(&r.get::<_, String>(6)?));
+            linked(conn, &mut doc);
             Ok(doc)
         })
         .map_err(fail)?;
     rows.collect::<Result<_, _>>().map_err(fail)
+}
+
+/// `v` with every link a rich text makes to a record (`"/_r/<id>"`, which only this program turns into an address)
+/// put as the address of that record's page, as the live site writes it for whoever may read every record.
+fn linked(conn: &crate::db::Connection, v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains("\"/_r/") => *s = crate::routes::expand_refs_in(conn, crate::site::Mode::Live, s, crate::access::Viewer::Key, None),
+        Value::Array(a) => a.iter_mut().for_each(|x| linked(conn, x)),
+        Value::Object(o) => o.values_mut().for_each(|x| linked(conn, x)),
+        _ => {}
+    }
+}
+
+/// The live sources of the pages (every `.html` the site draws: pages, record pages, `200.html`, the parts pages pull
+/// in), written under `to` as they are. A front end wrapped as it came is not drawn: its pages are in `site/` as
+/// they came. Returns how many.
+fn templates(conn: &crate::db::Connection, to: &Path) -> Result<usize, String> {
+    let paths: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
+        .map_err(|e| format!("读取站点文件失败：{e}"))?;
+    let mut n = 0;
+    for path in paths {
+        let skip = crate::site::is_server_path(&path) || crate::site::held_back(conn, crate::site::Mode::Live, &path) || crate::site::as_is(conn, crate::site::Mode::Live, &path).is_some();
+        if let (false, Some(bytes)) = (skip, stored(conn, &path)?) {
+            write(&to.join(&path), &bytes)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// The SQL type of field `f`'s column in `data/collections.db`.
+fn column_type(f: &crate::schema::FieldDef) -> &'static str {
+    use crate::schema::FieldType;
+    match (f.multiple, f.kind) {
+        // A list: the JSON array, as text.
+        (true, _) => "TEXT",
+        (false, FieldType::Number) => "REAL",
+        (false, FieldType::Boolean | FieldType::Relation) => "INTEGER",
+        (false, _) => "TEXT",
+    }
+}
+
+/// A record's value as a column of `data/collections.db` holds it: a boolean as 1 or 0, a list or an object as its
+/// JSON text.
+fn cell(v: &Value) -> crate::db::Value {
+    use crate::db::Value as V;
+    match v {
+        Value::Null => V::Null,
+        Value::Bool(b) => V::Integer(*b as i64),
+        Value::Number(n) => n.as_i64().map_or_else(|| V::Real(n.as_f64().unwrap_or_default()), V::Integer),
+        Value::String(s) => V::Text(s.clone()),
+        other => V::Text(other.to_string()),
+    }
+}
+
+/// What a record carries beside its fields, as columns of `data/collections.db` (`record_keys`).
+const META: [&str; 7] = ["_owner", "_slug", "_version", "_submitted_at", "_updated_at", "_i18n", "_page"];
+
+/// Every collection in one plain SQLite file at `at`, for `sqlite3` and any driver: a table per collection, `id`
+/// and a column per field, what the record carries beside in `_` columns (`META`); the definitions in
+/// `_collections`, the addresses records had before in `_old_slugs`. No trigger, and nothing that needs this
+/// program to read or write it.
+fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Value>)]) -> Result<(), String> {
+    let fail = |e: crate::db::Error| format!("写 data/collections.db 失败：{e}");
+    let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    let db = crate::db::Connection::open(at).map_err(fail)?;
+    let mut ddl = String::from("BEGIN;\nCREATE TABLE _collections(name TEXT PRIMARY KEY, definition TEXT NOT NULL);\nCREATE TABLE _old_slugs(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\n");
+    for (name, def, _) in all {
+        let cols: Vec<String> = def.fields.iter().map(|f| format!("{} {}, ", q(&f.name), column_type(f))).collect();
+        ddl += &format!(
+            "CREATE TABLE {}(id INTEGER PRIMARY KEY, {}_owner INTEGER, _slug TEXT, _version INTEGER NOT NULL DEFAULT 0, _submitted_at TEXT, _updated_at TEXT, _i18n TEXT, _page TEXT);\n",
+            q(name),
+            cols.concat()
+        );
+    }
+    db.execute_batch(&ddl).map_err(fail)?;
+    for (name, def, records) in all {
+        db.execute("INSERT INTO _collections(name, definition) VALUES (?1, ?2)", crate::db::params![name.to_string(), json!(def).to_string()]).map_err(fail)?;
+        let cols: Vec<&str> = std::iter::once("id").chain(def.fields.iter().map(|f| f.name.as_str())).chain(META).collect();
+        let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!("INSERT INTO {}({}) VALUES ({})", q(name), cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), marks.join(", "));
+        let mut st = db.prepare(&sql).map_err(fail)?;
+        for r in records {
+            st.execute(cols.iter().map(|c| cell(&r[*c])).collect::<Vec<_>>()).map_err(fail)?;
+            for slug in r["_old_slugs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                db.execute("INSERT INTO _old_slugs(collection, id, slug) VALUES (?1, ?2, ?3)", crate::db::params![name.to_string(), r["id"].as_i64().unwrap_or_default(), slug.to_string()]).map_err(fail)?;
+            }
+        }
+    }
+    db.execute_batch("COMMIT").map_err(fail)
+}
+
+/// The JSON Schema of a collection's definition (`data/schema.json`): what `definition` in each
+/// `data/collections/<name>.json` and each row of `_collections` holds. Who may read or add records is a keyword or
+/// a rule (`RULES.md`), as the definitions are written.
+fn definitions_schema() -> Value {
+    let mut schema = serde_json::to_value(schemars::schema_for!(crate::schema::CollectionDef)).unwrap_or_default();
+    for key in ["read", "create"] {
+        if let Some(said) = schema.pointer_mut(&format!("/$defs/Access/properties/{key}")) {
+            *said = json!({ "anyOf": [said.take(), { "type": "string", "description": "一条规则，写法见 RULES.md" }] });
+        }
+    }
+    schema
 }
 
 /// The live views (the back office's screens over a collection), by name.
@@ -641,18 +1044,20 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
             "member_login": "会员能不能登录。", "member_signup": "访客能不能自己注册账号。",
             "site_name": "网站的名字。", "languages": "网站的语言：list 里第一个是默认的；有 domain 的语言用自己的域名（site/<域名>/），没有的在网址前加语言代码。",
             "strings": "页面上的文字的翻译。", "import_map": "页面加载脚本模块用的 import map（已经写进 site/ 的页面里了）。",
-            "script_origins": "页面允许从哪些别的网站加载脚本。", "held_back": "放进来了、但不对访客提供的文件（没有页面用到它们，常常写着密码或密钥）：在 site/ 里，放到公开的网站上之前先看一看。",
-            "timers": "定时任务：每隔 every_minutes 分钟（有 at 的，每天在 at 这个时间，时区是 UTC 往东 tz_offset_minutes 分钟）调用一次 path 这个函数。函数的代码没有拿出来：要你的后端照样定时去做。",
+            "script_origins": "页面允许从哪些别的网站加载脚本。", "held_back": "放进来了、但不对访客提供的文件（没有页面用到它们，常常写着密码或密钥）：在 held-back/ 里，不在 site/ 里。",
+            "timers": "定时任务：每隔 every_minutes 分钟（有 at 的，每天在 at 这个时间，时区是 UTC 往东 tz_offset_minutes 分钟）调用一次 path 这个函数（代码在 back-end/ 里）：要你的后端照样定时去调用它，见 HOST-API.md。",
             "routines": "例行任务：harness 的 AI 助手定时照着 instruction 去做的事。拿出去以后没有人做了。",
             "notes": "给 harness 的 AI 助手看的站点说明。",
-            "hooks": "Webhook：有 events 里的事时，harness 发消息到 host 这台服务器（kind 是哪种机器人）。完整的地址和签名用的字是密钥，没有拿出来。事件：submit 有人提交了内容，publish 发布了修改，member 有新会员注册，notify 函数里的 notify()，timer 定时任务出错，routine 例行任务没做成。",
+            "hooks": format!("Webhook：有 events 里的事时，harness 发消息到 host 这台服务器（kind 是哪种机器人）。完整的地址和签名用的字是密钥，没有拿出来。事件：{}。发什么、怎么发见 INTERFACE.md 的“Webhook”一节。", crate::hooks::EVENTS.map(|(k, name)| format!("{k} {name}")).join("，")),
             "services": "函数调用的外部服务：name 是函数里用的名字，base 是它的地址，auth 是怎么带密钥（param 是带密钥的参数或头的名字），has_key 是原来有没有密钥。密钥没有拿出来：用你自己的。",
             "secrets": "函数用的密钥的名字。值没有拿出来：用你自己的。",
+            "as_is": "原样包进来的前端，按端（空的名字是网站本身）：site/ 里它的文件就是放进来时的样子，是照放在一个域名的根上做的。routes_itself 是 true 的，自己管网址（单页应用）：它里面找不到文件的地址都要回答它的 200.html，见 README.md。",
+            "waits": "函数用 waits.set 交给服务器、一遍遍去问外部服务的事（HOST-API.md）：key 是名字，set_by 是哪个函数设的，last_at、last_error 是最近一次问的时间和错误。要问什么、带什么密钥是加密存的，没有拿出来：拿出去以后没有人去问了，要你的后端照样做。",
         },
         "name": name, "title": title, "ends": ends,
         "member_login": crate::members::login_enabled(conn, false), "member_signup": crate::members::signup_enabled(conn, false),
     });
-    for key in ["site_name", "languages", "strings", "import_map", "script_origins", "held_back", "timers", "routines"] {
+    for key in ["site_name", "languages", "strings", "import_map", "script_origins", "held_back", "timers", "routines", crate::site::AS_IS] {
         let v = crate::changes::setting(conn, key, false);
         if !v.is_null() {
             out[key] = v;
@@ -675,21 +1080,29 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
     out["services"] = json!(services);
     let mut st = conn.prepare("SELECT name FROM fn_secrets ORDER BY name").map_err(fail)?;
     out["secrets"] = json!(st.query_map([], |r| r.get::<_, String>(0)).map_err(fail)?.collect::<Result<Vec<_>, _>>().map_err(fail)?);
+    let mut st = conn.prepare("SELECT key, set_by, last_at, last_error FROM fn_waits ORDER BY key").map_err(fail)?;
+    let waits = st.query_map([], |r| Ok(json!({ "key": r.get::<_, String>(0)?, "set_by": r.get::<_, String>(1)?, "last_at": r.get::<_, Option<String>>(2)?, "last_error": r.get::<_, Option<String>>(3)? })));
+    out["waits"] = json!(waits.map_err(fail)?.collect::<Result<Vec<_>, _>>().map_err(fail)?);
     Ok(out)
 }
 
-/// The live files of the back end's folder (`site::SERVER_DIR`) written under `to` as they are, but the
-/// functions' code, which stays, and what `INTERFACE.md` already holds. Returns their paths under `to`.
+/// The live files of the back end's folder (`site::SERVER_DIR`) and every function's code (`func::DIR`, in the back
+/// end's folder or a 端's) written under `to` as they are: the back end's own without its folder's name, a 端's at
+/// its path (`office/_fn/…`). Not `INTERFACE.md`, which holds what was written there. Returns their paths under `to`.
 fn back_end(conn: &crate::db::Connection, to: &Path) -> Result<Vec<String>, String> {
     let paths: Vec<String> = conn
         .prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
         .map_err(|e| format!("读取站点文件失败：{e}"))?;
     let mut out = vec![];
-    for path in paths.iter().filter(|p| crate::site::is_server_path(p) && !crate::func::is_fn_path(p) && *p != crate::appdata::INTERFACE) {
+    for path in paths.iter().filter(|p| (crate::site::is_server_path(p) || crate::func::is_fn_path(p)) && *p != crate::appdata::INTERFACE) {
         let Some(content) = crate::site::file(conn, crate::site::Mode::Live, path)? else { continue };
         let bytes = if crate::site::is_binary(path) { crate::site::decode_binary(&content).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。"))? } else { content.into_bytes() };
-        let rel = path[crate::site::SERVER_DIR.len()..].trim_start_matches('/').to_string();
+        let rel = path.strip_prefix(crate::site::SERVER_DIR).map_or(path.as_str(), |p| p.trim_start_matches('/')).to_string();
+        // `_server/_fn/a.js` (a route's) and `_fn/a.js` (the site's own address `/_fn/a`) would be one file here.
+        if out.contains(&rel) {
+            return Err(format!("`_server/{rel}` 和 `{rel}` 拿出去都会是 `back-end/{rel}`：先把其中一个改个名字。"));
+        }
         write(&to.join(&rel), &bytes)?;
         out.push(rel);
     }
@@ -756,7 +1169,7 @@ fn harness_service(address: &str, collections: &[String]) -> Option<String> {
     let seg: Vec<&str> = address.split('/').filter(|s| !s.is_empty()).collect();
     let data = |c: &str| format!("数据在 `data/collections/{c}.json`。");
     Some(match seg.as_slice() {
-        ["api", "v1", "members", "login" | "signup"] => "会员登录 / 注册。`POST` JSON `{email, password}`（注册多一个 `name`）→ `{ok: true, member: {id, email, name, end, …属性}}`，同时种下会话 cookie `hc_member`；不对时是 `{ok: false, error}`，状态码 400/401/429。账号和密码哈希在 `data/people.json`。".into(),
+        ["api", "v1", "members", "login" | "signup"] => "会员登录 / 注册。`POST` JSON `{email, password}`（注册多一个 `name`）→ `{ok: true, member: {id, email, name, end, …属性}}`，同时种下会话 cookie `hc_member`；不对时是 `{ok: false, error}`，各种状态码见下面“会员账号”一节。账号和密码哈希在 `data/people.json`。".into(),
         ["api", "v1", "members", "logout"] => "会员退出。`POST`（`{everywhere: true}` 退出所有设备）→ `{ok: true}`，清掉 cookie `hc_member`。".into(),
         ["api", "v1", "members", "password"] => "会员改密码。`POST` JSON `{password: 原密码, new_password}` → `{ok: true}`；原密码不对是 401。".into(),
         ["api", "v1", "members", "me"] => "现在登录的是谁。`GET` → `{ok: true, member: {id, email, name, end, …属性} 或 null}`，凭 cookie `hc_member`。".into(),
@@ -777,7 +1190,8 @@ fn harness_service(address: &str, collections: &[String]) -> Option<String> {
         ["account", which, ..] => format!("harness 的会员页面 `/account/{which}`（登录、注册、退出）：`GET` 是页面，`POST` 表单字段 `email`、`password`（注册多一个 `name`），成功后跳回原来的页面，种下 cookie `hc_member`。账号在 `data/people.json`。"),
         ["_hc", ..] => "harness 内部用的地址。".into(),
         [c, "new"] if collections.iter().any(|x| x == c) => format!("harness 接收的表单：`POST` 表单字段，在集合 `{c}` 里加一条记录，然后跳回 `next`（没有就回首页）并带上 `?sent=1`。{}", data(c)),
-        _ if crate::func::is_fn_path(address.trim_matches('/')) => format!("这个系统在 harness 里的函数（`{address}`），在 harness 的运行时里跑，拿出去就没有了。照着调用处发了什么、读了什么，写你自己的接口。"),
+        // Answered below, as the system's own (`whole`).
+        _ if crate::func::is_fn_path(address.trim_matches('/')) => String::new(),
         _ => return None,
     })
 }

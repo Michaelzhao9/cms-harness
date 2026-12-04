@@ -26,16 +26,18 @@ async fn a_system_on_the_new_path_carries_its_front_end_its_data_and_its_interfa
     let index = std::fs::read_to_string(dir.join("site/index.html")).unwrap();
     assert!(index.contains("店") && !index.contains("/_hc/"), "the page as served, without the shield's trap link: {index}");
     assert!(interface.contains("### `GET /api/products`") && interface.contains("交给函数 `products`"), "what the page calls, with what answered it: {interface}");
-    assert!(interface.contains("`GET /api/stats`：函数 `stats`"), "a route no page calls is listed too: {interface}");
+    assert!(interface.contains("`GET /api/stats`：交给函数 `stats`（代码在 `back-end/_fn/stats.js`）"), "a route no page calls is listed too: {interface}");
     assert!(interface.contains("全部产品"), "what was written about the interface goes along");
     let data = rusqlite_count(&dir.join("data/app.db"));
     assert_eq!(data, 1, "the rows its back end wrote go with it");
     let tables = cms_harness::db::Connection::open(dir.join("data/app.db")).unwrap().tables().unwrap();
     assert_eq!(tables, ["products"], "its own tables and nothing of the harness's bookkeeping");
-    // Nothing of the harness: no back-end code, no ledger, no keys.
+    // Its functions' code goes with it, as it is (the owner, 2026-12-03: "带走没问题"); nothing of the harness: no
+    // ledger, no keys.
+    assert!(read(&dir, "back-end/_fn/products.js").contains("sql.run(\"INSERT INTO products(name) VALUES ('鼓')\")"));
+    assert!(read(&dir, "back-end/_fn/stats.js").contains("n: 1"));
     let all: Vec<String> = walk(&dir);
     assert!(all.iter().all(|p| !p.contains("_server") && !p.contains("ledger") && !p.contains("secret") && !p.ends_with("harness.db")), "{all:?}");
-    assert!(!interface.contains("sql.run"), "no function code");
     // A folder that is not empty is refused.
     assert!(cms_harness::export::take_out(&app, &app.site(), &dir).await.is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -71,7 +73,9 @@ async fn a_system_on_the_old_path_carries_its_collections_its_people_and_the_har
     let dir = std::env::temp_dir().join(format!("hc-take-out-old-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let t = cms_harness::export::take_out(&app, &app.system("staff").unwrap(), &dir).await.unwrap();
-    assert_eq!((t.collections, t.people, t.calls, t.harness), (1, 1, 1, 4));
+    // A 端's function answers at its own address: the system's own back end, its code taken out.
+    assert_eq!((t.collections, t.people, t.calls, t.harness), (1, 1, 2, 3));
+    assert_eq!(read(&dir, "back-end/office/_fn/stock.js"), "export default () => ({ left: 3 })");
 
     // Its people, able to sign in where they go.
     let people: Value = serde_json::from_slice(&std::fs::read(dir.join("data/people.json")).unwrap()).unwrap();
@@ -92,7 +96,7 @@ async fn a_system_on_the_old_path_carries_its_collections_its_people_and_the_har
 
     // Every harness address its pages call, marked; its own address apart.
     let interface = std::fs::read_to_string(dir.join("INTERFACE.md")).unwrap();
-    for at in ["/api/v1/members/login`", "/api/v1/content/orders`", "/office/_fn/stock`", "POST /orders/new`"] {
+    for at in ["/api/v1/members/login`", "/api/v1/content/orders`", "POST /orders/new`"] {
         assert!(interface.lines().any(|l| l.starts_with("### `") && l.contains(at) && l.ends_with("harness 服务，需要替换")), "{at}: {interface}");
     }
     assert!(interface.contains("data/collections/orders.json") && interface.contains("data/people.json"), "it says where the data went: {interface}");
@@ -292,10 +296,13 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
 
     let all = walk(&dir);
     let text: String = all.iter().filter(|p| !p.ends_with(".db")).map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect();
-    for kept in ["HOOKPATH", "hook-signing-word", "sk-test-0123456789", "SEALED-VALUE", "tick-code", "sql('SELECT"] {
+    for kept in ["HOOKPATH", "hook-signing-word", "sk-test-0123456789", "SEALED-VALUE"] {
         assert!(!text.contains(kept), "{kept} stays behind");
     }
-    assert!(all.iter().all(|p| !p.contains("_server") && !p.contains("_fn")), "{all:?}");
+    // The functions go, as they are: what a timer and a route name is there.
+    assert!(read(&dir, "back-end/_fn/products.js").contains("sql('SELECT"));
+    assert!(read(&dir, "back-end/_fn/_jobs/tick.js").contains("tick-code"));
+    assert!(all.iter().all(|p| !p.contains("_server")), "{all:?}");
     // Every file outside the front end is explained by the README, by its name.
     let readme = read(&dir, "README.md");
     for p in &all {
@@ -304,6 +311,7 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
             ["site", ..] => "site/".to_string(),
             ["data", "collections", ..] => "data/collections/".into(),
             ["back-end", "migrations", ..] => "back-end/migrations/".into(),
+            ["templates", ..] => "templates/".into(),
             _ => rel.to_string(),
         };
         assert!(readme.contains(&format!("`{named}`")), "README names {named}: {readme}");
@@ -347,8 +355,10 @@ async fn a_static_export_leaves_out_what_is_held_back_from_visitors_and_a_take_o
     assert!(!public.join("club").exists(), "nor what is behind a door: {:?}", walk(&public));
     let dir = out("held-take-out");
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
-    assert_eq!(read(&dir, "site/config.json"), "{\"db_password\": \"x\"}", "a take-out hands back every file that came in");
-    assert_eq!(read(&dir, "site/club/notes.json"), "{\"members_only\": 1}");
+    assert_eq!(read(&dir, "held-back/config.json"), "{\"db_password\": \"x\"}", "a take-out hands back every file that came in");
+    assert_eq!(read(&dir, "held-back/club/notes.json"), "{\"members_only\": 1}");
+    assert!(!dir.join("site/config.json").exists() && !dir.join("site/club/notes.json").exists(), "never where putting the site on a host would publish them");
+    assert!(read(&dir, "README.md").contains("`held-back/config.json`"));
     for d in [public, dir] {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -433,6 +443,325 @@ async fn the_tags_people_can_carry_are_the_live_ones() {
     cms_harness::export::take_out(&app, &app.system("crew").unwrap(), &dir).await.unwrap();
     let people: Value = serde_json::from_str(&read(&dir, "data/people.json")).unwrap();
     assert_eq!(people["tags"], json!(["装卸"]), "{people}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_page_sources_go_out_and_the_pages_are_said_to_be_as_they_were() {
+    let app = app();
+    let b = builder();
+    let home = "{% include \"parts/nav.html\" %}<ul>{% for p in collection('posts') %}<li>{{ p.title }}</li>{% endfor %}</ul>";
+    ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "文章", "public_read": true, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": home, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "parts/nav.html", "content": "<nav>导航</nav>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "200.html", "content": "<p>{{ 1 + 1 }}</p>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("templates");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert_eq!(read(&dir, "templates/index.html"), home, "the source, to draw the pages again from");
+    assert_eq!(read(&dir, "templates/parts/nav.html"), "<nav>导航</nav>");
+    assert_eq!(read(&dir, "templates/200.html"), "<p>{{ 1 + 1 }}</p>");
+    assert!(read(&dir, "site/index.html").contains("<nav>导航</nav>"), "and the page as drawn");
+    assert_eq!(read(&dir, "site/200.html"), "<p>2</p>", "what answered an address with no file");
+    let readme = read(&dir, "README.md");
+    assert!(readme.contains("新加的记录没有页面") && readme.contains("`TEMPLATES.md`"), "{readme}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn collections_go_out_as_a_plain_database_with_their_schema_and_links_anyone_can_follow() {
+    let app = app();
+    let b = builder();
+    let fields = json!([
+        { "name": "title", "title": "标题", "type": "text", "required": true },
+        { "name": "price", "title": "价格", "type": "number" },
+        { "name": "on", "title": "上架", "type": "boolean" },
+        { "name": "tags", "title": "标签", "type": "select", "multiple": true, "options": ["新", "旧"] },
+        { "name": "body", "title": "介绍", "type": "richtext" },
+    ]);
+    ok(&app, &b, "create_collection", json!({ "name": "drums", "title": "鼓", "public_read": true, "fields": fields, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "drums/_item.html", "content": "<h1>{{ record.title }}</h1>", "note": "t" }));
+    publish_all(&app);
+    let first = ok(&app, &b, "create_record", json!({ "collection": "drums", "data": { "title": "小军鼓", "price": 120.5, "on": true, "tags": ["新"] }, "note": "t" }));
+    publish_all(&app);
+    let link = format!("<p>配 <a href=\"/_r/{}\">小军鼓</a></p>", first["id"]);
+    ok(&app, &b, "create_record", json!({ "collection": "drums", "data": { "title": "底鼓", "body": link, "on": false }, "note": "t" }));
+    publish_all(&app);
+    let dir = out("collections-db");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let db = cms_harness::db::Connection::open(dir.join("data/collections.db")).unwrap();
+    type Row = (i64, String, Option<f64>, Option<i64>, Option<String>, Option<String>, i64);
+    let rows: Vec<Row> = db
+        .prepare("SELECT id, title, price, \"on\", tags, body, _version FROM drums ORDER BY id").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].0, rows[0].1.as_str(), rows[0].2, rows[0].3, rows[0].4.as_deref()), (first["id"].as_i64().unwrap(), "小军鼓", Some(120.5), Some(1), Some("[\"新\"]")));
+    assert_eq!(rows[1].3, Some(0));
+    let body = rows[1].5.clone().unwrap();
+    assert!(!body.contains("/_r/") && body.contains("href=\"/drums/"), "a link this program alone understood is the record's page: {body}");
+    let def: String = db.query_row("SELECT definition FROM _collections WHERE name = 'drums'", [], |r| r.get(0)).unwrap();
+    assert!(def.contains("\"price\""));
+    let json: Value = serde_json::from_str(&read(&dir, "data/collections/drums.json")).unwrap();
+    assert!(!json["records"][1]["body"].as_str().unwrap().contains("/_r/"), "the same in the JSON");
+    let schema: Value = serde_json::from_str(&read(&dir, "data/schema.json")).unwrap();
+    assert!(schema["properties"]["fields"].is_object(), "{schema}");
+    for doc in ["RULES.md", "CONTENT-API.md"] {
+        assert!(!read(&dir, doc).trim().is_empty(), "{doc}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn what_the_server_ran_on_its_own_is_said() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"path":"/api/live","stream":"news"}]"#, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "- GET /api/live：新闻\n", "note": "t" }));
+    publish_all(&app);
+    app.site().conn().execute_batch("INSERT INTO fn_waits(key, sealed, set_by) VALUES ('poll-orders', 'SEALED-WAIT', '_fn/poll')").unwrap();
+    let dir = out("server-ran");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let interface = read(&dir, "INTERFACE.md");
+    assert!(interface.contains("`GET /api/live`：事件流") && interface.contains("signal('news'") && !interface.contains("函数 ``"), "{interface}");
+    let system: Value = serde_json::from_str(&read(&dir, "system.json")).unwrap();
+    assert_eq!((system["waits"][0]["key"].as_str(), system["waits"][0]["set_by"].as_str()), (Some("poll-orders"), Some("_fn/poll")), "{system}");
+    assert!(!walk(&dir).iter().any(|p| std::fs::read_to_string(p).unwrap_or_default().contains("SEALED-WAIT")));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_site_without_a_home_page_goes_out_without_the_harness_s_welcome() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "about.html", "content": "<h1>关于</h1>", "note": "t" }));
+    publish_all(&app);
+    let welcome = get_text(&app, "/").await;
+    assert!(welcome.contains("网站已经跑起来了"), "the live site welcomes its builder, with a way to the back office: {welcome}");
+    let dir = out("no-home");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert!(read(&dir, "site/about.html").contains("关于"));
+    assert!(!dir.join("site/index.html").exists(), "nothing of the harness's own in the site: {:?}", walk(&dir));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The type a plain static host gives a file by its name, as nginx's default `mime.types` has it (the part that
+/// matters here: TypeScript is not a script to it).
+fn static_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or_default() {
+        "html" => "text/html",
+        "js" | "mjs" => "application/javascript",
+        "css" => "text/css",
+        "json" => "application/json",
+        "ts" => "video/mp2t",
+        _ => "application/octet-stream",
+    }
+}
+
+#[tokio::test]
+async fn a_typescript_front_end_goes_out_with_its_source_and_loads_from_a_plain_host() {
+    let app = app();
+    let b = builder();
+    let main = "import { hi } from './lib.ts';\nconst n: number = 1;\ndocument.title = hi(n);\n";
+    let lib = "export function hi(n: number): string { return `hi ${n}`; }\n";
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1><script type=\"module\" src=\"/app.ts\"></script>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "app.ts", "content": main, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "lib.ts", "content": lib, "note": "t" }));
+    publish_all(&app);
+    let dir = out("typescript");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert_eq!(read(&dir, "site/app.ts"), main, "the source as it came");
+    assert_eq!(read(&dir, "site/lib.ts"), lib);
+    // Serve `site/` as a plain host does: every module the page loads, and every one they import, is a script to it.
+    let page = read(&dir, "site/index.html");
+    let mut todo: Vec<String> = page.split("src=\"").skip(1).filter_map(|s| s.split('"').next()).map(|s| s.trim_start_matches('/').to_string()).collect();
+    assert!(!todo.is_empty(), "{page}");
+    let mut seen = 0;
+    while let Some(path) = todo.pop() {
+        assert_eq!(static_type(&path), "application/javascript", "{path} is loaded as a module: {page}");
+        let js = read(&dir, &format!("site/{path}"));
+        assert!(!js.contains(": number"), "built, not the source: {js}");
+        for q in ['\'', '"'] {
+            todo.extend(js.split(&format!("from {q}")).skip(1).filter_map(|s| s.split(q).next()).map(|s| s.trim_start_matches("./").to_string()));
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 2, "the page's script and what it imports");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One exchange with a server on this machine: its status and its body. HTTP/1.0, so the answer ends with the
+/// connection and comes in one piece.
+fn exchange(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(s, "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, rest) = out.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), rest.to_string())
+}
+
+/// `standalone/server.mjs` started on a free port of the take-out at `dir`, killed when dropped.
+struct Standalone(std::process::Child, u16);
+
+impl Standalone {
+    fn start(dir: &std::path::Path) -> Standalone {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("node")
+            .arg(dir.join("standalone/server.mjs"))
+            .arg("0")
+            .current_dir(std::env::temp_dir())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let port = line.trim().rsplit(':').next().unwrap().parse().unwrap_or_else(|_| panic!("server.mjs did not start: {line:?}"));
+        Standalone(child, port)
+    }
+}
+
+impl Drop for Standalone {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn the_standalone_back_end_answers_what_the_harness_answered() {
+    if std::process::Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("SKIPPED the_standalone_back_end_answers_what_the_harness_answered: no `node` on this machine, so standalone/server.mjs was not tried.");
+        return;
+    }
+    let app = app();
+    let b = builder();
+    let fields = json!([{ "name": "item", "title": "货", "type": "text", "required": true }, { "name": "qty", "title": "数量", "type": "number", "index": true }]);
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "public_read": true, "fields": fields, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1><script>fetch('/api/order', { method: 'POST', body: JSON.stringify({ qty: 2 }) });</script>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-stock.sql", "content": "CREATE TABLE stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, n INTEGER NOT NULL);", "note": "t" }));
+    let order = "export default (req) => {
+        const qty = Number(req.body?.qty);
+        sql.run('INSERT INTO stock(name, n) VALUES (?, ?)', ['鼓', qty]);
+        db.create('orders', { item: '鼓', qty });
+        if (!(qty > 0)) return reply(400, { error: '数量不对' });
+        const list = db.query('orders', { filter: { qty: { gt: 1 } }, sort: 'qty' });
+        return { total: list.total, more: list.more, orders: list.items.map((o) => [o.item, o.qty, o._version]), stock: sql('SELECT name, n FROM stock ORDER BY id'), rows: sql.one('SELECT count(*) AS n FROM stock').n };
+    };";
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/order.js", "content": order, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/boom.js", "content": "export default () => { sql.run(\"INSERT INTO stock(name, n) VALUES ('坏', 0)\"); throw new Error('坏了'); }", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/stock.js", "content": "export default (req) => ({ name: req.params.name, stock: sql('SELECT name, n FROM stock WHERE name = ? ORDER BY id', [req.params.name]), orders: db.query('orders', { total: false, limit: 1 }) .items.map((o) => o.qty) })", "note": "t" }));
+    let routes = r#"[{"method":"POST","path":"/api/order","fn":"order"},{"method":"POST","path":"/api/boom","fn":"boom"},{"method":"GET","path":"/api/stock/:name","fn":"stock"}]"#;
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "# 接口\n- POST /api/order\n- POST /api/boom\n- GET /api/stock/:name\n", "note": "t" }));
+    publish_all(&app);
+    let (status, first) = post_json(&app, "/api/order", None, json!({ "qty": 2 })).await;
+    let why: Vec<String> = app.site().conn().prepare("SELECT coalesce(error, '') FROM fn_log").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(status.as_u16(), 200, "{first} {why:?}");
+    let dir = out("standalone");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+
+    // What happens next, asked of the harness and then of the standalone server that starts from the take-out.
+    let asks = [("POST", "/api/order", r#"{"qty":3}"#), ("POST", "/api/order", r#"{"qty":0}"#), ("POST", "/api/boom", ""), ("GET", "/api/stock/%E9%BC%93", "")];
+    let mut harness = vec![];
+    for (method, path, body) in asks {
+        let (status, answer) = match method {
+            "GET" => {
+                let (status, _, answer) = get(&app, path, None).await;
+                (status, answer)
+            }
+            _ => post_raw(&app, path, None, body).await,
+        };
+        harness.push((status.as_u16(), answer));
+    }
+    let server = Standalone::start(&dir);
+    for ((method, path, body), (status, answer)) in asks.iter().zip(&harness) {
+        let (s, text) = exchange(server.1, method, path, body);
+        let got: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{method} {path}: {s} {text}"));
+        assert_eq!((s, &got), (*status, answer), "{method} {path}");
+    }
+    assert_eq!(harness[0].1["orders"], json!([["鼓", 2, 0], ["鼓", 3, 0]]), "{:?}", harness[0]);
+    assert_eq!(harness[3].1["stock"].as_array().unwrap().len(), 2, "what failed was undone in both: {:?}", harness[3]);
+    let (s, page) = exchange(server.1, "GET", "/", "");
+    assert!(s == 200 && page.contains("店") && page.contains("/api/order"), "the page that calls it is served: {s} {page}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What `src/<file>` says, read from the source so a call or function added there and not to the documents fails here.
+fn source(file: &str) -> String {
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file)).unwrap()
+}
+
+/// Every call a function's script can make: `db.query`, `signal`, … as the prelude in `src/func.rs` defines them.
+fn host_calls() -> Vec<String> {
+    let func = source("func.rs");
+    let start = func.find("const PRELUDE: &str = r#\"").unwrap();
+    let prelude = &func[start..start + func[start..].find("\"#;").unwrap()];
+    let mut calls = vec![];
+    for chunk in prelude.split("globalThis.").skip(1) {
+        let name = chunk.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap();
+        if name.starts_with("__") {
+            continue;
+        }
+        let keys: Vec<String> = chunk
+            .match_indices(": (")
+            .filter_map(|(at, _)| {
+                let key = chunk[..at].rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap();
+                (!key.is_empty()).then(|| format!("{name}.{key}"))
+            })
+            .collect();
+        if keys.is_empty() {
+            calls.push(name.to_string());
+        }
+        calls.extend(keys);
+    }
+    calls
+}
+
+#[tokio::test]
+async fn the_take_out_s_documents_say_every_call_every_template_function_and_every_limit() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("documents");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+
+    let host = read(&dir, "HOST-API.md");
+    let calls = host_calls();
+    assert!(calls.len() > 40 && calls.contains(&"db.query".to_string()) && calls.contains(&"sql.many".to_string()), "{calls:?}");
+    for call in &calls {
+        assert!(host.contains(&format!("`{call}")), "HOST-API.md does not say what `{call}` does");
+    }
+
+    let templates = read(&dir, "TEMPLATES.md");
+    let site = source("site.rs");
+    let mut named = 0;
+    for marker in ["env.add_function(\"", "env.add_filter(\""] {
+        for (at, _) in site.match_indices(marker) {
+            let name = &site[at + marker.len()..][..site[at + marker.len()..].find('"').unwrap()];
+            named += 1;
+            assert!(
+                [format!("`{name}`"), format!("`{name}("), format!("| {name}")].iter().any(|said| templates.contains(said.as_str())),
+                "TEMPLATES.md does not say what `{name}` does"
+            );
+        }
+    }
+    assert!(named >= 10);
+
+    let interface = read(&dir, "INTERFACE.md");
+    assert!(interface.contains("转成小写") && interface.contains("CSRF") && interface.contains("hc_member"), "how members sign in is said");
+    assert!(interface.contains("## Webhook"), "what the webhooks sent is said");
+    for doc in ["HOST-API.md", "TEMPLATES.md", "RULES.md", "CONTENT-API.md", "INTERFACE.md", "README.md"] {
+        let text = read(&dir, doc);
+        let unfilled = text.match_indices("{{").find(|(at, _)| {
+            let inner = &text[at + 2..][..text[at + 2..].find("}}").unwrap_or(0)];
+            inner.contains("::")
+        });
+        assert!(unfilled.is_none(), "{doc} names a limit it does not give: {}", &text[unfilled.unwrap().0..][..60]);
+    }
+    assert!(host.contains(&format!("{} 字节", 32 * 1024 * 1024)), "a limit is the number this program has");
     let _ = std::fs::remove_dir_all(dir);
 }
 
