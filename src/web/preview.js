@@ -500,9 +500,13 @@
     const write = (n, one) => (n === top ? "> " : "") + chain.slice(0, n + 1).reverse().map((e) => step(e, one)).join(" > ");
     let k = chain.findIndex((e) => classesOf(e).length || attrsOf(e).length || (e !== el && idOf(e)));
     if (k < 0) k = top;
-    const kind = write(k, false);
+    // A kind that also takes in elements of the template itself (`> div` under the body) is made longer, up to the
+    // anchor; one that still does is this one alone unless asked otherwise (`wide`).
+    const wide = (sub) => { try { return Array.from(a.querySelectorAll(":scope " + sub)).some((e) => e.dataset.hcSrc); } catch (x) { return false; } };
+    let kind = write(k, false);
+    while (k < top && wide(kind)) kind = write(++k, false);
     const one = write(top, true);
-    return kind.length <= 600 && one.length <= 600 ? { base: a.dataset.hcSrc || a.dataset.hcBody, kind, one } : null;
+    return kind.length <= 600 && one.length <= 600 ? { base: a.dataset.hcSrc || a.dataset.hcBody, kind, one, wide: wide(kind) } : null;
   }
   const splitKey = (key) => { const at = key.indexOf(" "); return at < 0 ? [key, ""] : [key.slice(0, at), key.slice(at + 1)]; };
   // Every element on the page a key names.
@@ -577,6 +581,8 @@
     if (key !== lastRect) { lastRect = key; send({ type: "hc:rect", rect: { x: b.left, y: b.top, w: b.width, h: b.height } }); }
   }
   const styleOf = (el) => { const cs = getComputedStyle(el), style = {}; for (const k of STYLE) style[k] = cs[k]; return style; };
+  // Selects `el` (a drawn one: its kind, or itself alone when `one` says so) and returns what it selected: its anchor
+  // for a drawn element that cannot be named, nothing when that anchor is the body.
   function select(el, menu, one) {
     if (!el || !el.dataset) return;
     const subs = el.dataset.hcSrc ? null : subsOf(el);
@@ -585,7 +591,7 @@
     if (sel !== el) sharedSel = false;
     sel = el;
     selSubs = subs;
-    selOne = !!(subs && one);
+    selOne = !!subs && (one ?? subs.wide);
     selKey = subs ? subs.base + " " + (selOne ? subs.one : subs.kind) : el.dataset.hcSrc;
     const same = matches(selKey);
     selAt = Math.max(0, same.indexOf(el));
@@ -598,10 +604,12 @@
     const img = el.localName === "img" ? { w: el.naturalWidth, h: el.naturalHeight, src: el.getAttribute("src") || "" } : null;
     // Drawn: how many of its kind the page shows, whether this one alone is meant, and whether its words are one
     // piece (the only words the canvas can look for in the page's files).
-    const drawn = subs ? { kinds: matches(subs.base + " " + subs.kind).length, one: selOne, write: textOnly(el) } : null;
+    // `el` is which one it is, whichever of the two is meant.
+    const drawn = subs ? { kinds: matches(subs.base + " " + subs.kind).length, one: selOne, write: textOnly(el), el: subs.base + " " + subs.one } : null;
     send({ type: "hc:select", src: selKey, tag: el.localName, text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: menu || null, own,
       path: pathOf(el), child: !!childOf(el), img, same: same.length, view: { w: innerWidth, h: innerHeight }, drawn });
     redraw();
+    return el;
   }
   function deselect(tell) {
     if (editing) finishEdit(true);
@@ -882,7 +890,9 @@
     // A form field takes a quick press for typing; held, it is selected like any element. Dragged, it selects text.
     // (A select's own menu takes the press as it begins, so a select is selected with a right click; showPicker()
     // in its place is refused in this frame, which is another origin.)
-    const field = e.target instanceof Element && !!e.target.closest("input, textarea");
+    // Only fields one types in: a checkbox, a button or a file field keeps its click however long it is held.
+    const typed = e.target instanceof Element && e.target.closest("input, textarea");
+    const field = !!typed && (typed.localName === "textarea" || /^(?:text|search|email|url|tel|password|number|date|datetime-local|month|week|time)$/.test(typed.type));
     if (inControl(e.target) && !field) return;
     const el = pickOf(e.target);
     press = { x: e.clientX, y: e.clientY, t: performance.now(), el, key: el ? keyOf(el) : "", target: e.target, field };
@@ -905,12 +915,14 @@
     }
     if (press && press.field && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) press = null;
     if (press && !drag && press.el && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) {
-      select(pressed(press));
-      // What was selected: a drawn element that cannot be named gives way to its anchor.
-      const el = sel;
-      const same = el ? matches(selKey) : [];
-      if (el) drag = { kind: "move", el, key: selKey, same, was: begin(selKey, same), x0: press.x, y0: press.y, t0: getT(el), rect0: el.getBoundingClientRect(), lines: snapLines(el, same) };
-      document.documentElement.classList.add("hc-dragging");
+      // What the press selects is what moves: a drawn element that cannot be named gives way to its anchor; under
+      // the body, nothing does.
+      const el = select(pressed(press));
+      if (el) {
+        const same = matches(selKey);
+        drag = { kind: "move", el, key: selKey, same, was: begin(selKey, same), x0: press.x, y0: press.y, t0: getT(el), rect0: el.getBoundingClientRect(), lines: snapLines(el, same) };
+        document.documentElement.classList.add("hc-dragging");
+      } else press = null;
     }
     if (!drag) return;
     e.preventDefault();

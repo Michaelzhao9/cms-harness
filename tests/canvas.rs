@@ -590,6 +590,8 @@ function E(tag, opts, kids) {{
   const e = {{ localName: tag, id: opts.id || "", classList: opts.cls || [], attributes: attrs, dataset: opts.dataset || {{}}, children: kids, parentElement: null }};
   kids.forEach((k) => (k.parentElement = e));
   e.closest = () => {{ for (let x = e; x; x = x.parentElement) if (x.dataset.hcSrc || x.dataset.hcBody) return x; return null; }};
+  // Only the children of a tag (`:scope > div`), all the stand-ins need.
+  e.querySelectorAll = (q) => {{ const m = /^:scope > ([a-z]+)$/.exec(q); return m ? kids.filter((k) => k.localName === m[1]) : []; }};
   return e;
 }}
 const links = [E("a"), E("a"), E("a")];
@@ -598,7 +600,10 @@ const act = E("button", {{ attrs: {{ "data-act": "as", "data-v": "sales", "data-
 const login = E("button", {{ cls: ["btn", "dark"], attrs: {{ "data-act": "go" }} }});
 const form = E("form", {{ cls: ["login"] }}, [E("input"), login]);
 E("div", {{ id: "app", dataset: {{ hcSrc: "index.html#7" }} }}, [nav, act, form]);
-JSON.stringify([subsOf(links[1]), subsOf(act), subsOf(login)])
+// A box the script puts straight into the body, beside the template's own boxes.
+const toast = E("div");
+E("body", {{ dataset: {{ hcBody: "index.html#4" }} }}, [E("div", {{ dataset: {{ hcSrc: "index.html#5" }} }}), toast]);
+JSON.stringify([subsOf(links[1]), subsOf(act), subsOf(login), subsOf(toast)])
 "#,
         &src[from..to]
     );
@@ -607,11 +612,13 @@ JSON.stringify([subsOf(links[1]), subsOf(act), subsOf(login)])
     let out: String = ctx.with(|ctx| ctx.eval(script)).unwrap();
     let out: Value = serde_json::from_str(&out).unwrap();
     // The nav's own data-for="" in some views: its links are "nav.nav > a" in every one.
-    assert_eq!(out[0], json!({ "base": "index.html#7", "kind": "> nav.nav > a", "one": "> nav.nav > a:nth-of-type(2)" }), "{out}");
+    assert_eq!(out[0], json!({ "base": "index.html#7", "kind": "> nav.nav > a", "one": "> nav.nav > a:nth-of-type(2)", "wide": false }), "{out}");
     // No class, no id: its attributes name it, those that say a state left out.
     assert_eq!(out[1]["kind"], "> button[data-act=\"as\"][data-v=\"sales\"]", "{out}");
     // Alone among its kind here, it can still be meant alone: bound to its place, all the way to its anchor.
     assert_eq!((&out[2]["kind"], &out[2]["one"]), (&json!("button.btn.dark"), &json!("> form.login > button.btn.dark:nth-of-type(1)")), "{out}");
+    // Its kind would take in the template's own boxes too: it is meant alone unless asked otherwise.
+    assert_eq!(out[3], json!({ "base": "index.html#4", "kind": "> div", "one": "> div:nth-of-type(2)", "wide": true }), "{out}");
     for sub in [&out[0]["kind"], &out[0]["one"], &out[1]["kind"], &out[2]["kind"], &out[2]["one"]] {
         let sub = sub.as_str().unwrap();
         assert_eq!(cms_harness::canvas::check_sub(sub), Ok(()), "{sub}");

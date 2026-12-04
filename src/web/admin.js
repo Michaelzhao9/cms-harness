@@ -1728,6 +1728,8 @@ if (cbar && frame) {
     const m = e.data;
     if (m.type === 'hc:select' && typeof m.src === 'string') {
       const same = csel?.src === m.src;
+      // The same drawn element, only meant as its kind now or alone: what was chosen for it stays.
+      const rescoped = !!csel?.drawn?.el && csel.drawn.el === String(m.drawn?.el || '');
       csel = {
         src: m.src, tag: String(m.tag || ''), text: String(m.text || ''), rect: m.rect || {}, style: m.style || {}, pages: same ? csel.pages : 1, tiers: same ? csel.tiers : [], own: !!m.own, record: same ? csel.record : null,
         // The elements it is in, nearest first; whether it holds others; a picture's own size and address.
@@ -1735,11 +1737,11 @@ if (cbar && frame) {
         img: m.img && typeof m.img === 'object' ? { w: Number(m.img.w) || 0, h: Number(m.img.h) || 0, src: String(m.img.src || '') } : null,
         href: same ? csel.href : undefined, alt: same ? csel.alt : undefined, image: same ? csel.image : undefined,
         // Drawn by the page's script: how many of its kind it shows, this one alone or all of them, one piece of words.
-        drawn: m.drawn && typeof m.drawn === 'object' ? { kinds: Number(m.drawn.kinds) || 0, one: !!m.drawn.one, write: !!m.drawn.write } : null,
+        drawn: m.drawn && typeof m.drawn === 'object' ? { kinds: Number(m.drawn.kinds) || 0, one: !!m.drawn.one, write: !!m.drawn.write, el: String(m.drawn.el || '') } : null,
       };
       // A record's own page is that record's to lay out: an edit there is of this one record unless said otherwise.
       // Known as the element is selected, before the drag that may come with the same press is saved.
-      if (!same) onlyThisPage = !!m.own;
+      if (!same && !rescoped) onlyThisPage = !!m.own;
       if (!same) canvasAsking(false);
       fillBar();
       cbar.hidden = false;
