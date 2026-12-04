@@ -1118,6 +1118,27 @@ async fn a_site_s_own_form_is_answered_and_what_it_sends_is_a_row_in_the_admin()
     assert_eq!(visit(&app, [203, 0, 113, 5], "POST", "/send.php", "name=c").await.0, axum::http::StatusCode::SEE_OTHER);
 }
 
+/// The pair: a route answers a handed-over form's `/send.php`, and the project's own `send.php`, carried in where
+/// every kind comes in, stays held back as server code. The address is the route's; the file is never sent.
+#[tokio::test]
+async fn a_route_answers_a_form_s_send_php_while_the_file_send_php_stays_held_back() {
+    let app = pooled_app();
+    open_floor(&app);
+    let page = |body: &str| format!("<!DOCTYPE html><html><head><title>T</title></head><body>{body}</body></html>");
+    let files = vec![
+        ("index.html".to_string(), page("<a href=\"contact.html\">Contact</a>").into_bytes()),
+        ("contact.html".to_string(), page("<h2>Contact</h2><form action=\"send.php\" method=\"post\"><input name=\"name\"><button>Send</button></form>").into_bytes()),
+        ("send.php".to_string(), b"<?php $pw = 'hunter2'; mail('owner', $_POST['name']); ?>".to_vec()),
+    ];
+    let out = wrap(&app, &files, false);
+    assert!(out["unreached"].as_array().is_some_and(|u| u.iter().any(|u| u["path"] == "send.php")), "{out:#}");
+    publish_all(&app);
+    assert!(cms_harness::site::held_back(&app.site().read(), cms_harness::site::Mode::Live, "send.php"));
+    assert_eq!(visit(&app, [203, 0, 113, 1], "POST", "/send.php", "name=a").await.0, axum::http::StatusCode::SEE_OTHER, "the route answers");
+    let (status, _, body) = get_with(&app, "/send.php", None).await;
+    assert!(status != axum::http::StatusCode::OK && !body.contains("hunter2"), "the file is not sent: {status} {body}");
+}
+
 /// A person moves pages by a folder or an address pattern in one line of the lens, as many as it takes: a page's
 /// own line wins, then the longest folder or pattern; a `*` never takes a `/`.
 #[test]
