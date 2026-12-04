@@ -134,6 +134,8 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 | An admin for the people who run it | **A page for every table**: search, filter, edit, every change undoable |
 | API documentation | **`interface.md` is written with it**, and `check_system` checks every line before publish |
 | A test environment | **A drafted back end already runs in the preview**, on a throwaway copy of the data |
+| An admin for a site you already have | **What came in is recognized by itself**: its lists, fields, pictures and forms, with no model and nothing to set up |
+| A database you already run | **A system's own tables can live in your Postgres or MySQL**, named where the server starts and never shown to a script; the harness's own storage stays SQLite |
 
 **Any front end:** hand-written HTML, React, Vue, a site built with Vite or Next, mini programs and apps.
 
@@ -150,6 +152,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
   - `_server/forms.json` says how the back office shows each table.
 
   `check_system` checks the whole back end before it is published: every address has its function and its line in `interface.md`, the migrations run in order on an empty database, every table in `forms.json` exists. Publishing holds the line itself: an address a release adds that `interface.md` does not describe, or a route to a function that is not live, stops the release. Like every file, all of it is a draft until published, and a drafted back end already answers inside the preview, on a throwaway copy of the data.
+- 🔎 **What came in is recognized, with no model.** Right after a front end is wrapped, the system reads its pages by itself: pages of one kind become a list (its name, its fields and their types, a page a row), every picture is found with the row and field that use it, and every form with where it posts and which fields it carries. It runs behind the call, so no write waits for it: about a quarter of a second for 2,000 pages and 3 seconds for 50,000 (release build, Apple M4 Max). The fit page shows what was recognized, `read_recognized` gives it to the assistant a window at a time, and a name or a kind a person corrects, or a list they hide, is kept in `_server/lens.json`: a correction that no longer matches what is recognized is shown, never dropped. A page written to break it (a million nested tags, megabytes of unclosed ones) costs time that grows with its length and takes nothing down.
 - 🧩 **Any front end.** HTML with `{{ }}` templates, plus CSS, JavaScript, JSX and TypeScript transpiled on the fly. React, Vue or Three.js load through an import map. A site built with Vite, Next or anything else comes in as it is.
 - 📱 **One back end for mini programs and apps.** A client without cookies logs in with a token and calls the same addresses as the pages. Whatever an address the back end answers looks like (`/session/me`, `/graphql`, `/v2/orders/12`), a program may call it: the shield goes by whether a route answers there, not by the shape of the address.
 - ⚡ **Live connections too.** A front end that opens an `EventSource` gets a `stream` route; one that opens a `WebSocket` gets a `socket` route: each message that comes in runs a function, and `signal(…)` reaches everyone connected, or only the members it is for. Events can carry the name the front end listens for.
@@ -330,8 +333,9 @@ Every tool about a system takes `system` (`list_systems` lists them); left out, 
 
 ## 🔧 Under the hood
 
-- About 56,000 lines of Rust: [axum](https://github.com/tokio-rs/axum), SQLite (bundled, with full-text search), [minijinja](https://github.com/mitsuhiko/minijinja) for templates, [oxc](https://oxc.rs) to transpile JSX and TypeScript, and [QuickJS](https://bellard.org/quickjs/) (through [rquickjs](https://github.com/DelSkayn/rquickjs)) to run server functions and back ends.
-- More than 1,200 tests, run with clippy on every push to main.
+- About 71,000 lines of Rust: [axum](https://github.com/tokio-rs/axum), SQLite (bundled, with full-text search), [minijinja](https://github.com/mitsuhiko/minijinja) for templates, [oxc](https://oxc.rs) to transpile JSX and TypeScript, and [QuickJS](https://bellard.org/quickjs/) (through [rquickjs](https://github.com/DelSkayn/rquickjs)) to run server functions and back ends.
+- More than 1,500 tests, run with clippy on every push to main.
+- A request that writes commits once to each database file it touches: one flush for a content API write, a form post or a function's run with its log line; two for a sign-in (the attempt is counted before the password is hashed, outside the write lock). The count for every kind of request is a test.
 - Answers are gzipped for a client that takes them.
 - The admin is server-rendered HTML with plain JavaScript and a strict Content-Security-Policy. There is no front-end build.
 - Passwords are hashed with Argon2id. The details are in [SECURITY.md](SECURITY.md).
@@ -624,6 +628,7 @@ Only fields declared with `index` or `unique` can filter and sort. A collection 
 | `new_page` / `layout_record` | structure | a new page in the surface's own look; one record's page laid out for that record alone |
 | `wrap_project` / `check_end` | structure / read | bring a project you already have into a surface, its calls to a back end left as they are; check what a surface still lacks to work as it did |
 | `get_site_settings` / `set_site_settings` | read / structure | site name, languages, template text, import map, script origins |
+| `read_recognized` | read | what the system recognized in a surface that came in: its lists with their fields and rows, the pictures and where each is used (with its SHA-256 and size), the forms, and the corrections that no longer match; reads the draft, writes nothing |
 | `translation_status` / `set_translation` | read / write | what is missing or out of date; write a translation |
 | `set_member_login` | structure | turn member accounts on or off |
 | `set_member_signup` | structure | open or close sign-up by visitors (login stays) |

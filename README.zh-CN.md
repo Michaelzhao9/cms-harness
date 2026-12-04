@@ -134,6 +134,8 @@ cargo build --release
 | 再给运营做一个管理后台 | **每张表自动一页**：能搜、能筛、能改，每次改动都能撤 |
 | 写接口文档 | **`interface.md` 一起写好**，发布前 `check_system` 逐条核对 |
 | 搭一套测试环境 | **草稿里的后端在预览里就能跑**，用一份用完就扔的数据副本 |
+| 给已有的网站补一个管理后台 | **放进来的内容自己认出来**：列表、字段、图片、表单，不用模型，也不用配置 |
+| 一个你已经在用的数据库 | **系统自己的表可以放在你的 Postgres 或 MySQL 里**：地址写在服务器启动的地方，脚本永远看不到；harness 自己的存储仍然是 SQLite |
 
 **什么前端都行：** 手写的 HTML，React、Vue，用 Vite、Next 打包好的网站，小程序和 App。
 
@@ -150,6 +152,7 @@ cargo build --release
   - `_server/forms.json` 说后台怎么显示每张表。
 
   发布前用 `check_system` 把整个后端查一遍：每个地址都有函数、都写进了 `interface.md`，迁移能按顺序在空数据库上做成，`forms.json` 里的每张表都建了。发布自己也把关：新加的地址没写进 `interface.md`、路由指向的函数不在线上，都不让上线。这些和别的文件一样，发布前都是草稿；草稿里的后端在预览里就能用，用的是一份用完就扔的数据副本。
+- 🔎 **放进来的内容自己认出来，不用模型。** 前端一包进来，系统就自己读它的页面：同一类页面归成一个列表（有名字、字段和类型，一个页面一行），每张图片找出是哪一行哪个字段在用，每个表单找出提交到哪里、带哪些字段。它在调用背后跑，不挡任何写入：2,000 个页面大约四分之一秒，5 万个页面大约 3 秒（release 构建，Apple M4 Max）。适配页会显示认出了什么，`read_recognized` 一段一段地交给助手，人改过的名字、类型和隐藏掉的列表记在 `_server/lens.json` 里：改过的和这次认出来的对不上时会显示出来，绝不悄悄丢掉。故意写来搞坏它的页面（一百万层嵌套的标签、几兆不闭合的标签）只多花和长度成正比的时间，什么都搞不垮。
 - 🧩 **什么前端都行。** HTML 加 `{{ }}` 模板，CSS、JavaScript，JSX 和 TypeScript 现场转译。React、Vue、Three.js 用 import map 加载。用 Vite、Next 或别的工具做好的网站，原样放进来。
 - 📱 **小程序和 App 用同一个后端。** 没有 cookie 的客户端用令牌登录，请求和页面一样的地址。后端接住的地址不管长什么样（`/session/me`、`/graphql`、`/v2/orders/12`），程序都能直接调：防护认的是“有没有路由接”，不是地址的样子。
 - ⚡ **实时的也接得住。** 前端开 `EventSource` 的，路由写成 `stream`；开 `WebSocket` 的，路由写成 `socket`：每条发来的消息运行一个函数，`signal(…)` 推给所有连着的人，或者只推给某几个会员。事件可以带前端在听的名字。
@@ -329,8 +332,9 @@ cargo build --release
 
 ## 🔧 底层
 
-- 大约 56,000 行 Rust：[axum](https://github.com/tokio-rs/axum)、SQLite（内置，带全文搜索）、模板用 [minijinja](https://github.com/mitsuhiko/minijinja)，JSX 和 TypeScript 用 [oxc](https://oxc.rs) 转换，服务器端函数和后端跑在 [QuickJS](https://bellard.org/quickjs/) 里（[rquickjs](https://github.com/DelSkayn/rquickjs)）。
-- 1,200 多个测试，每次推送到 main 都连同 clippy 一起跑。
+- 大约 71,000 行 Rust：[axum](https://github.com/tokio-rs/axum)、SQLite（内置，带全文搜索）、模板用 [minijinja](https://github.com/mitsuhiko/minijinja)，JSX 和 TypeScript 用 [oxc](https://oxc.rs) 转换，服务器端函数和后端跑在 [QuickJS](https://bellard.org/quickjs/) 里（[rquickjs](https://github.com/DelSkayn/rquickjs)）。
+- 1,500 多个测试，每次推送到 main 都连同 clippy 一起跑。
+- 一个会写入的请求，对它碰到的每个数据库文件只提交一次：内容接口的一次写入、一次表单提交、一次函数运行连同它的日志，都是落盘一次；登录是两次（先把这次尝试记下来，再在写锁之外算密码哈希）。每种请求的次数都有测试盯着。
 - 客户端接受的话，回答用 gzip 压缩。
 - 后台是服务端渲染的 HTML 加原生 JavaScript，配严格的 Content-Security-Policy，没有前端打包。
 - 密码用 Argon2id 哈希。细节见 [SECURITY.md](SECURITY.md)。
@@ -621,6 +625,7 @@ export default function (req) {
 | `new_page` / `layout_record` | structure | 建一个和这个端一个样子的新网页；给一条记录的页面单独排版 |
 | `wrap_project` / `check_end` | structure / read | 把现成的项目整个包进一个端，它请求后端的地址原样不动；检查一个端还差什么才能照原样工作 |
 | `get_site_settings` / `set_site_settings` | read / structure | 站点名称、语言、模板文字翻译、import map、脚本来源 |
+| `read_recognized` | read | 一个端包进来以后系统认出了什么：列表和它们的字段、每一行，图片和各自被谁用着（带 SHA-256 和大小），表单，以及对不上的人工修改；读的是草稿，什么都不写 |
 | `translation_status` / `set_translation` | read / write | 缺翻译和过期的内容；写翻译 |
 | `set_member_login` | structure | 打开或关闭会员账号 |
 | `set_member_signup` | structure | 打开或关闭访客自己注册（登录不变） |
