@@ -164,6 +164,17 @@ enum Cut {
     Hold(&'static [u8]),
 }
 
+/// The server's `host:port` in `url`: a URL's, or an `odbc:` address's (`Server=host;Port=port`).
+fn target_of(url: &str) -> String {
+    match url.strip_prefix("odbc:") {
+        Some(conn) => {
+            let value = |key: &str| conn.split(';').find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim().to_string()));
+            format!("{}:{}", value("Server").expect("Server="), value("Port").expect("Port="))
+        }
+        None => url.rsplit_once('@').unwrap().1.split('/').next().unwrap().to_string(),
+    }
+}
+
 /// A TCP proxy in front of a test database, that does to the connections through it what it is told (`Cut`).
 struct Proxy {
     port: u16,
@@ -184,7 +195,7 @@ impl Drop for Proxy {
 impl Proxy {
     fn before(url: &str) -> Proxy {
         use std::io::{Read, Write};
-        let target = url.rsplit_once('@').unwrap().1.split('/').next().unwrap().to_string();
+        let target = target_of(url);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let cut = std::sync::Arc::new(std::sync::Mutex::new(Cut::Nothing));
@@ -195,6 +206,9 @@ impl Proxy {
             for client in listener.incoming().flatten() {
                 let Ok(server) = std::net::TcpStream::connect(&target) else { continue };
                 made.lock().unwrap().push(server.try_clone().unwrap());
+                // Each message passed on at once: a driver that sends a statement in two (prepare, then run) would
+                // otherwise wait 40 ms on each for the other end's delayed answer.
+                let _ = (client.set_nodelay(true), server.set_nodelay(true));
                 for (mut from, mut to, answers) in [(client.try_clone().unwrap(), server.try_clone().unwrap(), false), (server, client, true)] {
                     let cut = given.clone();
                     std::thread::spawn(move || {
@@ -206,7 +220,8 @@ impl Proxy {
                                 Ok(n) => n,
                             };
                             let chunk = &buf[..n];
-                            let holds = |w: &[u8]| chunk.windows(w.len()).any(|x| x == w);
+                            // A word, not the start of a longer one: `COMMIT`, not `READ COMMITTED`.
+                            let holds = |w: &[u8]| chunk.windows(w.len()).enumerate().any(|(i, x)| x == w && !chunk.get(i + w.len()).is_some_and(u8::is_ascii_alphabetic));
                             let mut now = cut.lock().unwrap();
                             match *now {
                                 Cut::Silence => continue,
@@ -251,8 +266,17 @@ impl Proxy {
 
     /// `url` through the proxy.
     fn url(&self, url: &str) -> String {
-        let target = url.rsplit_once('@').unwrap().1.split('/').next().unwrap();
-        url.replace(target, &format!("127.0.0.1:{}", self.port))
+        match url.strip_prefix("odbc:") {
+            Some(conn) => {
+                let moved = conn.split(';').map(|p| match p.split_once('=').map(|(k, _)| k.trim().to_ascii_lowercase()).as_deref() {
+                    Some("server") => "Server=127.0.0.1".to_string(),
+                    Some("port") => format!("Port={}", self.port),
+                    _ => p.to_string(),
+                });
+                format!("odbc:{}", moved.collect::<Vec<_>>().join(";"))
+            }
+            None => url.replace(&target_of(url), &format!("127.0.0.1:{}", self.port)),
+        }
     }
 
     fn set(&self, cut: Cut) {
@@ -276,16 +300,20 @@ async fn values_go_in_and_come_back_as_json() {
         let (status, _, body) = get(&app, &format!("/api/kinds?v={}", query(&kind.put)), None).await;
         assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
         assert_eq!(body, kind.got, "{}", kind.name);
-        // A type read nowhere here is said, with the way round it.
+        // A type read nowhere here is said, with the way round it. Through ODBC every type that is not bytes reads,
+        // as the driver's text (Postgres's interval; MySQL's point is bytes).
         let (status, _, _) = get(&app, "/api/span", None).await;
-        assert_eq!(status.as_u16(), 500, "{}", kind.name);
-        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
-        assert!(log.contains("span") && (log.contains("::text") || log.contains("CAST")), "{}: {log}", kind.name);
+        if kind.url.starts_with("odbc:") && kind.name == "Postgres" {
+            assert_eq!(status.as_u16(), 200, "{}", kind.name);
+        } else {
+            assert_eq!(status.as_u16(), 500, "{}", kind.name);
+            let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+            assert!(log.contains("span") && (log.contains("::text") || log.contains("CAST")), "{}: {log}", kind.name);
+        }
         // Nothing of the address reaches what the builder reads: not its password, not where the server is.
         let said = ok(&app, &builder(), "app_data", json!({})).to_string();
-        let (login, at) = kind.url.split_once("://").unwrap().1.rsplit_once('@').unwrap();
-        let (password, host) = (login.split_once(':').unwrap().1, at.split('/').next().unwrap());
-        assert!(!password.is_empty() && !said.contains(password) && !said.contains(host), "{}: {said}", kind.name);
+        let (password, host) = password_and_host(&kind.url);
+        assert!(!password.is_empty() && !said.contains(&password) && !said.contains(&host), "{}: {said}", kind.name);
     }
 }
 
@@ -681,6 +709,12 @@ async fn a_write_made_from_inside_a_query_is_never_undone_by_a_wait() {
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
         assert!(body["refused"].as_str().is_some_and(|e| e.contains("写过数据")), "{}: {body}", kind.name);
         // One that only read lets go of what it read while it waits: a write of the same row does not wait for it.
+        // Through ODBC, MySQL's kinds cannot say whether a run wrote: any sql counts, and the service is refused.
+        if kind.url.starts_with("odbc:") && kind.name != "Postgres" {
+            let (status, _, body) = get(&app, "/api/svc", None).await;
+            assert_eq!(status.as_u16(), 500, "{}: {body}", kind.name);
+            continue;
+        }
         ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
         let a = app.clone();
         let calling = tokio::spawn(async move { get(&a, "/api/svc", None).await });
@@ -788,7 +822,7 @@ async fn a_server_that_stops_answering_holds_no_run_past_its_time() {
         let proxy = Proxy::before(&kind.url);
         std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
         // Learnt as one that writes the harness's data: it runs at the writer.
-        assert_eq!(get(&app, "/api/bump", None).await.0.as_u16(), 200, "{}", kind.name);
+        assert_eq!(get(&app, "/api/bump", None).await.0.as_u16(), 200, "{}: {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
         proxy.set(Cut::Silence);
         let started = Instant::now();
         let (status, _, _) = get(&app, "/api/bump", None).await;
@@ -951,7 +985,12 @@ fn a_server_silent_after_the_handshake_is_not_waited_for_past_the_time_given() {
         let _one = ONE.blocking_lock();
         let home = common::scratch::root().join(format!("cms-harness-silent-{}", std::process::id()));
         let proxy = Proxy::before(&kind.url);
-        proxy.set(Cut::Hold(b"_hc_migrations"));
+        // What is asked once connected: the harness's table (natively), the server's version (through ODBC).
+        proxy.set(Cut::Hold(match (kind.url.starts_with("odbc:"), kind.name) {
+            (false, _) => b"_hc_migrations",
+            (true, "Postgres") => b"version()",
+            (true, _) => b"version_comment",
+        }));
         std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
         let (said, heard) = std::sync::mpsc::channel();
         let dir = home.clone();
@@ -1169,5 +1208,21 @@ async fn a_run_whose_own_commit_failed_is_still_one_that_used_its_own_database()
         assert!(log.contains("refused on purpose") && log.contains("已经存下了"), "{}: {log}", kind.name);
         assert_eq!(learnt(), (true, false), "{} (kept there, refused here): learnt as one that writes, and that may not join or wait in a batch", kind.name);
         site.conn().execute_batch("DROP TRIGGER no_note").unwrap();
+    }
+}
+
+/// The password and the server in `url`, as the address-hiding checks look for them: a URL's (`host:port`), or an
+/// `odbc:` address's (`PWD=`, `Server=` with `Port=`).
+fn password_and_host(url: &str) -> (String, String) {
+    match url.strip_prefix("odbc:") {
+        Some(conn) => {
+            let value = |key: &str| conn.split(';').find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim().to_string()));
+            let server = value("Server").unwrap_or_default();
+            (value("PWD").or_else(|| value("Password")).unwrap_or_default(), value("Port").map_or(server.clone(), |port| format!("{server}:{port}")))
+        }
+        None => {
+            let (login, at) = url.split_once("://").unwrap().1.rsplit_once('@').unwrap();
+            (login.split_once(':').unwrap().1.to_string(), at.split('/').next().unwrap().to_string())
+        }
     }
 }

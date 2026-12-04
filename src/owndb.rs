@@ -15,6 +15,7 @@ mod sqlite;
 mod tls;
 
 pub use sqlite::{path_of as sqlite_path, Sqlite};
+pub use odbc::seen as odbc_kind;
 
 use serde_json::Value;
 use std::sync::{Condvar, Mutex};

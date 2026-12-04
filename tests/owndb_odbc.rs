@@ -219,6 +219,7 @@ fn quiet_proxy(url: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicBo
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
             let server = std::net::TcpStream::connect(&target).unwrap();
+            let _ = (client.set_nodelay(true), server.set_nodelay(true));
             for (mut from, mut to) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
                 let q = q.clone();
                 std::thread::spawn(move || {
@@ -277,19 +278,54 @@ fn a_commit_is_said_kept_when_it_was_and_unknown_when_it_got_no_answer() {
         db.stop_at(Some(Instant::now()));
         db.commit().unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
         assert_eq!(rows(&mut connect(&kind.url), "SELECT count(*) AS n FROM late")[0]["n"], 1, "{}", kind.name);
-        // One the server never answers is not said undone, nor to be run again: `appdata` says it is not known.
+        // One the server never answers is not said undone, nor to be run again: `appdata` asks after its ticket.
+        let mark = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let (id, undone) = (format!("k{mark}"), format!("u{mark}"));
         let (url, quiet) = quiet_proxy(&kind.url);
         let mut db = connect(&url);
+        db.record_table().unwrap();
         db.begin(Begin::Write).unwrap();
         db.run("INSERT INTO late(id) VALUES (2)", &[], Want::Run).unwrap();
-        assert_eq!(db.ticket(), None, "{}", kind.name);
+        let ticket = db.ticket(&id, Some("POST /late")).unwrap_or_else(|| panic!("{}: a ticket", kind.name));
+        assert!(ticket.ends_with(&id), "{}: {ticket}", kind.name);
         quiet.store(true, std::sync::atomic::Ordering::Relaxed);
         db.stop_at(Some(Instant::now() + Duration::from_millis(500)));
         let failed = db.commit().unwrap_err();
         println!("{} commit without an answer: {}", kind.name, failed.said);
         assert!(db.in_transaction(), "{}: appdata asks after it, then says unknown", kind.name);
-        assert_ne!(failed.ends, Ends::Stale, "{}", kind.name);
+        assert_eq!(failed.ends, Ends::Unknown, "{}", kind.name);
         assert!(!failed.said.contains("撤回"), "{}: {}", kind.name, failed.said);
+        // Asked while the server holds that transaction open still. Where another connection can end it there
+        // (Postgres, MySQL; as their native drivers do), it is ended, and said undone.
+        let ends = kind.name != "Oracle";
+        let mut asker = connect(&kind.url);
+        asker.stop_at(Some(Instant::now() + Duration::from_millis(if ends { 4000 } else { 500 })));
+        assert_eq!(asker.committed(&ticket), if ends { Some(false) } else { None }, "{}", kind.name);
+        quiet.store(false, std::sync::atomic::Ordering::Relaxed);
+        if ends {
+            assert_eq!(rows(&mut connect(&kind.url), "SELECT count(*) AS n FROM late")[0]["n"], 1, "{}", kind.name);
+        } else {
+            // Where not (Oracle), the commit reaches the server after all: kept, and said so, as `appdata` asks
+            // (again until it can say).
+            let (mut said, started) = (None, Instant::now());
+            while said.is_none() && started.elapsed() < Duration::from_secs(5) {
+                let mut asker = connect(&kind.url);
+                asker.stop_at(Some(Instant::now() + Duration::from_secs(1)));
+                said = asker.committed(&ticket);
+            }
+            assert_eq!(said, Some(true), "{}", kind.name);
+            assert_eq!(rows(&mut connect(&kind.url), "SELECT count(*) AS n FROM late")[0]["n"], 2, "{}", kind.name);
+        }
+        // One undone is said not kept.
+        let mut db = connect(&kind.url);
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO late(id) VALUES (3)", &[], Want::Run).unwrap();
+        let ticket = db.ticket(&undone, None).unwrap_or_else(|| panic!("{}: a ticket", kind.name));
+        db.rollback();
+        assert_eq!(connect(&kind.url).committed(&ticket), Some(false), "{}", kind.name);
+        // The rows of commits a minute old are asked for in the shape `appdata::settle` reads.
+        let old = connect(&kind.url).unsettled().unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
+        assert!(old.iter().all(|r| r["id"].is_string() && r["at"].as_str().is_some_and(|a| a.ends_with(" UTC"))), "{}: {old:?}", kind.name);
     }
 }
 
@@ -419,15 +455,26 @@ fn speed_against_the_native_driver() {
             let _ = time(&mut db, "SELECT id, v, n FROM speed WHERE id = ?", 50);
             let one = time(&mut db, "SELECT id, v, n FROM speed WHERE id = ?", 2000);
             let all = time(&mut db, "SELECT id, v, n FROM speed WHERE id >= 0 OR id = ?", 100);
-            // A run as a function makes one: begun, one row read, committed.
+            // A run as a function makes one: begun, one row read, asked whether it wrote (as `appdata` does before
+            // its commit), committed.
             let started = Instant::now();
             for i in 0..1000 {
                 db.begin(Begin::Read).unwrap();
                 db.run("SELECT id, v, n FROM speed WHERE id = ?", &[json!(i)], Want::All).unwrap();
+                let _ = db.written();
                 db.commit().unwrap();
             }
             let run = started.elapsed() / 1000;
-            println!("SPEED {} {how}: one row {one:?}, 1000 rows {all:?}, a run of one row {run:?}", kind.name);
+            // Whether it wrote, alone.
+            db.begin(Begin::Read).unwrap();
+            db.run("SELECT id FROM speed WHERE id = ?", &[json!(1)], Want::All).unwrap();
+            let started = Instant::now();
+            for _ in 0..1000 {
+                db.written();
+            }
+            let asked = started.elapsed() / 1000;
+            db.rollback();
+            println!("SPEED {} {how}: one row {one:?}, 1000 rows {all:?}, a run of one row {run:?}, written() {asked:?}", kind.name);
         }
     }
 }

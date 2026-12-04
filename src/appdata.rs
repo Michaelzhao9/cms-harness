@@ -72,7 +72,8 @@ pub fn kind(name: &str) -> &'static str {
         None | Some("sqlite") => "SQLite",
         Some("postgres" | "postgresql") => "Postgres",
         Some("mysql") => "MySQL",
-        Some("odbc") => "ODBC",
+        // As the last connection found it; before one, what it is reached by.
+        Some("odbc") => crate::owndb::odbc_kind(name).unwrap_or("ODBC"),
         Some(_) => "?",
     }
 }

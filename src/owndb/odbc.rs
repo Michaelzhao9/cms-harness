@@ -35,8 +35,15 @@
 //!   from the start once, instead of overwriting the other's change.
 //! - What the driver manager or a driver says goes to the log and to the builder only after every password of the
 //!   address is taken out of it; the address itself is never written anywhere.
-//! - Nothing in ODBC says whether a transaction has written, or whether a commit that got no answer was kept:
-//!   `written` and `committed` say they cannot.
+//! - Whether a transaction has written is asked of Postgres and Oracle; elsewhere a statement that may have written
+//!   counts as one that did (`written`). A transaction about to be committed writes a row of its own in
+//!   `_hc_commits`, as on MySQL (`ticket`): after a commit that got no answer, a new connection writes the row again
+//!   and is refused if it was kept (`committed`). One still held open on the server (the commit never reached it)
+//!   is ended there first, as the native drivers do, except on Oracle (that takes `ALTER SYSTEM`): there it is
+//!   not known until the server ends it. The harness's tables are made as the native drivers make them where there
+//!   is one (Postgres, MySQL): the same database reached by either address holds the same tables.
+//! - The kind is what the server says it is, its version text included (`named`): the trial note and the admin name
+//!   it (`seen`, `appdata::kind`). A connection's thread counts toward the system's most (`super::Live`).
 
 use super::{Begin, Driver, Ends, Fail, Want};
 use odbc_api::handles::{AsStatementRef, Record, SqlResult, SqlText, Statement, StatementImpl};
@@ -88,6 +95,123 @@ impl Dbms {
             Dbms::Mariadb => "MariaDB",
             Dbms::Oracle => "Oracle",
             Dbms::Other => "ODBC",
+        }
+    }
+
+    /// What tells servers of one protocol apart (`named`): their version text.
+    fn version_query(self) -> Option<&'static str> {
+        match self {
+            Dbms::Postgres => Some("SELECT version()"),
+            Dbms::Mysql | Dbms::Mariadb => Some("SELECT CONCAT(VERSION(), ' ', @@version_comment)"),
+            _ => None,
+        }
+    }
+
+    /// This connection's number on the server, for another to end it by (`end`).
+    fn session_query(self) -> Option<&'static str> {
+        match self {
+            Dbms::Postgres => Some("SELECT pg_backend_pid()"),
+            Dbms::Mysql | Dbms::Mariadb => Some("SELECT CONNECTION_ID()"),
+            Dbms::SqlServer => Some("SELECT @@SPID"),
+            _ => None,
+        }
+    }
+
+    /// Ends connection `n` on the server, its open transaction undone. Oracle's takes `ALTER SYSTEM`, which a
+    /// system's own user is rarely given: none.
+    fn end(self, n: i64) -> Option<String> {
+        match self {
+            Dbms::Postgres => Some(format!("SELECT pg_terminate_backend({n})")),
+            Dbms::Mysql | Dbms::Mariadb | Dbms::SqlServer => Some(format!("KILL {n}")),
+            _ => None,
+        }
+    }
+
+    /// Waiting for a row another transaction holds is given up after a second, and then as before: kinds whose
+    /// setting outlives the transaction set it back.
+    fn short_wait(self) -> (Option<&'static str>, Option<&'static str>) {
+        match self {
+            Dbms::Postgres => (Some("SET LOCAL lock_timeout = '1s'"), None),
+            Dbms::Mysql | Dbms::Mariadb => (Some("SET SESSION innodb_lock_wait_timeout = 1"), Some("SET SESSION innodb_lock_wait_timeout = DEFAULT")),
+            Dbms::SqlServer => (Some("SET LOCK_TIMEOUT 1000"), Some("SET LOCK_TIMEOUT -1")),
+            _ => (None, None),
+        }
+    }
+
+    /// Column `q` as text, to search in (`Driver::columns`).
+    fn as_text(self, q: &str) -> String {
+        match self {
+            Dbms::Postgres => format!("CAST({q} AS TEXT)"),
+            Dbms::Mysql | Dbms::Mariadb => format!("CAST({q} AS CHAR)"),
+            Dbms::SqlServer => format!("CAST({q} AS NVARCHAR(MAX))"),
+            Dbms::Oracle => format!("TO_CHAR({q})"),
+            Dbms::Other => format!("CAST({q} AS VARCHAR(4000))"),
+        }
+    }
+
+    /// How many bytes column `q`, of the type named `type_name`, holds.
+    fn length(self, q: &str, type_name: &str) -> String {
+        match self {
+            Dbms::SqlServer => format!("DATALENGTH({q})"),
+            Dbms::Oracle if type_name.contains("lob") => format!("DBMS_LOB.GETLENGTH({q})"),
+            Dbms::Oracle => format!("UTL_RAW.LENGTH({q})"),
+            _ => format!("OCTET_LENGTH({q})"),
+        }
+    }
+
+    /// The harness's own tables, each made by its statements where it is not there yet (`record_table`): the
+    /// record of migrations; a row for each commit, to ask after it by (`ticket`, `appdata::settle`), its time
+    /// written by the harness as UTC text, compared as text; the changes made to rows by hand (`appforms`). On a
+    /// kind not known here only the first: its words for a number the database makes itself are not known.
+    fn harness_tables(self) -> Vec<(&'static str, Vec<&'static str>)> {
+        // Where a native driver makes the same table (Postgres, MySQL), it is made as that does: the database
+        // reached by either address holds one table. A commit's time is the server's own, in UTC (`commit_times`).
+        let migrations = match self {
+            Dbms::Postgres => "CREATE TABLE _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL, sha TEXT)",
+            _ => "CREATE TABLE _hc_migrations(name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, sha VARCHAR(64))",
+        };
+        let migrations = ("_hc_migrations", vec![migrations]);
+        let commits = match self {
+            Dbms::Postgres => "CREATE TABLE _hc_commits(id TEXT PRIMARY KEY, run TEXT, at TIMESTAMPTZ NOT NULL DEFAULT now())",
+            Dbms::Mysql | Dbms::Mariadb => "CREATE TABLE _hc_commits(id VARCHAR(32) PRIMARY KEY, run TEXT, at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                                            KEY _hc_commits_at(at)) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4",
+            Dbms::SqlServer => "CREATE TABLE _hc_commits(id VARCHAR(32) PRIMARY KEY, run NVARCHAR(1000), at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())",
+            _ => "CREATE TABLE _hc_commits(id VARCHAR2(32) PRIMARY KEY, run NVARCHAR2(1000), at TIMESTAMP DEFAULT SYS_EXTRACT_UTC(SYSTIMESTAMP) NOT NULL)",
+        };
+        let mut commits = ("_hc_commits", vec![commits]);
+        if !matches!(self, Dbms::Mysql | Dbms::Mariadb) {
+            commits.1.push("CREATE INDEX _hc_commits_at ON _hc_commits(at)");
+        }
+        let history = match self {
+            Dbms::Postgres => "CREATE TABLE _hc_history(id BIGSERIAL PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, app_table TEXT NOT NULL, row_key TEXT NOT NULL, \
+                               old_row TEXT, new_row TEXT, undoes BIGINT)",
+            Dbms::Mysql | Dbms::Mariadb => "CREATE TABLE _hc_history(id BIGINT AUTO_INCREMENT PRIMARY KEY, at VARCHAR(32) NOT NULL, actor VARCHAR(255) NOT NULL, \
+                               app_table VARCHAR(64) NOT NULL, row_key TEXT NOT NULL, old_row LONGTEXT, new_row LONGTEXT, undoes BIGINT, \
+                               KEY _hc_history_row(app_table, row_key(191), id), KEY _hc_history_undoes(undoes)) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4",
+            Dbms::SqlServer => "CREATE TABLE _hc_history(id BIGINT IDENTITY(1,1) PRIMARY KEY, at NVARCHAR(32) NOT NULL, actor NVARCHAR(255) NOT NULL, \
+                               app_table NVARCHAR(128) NOT NULL, row_key NVARCHAR(400) NOT NULL, old_row NVARCHAR(MAX), new_row NVARCHAR(MAX), undoes BIGINT)",
+            Dbms::Oracle => "CREATE TABLE _hc_history(id NUMBER(19) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, at VARCHAR2(32) NOT NULL, \
+                               actor NVARCHAR2(255) NOT NULL, app_table VARCHAR2(128) NOT NULL, row_key NVARCHAR2(1000) NOT NULL, old_row NCLOB, new_row NCLOB, \
+                               undoes NUMBER(19))",
+            Dbms::Other => return vec![migrations],
+        };
+        let mut history = vec![history];
+        if !matches!(self, Dbms::Mysql | Dbms::Mariadb) {
+            history.extend(["CREATE INDEX _hc_history_row ON _hc_history(app_table, row_key, id)", "CREATE INDEX _hc_history_undoes ON _hc_history(undoes)"]);
+        }
+        vec![migrations, commits, ("_hc_history", history)]
+    }
+
+    /// Of `_hc_commits`: the time a minute ago, and its column `at` as text, both in UTC.
+    fn commit_times(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Dbms::Postgres => Some(("now() - interval '1 minute'", "to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')")),
+            Dbms::Mysql | Dbms::Mariadb => {
+                Some(("CURRENT_TIMESTAMP - INTERVAL 1 MINUTE", "DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s')"))
+            }
+            Dbms::SqlServer => Some(("DATEADD(minute, -1, SYSUTCDATETIME())", "CONVERT(VARCHAR(19), at, 120)")),
+            Dbms::Oracle => Some(("SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '1' MINUTE", "TO_CHAR(at, 'YYYY-MM-DD HH24:MI:SS')")),
+            Dbms::Other => None,
         }
     }
 
@@ -237,7 +361,7 @@ impl Link {
         let mut stmt = self.statement()?;
         let watched = self.watch(&mut stmt);
         let (names, rows) = match stmt.execute(text, params)? {
-            Some(mut cursor) => match read(&mut cursor, most, self.dbms)? {
+            Some(cursor) => match read(cursor, most, self.dbms)? {
                 Ok(got) => got,
                 Err(said) => return Ok(Err(said)),
             },
@@ -259,7 +383,7 @@ impl Link {
                 let mut stmt = self.statement()?;
                 let _watched = self.watch(&mut stmt);
                 let got = match stmt.execute(ask, ())? {
-                    Some(mut cursor) => read(&mut cursor, 1, self.dbms)?.ok().and_then(|(_, r)| r.into_iter().next()?.into_iter().next()),
+                    Some(cursor) => read(cursor, 1, self.dbms)?.ok().and_then(|(_, r)| r.into_iter().next()?.into_iter().next()),
                     None => None,
                 };
                 got.filter(|v| v.as_i64().is_some_and(|id| id > 0)).unwrap_or(Value::Null)
@@ -289,23 +413,27 @@ impl Link {
         }
     }
 
-    /// The tables of `catalog` (and `schema`, when the kind has one), each with its columns in order.
-    fn tables(&self, catalog: &str, schema: &str) -> Result<Vec<(String, Vec<String>)>, odbc_api::Error> {
+    /// The tables' names, each with its schema.
+    fn names(&self, catalog: &str, schema: &str) -> Result<Vec<(String, String)>, odbc_api::Error> {
         let mut stmt = self.statement()?;
-        let watched = self.watch(&mut stmt);
-        let (_, listed) = read(&mut stmt.tables_cursor(catalog, schema, "%", "TABLE")?, usize::MAX, self.dbms)?.unwrap_or_default();
-        drop(watched);
+        let _watched = self.watch(&mut stmt);
+        let (_, listed) = read(stmt.tables_cursor(catalog, schema, "%", "TABLE")?, usize::MAX, self.dbms)?.unwrap_or_default();
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let ours: Vec<(String, String)> = listed
+        Ok(listed
             .iter()
             .map(|r| (text(&r[1]), text(&r[2])))
             .filter(|(s, _)| !SYSTEM_SCHEMAS.contains(&s.as_str()) && !s.starts_with("db_"))
-            .collect();
+            .collect())
+    }
+
+    /// The tables of `catalog` (and `schema`, when the kind has one), each with its columns in order.
+    fn tables(&self, catalog: &str, schema: &str) -> Result<Vec<(String, Vec<String>)>, odbc_api::Error> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let mut out: Vec<(String, Vec<String>)> = vec![];
-        for (s, t) in ours {
+        for (s, t) in self.names(catalog, schema)? {
             let mut stmt = self.statement()?;
             let _watched = self.watch(&mut stmt);
-            let (_, mut columns) = read(&mut stmt.columns_cursor(catalog, &s, &escape(&t), "%")?, usize::MAX, self.dbms)?.unwrap_or_default();
+            let (_, mut columns) = read(stmt.columns_cursor(catalog, &s, &escape(&t), "%")?, usize::MAX, self.dbms)?.unwrap_or_default();
             // By `ORDINAL_POSITION`, the 17th.
             columns.retain(|c| text(&c[2]) == t);
             columns.sort_by_key(|c| c.get(16).and_then(Value::as_i64).unwrap_or_default());
@@ -313,6 +441,39 @@ impl Link {
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+}
+
+impl Link {
+    /// The columns of table `table` as the catalog says (`SQLColumns`, `SQLPrimaryKeys`), in order: each with the
+    /// ODBC type, the server's name of its type and its place in the primary key (0: not in it). None when there
+    /// is no such table.
+    fn columns(&self, catalog: &str, schema: &str, table: &str) -> Result<Vec<(String, i64, String, usize)>, odbc_api::Error> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let mut stmt = self.statement()?;
+        let watched = self.watch(&mut stmt);
+        let (_, listed) = read(stmt.tables_cursor(catalog, schema, &escape(table), "TABLE")?, usize::MAX, self.dbms)?.unwrap_or_default();
+        drop(watched);
+        let Some(schema) = listed.iter().find(|r| text(&r[2]) == table).map(|r| text(&r[1])) else { return Ok(vec![]) };
+        let mut stmt = self.statement()?;
+        let watched = self.watch(&mut stmt);
+        let (_, mut columns) = read(stmt.columns_cursor(catalog, &schema, &escape(table), "%")?, usize::MAX, self.dbms)?.unwrap_or_default();
+        drop(watched);
+        columns.retain(|c| text(&c[2]) == table);
+        columns.sort_by_key(|c| c.get(16).and_then(Value::as_i64).unwrap_or_default());
+        let mut stmt = self.statement()?;
+        let _watched = self.watch(&mut stmt);
+        let given = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+        let (catalog, schema) = (given(catalog), given(&schema));
+        let (_, keys) = read(stmt.primary_keys_cursor(catalog.as_deref(), schema.as_deref(), table)?, usize::MAX, self.dbms)?.unwrap_or_default();
+        Ok(columns
+            .iter()
+            .map(|c| {
+                let name = text(&c[3]);
+                let key = keys.iter().find(|k| text(&k[3]) == name).and_then(|k| k[4].as_i64()).unwrap_or(0);
+                (name, c[4].as_i64().unwrap_or(0), text(&c[5]).to_lowercase(), usize::try_from(key).unwrap_or(0))
+            })
+            .collect())
     }
 }
 
@@ -351,14 +512,78 @@ enum How {
     Text,
 }
 
-/// `text` with the harness's record of migrations named as `dbms` takes it: Oracle takes no name that begins with
-/// `_` unless it is in quotes. Only the harness's own statements name it (`appdata` refuses any other that does).
+/// `text` with the harness's own tables (`_hc_…`) named as `dbms` takes them: Oracle takes no name that begins with
+/// `_` unless it is in quotes. Only the harness's own statements name them (`appdata` refuses a script's that does).
 fn names(text: &str, dbms: Dbms) -> String {
-    if dbms == Dbms::Oracle {
-        text.replace("_hc_migrations", "\"_hc_migrations\"")
-    } else {
-        text.to_string()
+    if dbms != Dbms::Oracle {
+        return text.to_string();
     }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut rest = text;
+    while let Some(at) = rest.find("_hc_") {
+        let (head, tail) = rest.split_at(at);
+        let len = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(tail.len());
+        out.push_str(head);
+        // Part of another name, or in quotes already.
+        if head.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '"') {
+            out.push_str(&tail[..len]);
+        } else {
+            out.push_str(&format!("\"{}\"", &tail[..len]));
+        }
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The kind as a person reads it (`Driver::kind`, `appdata::kind`), from what the driver says the server is and
+/// its version text, which tells a server that speaks another's protocol.
+fn named(dbms: Dbms, dbms_name: &str, version: &str) -> &'static str {
+    const MARKS: [(&str, &str); 13] = [
+        ("-YB-", "YugabyteDB"),
+        ("CockroachDB", "CockroachDB"),
+        ("openGauss", "openGauss"),
+        ("GaussDB", "GaussDB"),
+        ("KingbaseES", "KingbaseES"),
+        ("TiDB", "TiDB"),
+        ("OceanBase", "OceanBase"),
+        ("Dolt", "Dolt"),
+        ("MatrixOne", "MatrixOne"),
+        ("-PXC-", "PolarDB-X"),
+        ("Vitess", "Vitess"),
+        ("TDSQL", "TDSQL"),
+        ("MariaDB", "MariaDB"),
+    ];
+    let said = format!("{dbms_name} {version}");
+    match MARKS.iter().find(|(mark, _)| said.contains(mark)) {
+        Some((_, kind)) => kind,
+        None if dbms == Dbms::Other => intern(dbms_name.trim()),
+        None => dbms.name(),
+    }
+}
+
+/// `name` for as long as the process runs.
+fn intern(name: &str) -> &'static str {
+    static NAMES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    if name.is_empty() {
+        return "ODBC";
+    }
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.iter().find(|n| **n == name) {
+        return n;
+    }
+    // ponytail: kept once per name a driver says, a handful in a process.
+    let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+    names.push(n);
+    n
+}
+
+/// The kind each system's database was found to be at its last connection here.
+static SEEN: Mutex<std::collections::BTreeMap<String, &'static str>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The kind system `system`'s database was found to be, once a connection to it has been made (`appdata::kind`).
+pub fn seen(system: &str) -> Option<&'static str> {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(system).copied()
 }
 
 /// Whether a type of this name holds a time with its zone (`timestamptz`, `TIMESTAMP WITH TIME ZONE`), not one
@@ -392,13 +617,21 @@ fn type_name(cursor: &mut impl Cursor, i: u16) -> String {
 }
 
 /// The rows of `cursor`, at most `most`; `Err` inside for a column read nowhere here.
-fn read(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<Rows, String>, odbc_api::Error> {
+/// The rows of `cursor` (`rows_of`), and the cursor closed here: odbc-api panics when a driver refuses the close, as
+/// one does whose statement a cancel reached as it ended (the run's time ran out just then).
+fn read<S: Statement>(mut cursor: odbc_api::CursorImpl<S>, most: usize, dbms: Dbms) -> Result<Result<Rows, String>, odbc_api::Error> {
+    let got = rows_of(&mut cursor, most, dbms);
+    let _ = cursor.into_stmt().close_cursor();
+    got
+}
+
+fn rows_of(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<Rows, String>, odbc_api::Error> {
     let n = u16::try_from(cursor.num_result_cols()?).unwrap_or(0);
     let mut columns = vec![];
     for i in 1..=n {
         let (name, ty) = (cursor.col_name(i)?, cursor.col_data_type(i)?);
         if matches!(ty, DataType::Binary { .. } | DataType::Varbinary { .. } | DataType::LongVarbinary { .. }) {
-            return Ok(Err(format!("第 {i} 列“{name}”是二进制数据，这里读不出来：在 sql 里把它转成文字（比如十六进制）")));
+            return Ok(Err(format!("第 {i} 列“{name}”是二进制数据，这里读不出来：在 sql 里把它写成 {}，或者转成十六进制", dbms.as_text(&name))));
         }
         let how = match ty {
             DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt => {
@@ -664,6 +897,8 @@ pub struct Odbc {
     running: Slot,
     deadline: Option<Instant>,
     dbms: Dbms,
+    /// The kind as a person reads it (`named`).
+    kind: &'static str,
     quote: char,
     catalog: String,
     schema: String,
@@ -671,14 +906,24 @@ pub struct Odbc {
     secrets: Vec<String>,
     /// A transaction is open, as far as what was sent says.
     open: bool,
-    /// A statement of the open transaction failed on a kind that undoes the whole transaction then (Postgres): a
-    /// commit would keep nothing, and is refused instead of said to have kept it.
+    /// A statement of the open transaction failed in a way that undoes the whole transaction (any on Postgres, a
+    /// deadlock on others): a commit would keep nothing, and is refused instead of said to have kept it.
     aborted: bool,
     /// The connection is of no more use: the server went, or a statement would not stop.
     broken: bool,
     /// The last call's answer came after its deadline, in the grace: its failure was the cancel.
     late: bool,
+    /// A statement of the open transaction may have written, as far as what was sent says (`written`).
+    maybe: bool,
+    /// Why the open transaction cannot be kept, said at its commit: its ticket's row was not written.
+    dead: Option<String>,
+    /// Its number on the server (`Dbms::session_query`), in its tickets.
+    session: Option<i64>,
 }
+
+/// A new connection, with what was found out as it opened: the server's name for its kind, the quote for names, the
+/// catalog and schema, the kind as a person reads it, and the connection's number on the server.
+type Opened = (Link, String, char, String, String, &'static str, Option<i64>);
 
 fn gone(kind: &str) -> Fail {
     Fail::run(format!("和 {kind} 服务器的连接断了，这次运行的改动全部撤回了：请再试一次。"))
@@ -697,17 +942,18 @@ impl Odbc {
         let slot = running.clone();
         let conn = conn.to_string();
         let seconds = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+        let live = super::Live::new(name).map_err(|e| failed(&e))?;
         std::thread::Builder::new()
             .name("odbc".into())
             .spawn(move || {
                 // Dropped after the link, once its connection has ended.
+                let _live = live;
                 let _ending = ending;
-                let opened = (|| -> Result<(Link, String, char, String, String), odbc_api::Error> {
+                let opened = (|| -> Result<Opened, odbc_api::Error> {
                     let env = odbc_api::environment()?;
                     let options = ConnectionOptions { login_timeout_sec: Some(u32::try_from(seconds).unwrap_or(u32::MAX)), ..ConnectionOptions::default() };
                     let db = env.connect_with_connection_string(&conn, options)?.into_handle();
                     drop(conn);
-                    db.set_autocommit(false).into_result(&db)?;
                     let mut buf = Vec::with_capacity(128);
                     db.fetch_database_management_system_name(&mut buf).into_result(&db)?;
                     #[allow(clippy::unnecessary_cast)]
@@ -720,11 +966,21 @@ impl Odbc {
                         Err(_) => String::new(),
                     };
                     let mut link = Link { db: std::mem::ManuallyDrop::new(db), running: slot, dbms: Dbms::of(&dbms_name), set: None };
+                    // Kept as it runs, with no transaction around it: Postgres undoes a setting with the transaction
+                    // it was set in, and a `COMMIT` here would be one no run sent.
                     if let Some(setup) = link.dbms.setup() {
-                        // Kept: a setting Postgres sets inside a transaction goes if that is undone.
                         link.batch(setup)?;
-                        link.db.commit().into_result(&*link.db)?;
                     }
+                    link.db.set_autocommit(false).into_result(&*link.db)?;
+                    let version = match link.dbms.version_query() {
+                        Some(ask) => {
+                            let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
+                            let _ = link.db.rollback();
+                            got.and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+                        }
+                        None => String::new(),
+                    };
+                    let kind = named(link.dbms, &dbms_name, &version);
                     let schema = match link.dbms.schema_query() {
                         Some(ask) => {
                             let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
@@ -733,12 +989,20 @@ impl Odbc {
                         }
                         None => String::new(),
                     };
+                    let session = match link.dbms.session_query() {
+                        Some(ask) => {
+                            let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
+                            let _ = link.db.rollback();
+                            got.and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+                        }
+                        None => None,
+                    };
                     link.set = None;
-                    Ok((link, dbms_name, quote, catalog, schema))
+                    Ok((link, dbms_name, quote, catalog, schema, kind, session))
                 })();
                 let mut link = match opened {
-                    Ok((link, dbms_name, quote, catalog, schema)) => {
-                        let _ = said.send(Ok((dbms_name, quote, catalog, schema)));
+                    Ok((link, dbms_name, quote, catalog, schema, kind, session)) => {
+                        let _ = said.send(Ok((dbms_name, quote, catalog, schema, kind, session)));
                         link
                     }
                     Err(e) => return drop(said.send(Err(e))),
@@ -748,7 +1012,7 @@ impl Odbc {
                 }
             })
             .map_err(|e| failed(&e.to_string()))?;
-        let (dbms_name, quote, catalog, schema) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let (dbms_name, quote, catalog, schema, kind, session) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Ok(got)) => got,
             Ok(Err(e)) => {
                 let said = record(&e).map(message).unwrap_or_else(|| e.to_string());
@@ -779,6 +1043,7 @@ impl Odbc {
         if Dbms::of(&dbms_name) == Dbms::Oracle && !utf8_client(std::env::var("NLS_LANG").ok().as_deref()) {
             return Err(failed("Oracle 的驱动按服务器环境变量 NLS_LANG 里的字符集读文字，不是 UTF-8 时中文会读成问号：服务器的环境里要加上 NLS_LANG=.AL32UTF8"));
         }
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), kind);
         // The limit it was opened with holds for the first statements too, until the caller sets its own.
         Ok(Odbc {
             jobs: Some(jobs),
@@ -786,6 +1051,8 @@ impl Odbc {
             running,
             deadline: Some(until),
             dbms: Dbms::of(&dbms_name),
+            kind,
+            session,
             quote,
             catalog,
             schema,
@@ -794,6 +1061,8 @@ impl Odbc {
             aborted: false,
             broken: false,
             late: false,
+            maybe: false,
+            dead: None,
         })
     }
 
@@ -874,10 +1143,45 @@ impl Odbc {
             }
             _ => Fail::statement(format!("sql 没有运行成功：{said}")),
         };
-        if self.dbms == Dbms::Postgres && self.open {
+        // A deadlock undoes the whole transaction on MySQL's kinds and SQL Server too (Oracle's, the statement).
+        let whole = fail.ends == Ends::Stale && matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb | Dbms::SqlServer);
+        if self.open && (self.dbms == Dbms::Postgres || whole) {
             self.aborted = true;
         }
         fail
+    }
+
+    /// The ticket's row `id` written in a trial undone at once (`committed`): whether it was there already, `None`
+    /// when not known; and whether another transaction held it past a second, when `short`.
+    fn rewrite(&mut self, id: &str, short: bool) -> (Option<bool>, bool) {
+        if self.begin(Begin::Trial).is_err() {
+            return (None, false);
+        }
+        let (dbms, row) = (self.dbms, [json!(id)]);
+        let text = names("INSERT INTO _hc_commits(id) VALUES (?)", dbms);
+        let (wait, unwait) = if short { dbms.short_wait() } else { (None, None) };
+        let got = self.call(move |link| {
+            if let Some(wait) = wait {
+                link.batch(wait)?;
+            }
+            let params: Vec<Box<dyn InputParameter>> = row.iter().map(|v| param(v, dbms)).collect();
+            let got = link.run(&text, &params, 0, false).map(|r| r.is_ok());
+            if let Some(unwait) = unwait {
+                let _ = link.batch(unwait);
+            }
+            got
+        });
+        let said = match &got {
+            Ok(Ok(true)) => (Some(false), false),
+            Ok(Err(e)) => match record(e) {
+                Some(r) if r.state.as_str().starts_with("23") => (Some(true), false),
+                Some(r) => (None, matches!((dbms, r.state.as_str(), r.native_error), (Dbms::Postgres, "55P03", _) | (Dbms::Mysql | Dbms::Mariadb, _, 1205) | (Dbms::SqlServer, _, 1222))),
+                None => (None, false),
+            },
+            _ => (None, false),
+        };
+        self.rollback();
+        said
     }
 
     fn simple(&mut self, text: &str) -> Result<(), Fail> {
@@ -887,17 +1191,18 @@ impl Odbc {
         }
         let done = self.call(move |link| link.batch(&text))?;
         let done = done.map_err(|e| self.fail(&e));
-        self.alone(done)
+        self.alone(done, true)
     }
 
     /// What ran outside a transaction the harness began is kept (or undone) at once, as on the other kinds: with
-    /// autocommit off, as a run needs it, ODBC would otherwise hold it open until the next run's.
-    fn alone<T>(&mut self, done: Result<T, Fail>) -> Result<T, Fail> {
+    /// autocommit off, as a run needs it, ODBC would otherwise hold it open until the next run's. A read (`keep`
+    /// false) is ended with a rollback: it has nothing to keep.
+    fn alone<T>(&mut self, done: Result<T, Fail>, keep: bool) -> Result<T, Fail> {
         if self.open {
             return done;
         }
         match done {
-            Ok(v) => self.end(true).map(|()| v),
+            Ok(v) => self.end(keep).map(|()| v),
             Err(e) => {
                 if self.end(false).is_err() {
                     self.broken = true;
@@ -933,7 +1238,7 @@ const READ_ONLY: usize = 1;
 
 impl Driver for Odbc {
     fn kind(&self) -> &'static str {
-        self.dbms.name()
+        self.kind
     }
 
     fn begin(&mut self, how: Begin) -> Result<(), Fail> {
@@ -952,26 +1257,49 @@ impl Driver for Odbc {
         // ODBC begins the transaction itself at the first statement after a commit or a rollback (the ping).
         self.open = true;
         self.aborted = false;
+        self.maybe = false;
+        self.dead = None;
         Ok(())
     }
 
     fn commit(&mut self) -> Result<(), Fail> {
         if std::mem::take(&mut self.aborted) {
             self.rollback();
-            return Err(Fail::run("这次运行里有一条 sql 出错了，Postgres 已经把这次运行的改动全部撤回了。"));
+            return Err(Fail::run(format!("这次运行里有一条 sql 出错了，{} 已经把这次运行的改动全部撤回了。", self.kind)));
         }
-        let done = self.end(true);
+        if let Some(why) = self.dead.take() {
+            self.rollback();
+            return Err(Fail::run(format!("{why}，这次运行的改动全部撤回了。")));
+        }
+        let sent = !self.broken;
+        // Postgres's as a statement, which can be cancelled (psqlODBC cannot cancel `SQLEndTran`): a check it makes
+        // as it commits may take as long as it likes (a deferred trigger, a standby it waits for).
+        let dbms = self.dbms;
+        let answer = self.call(move |link| match dbms {
+            Dbms::Postgres => link.batch("COMMIT"),
+            _ => link.db.commit().into_result(&*link.db),
+        });
         // A commit that failed leaves the transaction ended all the same.
         self.open = false;
-        // One that got no answer may have been kept: nothing is said undone (`appdata` says it is not known).
-        done.map_err(|e| match self.broken {
-            true => Fail { said: format!("提交以后没有等到 {} 的回答", self.dbms.name()), ..e },
-            false => e,
-        })
+        let unknown = || Fail { said: format!("提交以后没有等到 {} 的回答", dbms.name()), ends: Ends::Unknown };
+        match answer {
+            Ok(Ok(())) => Ok(()),
+            // Answered no (stopped at the run's time, among others): nothing was kept. Unless the answer was that
+            // the connection went.
+            Ok(Err(e)) => {
+                let late = self.late;
+                let said = self.fail(&e);
+                Err(if !late && self.broken { unknown() } else { said })
+            }
+            // Sent and not answered: kept or not, it is not known, and `appdata` asks after it (`committed`).
+            Err(_) if sent => Err(unknown()),
+            Err(said) => Err(said),
+        }
     }
 
     fn rollback(&mut self) {
         self.aborted = false;
+        self.dead = None;
         if std::mem::take(&mut self.open) && self.end(false).is_err() {
             self.broken = true;
         }
@@ -987,6 +1315,8 @@ impl Driver for Odbc {
             return Err(Fail::statement("这里不能写 /*! … */：MySQL 会把里面的文字当成 sql 来运行。"));
         }
         let wrote = writes(text);
+        // On SQL Server a query does not write (its functions cannot); elsewhere one may (a function it calls).
+        self.maybe |= wrote || self.dbms != Dbms::SqlServer;
         let first = first_word(text);
         let dbms = self.dbms;
         let values: Vec<Value> = params.to_vec();
@@ -1002,7 +1332,9 @@ impl Driver for Odbc {
             Ok(Err(said)) => Err(Fail::statement(said)),
             Err(e) => Err(self.fail(&e)),
         };
-        let (names, rows, changed, id) = self.alone(got)?;
+        // Outside a transaction a statement is the harness's own (a run's are inside one): one that reads has
+        // nothing to keep.
+        let (names, rows, changed, id) = self.alone(got, wrote)?;
         let out = match want {
             Want::Run => json!({ "changes": changed.unwrap_or(0), "last_id": id }),
             Want::All | Want::One => Value::Array(
@@ -1014,18 +1346,96 @@ impl Driver for Odbc {
         Ok((out, wrote))
     }
 
+    /// Asked where the database can say: Postgres (whether the transaction has a number of its own) and Oracle
+    /// (whether it has begun one, which a query does not). Elsewhere what was sent says, and a statement that may have
+    /// written counts as one that did: a service is then not called after it, and the run is not given back.
     fn written(&mut self) -> Option<bool> {
         if !self.open {
             return Some(false);
         }
-        None
+        let ask = match self.dbms {
+            Dbms::Postgres => "SELECT txid_current_if_assigned() IS NOT NULL AS w",
+            Dbms::Oracle => "SELECT CASE WHEN DBMS_TRANSACTION.LOCAL_TRANSACTION_ID IS NULL THEN 0 ELSE 1 END AS w FROM DUAL",
+            _ => return Some(self.maybe),
+        };
+        let said = match self.call(move |link| link.run(ask, &[], 1, false)) {
+            Ok(Ok(Ok((_, rows, _, _)))) => rows.first().and_then(|r| r.first()).map(|v| v.as_bool().unwrap_or(v.as_i64() != Some(0))),
+            _ => None,
+        };
+        // A question that failed ends a Postgres transaction: its commit keeps nothing.
+        if said.is_none() && self.dbms == Dbms::Postgres {
+            self.aborted = true;
+        }
+        Some(said.unwrap_or(true))
+    }
+
+    /// A row of its own in `_hc_commits`, written with the transaction: kept with it or undone with it.
+    fn ticket(&mut self, id: &str, run: Option<&str>) -> Option<String> {
+        if !self.open || self.dbms == Dbms::Other {
+            return None;
+        }
+        let row = [json!(id), run.map_or(Value::Null, |r| json!(r))];
+        // As rows (none), so no id of the row is asked for: on MySQL's kinds that is a second trip.
+        match self.run("INSERT INTO _hc_commits(id, run) VALUES (?, ?)", &row, Want::All) {
+            // With it, this connection's number on the server: the one to end should its commit get no answer.
+            Ok(_) => Some(format!("{}:{id}", self.session.map(|n| n.to_string()).unwrap_or_default())),
+            Err(e) => {
+                self.dead = Some(format!("提交之前要写的那一行没有写成（{}）", e.said));
+                None
+            }
+        }
+    }
+
+    /// Writes the ticket's row again, in a transaction of its own that is undone: refused as there already, it was
+    /// kept; taken, it was not. Held, the transaction that wrote it is open on the server still, the commit not
+    /// reached (a network that lost what was sent, not the connection), on the connection the ticket names: nothing
+    /// else would hold the row, so that number is not another's. Ended there, the transaction is undone, and the row
+    /// written again. Where the connection cannot be ended from here (Oracle), the row is waited for until the time
+    /// set (`stop_at`), and is then not known.
+    fn committed(&mut self, ticket: &str) -> Option<bool> {
+        let (session, id) = ticket.split_once(':')?;
+        let end = session.parse().ok().and_then(|n| self.dbms.end(n));
+        let (said, held) = self.rewrite(id, end.is_some());
+        let Some(end) = end.filter(|_| held) else { return said };
+        let _ = self.call(move |link| {
+            let _ = link.batch(&end);
+            let _ = link.db.rollback();
+        });
+        self.rewrite(id, false).0
+    }
+
+    fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
+        let Some((old, at)) = self.dbms.commit_times() else { return Ok(vec![]) };
+        // ponytail: every row of a run without the harness's data at once; a system that writes faster than a
+        // statement can remove them a minute leaves them for the next look.
+        self.run(&format!("DELETE FROM _hc_commits WHERE run IS NULL AND at < {old}"), &[], Want::Run)?;
+        let (q, r, a) = (self.quote("id"), self.quote("run"), self.quote("at"));
+        let (top, limit) = match self.dbms {
+            Dbms::SqlServer => ("TOP 1000 ", ""),
+            Dbms::Oracle => ("", " FETCH FIRST 1000 ROWS ONLY"),
+            _ => ("", " LIMIT 1000"),
+        };
+        let text = format!("SELECT {top}id AS {q}, run AS {r}, {at} AS {a} FROM _hc_commits WHERE at < {old} ORDER BY at{limit}");
+        let (rows, _) = self.run(&text, &[], Want::All)?;
+        Ok(rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let mut row = row.clone();
+                row["at"] = json!(format!("{} UTC", row["at"].as_str().unwrap_or_default()));
+                row
+            })
+            .collect())
     }
 
     fn batch(&mut self, text: &str) -> Result<(), Fail> {
+        self.maybe = true;
         self.simple(text)
     }
 
     fn migrate(&mut self, text: &str) -> Result<(), Fail> {
+        self.maybe = true;
         let word = first_word(text);
         if ["begin", "start", "commit", "rollback", "end", "use", "set", "save"].contains(&word.as_str()) {
             return Err(Fail::statement(format!("迁移不能自己开始、结束事务或者改连接的设置（{}）", word.to_ascii_uppercase())));
@@ -1041,7 +1451,7 @@ impl Driver for Odbc {
         let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
         let got = self.call(move |link| link.tables(&catalog, &schema))?;
         let got = got.map_err(|e| self.fail(&e));
-        let mut tables = self.alone(got)?;
+        let mut tables = self.alone(got, false)?;
         tables.retain(|(t, _)| !t.starts_with("_hc_"));
         Ok(tables)
     }
@@ -1052,27 +1462,75 @@ impl Driver for Odbc {
         format!("{q}{}{close}", name.replace(close, &format!("{close}{close}")))
     }
 
-    fn record_table(&mut self) -> Result<(), Fail> {
-        let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
-        let listed = self.call(move |link| link.tables(&catalog, &schema))?.map_err(|e| self.fail(&e));
-        if self.alone(listed)?.iter().any(|(t, _)| t == "_hc_migrations") {
-            return Ok(());
-        }
-        let made = self.simple("CREATE TABLE _hc_migrations(name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, sha VARCHAR(64))");
-        // Another connection made it meanwhile.
-        if made.is_err() {
-            let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
-            let listed = self.call(move |link| link.tables(&catalog, &schema)).ok().and_then(Result::ok);
-            let _ = self.alone(Ok(()));
-            if listed.is_some_and(|l| l.iter().any(|(t, _)| t == "_hc_migrations")) {
-                return Ok(());
-            }
-        }
-        made
+    fn columns(&mut self, table: &str) -> Result<Vec<super::Column>, Fail> {
+        let (catalog, schema, table) = (self.catalog.clone(), self.schema.clone(), table.to_string());
+        let got = self.call(move |link| link.columns(&catalog, &schema, &table))?.map_err(|e| self.fail(&e));
+        let listed = self.alone(got, false)?;
+        Ok(listed
+            .into_iter()
+            .map(|(name, ty, type_name, key)| {
+                let q = self.quote(&name);
+                // `SQL_BINARY`, `SQL_VARBINARY`, `SQL_LONGVARBINARY`, and types a driver says are another of its own.
+                let binary = matches!(ty, -4..=-2) || ["bytea", "blob", "raw", "image"].iter().any(|t| type_name.contains(t));
+                // `SQL_BIT`: the forms' yes or no, whatever the server calls it.
+                let kind = if ty == -7 || type_name == "bool" { "boolean".to_string() } else { type_name.clone() };
+                super::Column {
+                    key,
+                    // ponytail: ODBC's catalog does not say a column is worked out by the server; one written is
+                    // refused by the server itself.
+                    generated: false,
+                    binary,
+                    read: if binary { self.dbms.length(&q, &type_name) } else { q.clone() },
+                    text: self.dbms.as_text(&q),
+                    name,
+                    kind,
+                }
+            })
+            .collect())
     }
 
+    fn dialect(&self) -> super::Dialect {
+        let (like, returning, defaults, overriding) = match self.dbms {
+            Dbms::Postgres => ("ILIKE", true, "DEFAULT VALUES", " OVERRIDING SYSTEM VALUE"),
+            Dbms::Mysql | Dbms::Mariadb => ("LIKE", false, "() VALUES ()", ""),
+            // Oracle has no words for a row of defaults only: such a row is refused there by the server.
+            _ => ("LIKE", false, "DEFAULT VALUES", ""),
+        };
+        super::Dialect { like, returning, defaults, row_id: None, overriding }
+    }
+
+    fn record_table(&mut self) -> Result<(), Fail> {
+        let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
+        let listed = self.call(move |link| link.names(&catalog, &schema))?.map_err(|e| self.fail(&e));
+        let listed = self.alone(listed, false)?;
+        for (table, statements) in self.dbms.harness_tables() {
+            if listed.iter().any(|(_, t)| t == table) {
+                continue;
+            }
+            let mut made = Ok(());
+            for statement in statements {
+                made = self.simple(statement);
+                if made.is_err() {
+                    break;
+                }
+            }
+            // Another connection made it meanwhile.
+            if made.is_err() {
+                let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
+                let again = self.call(move |link| link.names(&catalog, &schema)).ok().and_then(Result::ok);
+                let _ = self.alone(Ok(()), false);
+                if again.is_some_and(|l| l.iter().any(|(_, t)| t == table)) {
+                    continue;
+                }
+                return made;
+            }
+        }
+        Ok(())
+    }
+
+    /// Postgres and the servers made from it, and SQL Server: CockroachDB and YugabyteDB keep a changed table.
     fn transactional_ddl(&self) -> bool {
-        matches!(self.dbms, Dbms::SqlServer | Dbms::Postgres)
+        matches!(self.kind, "SQL Server" | "Postgres" | "openGauss" | "GaussDB" | "KingbaseES")
     }
 }
 
@@ -1099,6 +1557,16 @@ mod tests {
         assert_eq!(savepoint("SAVEPOINT hc_run", Dbms::Postgres), None);
         assert_eq!(savepoint("CREATE TABLE t(x INT)", Dbms::SqlServer), None);
         assert_eq!(names("SELECT name FROM _hc_migrations", Dbms::Oracle), "SELECT name FROM \"_hc_migrations\"");
+        assert_eq!(
+            names("CREATE INDEX _hc_history_row ON _hc_history(app_table) -- a_hc_b \"_hc_x\"", Dbms::Oracle),
+            "CREATE INDEX \"_hc_history_row\" ON \"_hc_history\"(app_table) -- a_hc_b \"_hc_x\""
+        );
+        assert_eq!(named(Dbms::Postgres, "PostgreSQL", "PostgreSQL 15.2-YB-2.25.0.0 on x86_64"), "YugabyteDB");
+        assert_eq!(named(Dbms::Postgres, "PostgreSQL", "PostgreSQL 18.1 on aarch64"), "Postgres");
+        assert_eq!(named(Dbms::Mysql, "MySQL", "8.0.11-TiDB-v8.5.1 TiDB Server (Apache License 2.0)"), "TiDB");
+        assert_eq!(named(Dbms::Other, "KingbaseES", ""), "KingbaseES");
+        assert_eq!(named(Dbms::Other, "DM8", ""), "DM8");
+        assert_eq!(named(Dbms::Other, " ", ""), "ODBC");
         assert_eq!(names("SELECT name FROM _hc_migrations", Dbms::Postgres), "SELECT name FROM _hc_migrations");
         assert_eq!([scaled("12.3", 2), scaled("-.5", 2), scaled("7", 2), scaled("1.25", 2)], ["12.30", "-0.50", "7.00", "1.25"]);
         assert!(utf8_client(Some(".AL32UTF8")) && utf8_client(Some("SIMPLIFIED CHINESE_CHINA.al32utf8")));
