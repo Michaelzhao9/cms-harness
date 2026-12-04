@@ -66,6 +66,7 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
         target.cache.wrote();
         target.cache.clear();
         target.fns.clear();
+        crate::site::forget_checks(&target.conn());
         moved["people"] = json!(if shared { "system" } else { "end" });
     }
     Ok(moved)
@@ -131,6 +132,8 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
     target.cache.clear();
     from.fns.clear();
     target.fns.clear();
+    crate::site::forget_checks(&from.conn());
+    crate::site::forget_checks(&target.conn());
     Ok(json!({
         "end": end, "from": from.name, "to": target.name, "files": plan.files, "collections": plan.collections,
         "records": counts.records, "members": counts.members, "uploads": copied.len(), "owners_cleared": counts.owners_cleared, "app_data": plan.app,

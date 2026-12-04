@@ -600,7 +600,7 @@ Cargo.toml | minijinja = { version = "2", features = ["fuel", "urlencode"] } | m
 src/site.rs | const FALLBACKS: [(&str, &str); 5] = [ | five built-in _hc/ templates
 src/site.rs | env.set_undefined_behavior(UndefinedBehavior::Chainable); | chainable undefined
 src/site.rs | if value.is_none() { Ok(()) } else { minijinja::escape_formatter(out, state, value) } | none prints as empty, not None
-src/site.rs | if pulled_in.contains(&path) | publish does not draw templates that other templates pull in
+src/site.rs | (pulled_in.contains(&path) || crate::ends::closed(&ends, &path)) | publish does not draw templates that other templates pull in
 src/site.rs | SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1 | a record template is drawn at publish with the first record of each public collection
 src/changes.rs | return Err(format!("发布被拦下，什么都没有上线。{}{more}", problems.join("；"))); | a page that cannot be drawn stops the publish
 src/site.rs | b"._/-".contains(&b) | template names use only ASCII letters, digits and . _ / -

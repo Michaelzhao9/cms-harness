@@ -1271,6 +1271,9 @@ pub fn dry_run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, on
 }
 
 fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str, commit: bool) -> Result<Release, String> {
+    // The counters before anything is written: what a dry run's check found of a file that read nothing it changed
+    // is kept (`site::Checked::keep_unmoved`).
+    let before = if commit { None } else { crate::site::counters(conn).ok() };
     let mut all = pending_targets(conn)?;
     // An actor with surfaces of their own publishes what is within them: the rest is not waiting, as far as they
     // can tell. Here, and not only at the tool, because a request and a schedule publish through this too.
@@ -1526,7 +1529,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     check_relations(&tx, &renewed, &released, &emptied, &mut problems)?;
     let scope: Vec<String> = touched.iter().cloned().chain(defs.iter().map(|(n, _)| n.clone())).collect();
     check_views(&tx, &views, &scope, &mut problems)?;
-    crate::site::check_live(&tx, &mut problems)?;
+    let checked = crate::site::check_live(&tx, &mut problems)?;
     crate::timers::check_live(&tx, &mut problems);
     // Who sets routines is the ledger's to say: one whose admin is gone would never run.
     crate::routines::check_live(&tx, ledger, &mut problems);
@@ -1657,6 +1660,9 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
             true => fail(e),
             false => format!("发布失败：{e}。系统自己的数据已经按这次的迁移改好了（多出来的表和列不影响线上），再发布一次就行。"),
         })?;
+        checked.keep();
+    } else if let Some(before) = &before {
+        checked.keep_unmoved(before);
     }
     // Without a commit, dropping the transaction rolls everything back, and the migrations with it.
     Ok(Release { id: release, published, skipped, migrations })

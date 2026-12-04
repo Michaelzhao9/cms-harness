@@ -625,3 +625,169 @@ fn a_detail_template_is_checked_as_a_records_page_or_not_at_all() {
     site_file(&app, "products/_item.html", "<h1>{{ item.title|money }}</h1>");
     assert!(publish_problems(&app).contains("file:products/_item.html 上线后会出错"));
 }
+
+/// A publish's check costs what a release moved, not the size of the site. The work is counted (the files it draws,
+/// `site::Checked::drew`); the time is printed, never asserted.
+#[test]
+fn a_publish_check_draws_only_the_files_a_release_moved() {
+    let app = pooled_app();
+    site_file(&app, "layout.html", "<main>{% block main %}{% endblock %}</main>");
+    for i in 0..40 {
+        site_file(&app, &format!("p{i}.html"), &format!("{{% extends 'layout.html' %}}{{% block main %}}{i}{{% endblock %}}"));
+    }
+    publish_all(&app);
+    let sys = app.site();
+    let conn = sys.conn();
+    let check = |what: &str| {
+        let mut problems = vec![];
+        let t = std::time::Instant::now();
+        let checked = cms_harness::site::check_live(&conn, &mut problems).unwrap();
+        let drew = checked.drew();
+        println!("{what}: drew {drew} files in {:?}", t.elapsed());
+        assert!(problems.is_empty(), "{what}: {problems:?}");
+        checked.keep();
+        drew
+    };
+    assert_eq!(check("nothing moved since the publish"), 0);
+    let page = "{% extends 'layout.html' %}{% block main %}three{% endblock %}";
+    // A row holds a text file as a JSON string.
+    conn.execute("UPDATE site_files SET published = ?1 WHERE path = 'p3.html'", [json!(page).to_string()]).unwrap();
+    assert_eq!(check("one page changed"), 1);
+    conn.execute("UPDATE site_files SET published = ?1 WHERE path = 'layout.html'", [json!("<main>{% block main %}{% endblock %}</main><hr>").to_string()]).unwrap();
+    assert_eq!(check("the layout every page extends"), 40);
+    assert_eq!(check("nothing moved since"), 0);
+}
+
+/// A publish draws again only the files whose reads a release moved (`site::Checked`), and stops for exactly what
+/// drawing every file stops for. Two sites go through the same releases: one keeps what each check found, the other
+/// forgets it before each. Their databases are files: a database in memory keeps nothing.
+#[test]
+fn a_publish_that_draws_only_what_changed_stops_for_what_drawing_everything_does() {
+    let (warm, cold) = (pooled_app(), pooled_app());
+    let both = |step: &dyn Fn(&Shared) -> Value| {
+        let (w, c) = (step(&warm), step(&cold));
+        assert_eq!(w, c);
+        w
+    };
+    let publish = |want: &str| {
+        let w = publish_problems(&warm);
+        cms_harness::site::forget_checks(&cold.site().conn());
+        assert_eq!(w, publish_problems(&cold), "{want}");
+        assert!(if want.is_empty() { w.is_empty() } else { w.contains(want) }, "{want}: {w}");
+    };
+    let file = |path: &'static str, content: &'static str| move |app: &Shared| {
+        site_file(app, path, content);
+        Value::Null
+    };
+    both(&|app| {
+        ok(app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+        ok(app, &builder(), "create_collection", json!({ "name": "news", "title": "新闻", "read": "public", "note": "x",
+            "fields": [{ "name": "title", "title": "标题", "type": "text" }, { "name": "price", "title": "价格", "type": "number" }] }));
+        ok(app, &builder(), "create_record", json!({ "collection": "news", "data": { "title": "一", "price": 1 }, "note": "x" }));
+        site_file(app, "layout.html", "<main>{% block main %}{% endblock %}</main>");
+        site_file(app, "a.html", "{% extends 'layout.html' %}{% block main %}A{% endblock %}");
+        site_file(app, "frag.html", "<i>{{ (x + 1)|number }}</i>");
+        site_file(app, "b.html", "{% set x = 1 %}{% include 'frag.html' %}");
+        site_file(app, "dyn.html", "<b>dyn</b>");
+        site_file(app, "c.html", "{% set n = 'dyn' ~ '.html' %}{% include n %}");
+        site_file(app, "list.html", "{% for r in collection('news') %}{{ (r.price + 0)|money }}{% endfor %}");
+        site_file(app, "news/_item.html", "<h1>{{ item.title }}</h1>");
+        site_file(app, "_server/_fn/_lib.js", "export function two() { return 2; }");
+        site_file(app, "_server/_fn/hello.js", "import { two } from \"./_lib.js\";\nexport default () => ({ n: two() });");
+        Value::Null
+    });
+    publish("");
+    // A layout, as each page that extends it draws it.
+    both(&file("layout.html", "<main>{{ (nothing + 1)|money }}{% block main %}{% endblock %}</main>"));
+    publish("file:a.html 上线后会出错");
+    both(&file("layout.html", "<main class=\"m\">{% block main %}{% endblock %}</main>"));
+    publish("");
+    // A fragment deleted from under the page that includes it.
+    both(&|app| ok(app, &builder(), "delete_site_file", json!({ "path": "frag.html", "note": "x" })));
+    publish("file:b.html 上线后会出错");
+    both(&file("frag.html", "<i class=\"f\">{{ (x + 1)|number }}</i>"));
+    publish("");
+    // One included by a name the page makes: drawing it is how the page is found to read it.
+    both(&file("dyn.html", "<b>{{ (nothing + 1)|money }}</b>"));
+    publish("file:c.html 上线后会出错");
+    both(&file("dyn.html", "<b class=\"d\">dyn</b>"));
+    publish("");
+    // A record a page lists.
+    let id = both(&|app| ok(app, &builder(), "create_record", json!({ "collection": "news", "data": { "title": "二" }, "note": "x" }))["id"].clone());
+    publish("file:list.html 上线后会出错");
+    both(&|app| ok(app, &builder(), "update_record", json!({ "id": id, "data": { "price": 2 }, "note": "x" })));
+    publish("");
+    // What a function imports, going live without the function that moved on from it.
+    both(&file("_server/_fn/_lib.js", "export function two() { return 2; }\nexport function three() { return 3; }"));
+    both(&file("_server/_fn/hello.js", "import { three } from \"./_lib.js\";\nexport default () => ({ n: three() });"));
+    both(&file("_server/_fn/_lib.js", "export function three() { return 3; }"));
+    let only = |app: &Shared| cms_harness::tools::call(app, &builder(), "publish", json!({ "note": "x", "targets": ["file:_server/_fn/_lib.js"] })).err().unwrap_or_default();
+    let w = only(&warm);
+    cms_harness::site::forget_checks(&cold.site().conn());
+    assert_eq!(w, only(&cold));
+    assert!(w.contains("file:_server/_fn/hello.js 上线后会出错"), "{w}");
+    publish("");
+    // A fragment whose only includer lets it go is a page of its own again.
+    both(&file("b.html", "<p>b</p>"));
+    publish("file:frag.html 上线后会出错");
+    both(&file("b.html", "{% set x = 2 %}{% include 'frag.html' %}"));
+    publish("");
+    // A surface that opens: its pages become a visitor's.
+    both(&|app| {
+        ok(app, &builder(), "set_end", json!({ "name": "club", "title": "会员中心", "enter": "members", "note": "只给会员" }));
+        site_file(app, "club/index.html", "<p>{{ (member.points + 0)|number }}</p>");
+        Value::Null
+    });
+    publish("");
+    both(&|app| ok(app, &builder(), "set_end", json!({ "name": "club", "title": "会员中心", "enter": "public", "note": "公开" })));
+    publish("file:club/index.html 上线后会出错");
+    both(&|app| ok(app, &builder(), "set_end", json!({ "name": "club", "title": "会员中心", "enter": "members", "note": "只给会员" })));
+    publish("");
+    // A record's address, which its collection's detail template gives it.
+    both(&file("links.html", "{% for r in collection('news') %}{{ r.url|length }}{% endfor %}"));
+    publish("");
+    both(&|app| ok(app, &builder(), "delete_site_file", json!({ "path": "news/_item.html", "note": "x" })));
+    publish("file:links.html 上线后会出错");
+    both(&file("news/_item.html", "<h1 class=\"t\">{{ item.title }}</h1>"));
+    publish("");
+    // A detail template with no record to show, and then its first record.
+    both(&|app| {
+        ok(app, &builder(), "create_collection", json!({ "name": "items", "title": "物品", "read": "public", "note": "x", "fields": [{ "name": "title", "title": "名称", "type": "text" }] }));
+        site_file(app, "items/_item.html", "<h1>{{ item.title|money }}</h1>");
+        Value::Null
+    });
+    publish("");
+    both(&|app| ok(app, &builder(), "create_record", json!({ "collection": "items", "data": { "title": "鼓" }, "note": "x" })));
+    publish("file:items/_item.html 上线后会出错");
+    both(&file("items/_item.html", "<h1>{{ item.title }}</h1>"));
+    publish("");
+    // A dry run is rolled back: what it drew under a draft is not taken for what a later, different draft draws.
+    both(&|app| {
+        site_file(app, "a.html", "{% extends 'layout.html' %}{% block main %}B{% endblock %}");
+        cms_harness::changes::dry_run_publish(&app.site().conn(), &app.ledger().conn(), &builder(), None).unwrap();
+        site_file(app, "a.html", "{% extends 'layout.html' %}{% block main %}{{ (nothing + 1)|money }}{% endblock %}");
+        Value::Null
+    });
+    publish("file:a.html 上线后会出错");
+    // A restore puts back a database whose counters count again from where they were.
+    both(&file("a.html", "{% extends 'layout.html' %}{% block main %}C{% endblock %}"));
+    publish("");
+    let saved: Vec<Vec<u8>> = [&warm, &cold].iter().map(|app| {
+        cms_harness::auth::create_admin(&app.ledger().conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        cms_harness::backup::export(&app.ledger().conn(), &app.conn(), &app.data_dir, &mut out).unwrap();
+        out.into_inner()
+    }).collect();
+    both(&file("a.html", "{% extends 'layout.html' %}{% block main %}D{% endblock %}"));
+    publish("");
+    for (app, bytes) in [&warm, &cold].iter().zip(&saved) {
+        cms_harness::backup::restore_live(app, std::io::Cursor::new(bytes)).unwrap();
+    }
+    both(&file("a.html", "{% extends 'layout.html' %}{% block main %}{{ (nothing + 2)|money }}{% endblock %}"));
+    publish("file:a.html 上线后会出错");
+    for app in [warm, cold] {
+        let db: String = app.site().conn().query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)).unwrap();
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+        let _ = std::path::Path::new(&db).parent().map(std::fs::remove_dir_all);
+    }
+}

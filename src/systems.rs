@@ -197,6 +197,8 @@ impl System {
         let max = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(4, 8);
         // The writer knows whose it is: a publish finds the system's own data by it.
         conn.belongs_to(&home, name);
+        // A database new under an old name counts from the start again.
+        crate::site::forget_checks(&conn);
         System {
             name: name.to_string(),
             dir,
