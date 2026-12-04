@@ -219,34 +219,48 @@ pub fn follow_title(conn: &Connection, def: &CollectionDef, id: i64, was: &Value
     assign(conn, def, id, now).map(Some)
 }
 
-/// The slugs `assign` would give records about to be written together (`ids`, the numbers they will have, with their
-/// `docs`), in a few statements however many they are, so each is written with its row and not by a second
-/// statement. The first record of a base gets what `assign` would give it; the others of that base the free names
-/// after it, in order, which is what each would get were the ones before it written, while the names taken before
-/// are all in a row.
+/// The slugs for records about to be written together (`ids`, the numbers they will have, with their `docs`), in a
+/// few statements however many they are, so each is written with its row and not by a second statement. Each base
+/// goes to its first record unless the collection has it already, and then that record is numbered as `assign`
+/// numbers it; the base's other records get the free names after, in order. Numbered names pass over every base of
+/// the batch: a numbered name is a base, a hyphen and a number, so names from two bases meet only where one is the
+/// other base itself, and no two records of the batch get the same name.
 pub fn slugs_for_new(conn: &Connection, def: &CollectionDef, ids: &[i64], docs: &[Value]) -> Result<Vec<String>, String> {
     let bases: Vec<String> = ids.iter().zip(docs).map(|(id, doc)| base(def, *id, doc)).collect();
     let mut distinct: Vec<&str> = bases.iter().map(String::as_str).collect();
     distinct.sort_unstable();
     distinct.dedup();
-    let first = free_all(&distinct, |asked| held(conn, &def.name, asked))?;
+    let ours: HashSet<&str> = distinct.iter().copied().collect();
+    let had = held(conn, &def.name, &distinct.iter().map(|b| b.to_string()).collect::<Vec<_>>())?;
+    let taken_bases: Vec<&str> = distinct.iter().copied().filter(|b| had.contains(*b)).collect();
+    let numbers = free_all(&taken_bases, |asked| {
+        let mut taken = held(conn, &def.name, asked)?;
+        taken.extend(asked.iter().filter(|s| ours.contains(s.as_str())).cloned());
+        Ok(taken)
+    })?;
+    let mut first: HashMap<&str, u64> = taken_bases.into_iter().zip(numbers).collect();
     // For each base: its names in order, and the last number looked at.
-    let mut names: HashMap<&str, (Vec<String>, u64)> = distinct.iter().zip(first).map(|(b, n)| (*b, (vec![numbered(b, n)], n))).collect();
+    let mut names: HashMap<&str, (Vec<String>, u64)> = distinct.iter().map(|b| (*b, first.remove(b).unwrap_or(1))).map(|(b, n)| (b, (vec![numbered(b, n)], n))).collect();
     let mut wanted: HashMap<&str, usize> = HashMap::new();
     for b in &bases {
         *wanted.entry(b).or_default() += 1;
     }
     loop {
-        let short: Vec<(&str, u64, u64)> = names.iter().filter(|(b, (got, _))| got.len() < wanted[*b]).map(|(b, (got, last))| (*b, *last, (wanted[b] - got.len()) as u64)).collect();
-        if short.is_empty() {
+        // For each base short of names, as many after the last looked at as it lacks, none of them a base of the batch.
+        let next: Vec<(&str, Vec<(u64, String)>)> = names
+            .iter()
+            .filter(|(b, (got, _))| got.len() < wanted[*b])
+            .map(|(b, (got, last))| (*b, (last + 1..).map(|n| (n, numbered(b, n))).filter(|(_, s)| !ours.contains(s.as_str())).take(wanted[b] - got.len()).collect()))
+            .collect();
+        if next.is_empty() {
             break;
         }
-        let asked: Vec<String> = short.iter().flat_map(|(b, last, more)| (last + 1..=last + more).map(|n| numbered(b, n))).collect();
+        let asked: Vec<String> = next.iter().flat_map(|(_, more)| more.iter().map(|(_, s)| s.clone())).collect();
         let taken = held(conn, &def.name, &asked)?;
-        for (b, last, more) in short {
+        for (b, more) in next {
             if let Some((got, at)) = names.get_mut(b) {
-                got.extend((last + 1..=last + more).map(|n| numbered(b, n)).filter(|s| !taken.contains(s)));
-                *at = last + more;
+                *at = more.last().map_or(*at, |(n, _)| *n);
+                got.extend(more.into_iter().map(|(_, s)| s).filter(|s| !taken.contains(s)));
             }
         }
     }

@@ -78,6 +78,31 @@ fn a_record_something_live_needs_is_not_removed() {
 }
 
 #[test]
+fn records_written_together_never_share_a_slug() {
+    let app = app();
+    codes(&app);
+    let conn = app.conn();
+    let def = changes::live_def(&conn, "items").unwrap();
+    let write = |titles: &[&str]| -> Vec<String> {
+        let docs: Vec<Value> = titles.iter().map(|t| json!({ "title": t })).collect();
+        let ids = access::insert_live(&conn, &def, &docs, None, false, "test", "x").unwrap();
+        ids.iter().map(|id| conn.query_row("SELECT slug FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap()).collect()
+    };
+    // The second "Post" is numbered past the name another title of the batch has as its own.
+    assert_eq!(write(&["Post", "Post", "Post 2"]), ["post", "post-3", "post-2"]);
+    // A title the database already has is numbered past another title of the batch too.
+    write(&["Cat"]);
+    assert_eq!(write(&["Cat", "Cat 2"]), ["cat-3", "cat-2"]);
+    write(&["A", "A", "A 2", "A 2", "A 3", "A", "A 2 2", "A 4"]);
+    // Past a thousand titles of the batch at once, not one name a lookup.
+    let items: Vec<String> = ["Item".to_string()].into_iter().chain((1..=1000).map(|n| if n == 1 { "Item".into() } else { format!("Item {n}") })).collect();
+    let slugs = write(&items.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!((slugs[1].as_str(), slugs[2].as_str()), ("item-1001", "item-2"));
+    let (all, distinct): (i64, i64) = conn.query_row("SELECT count(*), count(DISTINCT slug) FROM records WHERE collection = 'items'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(all, distinct);
+}
+
+#[test]
 fn a_change_that_leaves_the_text_keeps_its_place_in_the_index() {
     let app = app();
     ok(&app, &builder(), "create_collection", json!({ "name": "cups", "title": "Cups", "read": "public", "note": "x", "fields": [
