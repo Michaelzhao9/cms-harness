@@ -528,6 +528,8 @@ pub struct Odbc {
     aborted: bool,
     /// The connection is of no more use: the server went, or a statement would not stop.
     broken: bool,
+    /// The last call's answer came after its deadline, in the grace: its failure was the cancel.
+    late: bool,
 }
 
 fn gone(kind: &str) -> Fail {
@@ -596,17 +598,20 @@ impl Odbc {
                 let said = record(&e).map(message).unwrap_or_else(|| e.to_string());
                 let said = clean(&said, &secrets);
                 eprintln!("system {name}: connecting to its database through ODBC: {said}");
+                // In words of its own, as the other kinds: what the driver said names the server, the user and the
+                // driver's file, parts of the address, and goes to the log only.
                 let why = match record(&e).map(|r| r.state.as_str().to_string()).as_deref() {
                     // unixODBC takes a name it has no entry for as a file name, so a missing driver says "Can't open lib".
                     Some("IM002") => "地址里的驱动或数据源名在这台服务器上找不到（ODBC 驱动要装在服务器上）".to_string(),
-                    _ if said.contains("Can't open lib") => format!(
-                        "找不到 ODBC 驱动文件（{said}）：驱动要装在服务器上，并在 /etc/odbcinst.ini 里登记它的完整路径，\
-                         或在地址里直接写 Driver=/驱动文件的/完整路径.so"
-                    ),
+                    _ if said.contains("Can't open lib") => "找不到 ODBC 驱动文件：驱动要装在服务器上，并在 /etc/odbcinst.ini 里登记它的完整路径，\
+                                                             或在地址里直接写 Driver=/驱动文件的/完整路径.so"
+                        .to_string(),
+                    // psqlODBC says a refused password as `08001`.
                     Some("28000") => "服务器不认这个用户名或密码".to_string(),
+                    Some("08001") if said.contains("password authentication failed") => "服务器不认这个用户名或密码".to_string(),
                     Some("HYT00") => format!("等了 {seconds} 秒服务器也没有回应"),
-                    Some(s) if s.starts_with("08") => format!("到不了服务器（{said}）"),
-                    _ => said,
+                    Some(s) if s.starts_with("08") => "到不了服务器（地址或端口不对，或者服务器没开）".to_string(),
+                    _ => "服务器拒绝了连接".to_string(),
                 };
                 return Err(failed(&why));
             }
@@ -627,6 +632,7 @@ impl Odbc {
             open: false,
             aborted: false,
             broken: false,
+            late: false,
         })
     }
 
@@ -638,6 +644,7 @@ impl Odbc {
             Some(Ok(())) => {}
             _ => return Err(self.lost()),
         }
+        self.late = false;
         let Some(deadline) = self.deadline else { return heard.recv().map_err(|_| self.lost()) };
         match heard.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(r) => return Ok(r),
@@ -645,7 +652,8 @@ impl Odbc {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         // On a thread of its own: a driver may block on the network to send it. The statement's answer is then its
-        // failure, said by each kind in its own words (`HY008`, Postgres's `57014`): the run's time is what ended it.
+        // failure, said by each kind in its own words (`HY008`, Postgres's `57014`), which `fail` says as the run's
+        // time used up; an answer that is not a failure (a commit that ended in the grace) is what it says.
         let running = self.running.clone();
         std::thread::spawn(move || {
             let held = running.lock().unwrap_or_else(|e| e.into_inner());
@@ -658,10 +666,8 @@ impl Odbc {
         // A cancel the driver takes after the statement ended may stop what the connection runs next: it runs
         // nothing more.
         self.broken = true;
-        Err(match answer {
-            Ok(_) => Fail::run("这次运行的时间用完了，正在做的那条 sql 被停下了。"),
-            Err(_) => Fail::run("这次运行的时间用完了，正在做的那条 sql 停不下来，连接放弃了；这次运行的改动全部撤回了。"),
-        })
+        self.late = true;
+        answer.map_err(|_| Fail::run("这次运行的时间用完了，正在做的那条 sql 停不下来，连接放弃了；这次运行的改动全部撤回了。"))
     }
 
     /// Whether the driver knows the connection is gone (`SQL_ATTR_CONNECTION_DEAD`), asked while time is left.
@@ -678,6 +684,9 @@ impl Odbc {
     }
 
     fn fail(&mut self, e: &odbc_api::Error) -> Fail {
+        if self.late {
+            return Fail::run("这次运行的时间用完了，正在做的那条 sql 被停下了。");
+        }
         let Some(rec) = record(e) else {
             // Not the server's answer: what state the connection is in is not known, and it is not used again.
             self.broken = true;
@@ -788,7 +797,11 @@ impl Driver for Odbc {
         let done = self.end(true);
         // A commit that failed leaves the transaction ended all the same.
         self.open = false;
-        done
+        // One that got no answer may have been kept: nothing is said undone (`appdata` says it is not known).
+        done.map_err(|e| match self.broken {
+            true => Fail { said: format!("提交以后没有等到 {} 的回答", self.dbms.name()), ..e },
+            false => e,
+        })
     }
 
     fn rollback(&mut self) {

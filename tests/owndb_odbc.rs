@@ -228,6 +228,33 @@ fn a_server_that_stops_answering_holds_no_statement_and_no_connect_past_its_limi
     }
 }
 
+#[test]
+fn a_commit_is_said_kept_when_it_was_and_unknown_when_it_got_no_answer() {
+    for kind in kinds() {
+        // One that ends after the run's time, in the grace, is kept and said kept.
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "late", "CREATE TABLE late(id INT PRIMARY KEY)");
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO late(id) VALUES (1)", &[], Want::Run).unwrap();
+        db.stop_at(Some(Instant::now()));
+        db.commit().unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
+        assert_eq!(rows(&mut connect(&kind.url), "SELECT count(*) AS n FROM late")[0]["n"], 1, "{}", kind.name);
+        // One the server never answers is not said undone, nor to be run again: `appdata` says it is not known.
+        let (url, quiet) = quiet_proxy(&kind.url);
+        let mut db = connect(&url);
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO late(id) VALUES (2)", &[], Want::Run).unwrap();
+        assert_eq!(db.ticket(), None, "{}", kind.name);
+        quiet.store(true, std::sync::atomic::Ordering::Relaxed);
+        db.stop_at(Some(Instant::now() + Duration::from_millis(500)));
+        let failed = db.commit().unwrap_err();
+        println!("{} commit without an answer: {}", kind.name, failed.said);
+        assert!(db.in_transaction(), "{}: appdata asks after it, then says unknown", kind.name);
+        assert_ne!(failed.ends, Ends::Stale, "{}", kind.name);
+        assert!(!failed.said.contains("撤回"), "{}: {}", kind.name, failed.said);
+    }
+}
+
 /// Holds row 1 of `lk` locked on a connection of its own, as another run would.
 fn locked(kind: &Kind) -> Box<dyn Driver> {
     let mut db = connect(&kind.url);
@@ -306,12 +333,19 @@ fn two_runs_that_read_then_write_the_same_row_lose_no_update() {
 #[test]
 fn a_password_is_never_said() {
     for kind in kinds() {
-        let pwd = kind.url.split(';').find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("pwd")).map(|(_, v)| v.to_string())).expect("PWD in the address");
-        // A wrong password, a driver that is not there: the address is never in what is said.
+        let value = |key: &str| kind.url.split(';').find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.to_string()));
+        let pwd = value("PWD").expect("PWD in the address");
+        // A wrong password, a driver that is not there: no part of the address is in what is said (the server,
+        // the user and the password go to the log, the password taken out).
         let wrong = kind.url.replace(&format!("={pwd}"), "=wrong-marker-9d1e");
         let said = owndb::connect(&wrong, "site").err().expect("refused");
         println!("{}: {said}", kind.name);
         assert!(!said.contains("wrong-marker-9d1e") && said.contains("HC_SYSTEM_DB_SITE"), "{}: {said}", kind.name);
+        let server = value("Server").expect("Server in the address");
+        let host = server.split(',').next().unwrap();
+        for part in [host, &value("UID").expect("UID in the address")] {
+            assert!(!said.contains(part), "{}: {part} in {said}", kind.name);
+        }
         let nowhere = format!("odbc:Driver={{No Such Driver}};PWD={pwd}");
         let said = owndb::connect(&nowhere, "site").err().expect("refused");
         assert!(!said.contains(&pwd) && said.contains("找不到"), "{}: {said}", kind.name);

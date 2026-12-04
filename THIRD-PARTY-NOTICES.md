@@ -1,8 +1,8 @@
 # Third-party notices
 
-CMS Harness is licensed under the [AGPL-3.0](LICENSE). Most of what it is built from is linked in under permissive
-licences (MIT, Apache-2.0, BSD, ISC and the like), listed in `Cargo.lock` with each crate's own licence on crates.io.
-The parts below come under a licence with conditions of its own, and are named here with what that licence asks.
+CMS Harness is licensed under the [AGPL-3.0](LICENSE). The crates it is built from are listed in `Cargo.lock`, each
+with its own licence on crates.io. This file names parts compiled into the binary whose licence asks for a notice,
+its text and the way to its source to go with the binary.
 
 ## unixODBC 2.3.14 (LGPL-2.1-or-later)
 
@@ -13,9 +13,10 @@ The parts below come under a licence with conditions of its own, and are named h
 - **Who made it:** Peter Harvey, Nick Gorham and the contributors named in its `AUTHORS` file.
 - **Licence:** the GNU Lesser General Public License, version 2.1 or (at your option) any later version. The full text
   is in [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt).
-- **Its source:** <https://www.unixodbc.org/unixODBC-2.3.14.tar.gz>. The copy that is compiled is the one in the Rust
-  crate `unix-odbc` 0.1.4 (<https://crates.io/crates/unix-odbc>), unchanged, which `odbc-api` builds with its
-  `vendored-unix-odbc` feature (see `Cargo.toml`).
+- **Its source:** the copy that is compiled is the one in the Rust crate `unix-odbc` 0.1.4
+  (<https://crates.io/crates/unix-odbc>), which `odbc-api` builds with its `vendored-unix-odbc` feature (see
+  `Cargo.toml`). The crate takes it from <https://www.unixodbc.org/unixODBC-2.3.14.tar.gz> (its
+  `vendor-unix-odbc-source.sh`), with a `config.h` and a `build.rs` of its own to compile it.
 - **Changing it:** the LGPL lets you replace unixODBC in the program with a version you changed. The complete source
   of CMS Harness is in this repository, so you can: put your changed copy of the `unix-odbc` crate in a folder, add
   `[patch.crates-io] unix-odbc = { path = "<that folder>" }` to `Cargo.toml`, and build with

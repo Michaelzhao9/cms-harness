@@ -417,6 +417,7 @@ cargo build --release
 - `sqlite:/路径/文件.db`：主人自己的一个 SQLite 文件（相对路径从数据目录算起）。
 - `postgres://用户:密码@主机:5432/库名`（或 `postgresql://`），`sslmode`（`require`、`verify-ca`、`verify-full`）和 `sslrootcert` 的意思和 libpq 一样。要 Postgres 10 或更新：更老的在系统连它的时候就被拒绝，并说出它是哪个版本。
 - `mysql://用户:密码@主机:3306/库名`：MySQL 5.7 或更新，InnoDB 表。地址里写了证书设置就走加密连接：服务器用自己的 CA 就加 `?root_cert_path=/path/ca.pem`，证书是公共 CA 签的就加 `?danger_skip_domain_validation=false`（别的什么都不改）。
+- `odbc:` 后面跟一个 ODBC 连接串，用数据库厂商的 ODBC 驱动连（SQL Server、Oracle、Db2、达梦等）：`odbc:Driver={ODBC Driver 18 for SQL Server};Server=db,1433;Database=shop;UID=shop;PWD=…`，或者 `odbc:DSN=shop;UID=…;PWD=…`（`/etc/odbc.ini` 里登记的数据源）。驱动管理器已经内置；厂商的驱动要装在服务器上，并在 `/etc/odbcinst.ini` 里用完整路径登记（或者直接写路径：`Driver=/usr/lib/…/driver.so`）。运行用 SERIALIZABLE。迁移里有好几条语句的，MariaDB 的驱动要加 `OPTION=67108864`，MySQL 的驱动要加 `MULTI_STATEMENTS=1`；psqlODBC 要加 `BoolsAsChar=0`，布尔值才是 `true`/`false`。ODBC 说不出一次运行写没写过，所以等待时事务一直留着。
 
 harness 自己存的东西（账本、每个系统的 `data.db`）不管系统选了什么，都是 SQLite。别的数据库里 harness 只放三张自己的表：`_hc_migrations`，`_hc_history`（后台手动改动的记录），和 `_hc_commits`（提交结果可能要事后再问的运行，每次一行，查清楚就删），其余都是系统的。迁移和语句都用那种数据库自己的 SQL 写，不做翻译；三种数据库都用 `?` 做占位符（Postgres 也认 `$1`，这时 `?` 是它的 JSON 运算符）。和 `app.db` 不一样的地方：
 
