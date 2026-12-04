@@ -255,6 +255,13 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
 /// then would hold the publish, and the system's writer with it, until its connection died.
 const AROUND: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long migrations that are kept may take on a database on a server, with the counts and the record around
+/// them: at a publish (which holds the system's writer meanwhile, so its runs that write wait too), and when they
+/// are found undone at a system's first use (which every run of the system waits for). One not done by then is
+/// stopped, and nothing of the batch is kept where the database can undo it.
+// ponytail: one minute for every system; a setting of its own if a system's tables need longer to change.
+pub const MIGRATING: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The migrations in the drafts that the system's own data (`app`) has not had done on it yet, by name: what a
 /// publish will do, and what `draft` does on its copy.
 pub fn waiting(app: &mut dyn Driver, conn: &Connection) -> Result<Vec<String>, String> {
@@ -846,17 +853,28 @@ fn told(text: &str, before: &[(String, Vec<String>, i64)], after: &[(String, Vec
 /// record: what each did. One that fails stops the rest and is named (a sentence with no full stop: one of a
 /// publish's problems); the caller undoes the transaction. None of them can end it: SQLite refuses a `COMMIT` of
 /// theirs (`Connection::confine_inside_transaction`), the others are asked whether it is still open.
-fn apply(app: &mut dyn Driver, pending: &[(String, String)]) -> Result<Vec<Change>, String> {
+/// `until`: the end set for them on a server (`stop_at`), past which one stopped, or a count cut short, is said as
+/// that and not as what the data cannot take.
+fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::time::Instant>) -> Result<Vec<Change>, String> {
+    let late = |name: &str| until.is_some_and(|u| std::time::Instant::now() >= u).then(|| format!("迁移 {name} 没有在时限里做完，停下了（表很大，或者有别的会话正占着要改的表）"));
     let mut out = vec![];
     let mut before = shape(app)?;
+    if let Some(first) = pending.first().and_then(|(name, _)| late(name)) {
+        return Err(first);
+    }
     for (name, text) in pending {
-        app.migrate(text).map_err(|e| format!("迁移 {name} 在现在的数据上做不成：{}", e.said.trim_end_matches('。')))?;
+        app.migrate(text).map_err(|e| late(name).unwrap_or_else(|| format!("迁移 {name} 在现在的数据上做不成：{}", e.said.trim_end_matches('。'))))?;
         // The database refused whatever would end it; if it ended all the same, what ran before is kept.
         if app.transactional_ddl() && !app.in_transaction() {
             return Err(format!("迁移 {name} 自己结束了事务（迁移里不能写 COMMIT、ROLLBACK、BEGIN），数据可能只改了一半"));
         }
-        app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run).map_err(|e| e.said)?;
+        app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run)
+            .map_err(|e| late(name).unwrap_or(e.said))?;
         let after = shape(app)?;
+        // A count the end cut short reads as no rows: not said as rows lost.
+        if let Some(e) = late(name) {
+            return Err(e);
+        }
         let (did, lost) = told(text, &before, &after);
         out.push(Change { name: name.clone(), did, lost });
         before = after;
@@ -1052,10 +1070,13 @@ pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() ->
         return Ok(vec![]);
     }
     before()?;
-    // What to do was found in time: done however long it takes, as at a publish.
-    app.stop_at(None);
+    // What to do was found in time: done within `MIGRATING` on a server, as at a publish (every run of the system
+    // waits for this); a SQLite file's as long as it takes.
+    let kind = app.kind();
+    let until = (kind != "SQLite").then(|| std::time::Instant::now() + MIGRATING);
+    app.stop_at(until);
     app.begin(Begin::Write).map_err(|e| e.said)?;
-    let done = match apply(app, &pending) {
+    let done = match apply(app, &pending, until) {
         Ok(done) => done,
         Err(e) if !app.transactional_ddl() => {
             app.rollback();
@@ -1066,7 +1087,14 @@ pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() ->
             return Err(format!("{e}。这一批迁移全部撤回了。"));
         }
     };
-    app.commit().map_err(|e| e.said)?;
+    // The commit's own wait, as at `Staged::keep`, not what the migrations left of theirs.
+    if until.is_some() {
+        app.stop_at(Some(std::time::Instant::now() + AROUND));
+    }
+    app.commit().map_err(|e| match e.ends {
+        Ends::Unknown => format!("提交迁移时没有等到 {kind} 的回答，表有没有改好现在不知道：先看一下那个数据库里的表。{}", e.said),
+        _ => e.said,
+    })?;
     Ok(done.into_iter().map(|c| c.name).collect())
 }
 
@@ -1089,8 +1117,10 @@ impl Staged {
         if !self.later.is_empty() {
             let later = std::mem::take(&mut self.later);
             let mut did = vec![];
+            let until = Some(std::time::Instant::now() + MIGRATING);
+            self.app.stop_at(until);
             for one in later.chunks(1) {
-                match apply(&mut *self.app, one) {
+                match apply(&mut *self.app, one, until) {
                     Ok(mut done) => did.append(&mut done),
                     Err(e) => {
                         let kept: Vec<&str> = did.iter().map(|c: &Change| c.name.as_str()).collect();
@@ -1137,15 +1167,19 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     if all.is_empty() {
         return Ok(None);
     }
+    // Only tried (the review page, a dry run, a request to publish): every statement on the server within `AROUND`
+    // of here, the migrations too. Kept: the look and the lock within it, the migrations within `MIGRATING`.
+    let trying = !keep || mode == crate::site::Mode::Preview;
+    let until = std::time::Instant::now() + AROUND;
     let mut app = match file(home, name) {
         Some(f) if !keep && !f.exists() => {
             let c = Connection::open_in_memory().map_err(|e| e.to_string())?;
             sqlite_record_table(&c).and_then(|()| c.confine()).map_err(|e| e.to_string())?;
             Box::new(crate::owndb::Sqlite::new(c)) as Box<dyn Driver>
         }
-        _ => connect(home, name)?,
+        _ => connect_until(home, name, Some(until))?,
     };
-    app.stop_at(Some(std::time::Instant::now() + AROUND));
+    app.stop_at(Some(until));
     let mut changed = vec![];
     let pending = match pending(&mut *app, all, false, &mut changed) {
         Ok(p) => p,
@@ -1166,8 +1200,7 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     // when it is kept, and says what each did then.
     if !app.transactional_ddl() {
         let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![] }).collect();
-        // Applied at `keep`, however long they take.
-        app.stop_at(None);
+        // Applied at `keep`, within `MIGRATING`.
         return Ok(Some(Staged { app, did, later: pending, before: None }));
     }
     // A release to be kept copies the data as it was aside: one with no room for the copy is stopped first.
@@ -1188,11 +1221,27 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
         None => None,
     };
     let mut staged = Staged { app, did: vec![], later: vec![], before };
-    // At a publish the migrations take what they take; only tried (`foresee`), they hold the live tables no longer
-    // than the wait around them.
-    staged.app.stop_at((mode == crate::site::Mode::Preview).then(|| std::time::Instant::now() + AROUND));
-    match apply(&mut *staged.app, &pending) {
+    // Only tried, they hold the live tables no longer than the wait around them. Kept, a server's within
+    // `MIGRATING`; a SQLite file's as long as they take.
+    let end = match (trying, staged.app.kind()) {
+        (true, _) => Some(until),
+        (false, "SQLite") => None,
+        (false, _) => Some(std::time::Instant::now() + MIGRATING),
+    };
+    staged.app.stop_at(end);
+    match apply(&mut *staged.app, &pending, end) {
         Ok(did) => staged.did = did,
+        // Only tried, and not in time (a big table, or another session holding one): said so, and nothing stopped
+        // by it. The publish does them, as on MySQL.
+        Err(_) if trying && std::time::Instant::now() >= until => {
+            let untried = format!(
+                "{} 秒里没有试完（表很大，或者有别的会话正占着要改的表），没有再等：发布时才做，最多等 {} 秒，做之前看不出它会改掉什么",
+                AROUND.as_secs(),
+                MIGRATING.as_secs()
+            );
+            staged.did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![untried.clone()], lost: vec![] }).collect();
+            return Ok(Some(staged));
+        }
         Err(e) => {
             problems.push(e);
             return Ok(None);
