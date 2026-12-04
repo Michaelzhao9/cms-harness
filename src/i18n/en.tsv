@@ -2251,3 +2251,28 @@ AI 助理	AI assistant
 问不清系统自己的数据库有没有存下：请对照数据看一下。	Whether the system's own database kept it could not be found out: check the data.
 看过了	Seen
 没有这个系统。	There is no such system.
+网站图片	Site pictures
+每页都有	On every page
+页面上的	On pages
+样式表	Stylesheet
+换一张	Replace
+只换这一处	Replace here only
+换上	Use it
+换哪一处	Which place
+第 {} 处	place {}
+按用在哪里分	By where they are used
+换好了：是草稿，发布以后网站上才换。	Replaced: a draft, on the site once published.
+这里还没有认出来的图片。	No pictures recognized here yet.
+你的角色不能改网页里的图片。	Your role cannot change the pictures in pages.
+这张图片不在你管的端里。	This picture is not in a surface you manage.
+这个端不在你管的范围里。	This surface is not one you manage.
+“{}”这种图片（.{}）现在不能在这里换。	“{}” is a kind of picture (.{}) that cannot be replaced here yet.
+要换成同一种格式的图片：这张是 .{}。	Replace it with a picture of the same format: this one is .{}.
+网站里没有“{}”这张图片：请刷新再换。	The site has no picture “{}”: reload and try again.
+先选要换的是哪一处。	First choose which place to replace.
+网站里没有“{}”这个页面了：请刷新再换。	The site no longer has the page “{}”: reload and try again.
+这个文件夹里同名的图片太多了。	There are too many pictures of that name in this folder.
+这张图片已经不在这个页面的这个地方了：请刷新再换。	That picture is no longer at that place of the page: reload and try again.
+“{}”不能写进图片的地址。	“{}” cannot be written as a picture's address.
+写入失败：{}	Could not write: {}
+这种图片现在不能在这里换。	This kind of picture cannot be replaced here yet.

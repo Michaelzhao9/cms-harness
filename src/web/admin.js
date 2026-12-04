@@ -511,6 +511,12 @@ function dragging(over) {
 const dragsFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files') && !e.target.closest?.('input[type=file]');
 
 // The library's own page takes files anywhere outside the chat: they are stored, not sent to the assistant.
+// Pictures: a file chosen is sent at once (the button beside it is for a page without scripts).
+document.addEventListener('change', (e) => {
+  const form = e.target.closest?.('form[data-swap]');
+  if (form && e.target.type === 'file' && e.target.files.length) form.requestSubmit();
+});
+
 const library = $('[data-upload]');
 const intoLibrary = (e) => !!library && !chat?.contains(e.target);
 if (library) {

@@ -2872,6 +2872,32 @@ pub fn read_all(conn: &Connection, end: &str) -> Result<Value, String> {
     answer(&seen, &input, &texts, usize::MAX, 0, None, usize::MAX)
 }
 
+/// What is recognized on surface `end` (`Seen`), for a screen that shows it: worked out as `read` works it out,
+/// and kept with what `read` keeps.
+pub fn seen_on(conn: &Connection, end: &str) -> Result<std::sync::Arc<Seen>, String> {
+    let input = gather(conn, end)?;
+    let texts = Texts::Rows(&|f| f(conn));
+    seen(&input, &texts)
+}
+
+/// Where page `page` of surface `end` shows the picture file `picture` in an `<img>`: the element's number as the
+/// canvas counts them (`canvas::tags`) and the address that names the picture as written (its `src`, else the
+/// first of its `srcset` that does), in page order. An address is read as recognizing reads it (`resolve`).
+pub fn shown_at(end: &str, page: &str, html: &str, picture: &str) -> Vec<(usize, String)> {
+    let files = Files::of(end, std::iter::once(picture));
+    let names = |a: &str| resolve(&files, page, a).is_some();
+    let mut out = vec![];
+    for tag in crate::canvas::tags(html).iter().filter(|t| t.name == "img") {
+        let attrs = crate::canvas::attrs(html, tag);
+        let src = attrs.iter().filter(|a| a.name == "src").map(|a| a.value.as_str());
+        let set = attrs.iter().filter(|a| a.name == "srcset").flat_map(|a| a.value.split(',').filter_map(|part| part.split_whitespace().next()));
+        if let Some(written) = src.chain(set).find(|a| names(a)) {
+            out.push((tag.n, written.to_string()));
+        }
+    }
+    out
+}
+
 /// The family a page belongs to, by the lens: where a person put it, else the family of its surface and language
 /// whose own parts it shares most of (at least `SAME`).
 pub fn family_of<'a>(lens: &'a Value, end: &str, path: &str, html: &str) -> Option<&'a Value> {

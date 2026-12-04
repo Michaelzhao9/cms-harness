@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}{{ "网站图片"|t }}{% endblock %}
+{% block main %}
+<div class="content">
+<section class="records" aria-label="{{ '网站图片'|t }}">
+<header class="head">
+<h1>{{ "网站图片"|t }}</h1>
+<span class="sum">{{ total }} {{ "张图"|t }}</span>
+</header>
+{% if done %}<p class="note good" role="status">{{ "换好了：是草稿，发布以后网站上才换。"|t }}</p>{% endif %}
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+{% if tabs|length > 1 -%}
+<nav class="tabs" aria-label="{{ '按用在哪里分'|t }}">
+{% for t in tabs %}<a href="{{ t.href }}"{% if t.on %} aria-current="page"{% endif %}>{% if t.label.list %}{{ t.label.list }} · {% endif %}{% if t.label.field %}{{ t.label.field }}{% else %}{{ t.label.word|t }}{% endif %} {{ t.count }}</a>
+{% endfor -%}
+</nav>
+{% endif -%}
+<ul class="grid">
+{% for p in items -%}
+<li><figure><img src="{{ p.src }}" alt="" loading="lazy">
+<figcaption title="{{ p.path }}"><code>{{ p.name }}</code></figcaption>
+<figcaption class="by">{% if p.pages %}{{ p.pages }} {{ "个页面"|t }}{% endif %}{% if p.css %}{% if p.pages %} · {% endif %}{{ "样式表"|t }}{% endif %}{% if p.kb %} · {{ p.kb }} KB{% endif %}</figcaption>
+{% if can_edit and not p.swap %}<figcaption class="by">{{ "这种图片现在不能在这里换。"|t }}</figcaption>{% endif %}</figure>
+{% if can_edit and p.swap -%}
+<form class="swap" method="post" action="/admin/pictures/replace" enctype="multipart/form-data" data-swap>
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ p.path }}"><input type="hidden" name="back" value="{{ back }}">
+<label class="btn2">{{ "换一张"|t }}<input type="file" name="file" accept="image/*" required></label>
+<button type="submit" class="btn2 no-js">{{ "换上"|t }}</button>
+</form>
+{% if p.one -%}
+<form class="swap" method="post" action="/admin/pictures/one" enctype="multipart/form-data" data-swap>
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ p.path }}"><input type="hidden" name="end" value="{{ end }}"><input type="hidden" name="back" value="{{ back }}">
+<select class="in" name="at" aria-label="{{ '换哪一处'|t }}">{% for x in p.places %}<option value="{{ x.value }}">{{ x.page }}{% if x.nth %} · {{ ("第 " ~ x.nth ~ " 处")|t }}{% endif %}</option>{% endfor %}</select>
+<label class="btn2">{{ "只换这一处"|t }}<input type="file" name="file" accept="image/*" required></label>
+<button type="submit" class="btn2 no-js">{{ "换上"|t }}</button>
+</form>
+{% endif -%}
+{% endif -%}
+</li>
+{% else -%}
+<li class="empty">{{ "这里还没有认出来的图片。"|t }}</li>
+{% endfor -%}
+</ul>
+{% if pager -%}
+<nav class="pager" aria-label="{{ '分页'|t }}">
+{% if pager.prev %}<a href="{{ pager.prev }}">{{ "上一页"|t }}</a>{% endif %}
+<span>{{ pager.page }} / {{ pager.pages }}</span>
+{% if pager.next %}<a href="{{ pager.next }}">{{ "下一页"|t }}</a>{% endif %}
+</nav>
+{% endif -%}
+</section>
+</div>
+{% endblock %}

@@ -2087,7 +2087,17 @@ fn written_address(value: &str) -> bool {
 
 /// Points the `<img>` at position `n` to the uploaded file `url` (dropping its `srcset`, which would win).
 pub fn replace_image(src: &str, n: usize, url: &str) -> Result<String, String> {
-    let url = upload_url(url)?;
+    point_image(src, n, upload_url(url)?)
+}
+
+/// Points the `<img>` at position `n` to `address`, written into the attribute as it is (so never with `"`, `<`
+/// or `>`), dropping its `srcset`, which would win: a picture of the site's own files, as a page that came in as
+/// it was names it.
+pub fn point_image(src: &str, n: usize, address: &str) -> Result<String, String> {
+    if address.is_empty() || address.contains(['"', '<', '>']) {
+        return Err(format!("“{address}”不能写进图片的地址。"));
+    }
+    let url = address;
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
     if tag.name != "img" {

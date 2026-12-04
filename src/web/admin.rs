@@ -166,6 +166,8 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
         "members_title": members_title,
         // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
+        // Pictures once a site that came in as it was has been recognized.
+        "pictures": current == "pictures" || crate::site::exists(conn, crate::site::Mode::Preview, crate::recognize::LENS),
         "releases": current == "releases",
         // The operations page is an admin's: all of it, or their surfaces' part of it (`ops::may`).
         "ops": builds,

@@ -1760,6 +1760,12 @@ html:not(.js) .dropzone input[type=file] { margin-top: 8px; font-size: 13px; }
 .grid figure:hover :is(img, .pdf) { transform: translateY(-2px); box-shadow: 0 0 0 1px var(--hair), 0 12px 24px -12px rgba(16, 16, 24, .3); }
 .grid figcaption a { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .grid figcaption a:hover { color: var(--ink); }
+/* Pictures: what replaces one, under it. The file input fills its button; without scripts it shows, with a send. */
+.grid figcaption.by { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.swap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.swap select { min-width: 0; flex: 1 1 100%; }
+.swap label.btn2 { position: relative; overflow: hidden; cursor: pointer; }
+.js .swap input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { .grid figure:hover :is(img, .pdf), .upload.over .dropzone { transform: none; } }
 /* What a hand edit was is read whole: a long piece of the page's text goes on to the next line, never under the button beside it. */
 .hand-what { white-space: normal; }

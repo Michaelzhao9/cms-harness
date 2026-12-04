@@ -341,6 +341,7 @@ fn two_thousand_pages_are_recognized_in_seconds() {
 }
 
 /// A multipart POST with the session cookie: `(name, Some(filename), bytes)` for a file, `(name, None, text)` else.
+/// Gives the status and where it sends the browser, else what it answers.
 async fn post_multipart(app: &Shared, path: &str, cookie: &str, parts: &[(&str, Option<&str>, &[u8])]) -> (axum::http::StatusCode, String) {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -358,6 +359,9 @@ async fn post_multipart(app: &Shared, path: &str, cookie: &str, parts: &[(&str, 
     let req = axum::http::Request::post(path).header("content-type", "multipart/form-data; boundary=XB").header("cookie", cookie);
     let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::from(body)).unwrap()).await.unwrap();
     let status = resp.status();
+    if let Some(to) = resp.headers().get("location") {
+        return (status, to.to_str().unwrap().to_string());
+    }
     (status, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
 }
 
@@ -605,5 +609,121 @@ fn a_generated_static_export_is_recognized_as_its_expected_admin_says() {
     }
     for pattern in expected["must_not_show"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         assert!(!seen.to_string().contains(pattern), "{pattern}");
+    }
+}
+
+const JPEG: &[u8] = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00new picture";
+
+fn unescaped(page: &str) -> String {
+    page.replace("&#x2f;", "/").replace("&quot;", "\"").replace("&#x27;", "'").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+}
+
+/// The picture of `seen` (read_recognized) at `path`.
+fn picture<'a>(seen: &'a Value, path: &str) -> &'a Value {
+    seen["pictures"].as_array().unwrap().iter().find(|p| p["path"] == path).unwrap_or_else(|| panic!("no {path}: {:#}", seen["pictures"]))
+}
+
+/// 网站图片: the pictures of a site that came in as it was, grouped by where they show, their bytes read however
+/// they are kept (a row's base64, or a reference written by hand as a later release leaves it). 换一张 drafts new
+/// bytes at the same path and nothing else, in the site's own `_` folders too; 只换这一处 drafts a new file beside
+/// it and that one `<img>`; a picture of another format, a place that shows another picture, or an SVG (text) is
+/// refused with what went wrong, nothing drafted.
+#[tokio::test]
+async fn site_pictures_are_grouped_and_replaced_everywhere_or_in_one_place() {
+    let app = app();
+    wrap(&app, &site(), false);
+    let sys = app.site();
+    let kept = [PNG, &[7u8; 3000][..]].concat();
+    let hash = sha256(&kept);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &hash);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, &kept).unwrap();
+    let reference = json!({ "blob": hash, "size": kept.len() }).to_string();
+    sys.conn().execute("INSERT INTO site_files(path, published) VALUES ('img/kept.png', ?1)", [&reference]).unwrap();
+    let s = admin_session(&app, "builder").await;
+    let screen = |at: &'static str| {
+        let (app, cookie) = (app.clone(), s.0.clone());
+        async move {
+            let (status, _, page) = get_with(&app, at, Some(&cookie)).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+            unescaped(&page)
+        }
+    };
+    let page = screen("/admin/pictures").await;
+    for words in ["网站图片", "Products · ", "页面上的", "样式表", "没用到的", "w1.jpg", "换一张", "只换这一处", "/_hc/preview/"] {
+        assert!(page.contains(words), "{words}: {page}");
+    }
+    let unused = screen("/admin/pictures?group=unused").await;
+    assert!(unused.contains("kept.png") && unused.contains("unused.png") && unused.contains("3 KB"), "{unused}");
+
+    // 换一张, on a row's base64 and on a reference: every place shows the new bytes; no other file changes.
+    let before = rows(&app);
+    let send = |path: &'static str, form: Vec<(&'static str, Option<&'static str>, Vec<u8>)>| {
+        let (app, s) = (app.clone(), s.clone());
+        async move {
+            let mut parts: Vec<(&str, Option<&str>, &[u8])> = vec![("csrf", None, s.1.as_bytes()), ("back", None, b"/admin/pictures?group=pages")];
+            parts.extend(form.iter().map(|(k, f, v)| (*k, *f, v.as_slice())));
+            post_multipart(&app, path, &s.0, &parts).await
+        }
+    };
+    let replace = |path: &'static str, bytes: &[u8]| send("/admin/pictures/replace", vec![("path", None, path.as_bytes().to_vec()), ("file", Some("new"), bytes.to_vec())]);
+    assert_eq!(replace("img/w1.jpg", JPEG).await, (axum::http::StatusCode::SEE_OTHER, "/admin/pictures?group=pages&done=1".to_string()));
+    assert_eq!(replace("img/kept.png", PNG).await.1, "/admin/pictures?group=pages&done=1");
+    let after = rows(&app);
+    let changed: Vec<&str> = after.iter().filter(|r| !before.contains(r)).map(|r| r.0.as_str()).collect();
+    assert_eq!(changed, ["img/kept.png", "img/w1.jpg"]);
+    let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 100 }));
+    for (path, bytes) in [("img/w1.jpg", JPEG), ("img/kept.png", PNG)] {
+        assert_eq!((&picture(&seen, path)["sha256"], &picture(&seen, path)["size"]), (&json!(sha256(bytes)), &json!(bytes.len())), "{path}");
+    }
+    let live: String = sys.conn().query_row("SELECT published FROM site_files WHERE path = 'img/kept.png'", [], |r| r.get(0)).unwrap();
+    assert_eq!(live, reference, "what is live stays as it is until published");
+    // Not a JPEG for a .jpg: back to the screen with what went wrong, nothing drafted.
+    let (status, to) = replace("img/w2.jpg", PNG).await;
+    assert_eq!(status, axum::http::StatusCode::SEE_OTHER);
+    assert!(to.starts_with("/admin/pictures?group=pages&error=") && to.contains("&said="), "{to}");
+    let (_, _, told) = get_with(&app, &to, Some(&s.0)).await;
+    assert!(told.contains("要换成同一种格式的图片：这张是 .jpg。"), "{told}");
+    assert_eq!(rows(&app), after);
+
+    // 只换这一处: one product page's picture only; the products list still shows the old one.
+    let page = screen("/admin/pictures").await;
+    // The first place on item-3.html in the form of img/w3.jpg.
+    let form = page.split("action=\"/admin/pictures/one\"").find(|f| f.split("</form>").next().unwrap().contains("name=\"path\" value=\"img/w3.jpg\""));
+    let at = form.and_then(|f| f.split("value=\"").filter_map(|v| v.split('"').next()).find(|v| v.starts_with("item-3.html "))).unwrap_or_else(|| panic!("{page}")).to_string();
+    let one = |path: &'static str, at: String| send("/admin/pictures/one", vec![("path", None, path.as_bytes().to_vec()), ("end", None, vec![]), ("at", None, at.into_bytes()), ("file", Some("new.jpg"), JPEG.to_vec())]);
+    // A place that shows another picture is not this picture's to change.
+    let (_, to) = one("img/w2.jpg", at.clone()).await;
+    assert!(to.contains("&error="), "{to}");
+    assert_eq!(rows(&app), after);
+    assert_eq!(one("img/w3.jpg", at).await.1, "/admin/pictures?group=pages&done=1");
+    let now = rows(&app);
+    let changed: Vec<&str> = now.iter().filter(|r| !after.contains(r)).map(|r| r.0.as_str()).collect();
+    assert_eq!(changed, ["img/w3-2.jpg", "item-3.html"]);
+    let item3 = now.iter().find(|r| r.0 == "item-3.html").unwrap().2.clone().unwrap();
+    assert!(item3.contains("src=\\\"img/w3-2.jpg\\\"") && !item3.contains("img/w3.jpg"), "{item3}");
+    let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 100 }));
+    assert_eq!(picture(&seen, "img/w3-2.jpg")["pages"], json!(["item-3.html"]));
+    assert_eq!(picture(&seen, "img/w3.jpg")["pages"], json!(["products.html"]), "the list still shows the old one");
+
+    // A picture in a folder whose name starts with `_` (`_next/`, as a static export writes it) is the site's own and
+    // replaced like any; an SVG is text: listed, said not to be replaceable here, refused when sent anyway.
+    let b64 = base64::engine::general_purpose::STANDARD.encode(PNG);
+    for (path, stored) in [("_next/static/a.png", json!(b64)), ("img/logo.svg", json!("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"))] {
+        sys.conn().execute("INSERT INTO site_files(path, published) VALUES (?1, ?2)", [path, &stored.to_string()]).unwrap();
+    }
+    assert_eq!(replace("_next/static/a.png", PNG).await.1, "/admin/pictures?group=pages&done=1");
+    let (_, to) = replace("img/logo.svg", PNG).await;
+    let (_, _, told) = get_with(&app, &to, Some(&s.0)).await;
+    assert!(told.contains("（.svg）现在不能在这里换。"), "{told}");
+    let unused = screen("/admin/pictures?group=unused").await;
+    assert!(unused.contains("logo.svg") && unused.contains("这种图片现在不能在这里换。"), "{unused}");
+
+    // In English, nothing of the screen is left in Chinese but the system's own name.
+    post_form(&app, "/admin/settings/appearance", Some(&s), &[("lang", "en")]).await;
+    for at in ["/admin/pictures", "/admin/pictures?group=css"] {
+        let page = screen(at).await;
+        let left: Vec<&str> = page.split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).filter(|p| !p.contains("测试站") && !p.contains("语言") && *p != "中文").collect();
+        assert_eq!(left, Vec::<&str>::new(), "{at} still shows Chinese");
     }
 }

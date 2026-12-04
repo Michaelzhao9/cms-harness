@@ -1771,6 +1771,16 @@ pub fn stage_file(conn: &Connection, actor: &Actor, path: &str, content: &str, n
     Ok(true)
 }
 
+/// `stage_file` for the bytes of a binary file, in the form this release stores them in, checked as any file
+/// written is (`site::check_file`). What writes a binary from bytes goes through here, so it never needs to know
+/// how they are kept.
+pub fn stage_bytes(conn: &Connection, actor: &Actor, path: &str, bytes: &[u8], note: &str) -> Result<bool, String> {
+    use base64::Engine;
+    let content = base64::engine::general_purpose::STANDARD.encode(bytes);
+    crate::site::check_file(path, &content)?;
+    stage_file(conn, actor, path, &content, note)
+}
+
 pub fn setting_title(key: &str) -> &'static str {
     SETTINGS.iter().find(|(n, _)| *n == key).map_or("设置", |(_, t)| *t)
 }
