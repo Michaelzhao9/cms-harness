@@ -21,6 +21,9 @@ struct Kind {
     tables: &'static str,
     /// `big`: a million rows, an index on `n`.
     big: &'static str,
+    /// `products.doubled` is worked out by the database itself; on a Postgres older than 12, which has no such
+    /// columns, a trigger fills it and it is a column like the others.
+    computed: bool,
 }
 
 const DIGITS: &str = "CREATE TABLE digits(i INTEGER); INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);";
@@ -38,20 +41,35 @@ fn kinds() -> Vec<Kind> {
                   INSERT INTO products(name, pic) VALUES ('带图的', X'010203');
                   INSERT INTO loose VALUES ('甲', 1), ('乙', 2);",
         big: "CREATE TABLE big(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, label TEXT);",
+        computed: true,
     }];
     if let Ok(url) = std::env::var("HC_TEST_PG_URL") {
+        let (v, _) = owndb::connect(&url, "site").unwrap().run("SELECT current_setting('server_version_num')::int AS v", &[], owndb::Want::One).unwrap();
+        let computed = v[0]["v"].as_i64().unwrap() >= 120_000;
+        let (reset, doubled) = if computed {
+            ("DROP SCHEMA public CASCADE; CREATE SCHEMA public;", "doubled NUMERIC GENERATED ALWAYS AS (price * 2) STORED);")
+        } else {
+            (
+                "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE FUNCTION doubling() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.doubled := NEW.price * 2; RETURN NEW; END $$;",
+                "doubled NUMERIC); CREATE TRIGGER doubling BEFORE INSERT OR UPDATE ON products FOR EACH ROW EXECUTE PROCEDURE doubling();",
+            )
+        };
+        let tables = format!(
+            r"CREATE TABLE products(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, kind TEXT, price NUMERIC(10,2), on_sale BOOLEAN NOT NULL DEFAULT false,
+                at TIMESTAMPTZ, info JSONB, pic BYTEA, {doubled}
+              CREATE INDEX products_price ON products(price);
+              CREATE TABLE pairs(a INTEGER NOT NULL, b TEXT NOT NULL, note TEXT, PRIMARY KEY(a, b));
+              CREATE TABLE loose(name TEXT, n INTEGER);
+              INSERT INTO products(name, pic) VALUES ('带图的', '\x010203');
+              INSERT INTO loose VALUES ('甲', 1), ('乙', 2);"
+        );
         out.push(Kind {
             name: "Postgres",
             url: Some(url),
-            reset: "DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
-            tables: r"CREATE TABLE products(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, kind TEXT, price NUMERIC(10,2), on_sale BOOLEAN NOT NULL DEFAULT false,
-                        at TIMESTAMPTZ, info JSONB, pic BYTEA, doubled NUMERIC GENERATED ALWAYS AS (price * 2) STORED);
-                      CREATE INDEX products_price ON products(price);
-                      CREATE TABLE pairs(a INTEGER NOT NULL, b TEXT NOT NULL, note TEXT, PRIMARY KEY(a, b));
-                      CREATE TABLE loose(name TEXT, n INTEGER);
-                      INSERT INTO products(name, pic) VALUES ('带图的', '\x010203');
-                      INSERT INTO loose VALUES ('甲', 1), ('乙', 2);",
+            reset,
+            tables: Box::leak(tables.into_boxed_str()),
             big: "CREATE TABLE big(id BIGINT PRIMARY KEY, n INTEGER NOT NULL, label TEXT);",
+            computed,
         });
     }
     if let Ok(url) = std::env::var("HC_TEST_MYSQL_URL") {
@@ -66,6 +84,7 @@ fn kinds() -> Vec<Kind> {
                       INSERT INTO products(name, pic) VALUES ('带图的', X'010203');
                       INSERT INTO loose VALUES ('甲', 1), ('乙', 2);",
             big: "CREATE TABLE big(id INT PRIMARY KEY, n INT NOT NULL, label VARCHAR(20)) DEFAULT CHARSET=utf8mb4;",
+            computed: true,
         });
     }
     out
@@ -139,7 +158,7 @@ async fn rows_are_found_ordered_paged_changed_and_taken_back_alike_on_every_kind
         let all = rows(&app, json!({ "table": "products" }));
         assert_eq!((all["total"].as_i64(), all["more"].as_bool(), all["key"].as_str()), (Some(4), Some(false), Some("id")), "{k}: {all}");
         let kinds: Vec<(String, String, bool)> = all["columns"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap().into(), c["kind"].as_str().unwrap().into(), c["locked"] == true)).collect();
-        let want = [("id", "number", false), ("name", "text", false), ("kind", "text", false), ("price", "number", false), ("on_sale", "yes_no", false), ("at", "datetime", false), ("info", "long_text", false), ("pic", "binary", true), ("doubled", "number", true)];
+        let want = [("id", "number", false), ("name", "text", false), ("kind", "text", false), ("price", "number", false), ("on_sale", "yes_no", false), ("at", "datetime", false), ("info", "long_text", false), ("pic", "binary", true), ("doubled", "number", kind.computed)];
         assert_eq!(kinds, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c)), "{k}");
         // Newest first, as the form orders it; bytes as how many there are.
         assert_eq!(names(&all), ["50% 吊镲", "snare 军鼓", "Cajon 鼓", "带图的"], "{k}");
@@ -162,7 +181,9 @@ async fn rows_are_found_ordered_paged_changed_and_taken_back_alike_on_every_kind
         assert!(changed["row"]["at"].as_str().unwrap().starts_with("2026-03-01 10:20"), "{k}: {changed}");
         let got = rows(&app, json!({ "table": "products", "action": "get", "key": 2 }));
         assert!(got["on_sale"] == true || got["on_sale"] == 1, "{k}: {got}");
-        assert!(refused(&app, json!({ "table": "products", "action": "change", "key": 2, "values": { "doubled": 1 } })).contains("数据库自己算出来的"), "{k}");
+        if kind.computed {
+            assert!(refused(&app, json!({ "table": "products", "action": "change", "key": 2, "values": { "doubled": 1 } })).contains("数据库自己算出来的"), "{k}");
+        }
         assert!(refused(&app, json!({ "table": "products", "action": "change", "key": 2, "values": { "pic": "x" } })).contains("二进制"), "{k}");
         // A row with bytes is not deleted by hand: taken back, they could not be put back.
         assert!(refused(&app, json!({ "table": "products", "action": "delete", "key": 1 })).contains("二进制"), "{k}");
@@ -242,7 +263,7 @@ async fn a_key_of_several_columns_names_a_row_and_a_table_without_one_is_listed(
         let (status, _, row) = get_with(&app, href, Some(&s.0)).await;
         assert!(status.is_success() && row.contains("value=\"一\""), "{k}: {href} {status} {row}");
         let (_, _, row) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
-        assert!(row.contains("3 字节") && !row.contains("name=\"v.pic\"") && !row.contains("name=\"v.doubled\""), "{k}: {row}");
+        assert!(row.contains("3 字节") && !row.contains("name=\"v.pic\"") && row.contains("name=\"v.doubled\"") != kind.computed, "{k}: {row}");
         // Saved from the page as from the tool: a yes or no in whatever the database keeps it as.
         let (status, _, body) = post_form(&app, "/admin/d/products", Some(&s), &[("v.name", "踩镲"), ("v.on_sale", "1"), ("v.price", "9.9")]).await;
         assert_eq!(status.as_u16(), 303, "{k}: {body}");
@@ -260,7 +281,7 @@ async fn the_checks_and_the_listing_see_the_tables_of_every_kind() {
         let b = builder();
         let listed = ok(&app, &b, "app_data", json!({}));
         let products = listed["tables"].as_array().unwrap().iter().find(|t| t["table"] == "products").unwrap_or_else(|| panic!("{k}: {listed}"));
-        assert_eq!((products["kinds"]["pic"].as_str(), products["kinds"]["on_sale"].as_str(), products["key"].clone(), products["generated"].clone()), (Some("binary"), Some("yes_no"), json!(["id"]), json!(["doubled"])), "{k}: {products}");
+        assert_eq!((products["kinds"]["pic"].as_str(), products["kinds"]["on_sale"].as_str(), products["key"].clone(), products["generated"].clone()), (Some("binary"), Some("yes_no"), json!(["id"]), if kind.computed { json!(["doubled"]) } else { json!([]) }), "{k}: {products}");
         assert!(!listed.to_string().contains("_hc_"), "{k}: the harness's own tables are not listed: {listed}");
         assert_eq!(ok(&app, &b, "app_data", json!({ "drafted": true }))["tables"].as_array().map(Vec::len), listed["tables"].as_array().map(Vec::len), "{k}");
 

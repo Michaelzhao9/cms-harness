@@ -690,6 +690,8 @@ fn a_commit_after_a_failed_statement_keeps_nothing_and_says_so() {
 /// whether it wrote; one older (`HC_TEST_PG_TOO_OLD_URL`, 9.6) is refused as it is connected, in a plain sentence.
 #[test]
 fn the_oldest_postgres_taken_keeps_a_run_s_writes_and_an_older_one_is_refused() {
+    // The oldest may be the one the other tests run on too.
+    let _one = ONE.blocking_lock();
     if let Ok(url) = std::env::var("HC_TEST_PG_OLDEST_URL") {
         let mut db = owndb::connect(&url, "site").unwrap();
         db.batch("DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE half(id INTEGER PRIMARY KEY)").unwrap();
