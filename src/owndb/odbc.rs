@@ -1746,11 +1746,12 @@ impl Driver for Odbc {
             Ok(Ok(Ok((_, rows, ..)))) => rows.first().and_then(|r| r.first()).map(|v| v.as_bool().unwrap_or(v.as_i64() != Some(0))),
             _ => None,
         };
-        // A question that failed ends a Postgres transaction: its commit keeps nothing.
-        if said.is_none() && self.dbms == Dbms::Postgres {
+        // A question that failed ends a Postgres transaction: its commit keeps nothing. It says nothing of what
+        // was written before it.
+        if said.is_none() {
             self.aborted = true;
         }
-        Some(said.unwrap_or(true))
+        said
     }
 
     /// A row of its own in `_hc_commits`, written with the transaction: kept with it or undone with it.
@@ -1797,19 +1798,21 @@ impl Driver for Odbc {
         self.rewrite(id, false).0
     }
 
-    fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
+    fn unsettled(&mut self, harness: &str) -> Result<Vec<Value>, Fail> {
         let Some((old, at)) = self.dbms.commit_times() else { return Ok(vec![]) };
+        // This environment's, and those from before environments had names (another's are its own to look at).
+        let (mine, of) = ([super::mine(harness)], "(id LIKE ? OR id NOT LIKE '%.%')");
         // ponytail: every row of a run without the harness's data at once; a system that writes faster than a
         // statement can remove them a minute leaves them for the next look.
-        self.run(&format!("DELETE FROM _hc_commits WHERE run IS NULL AND at < {old}"), &[], Want::Run)?;
+        self.run(&format!("DELETE FROM _hc_commits WHERE run IS NULL AND at < {old} AND {of}"), &mine, Want::Run)?;
         let (q, r, a) = (self.quote("id"), self.quote("run"), self.quote("at"));
         let (top, limit) = match self.dbms {
             Dbms::SqlServer => ("TOP 1000 ", ""),
             Dbms::Oracle => ("", " FETCH FIRST 1000 ROWS ONLY"),
             _ => ("", " LIMIT 1000"),
         };
-        let text = format!("SELECT {top}id AS {q}, run AS {r}, {at} AS {a} FROM _hc_commits WHERE at < {old} ORDER BY at{limit}");
-        let (rows, _) = self.run(&text, &[], Want::All)?;
+        let text = format!("SELECT {top}id AS {q}, run AS {r}, {at} AS {a} FROM _hc_commits WHERE at < {old} AND {of} ORDER BY at{limit}");
+        let (rows, _) = self.run(&text, &mine, Want::All)?;
         Ok(rows
             .as_array()
             .into_iter()
@@ -1881,15 +1884,19 @@ impl Driver for Odbc {
             .into_iter()
             .map(|(name, ty, type_name, key, generated)| {
                 let q = self.quote(&name);
+                // MySQL's bits, of any width (its drivers say `SQL_BIT` of one, bytes of more): shown as ones and
+                // zeros, as natively, and not written back (that text would be its characters' bytes).
+                let bits = matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb) && type_name == "bit";
                 // `SQL_BINARY`, `SQL_VARBINARY`, `SQL_LONGVARBINARY`, and types a driver says are another of its own.
-                let binary = matches!(ty, -4..=-2) || ["bytea", "blob", "raw", "image"].iter().any(|t| type_name.contains(t));
+                let binary = !bits && (matches!(ty, -4..=-2) || ["bytea", "blob", "raw", "image"].iter().any(|t| type_name.contains(t)));
                 // `SQL_BIT`: the forms' yes or no, whatever the server calls it.
-                let kind = if ty == -7 || type_name == "bool" { "boolean".to_string() } else { type_name.clone() };
+                let kind = if !bits && (ty == -7 || type_name == "bool") { "boolean".to_string() } else { type_name.clone() };
                 super::Column {
                     key,
                     generated,
                     binary,
-                    read: if binary { self.dbms.length(&q, &type_name) } else { q.clone() },
+                    as_text: bits,
+                    read: if binary { self.dbms.length(&q, &type_name) } else if bits { format!("BIN({q})") } else { q.clone() },
                     text: self.dbms.as_text(&q),
                     name,
                     kind,
