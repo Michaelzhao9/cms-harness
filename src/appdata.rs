@@ -384,6 +384,14 @@ fn allowed(text: &str) -> Result<(), String> {
     if escaped_name(&lower) {
         return Err("sql 里的名字不能写成 U&\"…\"（Unicode 转义）：直接写表名和列名。".into());
     }
+    // A setting would stay on the connection for the runs after this one; sql given as text is not read here.
+    // ponytail: the functions found that do either; one an extension adds is the database user's rights to stop.
+    if lower.contains("set_config") {
+        return Err("sql 不能改连接的设置（set_config）：它会留给之后用这条连接的运行。".into());
+    }
+    if ["_to_xml", "ts_stat"].iter().any(|w| lower.contains(w)) {
+        return Err("sql 不能把一段文字当成 sql 来运行（query_to_xml、ts_stat 这类）：直接写出要查的语句。".into());
+    }
     Ok(())
 }
 
@@ -739,7 +747,7 @@ fn pending(app: &mut dyn Driver, all: Vec<(String, String)>, mark_old: bool, cha
             Some(None) => {}
             // The connection itself refuses another file or a pragma (`Connection::confine`); the migrations'
             // record is the harness's.
-            None if names_harness_table(&text.to_ascii_lowercase()) => return Err(format!("迁移 {name} 不能碰 harness 自己的表（_hc_ 开头的：迁移记录 _hc_migrations、手动改动的记录 _hc_history），没有做。")),
+            None if names_harness(&text) => return Err(format!("迁移 {name} 不能碰 harness 自己的表（_hc_ 开头的：迁移记录 _hc_migrations、手动改动的记录 _hc_history），没有做。")),
             None => out.push((name, text)),
         }
     }
@@ -1854,6 +1862,10 @@ mod tests {
         assert!(allowed("ATTACH 'x.db' AS x").is_err());
         assert!(allowed("select * from _hc_migrations").is_err());
         assert!(allowed("DELETE FROM \"_hc_history\"").is_err());
+        // E16: settings that would stay on the connection, and sql given as text.
+        assert!(allowed("select set_config('search_path', 'x', false)").is_err());
+        assert!(allowed("select query_to_xml('select 1', true, false, '')").is_err());
+        assert!(allowed("select * from ts_stat('select 1')").is_err());
         assert!(allowed("select my_hc_count from t").is_ok());
         assert!(allowed(r#"SELECT * FROM U&"\005Fhc_commits""#).is_err());
         assert!(allowed(r#"delete from u&"\005fhc_history""#).is_err());

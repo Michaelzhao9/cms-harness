@@ -274,3 +274,18 @@ fn a_run_s_row_of_commit_is_stamped_as_it_is_written() {
     let age = age[0]["age"].as_f64().unwrap();
     assert!(age < 1.0, "stamped {age} s before now");
 }
+
+/// E16. Postgres reads `U&"\005Fhc_x"` as `_hc_x`: a migration may not name the harness's tables in escapes either,
+/// as a script's sql may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_may_not_name_the_harness_s_tables_in_escapes() {
+    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-x.sql", "content": "CREATE TABLE U&\"\\005Fhc_x\"(id INTEGER)", "note": "x" }));
+        let refused = err(&app, &builder(), "publish", json!({ "note": "x" }));
+        assert!(refused.contains("不能碰 harness 自己的表"), "{}: {refused}", kind.name);
+        let (made, _) = owndb::connect(&kind.url, "site").unwrap().run("SELECT to_regclass('_hc_x')::text AS t", &[], Want::One).unwrap();
+        assert!(made[0]["t"].is_null(), "{}: {made}", kind.name);
+    }
+}
