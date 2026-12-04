@@ -460,7 +460,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         write(&data.join("collections").join(format!("{name}.json")), &pretty(&json!({ "about": record_keys(), "definition": def, "records": records })))?;
         all.push((name.as_str(), def, records));
     }
-    collections_db(&data.join("collections.db"), &all)?;
+    let repeats = collections_db(&data.join("collections.db"), &all)?;
     write(&data.join("schema.json"), &pretty(&definitions_schema()))?;
     write(&data.join("views.json"), &pretty(&views(&conn)?))?;
     let people = people(&conn)?;
@@ -557,7 +557,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         .collect();
     let said = Said {
         name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), templates, back_end: &back_end,
-        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, pending, site: &site,
+        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, pending, site: &site,
     };
     write(&dir.join("README.md"), readme(&said).as_bytes())?;
     Ok(TakenOut { tables: tables.unwrap_or(0), collections: defs.len(), people: n_people, calls: own.len() + unasked.len(), harness: harness.len(), pending, site })
@@ -616,6 +616,8 @@ struct Said<'a> {
     held_back: &'a [String],
     /// The folders under `site/` with a `200.html` ("" for `site/` itself).
     fallbacks: &'a [String],
+    /// The unique fields whose live values repeat, which `data/collections.db` indexes without `UNIQUE`.
+    repeats: &'a [String],
     pending: usize,
     site: &'a Summary,
 }
@@ -630,6 +632,10 @@ fn readme(s: &Said) -> String {
             crate::appdata::env_key(name),
             crate::appdata::kind(name)
         ),
+    };
+    let repeats = match s.repeats.is_empty() {
+        true => String::new(),
+        false => format!("  - 这些字段设了 unique，线上却有重复的值，所以 `data/collections.db` 里给它们建的是普通索引，不是 UNIQUE：{}。把重复的值改掉以后，可以自己建 UNIQUE 索引。\n", s.repeats.join("、")),
     };
     let held = match s.held_back.is_empty() {
         true => String::new(),
@@ -647,6 +653,7 @@ fn readme(s: &Said) -> String {
 {tables}\
 - `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是字段的定义，`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
 - `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的地址。\n\
+{repeats}\
 - `data/schema.json`：集合定义的 JSON Schema。谁能看、谁能加、谁能改的规则的写法见 `RULES.md`；集合原来怎么查、怎么校验、怎么生成地址，见 `CONTENT-API.md`。\n\
 - `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
 - `data/people.json`：这个系统的人员（{people} 个账号），说明见下面。\n\
@@ -915,15 +922,16 @@ fn templates(conn: &crate::db::Connection, to: &Path) -> Result<usize, String> {
 /// Every collection in one plain SQLite file at `at`, for `sqlite3` and any driver: each collection's table as a
 /// system keeps it in its own database (`owncoll`), the definitions in `_collections`; and, for this file alone,
 /// the addresses records had before in `_old_slugs`. No trigger, and nothing that needs this program to read or
-/// write it.
-fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Value>)]) -> Result<(), String> {
+/// write it. Returns the unique fields whose live values repeat, as the README names them: their index is a plain
+/// one, so the take-out still goes out.
+fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Value>)]) -> Result<Vec<String>, String> {
     use crate::owncoll::{self, Kind};
     let fail = |e: crate::db::Error| format!("写 data/collections.db 失败：{e}");
     let q = |n: &str| Kind::Sqlite.quote(n);
     let db = crate::db::Connection::open(at).map_err(fail)?;
     let mut ddl = format!("BEGIN;\n{};\nCREATE TABLE _old_slugs(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\n", owncoll::definitions_table(Kind::Sqlite));
     for (_, def, _) in all {
-        ddl += &owncoll::create(Kind::Sqlite, def).join(";\n");
+        ddl += &owncoll::create(Kind::Sqlite, def)[0];
         ddl += ";\n";
     }
     db.execute_batch(&ddl).map_err(fail)?;
@@ -940,7 +948,28 @@ fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Va
             }
         }
     }
-    db.execute_batch("COMMIT").map_err(fail)
+    // The indexes, after the rows. A unique field whose live values repeat gets a plain one: rare, as every write
+    // is checked, but a field made unique later is checked on the values' JSON text (`changes::check_structure`),
+    // where 5 and 5.0 differ.
+    let mut repeats = vec![];
+    let mut ddl = String::new();
+    for (name, def, _) in all {
+        let mut def = (*def).clone();
+        for f in def.fields.iter_mut().filter(|f| f.unique) {
+            let twice = format!("SELECT 1 FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1", q(name), c = q(&f.name));
+            if db.prepare(&twice).and_then(|mut st| st.exists([])).map_err(fail)? {
+                (f.unique, f.index) = (false, true);
+                repeats.push(format!("`{name}` 的 `{}`", f.name));
+            }
+        }
+        for sql in &owncoll::create(Kind::Sqlite, &def)[1..] {
+            ddl += sql;
+            ddl += ";\n";
+        }
+    }
+    db.execute_batch(&ddl).map_err(fail)?;
+    db.execute_batch("COMMIT").map_err(fail)?;
+    Ok(repeats)
 }
 
 /// The JSON Schema of a collection's definition (`data/schema.json`): what `definition` in each
@@ -1241,4 +1270,34 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// Live values that repeat in a unique field do not stop the take-out: that field's index is a plain one, and
+    /// it is named; the others stay unique.
+    #[test]
+    fn a_unique_field_whose_values_repeat_still_goes_out_with_a_plain_index() {
+        let def: crate::schema::CollectionDef = serde_json::from_value(json!({
+            "name": "drums", "title": "鼓",
+            "fields": [{"name": "title", "title": "名称", "type": "text", "unique": true}, {"name": "code", "title": "编号", "type": "text", "unique": true}]
+        }))
+        .unwrap();
+        let at = std::env::temp_dir().join(format!("hc-collections-{:016x}.db", rand::random::<u64>()));
+        let records = vec![json!({"id": 1, "title": "雪", "code": "a", "_version": 0}), json!({"id": 2, "title": "雪", "code": "b", "_version": 0})];
+        let repeats = super::collections_db(&at, &[("drums", &def, records)]);
+        let db = crate::db::Connection::open(&at).unwrap();
+        let unique: Vec<(String, i64)> = db
+            .prepare("SELECT name, \"unique\" FROM pragma_index_list('drums') WHERE origin = 'c' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let _ = std::fs::remove_file(&at);
+        assert_eq!(repeats.unwrap(), ["`drums` 的 `title`"]);
+        assert_eq!(unique, [("hc:drums:code".to_string(), 1), ("hc:drums:title".to_string(), 0)]);
+    }
 }
