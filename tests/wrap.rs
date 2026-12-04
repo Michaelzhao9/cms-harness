@@ -380,7 +380,7 @@ fn wrapping_again_replaces_the_old_build_and_keeps_what_was_added_here() {
     again["replace"] = json!(true);
     let out = ok(&app, &builder(), "wrap_project", again);
     assert_eq!(out["deleted"], 1, "{out}");
-    let files = ok(&app, &reader(), "list_site_files", json!({}));
+    let files = ok(&app, &reader(), "list_site_files", json!({}))["items"].clone();
     let status = |p: &str| files.as_array().unwrap().iter().find(|f| f["path"] == p).map(|f| f["status"].as_str().unwrap().to_string());
     assert_eq!(status("shop/assets/a-111.js").as_deref(), Some("deleting"));
     assert_eq!(status("shop/_fn/hello.js").as_deref(), Some("published"), "functions written here are not part of the build");

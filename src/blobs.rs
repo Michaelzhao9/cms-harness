@@ -21,12 +21,25 @@ pub const SETTING: &str = "HC_SITE_FILES";
 /// Whether this environment (`home`, its data folder) writes a binary site file's bytes to `site-files`. Otherwise
 /// a binary is base64 in its row, which every release reads, and today's byte limits hold (`closed`).
 pub fn on_disk(home: &Path) -> bool {
-    floor_reads(home) || by_setting(home, std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk"))
+    kept_why(home).0
 }
 
-/// Whether the folder's floor keeps out every release that cannot read a file stored by reference.
-fn floor_reads(home: &Path) -> bool {
-    crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor).is_some_and(|f| !crate::upgrade::older(&f, FIRST_READER))
+/// `on_disk`, and why, in words: the setting (which raises the floor where it can), or how far back the folder may
+/// still go (its upgrade floor); below the first reader, this release's rule (`ROWS`), the setting ignored.
+pub fn kept_why(home: &Path) -> (bool, String) {
+    let set = std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk");
+    if by_setting(home, set) {
+        return (true, format!("设了 {SETTING}=disk：这个数据文件夹从此不再退回到 {FIRST_READER} 之前的版本"));
+    }
+    let floor = crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor);
+    match floor {
+        Some(f) if !crate::upgrade::older(&f, FIRST_READER) => (true, format!("这个数据文件夹最多退回到 {f}，那个版本读得了磁盘上的文件")),
+        // Below the first reader, every folder alike. (One kept to the first reader, above, is a folder such a
+        // program does not start on: only a test gets there with one.)
+        _ if rows_only() => (false, format!("{}{ROWS}", if set { format!("这个版本不认 {SETTING}=disk。") } else { String::new() })),
+        Some(f) => (false, format!("这个数据文件夹还能退回到 {f}，那个版本读不了磁盘上的文件；确认不再退回 {FIRST_READER} 之前的版本以后，设 {SETTING}=disk")),
+        None => (false, format!("这个数据文件夹没有记下最多退回到哪个版本（{FIRST_READER} 之前建的，或者记录不在了）；确认不再退回 {FIRST_READER} 之前的版本以后，设 {SETTING}=disk")),
+    }
 }
 
 /// The setting (`set`), taken at its word: the floor rises to `FIRST_READER` before a byte goes beside the database,
@@ -653,7 +666,7 @@ mod tests {
             assert!(by_setting(&home, true));
         });
         assert_eq!(floor().as_deref(), Some(FIRST_READER));
-        assert!(floor_reads(&home));
+        assert!(on_disk(&home));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

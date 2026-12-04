@@ -19,7 +19,7 @@ fn content(app: &Shared, path: &str) -> Value {
 }
 
 fn listed(app: &Shared) -> Vec<(String, String)> {
-    ok(app, &reader(), "list_site_files", json!({}))
+    ok(app, &reader(), "list_site_files", json!({}))["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -42,10 +42,10 @@ fn site_files_follow_draft_publish_history_restore_and_discard() {
 
     // Writing what is already live leaves nothing pending.
     write(&app, "index.html", "<h1>v1</h1>");
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({})), json!([]));
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"], json!([]));
 
     write(&app, "index.html", "<h1>v2</h1>\n<p>more</p>");
-    let pending = ok(&app, &reader(), "list_pending", json!({}));
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].clone();
     assert_eq!(pending[0]["target"], "file:index.html");
     assert_eq!(pending[0]["title"], "index.html");
     assert_eq!(pending[0]["lines"], json!([1, 2]));
@@ -120,9 +120,9 @@ fn binary_files_are_stored_as_base64() {
     assert!(write_err(&app, "x.png", "").contains("x.png"));
     let big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; (5 << 20) + 1]);
     assert!(write_err(&app, "big.mp4", &big).contains("5 MB"));
-    let listed_file = ok(&app, &reader(), "list_site_files", json!({})).as_array().unwrap().iter().find(|f| f["path"] == "fonts/Inter.woff2").unwrap().clone();
+    let listed_file = ok(&app, &reader(), "list_site_files", json!({}))["items"].as_array().unwrap().iter().find(|f| f["path"] == "fonts/Inter.woff2").unwrap().clone();
     assert_eq!((listed_file["bytes"].as_u64(), listed_file["binary"].as_bool()), (Some(3000), Some(true)), "{listed_file}");
-    let pending = ok(&app, &reader(), "list_pending", json!({}));
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].clone();
     let p = pending.as_array().unwrap().iter().find(|p| p["target"] == "file:fonts/Inter.woff2").unwrap();
     assert!(p.get("lines").is_none(), "{p}");
     publish_all(&app);
@@ -161,7 +161,7 @@ fn no_limit_on_how_many_files() {
     let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
     assert_eq!(upload(&app, &zip_of(&entries)).unwrap()["written"], 2001);
     write(&app, "one-more.txt", "x");
-    assert_eq!(listed(&app).len(), 2002);
+    assert_eq!(ok(&app, &reader(), "list_site_files", json!({}))["total"], 2002);
 }
 
 #[test]
@@ -274,7 +274,7 @@ fn editors_cannot_change_site_files() {
     assert!(err(&app, &e, "restore_version", json!({ "target": "file:a.html", "version_id": v, "note": "n" })).contains("structure"));
     // Reading is open to everyone.
     assert_eq!(ok(&app, &reader(), "get_site_file", json!({ "path": "a.html" }))["content"], "x");
-    assert_eq!(ok(&app, &reader(), "list_site_files", json!({}))[0]["path"], "a.html");
+    assert_eq!(ok(&app, &reader(), "list_site_files", json!({}))["items"][0]["path"], "a.html");
 }
 
 // ---- bundles ----
@@ -352,7 +352,7 @@ fn a_bundle_becomes_drafts_in_one_go() {
     publish_all(&app);
     // The same bundle again changes nothing.
     assert_eq!(upload(&app, &zip).unwrap()["written"], 0);
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({})), json!([]));
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"], json!([]));
 }
 
 #[test]

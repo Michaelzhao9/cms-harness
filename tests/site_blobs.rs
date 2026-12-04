@@ -53,7 +53,7 @@ async fn fetch(app: &Shared, path: &str, etag: Option<&str>) -> (StatusCode, Hea
 }
 
 fn pending(app: &Shared) -> Vec<String> {
-    ok(app, &reader(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect()
+    ok(app, &reader(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect()
 }
 
 #[tokio::test]
@@ -84,7 +84,7 @@ async fn a_file_stored_by_reference_is_served_listed_and_read() {
     assert_eq!((status, headers[header::CONTENT_TYPE].to_str().unwrap(), body), (StatusCode::OK, "application/pdf", pdf.clone()));
     assert_eq!(fetch(&app, "/", None).await.0, StatusCode::OK);
 
-    let listed = ok(&app, &reader(), "list_site_files", json!({}));
+    let listed = ok(&app, &reader(), "list_site_files", json!({}))["items"].clone();
     let of = |p: &str| listed.as_array().unwrap().iter().find(|f| f["path"] == p).unwrap().clone();
     assert_eq!((of("img/a.png")["bytes"].as_u64(), of("img/a.png")["binary"].as_bool()), (Some(3000), Some(true)), "{listed}");
     assert_eq!(of("docs/Guide.PDF")["bytes"].as_u64(), Some(5000));

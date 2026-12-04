@@ -82,7 +82,7 @@ fn a_declined_request_leaves_the_drafts_and_an_old_one_expires() {
     let rid = requests::create(&app.conn(), &app.ledger().read(), &builder(), &[format!("record:{id}")], "加一条", "chat:x").unwrap();
     requests::decline(&app.conn(), &builder(), rid).unwrap();
     assert_eq!(requests::get(&app.conn(), rid).unwrap().unwrap().status, "declined");
-    assert!(ok(&app, &builder(), "list_pending", json!({})).to_string().contains(&format!("record:{id}")), "the draft stays");
+    assert!(ok(&app, &builder(), "list_pending", json!({}))["items"].to_string().contains(&format!("record:{id}")), "the draft stays");
 
     let old = requests::create(&app.conn(), &app.ledger().read(), &builder(), &[format!("record:{id}")], "再来", "chat:x").unwrap();
     app.conn().execute("UPDATE publish_requests SET created_at = datetime('now', '-8 days') WHERE id = ?1", [old]).unwrap();

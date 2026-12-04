@@ -63,8 +63,14 @@ fn the_tools_reach_the_content_their_surfaces_use_and_nothing_else() {
     // surface, their files, their pending changes.
     assert_eq!(names(call(&app, &who, "list_collections", json!({})).unwrap(), "name"), ["grades", "lessons"]);
     assert_eq!(names(call(&app, &who, "list_ends", json!({})).unwrap(), "name"), ["teacher"]);
-    assert_eq!(names(call(&app, &who, "list_site_files", json!({})).unwrap(), "path"), ["teacher/app.js", "teacher/index.html"]);
-    assert_eq!(names(call(&app, &who, "list_pending", json!({})).unwrap(), "target"), [format!("record:{grade}"), format!("record:{lesson}")]);
+    assert_eq!(names(call(&app, &who, "list_site_files", json!({})).unwrap()["items"].clone(), "path"), ["teacher/app.js", "teacher/index.html"]);
+    assert_eq!(names(call(&app, &who, "list_pending", json!({})).unwrap()["items"].clone(), "target"), [format!("record:{grade}"), format!("record:{lesson}")]);
+    // A page at a time, counted within reach: the files outside it are not even a number.
+    let first = call(&app, &who, "list_site_files", json!({ "limit": 1 })).unwrap();
+    assert_eq!((names(first["items"].clone(), "path"), &first["total"], &first["more"]), (vec!["teacher/app.js".to_string()], &json!(2), &json!(true)));
+    let next = call(&app, &who, "list_site_files", json!({ "limit": 1, "offset": 1 })).unwrap();
+    assert_eq!((names(next["items"].clone(), "path"), &next["more"]), (vec!["teacher/index.html".to_string()], &json!(false)));
+    assert_eq!(call(&app, &who, "list_pending", json!({ "limit": 1 })).unwrap()["total"], 2);
 
     // Within reach they read and write records.
     assert_eq!(call(&app, &who, "get_record", json!({ "id": grade })).unwrap()["data"]["title"], "三班");

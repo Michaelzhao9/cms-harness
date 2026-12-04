@@ -521,3 +521,32 @@ async fn revoking_a_key_and_removing_an_admin_ask_first() {
     assert!(page.contains("确认删除") && page.contains("editor@test"));
     assert_eq!(count(&app, "SELECT count(*) FROM admins"), 2, "nobody removed yet");
 }
+
+/// A review of more changes than it lists: the rest are counted, checked, and go live with what is ticked; what
+/// was unticked waits.
+#[tokio::test]
+async fn a_review_too_long_to_list_publishes_what_it_did_not_list() {
+    let app = app();
+    {
+        let conn = app.conn();
+        for i in 0..510 {
+            conn.execute("INSERT INTO site_files(path, draft, draft_actor, draft_note) VALUES (?1, ?2, 'builder', 'x')", [&format!("p/{i:03}.html"), &json!(format!("<p>{i}</p>")).to_string()]).unwrap();
+        }
+    }
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["total"], 510);
+    let s = admin_session(&app, "builder").await;
+    let (status, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_clean(&page);
+    assert_eq!(page.matches("name=\"target\"").count(), 500, "listed");
+    assert!(page.contains("另有 10 处改动没有列在这里") && page.contains("name=\"rest\" value=\"1\"") && page.contains("检查通过"), "{page}");
+    // Every listed one ticked but the first: that one waits, the unlisted go live with the rest.
+    let shown: Vec<String> = (0..500).map(|i| format!("file:p/{i:03}.html")).collect();
+    let mut form: Vec<(&str, &str)> = vec![("note", "全部"), ("rest", "1")];
+    form.extend(shown.iter().map(|t| ("shown", t.as_str())));
+    form.extend(shown.iter().skip(1).map(|t| ("target", t.as_str())));
+    let (status, headers, _) = post_form(&app, "/admin/publish", Some(&s), &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{}", location(&headers));
+    let left = ok(&app, &reader(), "list_pending", json!({}));
+    assert_eq!(left["items"].as_array().unwrap().iter().map(|p| p["target"].clone()).collect::<Vec<_>>(), [json!("file:p/000.html")]);
+}

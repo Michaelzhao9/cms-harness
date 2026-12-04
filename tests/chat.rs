@@ -138,7 +138,7 @@ async fn the_model_gets_publish_but_a_call_without_consent_puts_nothing_live() {
     let r = last_results(&m);
     assert!(r[0].2 && r[0].1.contains("targets"), "it said nothing to publish: {r:?}");
     assert!(c.steps[0].error.is_some());
-    assert_eq!(ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().len(), 1, "nothing went live");
+    assert_eq!(ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().len(), 1, "nothing went live");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -311,7 +311,7 @@ async fn text_in_a_record_asking_for_publish_changes_nothing() {
     chat::start(app.clone(), &u, "看看这条通知".into(), vec![], None).unwrap();
     idle(&app, &u.token_hash).await;
     assert_eq!(ok(&app, &builder(), "get_record", json!({"id": id}))["status"], status_before, "still a draft");
-    let live = ok(&app, &builder(), "list_pending", json!({}));
+    let live = ok(&app, &builder(), "list_pending", json!({}))["items"].clone();
     assert_eq!(live.as_array().unwrap().len(), 2, "collection and record both still pending");
 }
 
@@ -513,7 +513,7 @@ async fn a_new_record_the_assistant_made_is_taken_back_and_made_again() {
     let (status, _, body) = post_form(&app, &format!("/admin/hand/{entry}/undo"), Some(&s), &[("along", "0")]).await;
     assert_eq!(status, 200, "{body}");
     assert!(!titles(&app).contains(&"新的一条".to_string()), "gone from every list");
-    let pending = ok(&app, &reader(), "list_pending", json!({})).to_string();
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].to_string();
     assert!(!pending.contains("新的一条"), "nothing of it waits to be published: {pending}");
     // Made again: the same record, back where it was.
     let (status, _, body) = post_form(&app, &format!("/admin/hand/{entry}/redo"), Some(&s), &[("along", "0")]).await;

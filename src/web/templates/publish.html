@@ -48,6 +48,9 @@
 {% else -%}
 <p class="empty">{{ "没有待发布的改动。改了内容或结构之后，会在这里一起过目。"|t }}</p>
 {% endfor -%}
+{% if rest %}<p class="note">{{ "另有"|t }} {{ rest }} {{ "处改动没有列在这里，发布时和勾选的一起上线。"|t }}</p><input type="hidden" name="rest" value="1">
+{% for it in items %}<input type="hidden" name="shown" value="{{ it.target }}">{% endfor %}
+{% endif -%}
 {% if check -%}
 <ul class="checks">
 {% if check.ok %}<li>{{ i.icon("check", 15) }}{{ "检查通过：这些改动可以一起上线。"|t }}</li>

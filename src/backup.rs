@@ -794,6 +794,7 @@ fn settle(sys: Option<&crate::System>, conn: &Connection, data_dir: &Path, went_
         sys.cache.clear();
         sys.fns.clear();
     }
+    crate::site::forget_checks(conn);
     crate::changes::sync_all_indexes(conn)
 }
 

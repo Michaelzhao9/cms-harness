@@ -18,7 +18,7 @@ fn views_follow_draft_publish_and_history() {
     let mut changed = view();
     changed["columns"] = json!(["title"]);
     ok(&app, &builder(), "set_view", changed);
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))[0]["target"], "view:news_by_date");
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"][0]["target"], "view:news_by_date");
     ok(&app, &builder(), "discard_draft", json!({ "target": "view:news_by_date" }));
     assert_eq!(ok(&app, &reader(), "list_views", json!({}))[0]["definition"]["columns"].as_array().unwrap().len(), 3);
     ok(&app, &builder(), "delete_view", json!({ "name": "news_by_date", "note": "n" }));

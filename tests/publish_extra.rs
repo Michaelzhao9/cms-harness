@@ -22,11 +22,11 @@ fn a_blocked_publish_changes_nothing() {
     ok(&app, &editor(), "update_record", json!({ "id": a, "note": "改", "data": { "title": "A2" } }));
     // A second writer slips a duplicate slug past the draft-time check.
     app.conn().execute("INSERT INTO records(collection, draft) VALUES('news', '{\"title\":\"B\",\"slug\":\"a\"}')", []).unwrap();
-    let pending_before = ok(&app, &reader(), "list_pending", json!({}));
+    let pending_before = ok(&app, &reader(), "list_pending", json!({}))["items"].clone();
 
     let e = err(&app, &builder(), "publish", json!({ "note": "一起发" }));
     assert!(e.contains("什么都没有上线"), "{e}");
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({})), pending_before);
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"], pending_before);
     assert_eq!((count(&app, "releases"), count(&app, "versions")), (releases, versions));
     let live: String = app.conn().query_row("SELECT published FROM records WHERE id = ?1", [a], |r| r.get(0)).unwrap();
     assert!(live.contains("\"A\""), "{live}"); // the valid change did not go live on its own
@@ -40,7 +40,7 @@ fn pending_names_what_changed_and_who_did_it() {
     publish_all(&app);
     ok(&app, &editor(), "update_record", json!({ "id": a, "note": "换标题和日期", "data": { "title": "A2", "date": "2026-12-06" } }));
     let b = one(&app, "B", "b");
-    let pending = ok(&app, &reader(), "list_pending", json!({}));
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].clone();
     assert_eq!(pending.as_array().unwrap().len(), 2);
     assert_eq!(pending[0], json!({ "target": format!("record:{a}"), "kind": "changed", "title": "A2",
         "fields": ["date", "title"], "actor": "editor@test", "note": "换标题和日期", "affected": 1 }));
@@ -48,7 +48,7 @@ fn pending_names_what_changed_and_who_did_it() {
     assert_eq!(pending[1]["fields"], json!([]));
 
     ok(&app, &editor(), "delete_record", json!({ "id": a, "note": "不要了" }));
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))[0]["kind"], "deleted");
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"][0]["kind"], "deleted");
 }
 
 #[test]

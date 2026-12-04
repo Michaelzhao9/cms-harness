@@ -131,7 +131,7 @@ async fn records_go_from_one_member_to_another() {
     let theirs = |m: i64| ok(&app, &reader(), "query_records", json!({"collection": "orders", "owner": m, "live": true}))["total"].as_i64();
     let out = ok(&app, &editor(), "change_records", json!({"collection": "orders", "owner_to": a, "note": "都给 A"}));
     assert_eq!(theirs(a), Some(0), "a draft: nothing is anyone's yet");
-    let pending = ok(&app, &reader(), "list_pending", json!({})).to_string();
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].to_string();
     assert!(pending.contains("提交人"), "the review says whose they become: {pending}");
     ok(&app, &builder(), "publish", json!({"targets": out["publish_targets"], "note": "都给 A"}));
     assert_eq!(theirs(a), Some(3));
@@ -154,7 +154,7 @@ fn a_long_pending_list_tells_a_collections_records_as_one_line() {
     for i in 0..25 {
         ok(&app, &editor(), "create_record", json!({"collection": "logs", "data": {"text": format!("第 {i} 条")}, "note": "x"}));
     }
-    let pending = ok(&app, &reader(), "list_pending", json!({}));
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].clone();
     let list = pending.as_array().unwrap();
     assert_eq!(list.len(), 1, "{pending}");
     assert_eq!((list[0]["target"].as_str(), list[0]["created"].as_i64()), (Some("records:logs"), Some(25)));

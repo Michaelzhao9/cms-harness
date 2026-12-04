@@ -59,7 +59,7 @@ fn a_timer_is_a_draft_until_it_is_published() {
 
     let made = timer(&app, json!({"name": "sweep", "path": "/_fn/_jobs/sweep", "every_minutes": 10, "note": "每十分钟清理一次"}));
     assert_eq!((made["status"].as_str(), made["path"].as_str(), made["every_minutes"].as_i64()), (Some("draft"), Some("/_fn/_jobs/sweep"), Some(10)), "{made}");
-    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("setting:timers"), "it waits in the review like any change");
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("setting:timers"), "it waits in the review like any change");
     assert_eq!(run_due(&app, T0), 0);
     assert_eq!(run_due(&app, T0 + 60 * MIN), 0, "a draft is never run");
 

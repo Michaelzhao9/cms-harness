@@ -72,7 +72,7 @@ fn a_release_that_made_a_collection_deleted_since_leaves_it_deleted() {
     publish_all(&app);
     let undone = undo(&app, made);
     assert_eq!((names(&undone["put_back"]), names(&undone["left"])), (vec![], vec!["collection:pages"]), "{undone}");
-    assert!(ok(&app, &reader(), "list_pending", json!({})).as_array().unwrap().is_empty(), "nothing waits: it is deleted already");
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].as_array().unwrap().is_empty(), "nothing waits: it is deleted already");
 }
 
 #[test]
