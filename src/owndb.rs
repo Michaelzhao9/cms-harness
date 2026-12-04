@@ -213,6 +213,15 @@ pub trait Driver: Send {
     fn transactional_ddl(&self) -> bool {
         true
     }
+    /// Where changes are kept as made: of the last migration that failed, how many of its statements ended before
+    /// it; `None` when not known.
+    fn ran(&self) -> Option<usize> {
+        None
+    }
+    /// A new connection to the same database, for when this one was given up.
+    fn again(&self) -> Result<Box<dyn Driver>, String> {
+        Err("这种数据库不另开连接".into())
+    }
 }
 
 /// Opens a new connection, given up at the time given, if any.

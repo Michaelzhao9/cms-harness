@@ -773,6 +773,7 @@ fn pending(app: &mut dyn Driver, all: Vec<(String, String)>, mark_old: bool, cha
     let mut out = vec![];
     for (name, text) in all {
         match had.get(&name) {
+            Some(Some(was)) if was == STARTED => return Err(format!("迁移 {name} 上次开始做了，没有做完，可能只做了一部分：{}。", by_hand(&name))),
             Some(Some(was)) if *was != mark(&text) => changed.push(name),
             Some(Some(_)) => {}
             Some(None) if mark_old => drop(app.run("UPDATE _hc_migrations SET sha = ? WHERE name = ? AND sha IS NULL", &[json!(mark(&text)), json!(name)], Want::Run).map_err(|e| e.said)?),
@@ -902,23 +903,38 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
     if let Some(first) = pending.first().and_then(|(name, _)| late(name)) {
         return Err(first);
     }
-    // ponytail: said, not known: MySQL keeps each statement of a file as it runs, and which ones ran is not counted.
-    let part = |name: &str, kind: &str| format!("；{kind} 一句一句地改表，{name} 可能只做了一部分：再发布之前先看一下那个数据库里的表");
     let kept_as_made = (!app.transactional_ddl()).then(|| app.kind());
     for (name, text) in pending {
-        app.migrate(text).map_err(|e| {
+        let at = json!(now("%Y-%m-%d %H:%M:%S"));
+        // Where each statement is kept as it ends (MySQL), the file is marked begun before its first: one left part
+        // done (a statement refused, the minute out, the harness stopped) is not done again by the next publish.
+        if kept_as_made.is_some() {
+            app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(STARTED), at.clone()], Want::Run)
+                .map_err(|e| late(name).unwrap_or(e.said))?;
+        }
+        if let Err(e) = app.migrate(text) {
             let said = late(name).unwrap_or_else(|| format!("迁移 {name} 在现在的数据上做不成：{}", e.said.trim_end_matches('。')));
-            match kept_as_made {
-                Some(kind) => said + &part(name, kind),
-                None => said,
-            }
-        })?;
+            let Some(kind) = kept_as_made else { return Err(said) };
+            return Err(match app.ran() {
+                // Its first statement failed, or was stopped: nothing of it is kept, and its mark goes.
+                Some(0) if unmark(app, name) => said,
+                Some(0) => format!("{said}；它一句也没有做，但没能把它从 _hc_migrations 里去掉：{}", by_hand(name)),
+                Some(n) => format!("{said}；{kind} 一句一句地改表，{name} 前面的 {n} 句做了、留着，后面的没有做：{}", by_hand(name)),
+                None => format!("{said}；{kind} 一句一句地改表，{name} 可能只做了一部分：{}", by_hand(name)),
+            });
+        }
         // The database refused whatever would end it; if it ended all the same, what ran before is kept.
         if app.transactional_ddl() && !app.in_transaction() {
             return Err(format!("迁移 {name} 自己结束了事务（迁移里不能写 COMMIT、ROLLBACK、BEGIN），数据可能只改了一半"));
         }
-        app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run)
-            .map_err(|e| late(name).unwrap_or(e.said))?;
+        let recorded = match kept_as_made {
+            Some(_) => app.run("UPDATE _hc_migrations SET sha = ?, applied_at = ? WHERE name = ?", &[json!(mark(text)), at, json!(name)], Want::Run),
+            None => app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), at], Want::Run),
+        };
+        recorded.map_err(|e| match kept_as_made {
+            Some(_) => format!("迁移 {name} 做完了，但没能记下（{}）：{}", late(name).unwrap_or(e.said), by_hand(name)),
+            None => late(name).unwrap_or(e.said),
+        })?;
         let after = shape(app);
         let cut = late(name);
         // Where a change is kept as it is made (MySQL), this one is done and recorded, whatever comes after it: said
@@ -937,6 +953,29 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
         before = after;
     }
     Ok(out)
+}
+
+/// The mark in `_hc_migrations` of a migration begun on a database that keeps each statement as it ends (MySQL),
+/// in place of its text's: done, it is replaced; left there, the file stopped part way.
+const STARTED: &str = "started";
+
+/// What to do by hand with migration `name` left begun: the next publish does not touch it until then.
+fn by_hand(name: &str) -> String {
+    format!(
+        "再发布之前先看一下那个数据库里的表。把它做完了，就把它记成做过：UPDATE _hc_migrations SET sha = NULL WHERE name = '{name}'；把它做了的撤回了，就去掉它的记录：DELETE FROM _hc_migrations WHERE name = '{name}'。没有这样做之前，发布不会再做它"
+    )
+}
+
+/// Takes migration `name`'s begun mark away, on its own connection or, where that one was given up (a statement
+/// stopped), on a new one; whether it went.
+fn unmark(app: &mut dyn Driver, name: &str) -> bool {
+    let gone = |d: &mut dyn Driver| d.run("DELETE FROM _hc_migrations WHERE name = ? AND sha = ?", &[json!(name), json!(STARTED)], Want::Run).is_ok();
+    gone(app)
+        || app.again().is_ok_and(|mut d| {
+            // The system's writer is held meanwhile: not waited for long.
+            d.stop_at(Some(std::time::Instant::now() + AROUND));
+            gone(&mut *d)
+        })
 }
 
 /// A copy of system `name`'s own data as it is, in the backups folder: taken before its tables change. Nothing
@@ -1394,7 +1433,7 @@ pub fn describe_in(app: &mut dyn Driver) -> Result<Value, String> {
         let generated: Vec<&str> = typed.iter().filter(|c| c.generated).map(|c| c.name.as_str()).collect();
         out.push(json!({ "table": t, "columns": columns, "rows": rows, "types": types, "kinds": kinds, "key": key, "generated": generated }));
     }
-    let (applied, _) = app.run("SELECT name FROM _hc_migrations ORDER BY name", &[], Want::All).map_err(|e| e.said)?;
+    let (applied, _) = app.run("SELECT name FROM _hc_migrations WHERE sha IS NULL OR sha <> ? ORDER BY name", &[json!(STARTED)], Want::All).map_err(|e| e.said)?;
     let applied: Vec<Value> = applied.as_array().into_iter().flatten().map(|r| r["name"].clone()).collect();
     Ok(json!({ "database": app.kind(), "tables": out, "migrations": applied }))
 }

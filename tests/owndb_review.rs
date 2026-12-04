@@ -430,16 +430,72 @@ async fn a_migration_done_and_recorded_is_said_done_when_its_count_runs_out_of_t
     }
 }
 
-/// F1, said. MySQL runs a migration's statements one by one and keeps each: one that fails part way (a statement
-/// refused, or the minute out) may leave the file part done, and the publish says so, and to look before again.
+/// F1. MySQL runs a migration's statements one by one and keeps each. One that fails part way is said with how many
+/// of its statements were done, stays marked begun, and is not done again by the next publish, which says what to
+/// do by hand; recorded as done by hand, the publish goes on after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_migration_that_fails_part_way_on_mysql_is_said_maybe_part_done() {
+async fn a_migration_that_fails_part_way_on_mysql_is_not_done_again() {
     for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
         let _one = ONE.lock().await;
         let app = on(&kind);
-        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "CREATE TABLE c(id INTEGER); CREATE TABLE c(id INTEGER)", "note": "c" }));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "CREATE TABLE c(id INTEGER); INSERT INTO c VALUES (1); INSERT INTO nope VALUES (1)", "note": "c" }));
         let refused = err(&app, &builder(), "publish", json!({ "note": "c" }));
-        assert!(refused.contains("002-c.sql") && refused.contains("可能只做了一部分") && refused.contains("先看一下"), "{}: {refused}", kind.name);
+        assert!(refused.contains("002-c.sql") && refused.contains("前面的 2 句做了"), "{}: {refused}", kind.name);
+        let again = err(&app, &builder(), "publish", json!({ "note": "c" }));
+        assert!(again.contains("上次开始做了") && again.contains("UPDATE _hc_migrations SET sha = NULL WHERE name = '002-c.sql'"), "{}: {again}", kind.name);
+        let s = admin_session(&app, "builder").await;
+        let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+        assert!(page.contains("上次开始做了"), "{}: the review page says it: {page}", kind.name);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let rows = |db: &mut Box<dyn Driver>| db.run("SELECT id FROM c", &[], Want::All).unwrap().0.as_array().map(Vec::len);
+        assert_eq!(rows(&mut db), Some(1), "{}: not done again", kind.name);
+        // Finished by hand, and recorded so.
+        db.batch("UPDATE _hc_migrations SET sha = NULL WHERE name = '002-c.sql'").unwrap();
+        publish_all(&app);
+        assert_eq!(rows(&mut db), Some(1), "{}", kind.name);
+    }
+}
+
+/// F1, as far as it goes. A MySQL migration stopped at the minute on a statement after its first: the stop reaches
+/// only the first statement of a text (the mark is on it alone), so the connection is given up with the statement
+/// still waiting on the server. Said maybe part done, marked begun, and not done again by the next publish; whether
+/// the statement lands later is the server's (printed, not asserted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_stopped_after_its_first_statement_on_mysql_stays_marked_begun() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "CREATE TABLE c(id INTEGER); ALTER TABLE t ADD COLUMN c INTEGER", "note": "c" }));
+        let mut holder = hold(&kind);
+        let a = app.clone();
+        let publish = tokio::task::spawn_blocking(move || err(&a, &builder(), "publish", json!({ "note": "c" })));
+        let refused = tokio::time::timeout(MIGRATING + Duration::from_secs(30), publish).await;
+        holder.rollback();
+        let refused = refused.unwrap_or_else(|_| panic!("{}: the publish still waited", kind.name)).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        println!("{}: {refused}\n{}: the ALTER landed after the publish was refused: {}", kind.name, kind.name, changed(&kind));
+        assert!(refused.contains("可能只做了一部分") || refused.contains("前面的 1 句做了"), "{}: {refused}", kind.name);
+        let again = err(&app, &builder(), "publish", json!({ "note": "c" }));
+        assert!(again.contains("上次开始做了"), "{}: {again}", kind.name);
+    }
+}
+
+/// F1. A MySQL migration whose first statement fails did nothing: it is not marked begun, and the next publish
+/// does it (here, put right).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_whose_first_statement_fails_on_mysql_is_done_again() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "INSERT INTO nope VALUES (1); CREATE TABLE c(id INTEGER)", "note": "c" }));
+        let refused = err(&app, &builder(), "publish", json!({ "note": "c" }));
+        assert!(refused.contains("002-c.sql") && !refused.contains("UPDATE _hc_migrations"), "{}: {refused}", kind.name);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let (marked, _) = db.run("SELECT name FROM _hc_migrations WHERE name = '002-c.sql'", &[], Want::All).unwrap();
+        assert_eq!(marked.as_array().map(Vec::len), Some(0), "{}", kind.name);
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "CREATE TABLE c(id INTEGER)", "note": "c" }));
+        publish_all(&app);
+        assert!(db.run("SELECT id FROM c", &[], Want::All).is_ok(), "{}", kind.name);
     }
 }
 

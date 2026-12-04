@@ -45,6 +45,9 @@ pub struct Mysql {
     state: Option<String>,
     /// A statement of its was stopped, or the server went: it is not lent again.
     spent: bool,
+    /// Of the last text of several statements sent, how many ended before one failed; `None` when not known (no
+    /// answer came).
+    ran: Option<usize>,
     /// Why the open transaction cannot be kept: the server ended it itself, or the row a commit is asked after by
     /// was not written. Its commit keeps nothing and says so.
     dead: Option<String>,
@@ -84,6 +87,12 @@ impl Mysql {
             .tcp_keepalive_time_ms(Some(60_000))
             .additional_capabilities(CapabilityFlags::CLIENT_SESSION_TRACK)
             .into();
+        Mysql::open_with(opts, name, until)
+    }
+
+    /// `open`, with the address read.
+    fn open_with(opts: mysql::Opts, name: &str, until: Instant) -> Result<Mysql, String> {
+        let failed = |why: &str| format!("系统“{name}”的数据库（MySQL）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
         let given = opts.clone();
@@ -123,7 +132,7 @@ impl Mysql {
             }
             Err(_) => return Err(failed("服务器没有回应")),
         };
-        Ok(Mysql { jobs: Some(jobs), opts, id, name: name.to_string(), mark: format!("/* hc {:016x} */ ", rand::random::<u64>()), deadline: None, open: false, state: None, spent: false, dead: None })
+        Ok(Mysql { jobs: Some(jobs), opts, id, name: name.to_string(), mark: format!("/* hc {:016x} */ ", rand::random::<u64>()), deadline: None, open: false, state: None, spent: false, ran: None, dead: None })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is stopped.
@@ -203,7 +212,9 @@ impl Mysql {
     /// Statements without values: the transaction's own, migrations, bookkeeping.
     fn simple(&mut self, text: &str) -> Result<(), Fail> {
         let text = format!("{}{text}", self.mark);
-        let done = self.call(move |c| each(c, &text))?;
+        self.ran = None;
+        let (ran, done) = self.call(move |c| each(c, &text))?;
+        self.ran = Some(ran);
         done.map_err(|e| self.fail(e))
     }
 }
@@ -215,16 +226,23 @@ impl Drop for Mysql {
     }
 }
 
-/// Every statement of `text`, the first that fails said: the driver's own `query_drop` passes over a failure after
-/// the first statement.
-fn each(c: &mut mysql::Conn, text: &str) -> Result<(), mysql::Error> {
-    let mut result = c.query_iter(text)?;
+/// Every statement of `text`, the first that fails said, and how many ended before it: the driver's own
+/// `query_drop` passes over a failure after the first statement.
+fn each(c: &mut mysql::Conn, text: &str) -> (usize, Result<(), mysql::Error>) {
+    let mut ran = 0;
+    let mut result = match c.query_iter(text) {
+        Ok(r) => r,
+        Err(e) => return (0, Err(e)),
+    };
     while let Some(set) = result.iter() {
         for row in set {
-            row?;
+            if let Err(e) = row {
+                return (ran, Err(e));
+            }
         }
+        ran += 1;
     }
-    Ok(())
+    (ran, Ok(()))
 }
 
 /// The first word of `text`, in lower case, after any comments.
@@ -496,6 +514,8 @@ impl Driver for Mysql {
     }
 
     fn migrate(&mut self, text: &str) -> Result<(), Fail> {
+        // Refused here, nothing of it ran.
+        self.ran = Some(0);
         let word = first_word(text);
         if ["start", "begin", "commit", "rollback", "use", "set"].contains(&word.as_str()) {
             return Err(Fail::statement(format!("迁移不能自己开始、结束事务或者改连接的设置（{}）", word.to_ascii_uppercase())));
@@ -584,6 +604,14 @@ impl Driver for Mysql {
 
     fn transactional_ddl(&self) -> bool {
         false
+    }
+
+    fn ran(&self) -> Option<usize> {
+        self.ran
+    }
+
+    fn again(&self) -> Result<Box<dyn Driver>, String> {
+        Mysql::open_with(self.opts.clone(), &self.name, Instant::now() + super::CONNECTING).map(|d| Box::new(d) as Box<dyn Driver>)
     }
 }
 
