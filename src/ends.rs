@@ -188,7 +188,7 @@ pub fn on_subdomains(app: &crate::App) -> bool {
     match app.env_end_subdomains.get() {
         Some(on) => *on,
         // As this server last read it, never before the ledger's own last write (as `App::admin_address`).
-        None => app.end_subdomains.get(ledger.cache.writes(), || saved_subdomains(&ledger.read())).is_some_and(|(on, _)| on),
+        None => app.end_subdomains.last_or(ledger.cache.writes(), || ledger.read_now().and_then(|c| saved_subdomains(&c))).unwrap_or(false),
     }
 }
 
@@ -334,13 +334,14 @@ pub fn shared_people(conn: &Connection) -> bool {
 
 /// The live 端 called `name` and the system it belongs to, in whichever system has it: an 端's name is one across
 /// the environment (`taken_elsewhere`).
-/// Each system's list as that system last read it (`System::ends`), so a request costs no query for it.
+/// Each system's list as that system last read it (`System::ends`), so a request costs no query for it; while
+/// every reader of a system is out, as last read however long ago: no request waits for a busy system.
 pub fn find(app: &crate::App, name: &str) -> Option<(std::sync::Arc<crate::System>, End)> {
     if name.is_empty() {
         return None;
     }
     app.systems().into_iter().find_map(|sys| {
-        let live = sys.ends.get(sys.cache.writes(), || Some(load(&sys.read(), false))).map(|(l, _)| l).unwrap_or_default();
+        let live = sys.ends.last_or(sys.cache.writes(), || sys.read_now().map(|c| load(&c, false))).unwrap_or_default();
         let found = live.into_iter().find(|e| e.name == name);
         found.map(|e| (sys, e))
     })

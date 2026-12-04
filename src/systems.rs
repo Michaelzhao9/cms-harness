@@ -138,8 +138,13 @@ impl System {
             // Thrown away by `at_once`, which runs it again where it may wait.
             None if cache::would_wait() => Arc::default(),
             // The reader is taken before their lock, as by every caller of `routes`: one that waited for a reader
-            // while holding it would wait for ever on requests that hold readers and wait for it.
-            None => self.routes(&self.read()),
+            // while holding it would wait for ever on requests that hold readers and wait for it. With every reader
+            // out, as last read: where a request goes is decided from other systems' routes too, and no request
+            // waits for a system that is busy when it is not the one it is for.
+            None => match self.read_now() {
+                Some(conn) => self.routes(&conn),
+                None => self.routes_seen().0,
+            },
         }
     }
 
@@ -199,16 +204,32 @@ impl System {
     // ponytail: a reader the database hung up on while it was idle fails the one request that finds out, and is
     // closed after it. Ask it something first if idle connections get cut where this runs.
     pub fn read(&self) -> Read<'_> {
+        self.reading(true).expect("waits until it has one")
+    }
+
+    /// `read`, but nothing rather than waiting: while every reader is out (where there are none, while the writer
+    /// is held). For what decides where a request goes, which goes on with what it last read instead.
+    pub fn read_now(&self) -> Option<Read<'_>> {
+        self.reading(false)
+    }
+
+    fn reading(&self, wait: bool) -> Option<Read<'_>> {
         // Inside `cache::at_once`, where nothing may wait: what is made with it is thrown away and made again
         // where waiting is allowed.
         cache::would_wait();
-        if let Some(conn) = self.readers.take() {
+        if let Some(conn) = self.readers.take(wait)? {
             if conn.snapshot().is_ok() {
-                return Read(Held::Reader(&self.readers, Some(conn)));
+                return Some(Read(Held::Reader(&self.readers, Some(conn))));
             }
             self.readers.give(conn, false);
         }
-        Read(Held::Writer(self.conn()))
+        let writer = match self.conn.try_lock() {
+            Ok(writer) => writer,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if wait => self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(Read(Held::Writer(Writer(writer, &self.cache))))
     }
 
     /// A run on a reader, as this server runs it: how it gets the writer, and how many runs may wait for an outside
@@ -305,18 +326,22 @@ impl Readers {
         self.pool.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A reader, waiting for one to come back when all are out. `None` when there are none to be had.
-    fn take(&self) -> Option<Connection> {
-        let open = self.open.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    /// A reader, waiting for one to come back when all are out; not to `wait`, nothing then (the outer `None`).
+    /// `Some(None)` when there are none to be had.
+    fn take(&self, wait: bool) -> Option<Option<Connection>> {
+        let Some(open) = self.open.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Some(None) };
         let mut pool = self.lock();
         loop {
             if pool.max == 0 {
-                return None;
+                return Some(None);
             }
             if let Some(conn) = pool.idle.pop() {
-                return Some(conn);
+                return Some(Some(conn));
             }
             if pool.made == pool.max {
+                if !wait {
+                    return None;
+                }
                 pool = self.back.wait(pool).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
@@ -324,7 +349,7 @@ impl Readers {
             pool.made += 1;
             drop(pool);
             match open() {
-                Ok(conn) => return Some(conn),
+                Ok(conn) => return Some(Some(conn)),
                 Err(e) => {
                     pool = self.lock();
                     pool.made -= 1;

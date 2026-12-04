@@ -595,7 +595,9 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let door = move || {
         let plan = address::plan(&a, &host, &method, &p, query.as_deref());
         let sys = address::system_for(&a, &plan, &method, &p, query.as_deref(), &sent);
-        (a.admin_address(), crate::ends::on_subdomains(&a), plan, crate::serve::ours(&a, &host), address::language_origin(&a, &host), sys)
+        // Asked only of a request that stays: one on an 端's own host (another system's, maybe) reads the site nothing.
+        let language = matches!(plan, address::Plan::Stay).then(|| address::language_origin(&a, &host)).flatten();
+        (a.admin_address(), crate::ends::on_subdomains(&a), plan, crate::serve::ours(&a, &host), language, sys)
     };
     let decided = match own_host.then(|| crate::cache::at_once(&door)).flatten() {
         Some(decided) => decided,

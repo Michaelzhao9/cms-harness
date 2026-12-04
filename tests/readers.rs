@@ -331,3 +331,74 @@ async fn without_readers_a_read_uses_the_writer() {
         assert_eq!(fetch(&app, "/api/v1/content/nope").await.0, StatusCode::NOT_FOUND);
     }
 }
+
+// ---- where a request goes is decided without waiting for any system's readers ----
+
+/// One GET from `client`, an address of its own (one address asking this often is refused by the shield), sent
+/// from `from` when given: its status and how long it took.
+async fn timed(app: &Shared, path: &str, client: u32, from: Option<&str>) -> (StatusCode, Duration) {
+    let peer = std::net::SocketAddr::from(([10, (client >> 16) as u8, (client >> 8) as u8, client as u8], 4000));
+    let mut req = Request::get(path).extension(axum::extract::ConnectInfo(peer));
+    if let Some(from) = from {
+        req = req.header(header::REFERER, from);
+    }
+    let started = std::time::Instant::now();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let status = resp.status();
+    let _ = resp.into_body().collect().await;
+    (status, started.elapsed())
+}
+
+/// The door asks every system for its 端 (and the system of the page a request came from for its routes) to know
+/// where a request goes. While system b has every reader out, held by its own requests, the site's page and function
+/// answer at once: the door goes on with what it last read of b, and b's 端 is still found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_system_with_every_reader_out_holds_up_no_other_systems_requests() {
+    let app = site();
+    // The first admin of the environment, who alone makes systems.
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "b", "title": "B", "note": "建" }));
+    ok(&app, &builder(), "set_end", json!({ "system": "b", "name": "bend", "title": "B 端", "note": "建" }));
+    ok(&app, &builder(), "publish", json!({ "system": "b", "note": "发布" }));
+    let from_b = Some("http://127.0.0.1:4200/bend/");
+    for (client, path, from) in [(1, "/", None), (2, "/_fn/hello", None), (3, "/", from_b)] {
+        assert_eq!(timed(&app, path, client, from).await.0, StatusCode::OK, "{path}");
+    }
+
+    let b = app.system("b").unwrap();
+    let (took, taken) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let b = b.clone();
+        std::thread::spawn(move || {
+            let held: Vec<_> = (0..b.readers().2).map(|_| b.read()).collect();
+            took.send(held.len()).unwrap();
+            // Let go on its own in the end, so a door that waits for them fails the timing below instead of hanging.
+            let _ = released.recv_timeout(Duration::from_secs(4));
+        })
+    };
+    let max = taken.recv().unwrap();
+    assert!(max > 0 && b.readers() == (max, 0, max), "every one of b's readers is out: {:?}", b.readers());
+    // What the door read of b is no longer fresh.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (mut slowest, mut client, started) = (Duration::ZERO, 100, std::time::Instant::now());
+    while started.elapsed() < Duration::from_secs(2) {
+        for (path, from) in [("/", None), ("/_fn/hello", None), ("/", from_b)] {
+            client += 1;
+            let (status, took) = timed(&app, path, client, from).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            slowest = slowest.max(took);
+        }
+    }
+    assert!(slowest < Duration::from_secs(1), "the site answered at once while b's readers were out: {slowest:?}");
+    let other = app.clone();
+    let found = tokio::time::timeout(Duration::from_secs(1), tokio::task::spawn_blocking(move || cms_harness::ends::find(&other, "bend").map(|(s, _)| s.name.clone())))
+        .await
+        .expect("b's 端 is found without waiting for its readers")
+        .unwrap();
+    assert_eq!(b.readers(), (max, 0, max), "b's readers were out the whole time");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(found.as_deref(), Some("b"));
+}

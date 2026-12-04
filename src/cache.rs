@@ -149,6 +149,18 @@ impl<T: Clone> Recent<T> {
     /// moment share its one trip; when it fails (`None`) nothing is kept. Inside `at_once` it is never asked:
     /// the value is the one held while that is fresh, else nothing.
     pub fn get(&self, writes: u64, read: impl FnOnce() -> Option<T>) -> Option<(T, bool)> {
+        self.read_or(writes, read, false)
+    }
+
+    /// The value as `get` has it, for whoever must go on rather than wait for a database that is busy (where a
+    /// request goes is decided from every system's, not only the one it is for). `read` starts only a read that need
+    /// not wait (`System::read_now`); when it cannot (`None`) the value is the last one read, however old, and it is
+    /// read again next time. Nothing before the first read.
+    pub fn last_or(&self, writes: u64, read: impl FnOnce() -> Option<T>) -> Option<T> {
+        self.read_or(writes, read, true).map(|(v, _)| v)
+    }
+
+    fn read_or(&self, writes: u64, read: impl FnOnce() -> Option<T>, last_if_not: bool) -> Option<(T, bool)> {
         if AT_ONCE.get().is_some() {
             let held = self.fresh(writes);
             if held.is_none() {
@@ -163,7 +175,9 @@ impl<T: Clone> Recent<T> {
             }
         }
         let at = Instant::now();
-        let v = read()?;
+        let Some(v) = read() else {
+            return last.as_ref().filter(|_| last_if_not).map(|(_, _, v)| (v.clone(), false));
+        };
         *last = Some((at, writes, v.clone()));
         Some((v, true))
     }
