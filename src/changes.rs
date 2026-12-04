@@ -1294,6 +1294,9 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         return Err(format!("没有可以发布的改动：{}。", why.join("；")));
     }
     let skipped: Vec<String> = no_right.into_iter().chain(held).collect();
+    // Whoever starts it (the publish page, a schedule, an approved request, a publish with no list), a front end's
+    // page that came in as it was goes live with the setting that says so, or the release is refused whole.
+    crate::site::as_is_along(conn, &chosen)?;
 
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;

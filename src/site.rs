@@ -523,9 +523,7 @@ pub fn robots(origin: &str) -> String {
 /// `setting:ends`, which names its 端) is: published without it, the live site would read the page as a template.
 /// Such a file, listed while only the draft of the setting marks it, goes live with that setting or not at all. The
 /// setting is not added here: it is the whole system's, and whoever lists it is checked for it as for any target.
-/// ponytail: asked by the `publish` tool (the admin's publish page goes through it); a publish that calls
-/// `changes::publish` with its own list (a schedule, an approved request, an undone release, a channel) does not ask
-/// it yet: the one place for all of them is `changes::run_publish`.
+/// Asked by every release (`changes::run_publish`) of what it is about to put live, and by its dry run.
 pub fn as_is_along(conn: &Connection, list: &[crate::changes::Target]) -> Result<(), String> {
     use crate::changes::Target;
     let newly = |p: &str| as_is(conn, Mode::Preview, p).is_some() && as_is(conn, Mode::Live, p).is_none();

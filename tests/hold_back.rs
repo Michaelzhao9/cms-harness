@@ -214,9 +214,14 @@ async fn x3_an_admin_of_one_surface_publishes_and_takes_back_their_wrap_and_its_
     publish_all(&app);
     let who = cms_harness::auth::admin_actor("shop@test", "builder", Some(vec!["shop".into()]));
     wrap_as(&app, &who, "shop", &project(CONFIG));
+    // Their pages came as they were: they go live with the setting that says so, which only the owner publishes.
+    let e = err(&app, &who, "publish", json!({ "note": "我的" }));
+    assert!(e.contains("setting:as_is"), "{e}");
+    assert_eq!(status(&app, "/shop/").await, 404, "nothing went live");
+    publish(&app, &["setting:as_is"]);
     let p = ok(&app, &who, "publish", json!({ "note": "我的" }));
     let r = p["release_id"].as_i64().unwrap();
-    assert_eq!(status(&app, "/shop/").await, 200, "{p}");
+    assert_eq!(get_with(&app, "/shop/", None).await.2, String::from_utf8_lossy(PAGE), "the page as it came, not read as a template: {p}");
     assert_held(&app, "/shop", "after their own release, which cannot carry the list").await;
     let theirs = ok(&app, &who, "list_releases", json!({}));
     assert!(theirs.to_string().contains(&format!("\"id\":{r}")), "they see the release they made: {theirs}");
@@ -225,6 +230,37 @@ async fn x3_an_admin_of_one_surface_publishes_and_takes_back_their_wrap_and_its_
     ok(&app, &who, "publish", json!({ "note": "撤回" }));
     assert_eq!(status(&app, "/shop/").await, 404, "taken back");
     assert_held(&app, "/shop", "after they took it back").await;
+}
+
+/// The owner's surface `shop` with a front end wrapped into it, waiting; and its four files as targets.
+fn shop_waiting() -> (Shared, Vec<String>) {
+    let app = common::app();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    publish_all(&app);
+    wrap_as(&app, &builder(), "shop", &project(CONFIG));
+    (app, ["index.html", "config.json", "notes.md", "tool.js"].iter().map(|f| format!("file:shop/{f}")).collect())
+}
+
+/// A page of a front end that came in as it was goes live with `setting:as_is` or not at all, whoever starts the
+/// release: a schedule of the files alone fails with the publish tool's words and puts nothing live.
+#[tokio::test]
+async fn a_schedule_does_not_put_a_wrapped_page_live_without_the_as_is_setting() {
+    let (app, files) = shop_waiting();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let id = cms_harness::schedule::create(&app.conn(), &builder(), "2000-01-01 00:00:00", Some(files), "定时").unwrap();
+    assert_eq!(cms_harness::schedule::run_due(&app.ledger().read(), &app.conn()).unwrap(), 1);
+    let (done, why): (String, Option<String>) = app.conn().query_row("SELECT status, result FROM schedules WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(done == "failed" && why.as_deref().is_some_and(|w| w.contains("setting:as_is")), "{done} {why:?}");
+    assert_eq!(status(&app, "/shop/").await, 404, "the schedule put nothing live");
+}
+
+/// The same for a request: refused as it is asked, since the approval publishes through the same check.
+#[tokio::test]
+async fn a_request_to_put_a_wrapped_page_live_without_the_as_is_setting_is_refused() {
+    let (app, files) = shop_waiting();
+    let e = cms_harness::requests::create(&app.conn(), &app.ledger().read(), &builder(), &files, "上线", "chat:x").unwrap_err();
+    assert!(e.contains("setting:as_is"), "{e}");
+    assert_eq!(status(&app, "/shop/").await, 404);
 }
 
 #[tokio::test]
@@ -370,6 +406,8 @@ async fn a_wrap_drafted_before_holds_were_kept_is_not_opened_by_an_un_hold_on_an
     wrap_as(&app, &who, "shop", &project(CONFIG));
     as_before_holds_then_started(&app);
     ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["shop/notes.md", "shop/tool.js"], "note": "页面要用" }));
+    // Their pages go live with the setting that says they came as they were, which the owner publishes (X3).
+    publish(&app, &["setting:as_is"]);
     let p = ok(&app, &who, "publish", json!({ "note": "我的" }));
     assert_eq!(status(&app, "/shop/").await, 200, "their page went live: {p}");
     assert_held(&app, "/shop", "while the owner's un-hold waits for someone who can publish it").await;
@@ -429,6 +467,7 @@ async fn x4_an_un_hold_one_person_drafts_is_not_published_by_another_who_cannot_
     let who = cms_harness::auth::admin_actor("shop@test", "builder", Some(vec!["shop".into()]));
     wrap_as(&app, &who, "shop", &project(CONFIG));
     ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["shop/notes.md", "shop/tool.js"], "note": "页面要用" }));
+    publish(&app, &["setting:as_is"]);
     let p = ok(&app, &who, "publish", json!({ "note": "我的" }));
     assert!(!p["published"].to_string().contains("un_held"), "{p}");
     assert_eq!(status(&app, "/shop/").await, 200, "their page went live: {p}");

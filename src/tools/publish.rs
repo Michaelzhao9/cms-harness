@@ -66,9 +66,6 @@ pub(super) fn check_structure_scope(actor: &Actor, target: &Target) -> Result<()
 pub(super) fn publish(conn: &Connection, ledger: &Connection, actor: &Actor, a: Publish) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let targets = a.targets.map(|list| changes::expand(conn, actor, &list)?.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
-    if let Some(list) = &targets {
-        crate::site::as_is_along(conn, list)?;
-    }
     let release = changes::publish(conn, ledger, actor, targets.as_deref(), note)?;
     let mut out = json!({ "release_id": release.id, "published": changes::describe(conn, &release.published), "skipped": release.skipped });
     if !release.migrations.is_empty() {
