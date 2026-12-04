@@ -46,28 +46,35 @@ fn ext(path: &str) -> &str {
 /// A project's own settings: never for browsers, wherever they lie, and never what makes another file reached.
 const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig.json", "jsconfig.json"];
 
-/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page seems to reach: named by no page, style or
-/// picture, nor by a file one of those reaches. A project's server code beside its pages (server.js,
-/// api/contact.js) is such a file, and so is its package.json. A name counts wherever it is written in the text.
-/// Only said: they go in like every other file.
+/// A file of a project that is public only when a page reaches it: a script, data or notes (which may be server
+/// code or its settings), or a kind of file closed mode does not take (`site::EXTENSIONS`, `site::BINARY_EXTENSIONS`,
+/// by its name as written, so `Logo.PNG` too), which a browser asks for only when a page names it: a project's keys,
+/// databases, archives, backups. Decided by the name, before the file is known as text or bytes.
+fn needs_a_page(path: &str) -> bool {
+    let e = ext(path);
+    is_script(path) || matches!(e, "json" | "md") || !(site::EXTENSIONS.contains(&e) || site::BINARY_EXTENSIONS.contains(&e))
+}
+
+/// Of a project's files (`paths`), those that need a page (`needs_a_page`) and that no page reaches: named by no
+/// page, style or picture, nor by a file one of those reaches. A name counts wherever it is written in a text.
+/// `text(i)` is the text of file `i`, `None` for bytes; each is asked for at most once.
 // ponytail: a file a script names only in pieces (`./pages/${name}.js`) is listed too; read the pieces if projects
 // that load their own files that way turn up.
-fn unreached(texts: &[(String, String)]) -> HashSet<String> {
+fn unreached(paths: &[&str], text: &mut dyn FnMut(usize) -> Option<String>) -> Vec<usize> {
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-    let mut left: Vec<usize> = (0..texts.len()).filter(|&i| is_script(&texts[i].0) || matches!(ext(&texts[i].0), "json" | "md")).collect();
-    let mut reached: Vec<usize> = (0..texts.len()).filter(|&i| matches!(ext(&texts[i].0), "html" | "css" | "svg" | "xml" | "webmanifest")).collect();
+    let mut left: Vec<usize> = (0..paths.len()).filter(|&i| needs_a_page(paths[i])).collect();
+    let mut reached: Vec<usize> = (0..paths.len()).filter(|&i| matches!(ext(paths[i]), "html" | "css" | "svg" | "xml" | "webmanifest")).collect();
     while let Some(i) = reached.pop() {
-        let text = &texts[i].1;
+        let Some(t) = text(i) else { continue };
         left.retain(|&j| {
-            let path = &texts[j].0;
-            let found = !PROJECT_FILES.contains(&base(path).as_str()) && text.contains(&base(path));
+            let found = !PROJECT_FILES.contains(&base(paths[j]).as_str()) && t.contains(&base(paths[j]));
             if found {
                 reached.push(j);
             }
             !found
         });
     }
-    left.into_iter().map(|i| texts[i].0.clone()).collect()
+    left
 }
 
 /// Not worth a line in a report: dependencies, version control, dot files (which may hold secrets).
@@ -509,8 +516,6 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
 
     let base = if end.is_empty() { String::new() } else { format!("/{end}") };
     // Nothing is changed: what the files ask of a back end, and whether the project routes itself, is only read.
-    let mut unused: Vec<String> = unreached(&texts).into_iter().collect();
-    unused.sort();
     let (mut calls, mut inline, mut routes) = (0usize, 0usize, false);
     for (path, text) in &texts {
         let (parse_as, scripts) = match path.ends_with(".html") {
@@ -544,8 +549,20 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         }
     }
     // Kept, and handed back on take-out, but not served: such files often hold passwords or keys.
-    let kept: HashSet<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
-    let held_back: Vec<String> = unused.iter().map(|p| stored(end, p)).filter(|p| kept.contains(p.as_str())).collect();
+    let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    let mut held_back: Vec<String> = unreached(&paths, &mut |i| match &files[i].1 {
+        site::Stored::Text(t) if !site::is_binary(&files[i].0) => Some(t.clone()),
+        _ => None,
+    })
+    .into_iter()
+    .map(|i| files[i].0.clone())
+    .collect();
+    held_back.sort();
+    let inside = |p: &str| if end.is_empty() { p.to_string() } else { p.strip_prefix(&format!("{end}/")).unwrap_or(p).to_string() };
+    let unused: Vec<(String, &str)> = held_back
+        .iter()
+        .map(|p| (inside(p), if is_script(p) || matches!(ext(p), "json" | "md") { "没有页面用到它" } else { "浏览器一般不会来要这种文件，也没有页面提到它" }))
+        .collect();
 
     let mut notes: Vec<String> = vec![];
     let built = BUILT.contains(&root.trim_end_matches('/').rsplit('/').next().unwrap_or_default());
@@ -556,7 +573,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         notes.push("没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。".into());
     }
     if !unused.is_empty() {
-        notes.push("没有页面用到的脚本、数据和说明文件（unreached 里列的，比如 server.js、config.json、package.json）也原样存进来了，拿出去时会带上，但访客打不开：它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
+        notes.push("unreached 里列的文件也原样存进来了，拿出去时会带上，但访客打不开：没有页面用到的脚本、数据和说明文件（比如 server.js、config.json、package.json），和浏览器一般不会来要、也没有页面提到的文件（比如 .key、.sqlite、.yml、.zip、.py），它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
     }
     if routes_itself && !base.is_empty() {
         notes.push("这个项目自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。".into());
@@ -565,7 +582,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
     let (left_more, skipped_more, unused_more) = (more(left.len()), more(skipped.len()), more(unused.len()));
     let left_out: Vec<Value> = left.into_iter().take(MAX_LISTED).map(|(path, n)| json!({ "path": path, "files": n })).collect();
     skipped.truncate(MAX_LISTED);
-    let unused: Vec<Value> = unused.into_iter().take(MAX_LISTED).map(|p| json!({ "path": p, "public": false })).collect();
+    let unused: Vec<Value> = unused.into_iter().take(MAX_LISTED).map(|(p, why)| json!({ "path": p, "public": false, "why": why })).collect();
     let report = json!({
         "end": end, "path": format!("{base}/"), "root": root, "files": files.len(),
         "found": { "calls": calls, "inline_scripts": inline, "routes_itself": routes_itself },

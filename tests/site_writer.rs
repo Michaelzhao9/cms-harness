@@ -877,3 +877,32 @@ fn a_hand_edit_whose_earlier_bytes_are_gone_is_not_taken_back_and_stops_no_backu
     cms_harness::backup::export(&app.ledger().conn(), &sys.conn(), &app.data_dir, &mut out).unwrap();
     let _ = std::fs::remove_dir_all(&app.data_dir);
 }
+
+/// Where any kind of file comes in, what is public is what closed mode would take, plus what a page of the project
+/// names; the rest is kept and held back (a project's keys, databases, server code), whatever the case of its name,
+/// and the report says each and why.
+#[tokio::test]
+async fn a_file_no_browser_asks_for_is_held_back_whatever_its_kind_or_case() {
+    let app = open_app();
+    let page = b"<h1>Hi</h1><img src=\"/logo.png\"><script src=\"/app.js\"></script><a href=\"/docs/manual.docx\">manual</a><img src=\"/Photo.PNG\">";
+    let secrets: [(&str, &[u8]); 10] = [
+        ("config.yml", b"password: x"), ("settings.py", b"SECRET = 1"), ("data.sqlite", b"SQLite format 3\0"), ("server.key", b"-----BEGIN"),
+        ("cert.pem", b"-----BEGIN"), ("users.csv", b"a@b.c"), ("site.bak", b"old"), ("Config.JSON", b"{\"k\":1}"), ("SERVER.JS", b"require('x')"), ("Logo2.PNG", &[1, 2, 3]),
+    ];
+    let mut files: Vec<(&str, &[u8])> = vec![("index.html", page), ("app.js", b"console.log(1)"), ("logo.png", &[9, 9, 9]), ("docs/manual.docx", b"PK docx"), ("Photo.PNG", &[7, 7])];
+    files.extend(secrets);
+    let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
+    publish_all(&app);
+    for (path, _) in &files[..5] {
+        let (status, _, _) = get_with(&app, &format!("/{path}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{path} is what a page asks for: {out}");
+    }
+    let held = out["unreached"].to_string();
+    for (path, _) in secrets {
+        let (status, _, _) = get_with(&app, &format!("/{path}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path} is held back: {out}");
+        assert!(held.contains(&format!("\"{path}\"")), "the report names {path}: {held}");
+        assert!(row(&app, path).is_some(), "{path} is kept, for a take-out");
+    }
+    assert!(out["unreached"].as_array().unwrap().iter().all(|u| u["public"] == false && u["why"].is_string()), "{held}");
+}
