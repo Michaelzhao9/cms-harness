@@ -166,7 +166,7 @@ const TOOLS: [&str; 16] = [
 ];
 /// Whether `path` is one only a vulnerability scanner asks this server for. Whole names between slashes, so a
 /// page of the site whose own name begins like one (`/posts/phpmyadmin-tips`) is still a page.
-fn probing(path: &str) -> bool {
+pub(crate) fn probing(path: &str) -> bool {
     const NAMES: [&str; 11] = ["wp-admin", "wp-content", "wp-includes", "phpmyadmin", "xmlrpc", ".git", ".gitignore", ".aws", ".ssh", ".ds_store", ".env"];
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".php") || ["/cgi-bin/", "/actuator/", "/etc/passwd"].iter().any(|p| lower.contains(p)) || lower.split('/').any(|name| NAMES.contains(&name) || name.starts_with(".env."))
@@ -437,9 +437,10 @@ impl Shield {
     /// `check`, told whether a route of a system's back end answers the address (`routed`): such a request is a
     /// call to an API wherever the address lies (`/session/me`, `/graphql`, `/v2/orders`), not a page a visitor
     /// opens. It is counted like any call; a program that is no browser may make it, and it is never sent a
-    /// challenge to solve, which only a browser showing a page could. `own`: a route names this very address (no
-    /// pattern), so it is the system's own even where it looks like a probe (a handed-over site's form posting to
-    /// `/send.php`, `inbox`); an address only a pattern takes (`/api/*`) is not, and stays one.
+    /// challenge to solve, which only a browser showing a page could. `own`: a route of the system this request is
+    /// for, on a host that system answers, names this very address (no pattern), so it is that system's own even
+    /// where it looks like a probe (a handed-over site's form posting to `/send.php`, `inbox`); an address only a
+    /// pattern takes (`/api/*`), or one another system names, is not, and stays one (`web::own`).
     #[allow(clippy::too_many_arguments)]
     pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, own: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
         let path = target.split('?').next().unwrap_or_default();
