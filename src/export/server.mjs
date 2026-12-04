@@ -77,8 +77,10 @@
 //   answers with 200, where the harness answered 404; a run has `setTimeout` and `clearTimeout` (ended with it),
 //   which the harness has not; `import * as x` gives a frozen object, not a module namespace; a file's top has an
 //   `arguments` of its own; in TypeScript an import used only as a type needs `import type` (the harness elides it
-//   by itself), and what is more than types (`constructor(public x: number)`) is written out, so an error's line
-//   may be another; a real made text by SQLite (`'' || 1e300`) may have more digits (Node's SQLite is newer). Timing: the grace (`GRACE_MS`) is counted on the server's clock, so a run begun while the server was
+//   by itself), and what is more than types (`constructor(public x: number)`) is written out on Node 22 to 25, so
+//   an error's line may be another, and fails from Node 26 on; some numbers come out of the harness one step off in
+//   their last digit (its JSON reading rounds: `9.999999999999999e-6` is `0.00001` there), here not; two `export *` giving one name with one value keep
+//   it (a module keeps it only when it is one binding); a real made text by SQLite (`'' || 1e300`) may have more digits (Node's SQLite is newer). Timing: the grace (`GRACE_MS`) is counted on the server's clock, so a run begun while the server was
 //   busy for over a second (taking a very large body apart) can be ended as one that never lets go; runs that come
 //   while a process is being replaced may go before ones that waited on it; what a process has read of its queue
 //   counts as what it holds. A large body waiting costs the server about seven times its size: a front server should
@@ -140,6 +142,43 @@ const num = (v) => (typeof v === 'bigint' ? Number(v) : v);
 const q = (name) => `"${String(name).replaceAll('"', '""')}"`;
 const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
+// The collections' definitions, as they are at a run's start: read again when another connection has written to
+// `data/collections.db` since (an admin's change, a migration; `data_version`), so a run costs one look.
+let defsAt;
+function readDefs() {
+  let at = null;
+  try { at = prep('PRAGMA content.data_version').get().data_version; } catch {}
+  if (defs && at !== null && at === defsAt) return;
+  defsAt = at;
+  defs = new Map();
+  try {
+    for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
+  } catch {}
+}
+
+// JSON as the harness writes it, which holds every value as JSON on its way (`serde_json`): what a run is given
+// (its request, what a host call returns) and its answer. An object's keys in the order of their UTF-8 bytes
+// (`{"B":…,"a":…,"é":…}`); a number with its exponent where the harness writes one: a whole number whose digits, as
+// JavaScript writes them, are past 64 bits (`1.8446744073709552e+19`; `-(2 ** 63)` is written
+// `-9223372036854776000`, past the least 64-bit integer), and one from 1e-6 to below 1e-5 (`2.5e-6`).
+// JavaScript's order is a UTF-16 one, the same as UTF-8's but where a key has a character from U+D800 on.
+const bytewise = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+const sortKeys = (keys) => (keys.some((k) => /[\ud800-\uffff]/.test(k)) ? keys.sort(bytewise) : keys.sort());
+function ordered(v) {
+  if (v && typeof v.toJSON === 'function') v = v.toJSON();
+  if (Array.isArray(v)) return `[${v.map((x) => ordered(x) ?? 'null').join(',')}]`;
+  if (v && typeof v === 'object') {
+    const parts = [];
+    for (const k of sortKeys(Object.keys(v))) {
+      const t = ordered(v[k]);
+      if (t !== undefined) parts.push(`${JSON.stringify(k)}:${t}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  if (typeof v === 'number' && ((Number.isInteger(v) && (v >= 2 ** 64 || v <= -(2 ** 63))) || (Math.abs(v) >= 1e-6 && Math.abs(v) < 1e-5))) return v.toExponential();
+  return JSON.stringify(v);
+}
+
 // The run under way in this process. A host call from any other run's context (a promise or a timer of a run whose
 // answer is decided, or of one before it) is refused: it would not be undone, or would land in another run.
 let current = null;
@@ -185,12 +224,27 @@ function statement(text) {
   if (lower.includes('u&"')) throw new Error('sql 里的名字不能写成 U&"…"（Unicode 转义）：直接写表名和列名。');
   return t;
 }
+// How many values a statement takes, as SQLite counts them (`sqlite3_bind_parameter_count`): `?` the next, `?N` up to
+// N, each `:a`, `@a`, `$a` one of its own; not in quotes or comments. The harness refuses any other count; Node would
+// bind the missing ones as NULL.
+const PARAMS = /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\?(\d*)|([:@$][\p{L}\p{N}_$]+)/gu;
+function wanted(t) {
+  let most = 0;
+  const named = new Set();
+  for (const m of t.matchAll(PARAMS)) {
+    if (m[1] !== undefined) most = m[1] ? Math.max(most, Number(m[1])) : most + 1;
+    else if (m[2] && !named.has(m[2])) { named.add(m[2]); most += 1; }
+  }
+  return most;
+}
 const MAX_ROWS = 1000, MAX_MANY = 10_000;
 function sqlCall(text, p, want) {
   const t = statement(text), args = params(p);
   const call = (method) => {
     try {
-      return prep(t)[method](...args);
+      const st = prep(t), n = wanted(t);
+      if (n !== args.length) throw new Error(`Wrong number of parameters passed to query. Got ${args.length}, needed ${n}`);
+      return st[method](...args);
     } catch (e) {
       // A statement that ended the run's transaction (`INSERT OR ROLLBACK` on a conflict, a trigger's
       // `RAISE(ROLLBACK)`) ends the run, as in the harness: nothing after it is written on its own.
@@ -601,7 +655,7 @@ function hostFor(run) {
     if (run.ended && ['sql', 'create', 'update', 'delete'].includes(op)) return JSON.stringify({ error: run.ended });
     try {
       const a = JSON.parse(args);
-      return JSON.stringify({ ok: (op === 'timer' ? later(run, a[0]) : OPS[op](...a)) ?? null });
+      return ordered({ ok: (op === 'timer' ? later(run, a[0]) : OPS[op](...a)) ?? null });
     } catch (e) {
       return JSON.stringify({ error: String(e?.message ?? e) });
     }
@@ -663,13 +717,6 @@ function code(name) {
 // undone: a header the answer cannot carry fails the run.
 const FRAMING = ['content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-connection'];
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-// JSON as the harness writes it: an object's keys in the order of their UTF-8 bytes (`{"B":…,"a":…,"é":…}`), and a
-// whole number whose digits, as JavaScript writes them, are past 64 bits with its exponent (`1.8446744073709552e+19`;
-// `-(2 ** 63)` is written `-9223372036854776000`, past the least 64-bit integer).
-const bytewise = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
-const ordered = (v) => (Array.isArray(v) ? `[${v.map(ordered).join(',')}]`
-  : v && typeof v === 'object' ? `{${Object.keys(v).sort(bytewise).map((k) => `${JSON.stringify(k)}:${ordered(v[k])}`).join(',')}}`
-  : Number.isInteger(v) && (v >= 2 ** 64 || v <= -(2 ** 63)) ? v.toExponential() : JSON.stringify(v));
 const json = (v) => Buffer.from(ordered(v === undefined ? null : v));
 // `out` is what the prelude's `go` sent: a plain value, or a reply with its binary body (`data`) beside it.
 function answerOf({ value, reply: out }, data) {
@@ -990,11 +1037,7 @@ async function serve() {
     try {
       db.exec('BEGIN IMMEDIATE');
       began = true;
-      // The collections as they are now: another process (an admin's change, a migration) may have changed them.
-      defs = new Map();
-      try {
-        for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
-      } catch {}
+      readDefs();
       const handler = (await load(run, file)).default;
       if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
       run.api.go(handler, req, (text, data, why) => {
@@ -1167,8 +1210,15 @@ function source(file) {
   return SOURCES.get(file).text;
 }
 // TypeScript's types taken out where they are, so that a line in an error is the file's own; what is more than types
-// (`constructor(public x: number)`) written out as JavaScript, its lines then moved.
-const typesOut = (text) => { try { return stripTypeScriptTypes(text); } catch { return stripTypeScriptTypes(text, { mode: 'transform' }); } };
+// (`constructor(public x: number)`) written out as JavaScript, its lines then moved, in a Node that still can (22 to
+// 25; Node 26 no longer writes it out, and the file fails as stripping it failed).
+function typesOut(text) {
+  try {
+    return stripTypeScriptTypes(text);
+  } catch (e) {
+    try { return stripTypeScriptTypes(text, { mode: 'transform' }); } catch { throw e; }
+  }
+}
 // What a run threw, or left failing, as words. Never handed to `console` as it is: `util.inspect` would call the
 // run's own functions on it (`Symbol.for('nodejs.util.inspect.custom')`) with objects of this process.
 const worded = (e) => { try { return String(e?.stack ?? e); } catch { return '（说不出来的错误）'; } };
@@ -1357,7 +1407,7 @@ async function answer(req, res, end) {
     ip: req.socket.remoteAddress, timer: false, assistant: false, params: found.params, wait: null, turn: null,
   };
   const target = found.file ?? code(found.route.fn);
-  const out = await call(target, JSON.stringify(run), bytes, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS);
+  const out = await call(target, ordered(run), bytes, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS);
   if (out === DOWN) return send(res, 503, { error: '这个功能现在跑不了，请稍后再试。' });
   if (!out) return send(res, 500, { error: FAILED });
   res.writeHead(out.status, { 'cache-control': 'no-store', ...out.headers });

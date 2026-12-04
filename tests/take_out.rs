@@ -1009,9 +1009,11 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("_fn/_anonc.js", "export default class {}"),
         ("_fn/paren.js", "const n = 2;\nexport default ((req) => n + 1)\n"),
         ("_fn/anon.js", "import f from './_anon.js';\nimport C from './_anonc.js';\nexport default () => [f.name, C.name, f()];"),
-        // TypeScript: a type imported as a type, and a parameter property (more than types: written out).
+        // TypeScript: a type imported as a type; a parameter property (more than types: written out, where this Node
+        // can).
         ("_fn/_shape.ts", "export type Shape = { n: number };\nexport const real: number = 2;"),
-        ("_fn/typed.ts", "import type { Shape } from './_shape.ts';\nimport { real, type Shape as Same } from './_shape.ts';\nclass P { constructor(public x: number) {} }\nexport default (): number => { const s: Shape = { n: new P(3).x }; const t: Same = s; return t.n + real; };"),
+        ("_fn/typed.ts", "import type { Shape } from './_shape.ts';\nimport { real, type Shape as Same } from './_shape.ts';\nexport default (): number => { const s: Shape = { n: 3 }; const t: Same = s; return t.n + real; };"),
+        ("_fn/params.ts", "class P { constructor(public x: number) {} }\nexport default (): number => new P(3).x;"),
         ("_fn/undef.js", "export default () => reply(200, 'x', { headers: { 'Content-Type': 'text/plain', 'X-A': undefined } })"),
         ("_fn/size.js", "export default (req) => [req.raw.length, req.body.length]"),
         ("_fn/raw.js", "export default (req) => ({ body: req.body, raw: req.raw, bytes: [...req.bytes()] })"),
@@ -1072,6 +1074,7 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("GET", "/_fn/anon".into(), "", true),
         ("GET", "/_fn/typed".into(), "", true),
         ("GET", "/_fn/paren".into(), "", true),
+        ("GET", "/_fn/params".into(), "", true),
         ("GET", "/_fn/undef".into(), "", true),
         // A function takes a body of up to 20 MB, and has room for it; any other address answers as it would without
         // one.
@@ -1115,8 +1118,8 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     assert_eq!(serde_json::from_slice::<Value>(&at("/api/a").2).unwrap(), json!({ "two": 2 }));
     let shadow: Value = serde_json::from_slice(&at("/_fn/shadow").2).unwrap();
     assert_eq!((&shadow["made"], &shadow["called"]), (&json!([3, 1, 5, 1, 6, 7]), &json!(["a|b|:1,2", "Thing", "p|q:1", "none"])), "imported names after new, in a tagged template, before ?.: {shadow}");
-    let edges: Vec<Value> = ["/_fn/hashbang", "/_fn/staticvar", "/_fn/stars", "/_fn/meta", "/_fn/anon", "/_fn/typed", "/_fn/paren"].iter().map(|p| serde_json::from_slice(&at(p).2).unwrap_or(Value::Null)).collect();
-    assert_eq!(edges, [json!("hb"), json!(["static-var", 0]), json!(["onlyA", "onlyB"]), json!(["object", null]), json!(["default", "default", 1]), json!(5), json!(3)], "the harness's answers");
+    let edges: Vec<Value> = ["/_fn/hashbang", "/_fn/staticvar", "/_fn/stars", "/_fn/meta", "/_fn/anon", "/_fn/typed", "/_fn/paren", "/_fn/params"].iter().map(|p| serde_json::from_slice(&at(p).2).unwrap_or(Value::Null)).collect();
+    assert_eq!(edges, [json!("hb"), json!(["static-var", 0]), json!(["onlyA", "onlyB"]), json!(["object", null]), json!(["default", "default", 1]), json!(5), json!(3), json!(3)], "the harness's answers");
     assert_eq!(serde_json::from_slice::<Value>(&at("/office/_fn/b").2).unwrap(), json!({ "three": 3 }));
     assert_eq!(header(&at("/_fn/csv"), "content-disposition"), Some("attachment; filename=\"订单.csv\"".as_bytes()));
     assert_eq!(at("/_fn/bad").0, 500, "{}", said(&at("/_fn/bad")));
@@ -1132,10 +1135,16 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         let name = svg.rsplit('/').next().unwrap();
         std::fs::copy(dir.join("site/uploads").join(name), upper.join(name)).unwrap();
     }
+    // Node 26 no longer writes out what is more than types (README.md says so): there the file fails.
+    let writes_out = std::process::Command::new("node").args(["-e", "require('node:module').stripTypeScriptTypes('', { mode: 'transform' })"]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
     let server = Standalone::start(&dir);
     for ((method, path, body, whole), h) in asks.iter().zip(&harness) {
         let n = exchange_raw(server.port, method, path, body.as_bytes());
         let both = format!("{method} {path}\n  harness: {}\n  node:    {}", said(h), said(&n));
+        if path == "/_fn/params" && !writes_out {
+            assert_eq!(n.0, 500, "{both}");
+            continue;
+        }
         assert!(!header(&n, "content-type").is_some_and(|t| t.starts_with(b"image/svg")), "{both}");
         assert_eq!(n.0, h.0, "{both}");
         if !whole {
@@ -1956,6 +1965,8 @@ async fn the_standalone_back_end_checks_what_a_function_writes_as_the_harness_do
     std::fs::write(&same, "export default () => 'one'").unwrap();
     let at = std::fs::metadata(&same).unwrap().modified().unwrap();
     assert_eq!(exchange(server.port, "GET", "/_fn/same", ""), (200, "\"one\"".into()));
+    // Past a tick of the clock a file's change time is kept in (a few milliseconds on Linux).
+    std::thread::sleep(std::time::Duration::from_millis(50));
     std::fs::write(&same, "export default () => 'two'").unwrap();
     std::fs::File::options().write(true).open(&same).unwrap().set_modified(at).unwrap();
     assert_eq!(exchange(server.port, "GET", "/_fn/same", ""), (200, "\"two\"".into()), "a file edited to the same size and time");
@@ -2082,12 +2093,16 @@ const KIT: &[(&str, &str)] = &[
       said(() => sql.many('INSERT INTO kit_t(v) VALUES (?)', 3)),
       said(() => sql.many('INSERT INTO nowhere(v) VALUES (?)', [[1]])),
       said(() => sql.many('INSERT INTO nowhere(v) VALUES (?)', [])),
+      said(() => sql('SELECT ? AS a, ? AS b', [1])),
+      said(() => sql('SELECT 1 AS a', [1])),
     ],
     blob: sql.one("SELECT x'0102' AS b, 1 AS a"),
-    nums: [1e21, 1e20, 2 ** 64, 2 ** 64 - 2048, 2 ** 63, -(2 ** 63), -(2 ** 63) - 2048, -(2 ** 64), 1e300, 0.1, -0, 2 ** 60, 1e-7, 5e-324, -1.5e-10, 123456.789],
+    nums: [1e21, 1e20, 2 ** 64, 2 ** 64 - 2048, 2 ** 63, -(2 ** 63), -(2 ** 63) - 2048, -(2 ** 64), 1e300, 0.1, -0, 2 ** 60, 1e-7, 5e-324, -1.5e-10, 123456.789, 1e-6, 2.5e-6, 9.9e-6, 1e-5, 1e-4, 2 ** 52 + 0.5, 1e15, 1e16, 1e17, -2.5e-6],
     'é': 2, B: 3, '😀': 4, 'ｱ': 5, a: { y: 1, x: [{ d: 1, c: 2 }] },
   };
 };"#),
+    // The order of keys a function is given: a row, the body, the query, a record.
+    ("_fn/kit_keys.js", "export default (req) => [Object.keys(sql.one('SELECT 2 AS b, 1 AS a, 3 AS \"é\", 4 AS B')), Object.keys(req.body), Object.keys(req.query), Object.keys(db.query('jots', { limit: 1 }).items[0] ?? {}), Object.keys(db.get('jots', db.query('jots', { limit: 1 }).items[0].id))]"),
     ("_fn/kit_rows.js", "export default () => sql('SELECT v FROM kit_u ORDER BY id').map((r) => r.v)"),
     // What a run's context holds: the harness's globals, name for name, and the four of them JavaScript has not.
     ("_fn/kit_globals.js", "export default async () => {\n  const ticked = await new Promise((r) => queueMicrotask(() => r('micro')));\n  const failed = (f) => { try { f(); return false; } catch { return true; } };\n  return {\n    names: Object.getOwnPropertyNames(globalThis).sort(),\n    atomics: Object.getOwnPropertyNames(Atomics).sort(),\n    ticked,\n    performance: [Object.getOwnPropertyNames(performance).sort(), typeof performance.now(), typeof performance.timeOrigin],\n    b64: [atob('aGk='), atob('aGk'), atob(' aG k= '), btoa('hi'), btoa(1), atob(null).length, atob('AAEC/w==').split('').map((c) => c.charCodeAt(0))],\n    refused: [failed(() => atob('a b=')), failed(() => atob('*')), failed(() => btoa('中')), failed(() => atob()), failed(() => queueMicrotask(1))],\n    hidden: ['atob', 'btoa', 'performance', 'queueMicrotask'].map((k) => Object.getOwnPropertyDescriptor(globalThis, k).enumerable),\n  };\n};"),
@@ -2291,6 +2306,7 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             get("/_fn/kit_rows".into()),
             get("/_fn/kit_globals".into()),
             get("/_fn/kit_said".into()),
+            ("POST", "/_fn/kit_keys?b=1&a=2&%C3%A9=3".into(), vec![("content-type", "application/json".to_string())], br#"{"b":1,"a":2,"\u00e9":3,"B":4}"#.to_vec()),
         ]);
         // The content API, for each list recognized and for the collection the kit made: after the functions, as
         // its writes go to the harness alone.
