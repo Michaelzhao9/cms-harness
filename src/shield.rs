@@ -360,7 +360,7 @@ enum Class {
     /// each looks something up before it knows who asks; slowed over the limit, never shut out, so the people
     /// who run the site keep their way in whatever else comes from their address.
     Own,
-    /// The bearer-key API: programs, in bursts.
+    /// The bearer-key API, called with a valid key: programs, in bursts. Called without one, it is `Other`.
     Keyed,
     /// A page a visitor opens.
     Page,
@@ -433,15 +433,17 @@ impl Shield {
     /// any other, but nobody is shut out for it. `session`: the member's session token the request carries.
     #[allow(clippy::too_many_arguments)]
     pub fn check(&self, client: &str, session: Option<&str>, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
-        self.check_routed(client, session, method, target, false, ua, passed, page_made, now)
+        self.check_routed(client, session, method, target, false, false, ua, passed, page_made, now)
     }
 
     /// `check`, told whether a route of a system's back end answers the address (`routed`): such a request is a
     /// call to an API wherever the address lies (`/session/me`, `/graphql`, `/v2/orders`), not a page a visitor
     /// opens. It is counted like any call; a program that is no browser may make it, and it is never sent a
-    /// challenge to solve, which only a browser showing a page could.
+    /// challenge to solve, which only a browser showing a page could. `unkeyed`: a call to the key API (`keyed`)
+    /// carries no valid key. It is counted like any other call, as a wrong key on the content API is: in the
+    /// address's minute, shut out with it, and refused while it is out. A wrong key is no reason to keep a way open.
     #[allow(clippy::too_many_arguments)]
-    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
+    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, unkeyed: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
         let path = target.split('?').next().unwrap_or_default();
         let cross_site = page_made;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -464,6 +466,7 @@ impl Shield {
         }
         let kind = match class(method, path) {
             Class::Page | Class::Asset if routed => Class::Other,
+            Class::Keyed if unkeyed => Class::Other,
             kind => kind,
         };
         if kind == Class::Free {
@@ -523,8 +526,8 @@ impl Shield {
         let kept = matches!(kind, Class::Keyed | Class::Own);
         let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
         c.seen = now;
-        // The bearer-key API answers nothing without a valid key: an agent working fast there is slowed (429), never
-        // shut out, and a shut-out address keeps it (its key's owner may be publishing). The admin likewise.
+        // The bearer-key API with a valid key: an agent working fast there is slowed (429), never shut out, and a
+        // shut-out address keeps it (its key's owner may be publishing). The admin likewise.
         if c.out(now) && !kept {
             return Verdict::Blocked("out");
         }
@@ -666,6 +669,11 @@ impl Shield {
     pub fn counts_misses(method: &str, path: &str) -> bool {
         let program = path.starts_with("/api/") || path.split('/').any(|seg| seg == crate::func::DIR);
         matches!(class(method, path), Class::Page | Class::Other) && !program
+    }
+
+    /// Whether `method` on `path` is a call to the bearer-key API, which `check_routed` is told has a valid key or not.
+    pub fn keyed(method: &str, path: &str) -> bool {
+        class(method, path) == Class::Keyed
     }
 
     /// Whether `method` on `path` is a call of the system's own, which a member's session makes theirs (`learn`).

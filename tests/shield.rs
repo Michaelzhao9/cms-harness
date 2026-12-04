@@ -503,7 +503,7 @@ async fn twenty_members_in_one_office_call_their_functions_through_the_door() {
 #[test]
 fn an_address_a_route_answers_is_a_call_and_not_a_page() {
     let (s, t) = (Shield::default(), Instant::now());
-    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, ua, None, false, at);
+    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, false, ua, None, false, at);
     // A program may ask it, as it may ask anything under /api: an app, another server, a script.
     for ua in ["curl/8.4.0", "python-requests/2.32", "axios/1.7.2", "okhttp/4.12.0", "Go-http-client/2.0"] {
         assert!(matches!(get(&s, ua, "/session/me", ua, t), Verdict::Blocked(_)) || ua.starts_with("okhttp"), "{ua}: unrouted, the same address is a page");
@@ -570,4 +570,43 @@ fn a_gallery_of_pictures_in_capitals_is_counted_as_the_sites_files() {
     for i in 0..300 {
         assert_eq!(get(&s, "3.3.3.3", &format!("/gallery/IMG_{i:04}.JPG"), CHROME, t), Verdict::Pass, "picture {i}");
     }
+}
+
+/// A request from `peer` through the whole door, with `key` as its bearer key (or none).
+async fn from(app: &cms_harness::Shared, peer: &str, req: axum::http::request::Builder, key: Option<&str>) -> StatusCode {
+    let req = match key {
+        Some(k) => req.header(header::AUTHORIZATION, format!("Bearer {k}")),
+        None => req,
+    };
+    let mut req = req.header(header::USER_AGENT, CHROME).body(axum::body::Body::from("{}")).unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(format!("{peer}:50000").parse::<std::net::SocketAddr>().unwrap()));
+    cms_harness::api::router(app.clone()).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn a_call_to_the_key_api_without_a_valid_key_counts_as_any_other_and_can_shut_the_address_out() {
+    let limit = Config::default().per_minute;
+    // A minute of wrong and missing keys is the address's minute, as on the content API: not the key API's five.
+    let (one, two) = (app(), app());
+    let app = one;
+    let k = key(&app, &[cms_harness::auth::Scope::Structure]);
+    let peer = "203.0.113.7";
+    for i in 0..limit {
+        let key = if i % 2 == 0 { Some("hc_not_a_key") } else { None };
+        assert_eq!(from(&app, peer, Request::post("/api/v1/ends/wrap?end=x&note=x"), key).await, StatusCode::UNAUTHORIZED, "call {i}");
+    }
+    assert_eq!(from(&app, peer, Request::post("/api/v1/uploads"), Some("hc_not_a_key")).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(from(&app, peer, Request::get("/"), None).await, StatusCode::TOO_MANY_REQUESTS, "the pages share that minute");
+    assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), Some(&k)).await, StatusCode::OK, "a valid key keeps its own count");
+    // Shaped like an attack, three of them shut the address out, as anywhere else.
+    let app = two;
+    let k = key(&app, &[cms_harness::auth::Scope::Structure]);
+    let peer = "203.0.113.8";
+    for _ in 0..3 {
+        assert_eq!(from(&app, peer, Request::post("/api/v1/ends/wrap?end=x&note=%3Cscript%3E"), Some("hc_not_a_key")).await, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(from(&app, peer, Request::get("/"), None).await, StatusCode::FORBIDDEN, "shut out");
+    assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), None).await, StatusCode::FORBIDDEN, "the key API too, without a key");
+    assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), Some(&k)).await, StatusCode::OK, "a valid key still gets through");
+    assert_eq!(from(&app, "203.0.113.9", Request::get("/"), None).await, StatusCode::OK, "nobody else is");
 }

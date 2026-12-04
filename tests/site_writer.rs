@@ -725,6 +725,11 @@ async fn a_part_or_a_zip_sent_without_a_valid_key_is_never_read() {
         (Request::post("/api/v1/ends/wrap?end=x&title=x&note=x"), StatusCode::UNAUTHORIZED),
         (Request::post("/api/v1/ends/wrap?end=x&title=x&note=x").header(header::AUTHORIZATION, "Bearer hc_not_a_key"), StatusCode::UNAUTHORIZED),
         (Request::post("/api/v1/site/bundle?note=x"), StatusCode::UNAUTHORIZED),
+        (Request::post("/api/v1/uploads"), StatusCode::UNAUTHORIZED),
+        (Request::post("/api/v1/uploads").header(header::AUTHORIZATION, "Bearer hc_not_a_key"), StatusCode::UNAUTHORIZED),
+        (Request::post("/api/v1/uploads").header(header::AUTHORIZATION, &writer), StatusCode::FORBIDDEN),
+        (Request::post("/api/v1/tools/wrap_project"), StatusCode::UNAUTHORIZED),
+        (Request::post("/mcp").header(header::AUTHORIZATION, "Bearer hc_not_a_key"), StatusCode::UNAUTHORIZED),
         (Request::put(&admin_part).header(header::COOKIE, &cookie).header("x-csrf-token", "wrong"), StatusCode::FORBIDDEN),
     ];
     for (req, status) in sent {

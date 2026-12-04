@@ -335,7 +335,7 @@ async fn routed(app: &Shared, method: &Method, path: &str) -> bool {
 /// The shield, before anything else looks at the request: `None` lets it through, else the answer it gets and,
 /// when it is worth keeping in `shield_events`, the record: (client, kind, path, user agent).
 #[allow(clippy::type_complexity)]
-fn shielded(app: &Shared, req: &Request, client: &str, routed: bool) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
+fn shielded(app: &Shared, req: &Request, client: &str, routed: bool, unkeyed: bool) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
     use crate::shield::{self, Verdict};
     let client = client.to_string();
     let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -348,7 +348,7 @@ fn shielded(app: &Shared, req: &Request, client: &str, routed: bool) -> Option<(
     let page_made = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") || req.headers().get("sec-fetch-dest").is_some_and(|v| v != "document");
     let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
     let session = members::session_token(req.headers());
-    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, &ua, passed, page_made, now);
+    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, unkeyed, &ua, passed, page_made, now);
     // A program calling the API, a function or a system's route reads its refusal as JSON, a page's visitor as words.
     let program = routed || path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
     let refuse = |status: StatusCode, said: &'static str| match program {
@@ -640,7 +640,10 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     let client = client_key(req.headers(), peer, trust_proxy());
     let routed = routed(&app, req.method(), &path).await;
-    if let Some((stopped, record)) = shielded(&app, &req, &client, routed) {
+    // A call to the key API is looked up first: one without a valid key is any other call to the shield.
+    // ponytail: a valid key is looked up twice, here and by its handler; hand the actor on if that ever shows.
+    let unkeyed = crate::shield::Shield::keyed(req.method().as_str(), &path) && crate::api::actor(&app, req.headers()).await.is_err();
+    if let Some((stopped, record)) = shielded(&app, &req, &client, routed, unkeyed) {
         if let Some((client, kind, path, ua)) = record {
             noted(app.clone(), client, kind, path, ua).await;
         }

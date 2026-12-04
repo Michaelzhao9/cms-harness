@@ -15,12 +15,14 @@ type Params = Query<Vec<(String, String)>>;
 type Fail = (StatusCode, String);
 
 const MIB: usize = 1024 * 1024;
+/// The most a tool call (`/api/v1/tools/…`, `/mcp`) may send.
+const TOOL_CALL: usize = 8 * MIB;
 
 pub fn router(app: Shared) -> Router {
     let routes = Router::new()
         .route("/api/v1/tools", get(list_tools))
-        .route("/api/v1/tools/{name}", post(call_tool).layer(DefaultBodyLimit::max(8 * MIB)))
-        .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(8 * MIB)))
+        .route("/api/v1/tools/{name}", post(call_tool))
+        .route("/mcp", post(mcp))
         .route("/api/v1/site/bundle", post(site_bundle))
         .route("/api/v1/ends/wrap", post(wrap_project))
         .route("/api/v1/uploads", post(upload_start))
@@ -848,7 +850,7 @@ fn keyed(app: &crate::App, key: Option<&str>) -> bool {
 
 /// The actor behind the request's key, or a 401 response. A key is looked up by a reader: a wrong one is refused,
 /// and the list of tools given, without waiting for the writer. (A tool then takes the writer itself.)
-async fn actor(app: &Shared, headers: &HeaderMap) -> Result<Actor, Box<Response>> {
+pub(crate) async fn actor(app: &Shared, headers: &HeaderMap) -> Result<Actor, Box<Response>> {
     let key = bearer(headers);
     let a = app.clone();
     tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.ledger().read(), &k)))
@@ -883,9 +885,13 @@ async fn list_tools(State(app): State<Shared>, headers: HeaderMap) -> Response {
     Json(json!({ "ok": true, "tools": list })).into_response()
 }
 
-async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, TOOL_CALL).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let args: Value = if body.is_empty() {
@@ -978,9 +984,13 @@ async fn uploader(app: &Shared, headers: &HeaderMap, p: &[(String, String)]) -> 
 /// `POST /api/v1/uploads?system=…` `{"size": bytes, "name": "site.zip"}`: a zip too large for one request starts
 /// coming in in parts. Answers its id and the size of a part; then `PUT /api/v1/uploads/{id}?at=<offset>` with
 /// each part in order, and `POST /api/v1/ends/wrap?upload=<id>&…` once all are there.
-async fn upload_start(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
+async fn upload_start(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
     let (actor, sys) = match uploader(&app, &headers, &p).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, MIB).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let said: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -1039,9 +1049,13 @@ fn rpc_error(id: &Value, code: i64, message: String) -> Response {
     Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })).into_response()
 }
 
-async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, TOOL_CALL).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let req: Value = match serde_json::from_slice(&body) {
