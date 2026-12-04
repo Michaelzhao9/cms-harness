@@ -338,6 +338,7 @@ cargo build --release
 - 大约 71,000 行 Rust：[axum](https://github.com/tokio-rs/axum)、SQLite（内置，带全文搜索）、模板用 [minijinja](https://github.com/mitsuhiko/minijinja)，JSX 和 TypeScript 用 [oxc](https://oxc.rs) 转换，服务器端函数和后端跑在 [QuickJS](https://bellard.org/quickjs/) 里（[rquickjs](https://github.com/DelSkayn/rquickjs)）。
 - 1,500 多个测试，每次推送到 main 都连同 clippy 一起跑。
 - 一个会写入的请求，对它碰到的每个数据库文件只提交一次：内容接口的一次写入、一次表单提交、一次函数运行连同它的日志，都是落盘一次；登录是两次（先把这次尝试记下来，再在写锁之外算密码哈希）。每种请求的次数都有测试盯着。
+- 一个系统的写入连接正忙时来的函数运行，共用一次提交：整批只落盘一次。一批从开始起收 10 毫秒内来的运行；单独来的请求什么都不用等，而且任何回答都要等装着它的那次提交落到盘上才发出。在一台 Mac 上（Apple 芯片、内置 SSD、`F_FULLFSYNC`、release 构建、旁边还跑着别的活），每次运行建一条记录，同时 1、16、64 个时，每秒的运行数从批量提交之前的 158–209、188–214、186–224，变成之后的 166–203、1,734–2,239、3,899–4,741（各测三轮）。在你自己的盘上测：`HC_BENCH_FULLFSYNC=1 HC_BENCH_DIR=/那块盘上的某个文件夹 cargo test --release --test bench_commit -- --ignored --nocapture`（`HC_BENCH_FULLFSYNC` 只在 Mac 上起作用：那里普通的落盘到不了介质）。
 - 客户端接受的话，回答用 gzip 压缩。
 - 后台是服务端渲染的 HTML 加原生 JavaScript，配严格的 Content-Security-Policy，没有前端打包。
 - 密码用 Argon2id 哈希。细节见 [SECURITY.md](SECURITY.md)。
