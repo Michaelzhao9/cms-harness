@@ -32,6 +32,8 @@
 //   outside that limit in Node: only the time limit stops them.
 // - A run's process ends with the server: when the server alone is killed (`kill -9 <pid>`), a thread in each of
 //   them sees it within a tenth of a second and ends it, so a run busy in a loop does not go on holding the database.
+//   On Linux and macOS: on Windows a process keeps its parent's number after the parent ends, and the thread sees
+//   nothing there (end the run processes too).
 // - `MAX_BODY`: a function takes a request body up to it; a larger one is answered 413. Elsewhere a body is read to
 //   its end and dropped, as the harness does not look at it.
 // - An address that climbs out of its folder (`../`, encoded once or twice) is refused (403), as the harness's
@@ -605,8 +607,13 @@ function runner(memory) {
   const me = { c, sent: [], ready: false, last: null };
   c.on('message', (m) => {
     if (m === 'ready') me.ready = true;
-    else if (m === 'start') me.sent[0].started = true;
-    else if (m === 'bye') {
+    else if (m === 'start') {
+      const job = me.sent[0];
+      job.started = true;
+      clearTimeout(job.timer);
+      job.timer = null;
+      arm(me);
+    } else if (m === 'bye') {
       if (writer === me) writer = null;
     } else {
       const job = me.sent.shift();
@@ -638,16 +645,17 @@ function runner(memory) {
   });
   return me;
 }
-// The time limit of the run a process is on now, counted from the answer before it: past it and its grace, the
-// process is ended. One that never began it is still busy with what the run before left going (a promise chain that
-// never ends), and the run goes to the next process.
+// The time limit of the run a process is on now, counted from its 'start': past it and its grace, the process is
+// ended. Before its 'start', a process that has answered a run before gets the grace alone to begin it: one that
+// does not is still busy with what the run before left going (a promise chain that never ends), and the run goes to
+// the next process.
 function arm(me) {
   const job = me.sent[0];
   if (!job || job.timer) return;
   job.timer = setTimeout(() => {
     console.error(job.started ? `${path.relative(ROOT, job.file)}：运行超过了 ${job.timeMs} 毫秒，停下了。` : `${path.relative(ROOT, me.last ?? job.file)}：答完以后还在运行，停下了。`);
     me.c.kill('SIGKILL');
-  }, job.timeMs + GRACE_MS);
+  }, job.started || !me.last ? job.timeMs + GRACE_MS : GRACE_MS);
 }
 function dispatch(job, to) {
   if (!to) {

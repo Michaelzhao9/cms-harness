@@ -1278,6 +1278,8 @@ async fn nothing_one_run_leaves_is_there_in_the_next_in_the_standalone_back_end(
         ("a promise chain that never ends", "export default () => { (async () => { for (;;) await null; })(); return 'left'; }", "export default () => 'looked'"),
     ];
     ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1>", "note": "t" }));
+    // A long time limit: a run its process never began does not wait for it (the test's reads give up at 20 s).
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/server.json", "content": r#"{"run": {"time_ms": 30000}}"#, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/_state.js", "content": "let n = 0;\nexport const up = () => ++n;", "note": "t" }));
     for (i, (_, leave, look)) in items.iter().enumerate() {
         ok(&app, &b, "write_site_file", json!({ "path": format!("_fn/leave{i}.js"), "content": leave, "note": "t" }));
