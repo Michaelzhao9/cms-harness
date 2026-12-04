@@ -1,6 +1,7 @@
 //! A system's own database reached through ODBC (`owndb::odbc`), against servers the environment names, each through
 //! its vendor's driver: `HC_TEST_ODBC_MSSQL_URL` (SQL Server), `HC_TEST_ODBC_PG_URL` (Postgres through psqlODBC),
-//! `HC_TEST_ODBC_MYSQL_URL` (MySQL through MariaDB Connector/ODBC), each an `odbc:` address. Where the same server is
+//! `HC_TEST_ODBC_MYSQL_URL` (MySQL through MariaDB Connector/ODBC), `HC_TEST_ODBC_ORACLE_URL` (Oracle through Instant
+//! Client's driver, with `NLS_LANG=.AL32UTF8` in the environment), each an `odbc:` address. Where the same server is
 //! also named for its native driver (`HC_TEST_PG_URL`, `HC_TEST_MYSQL_URL`), what ODBC gives back is compared with
 //! what the native driver gives. Unset, a kind is skipped with one line. `speed_against_the_native_driver` is run by
 //! hand (`--ignored --nocapture`).
@@ -51,6 +52,14 @@ fn kinds() -> Vec<Kind> {
         "CREATE TABLE kinds(i INT, b BIGINT, f DOUBLE, d DECIMAL(10,2), ok TINYINT(1), day DATE, at DATETIME(3), atz TIMESTAMP(3) NULL, t VARCHAR(50) CHARACTER SET utf8mb4, g VARCHAR(50) CHARACTER SET gbk, n INT, u CHAR(36), bin VARBINARY(4)) DEFAULT CHARSET=utf8mb4",
         "INSERT INTO kinds(i, b, f, d, ok, day, at, atz, t, g, n, u, bin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0x0102)",
     );
+    add(
+        "Oracle",
+        "HC_TEST_ODBC_ORACLE_URL",
+        "-",
+        false,
+        "CREATE TABLE kinds(i NUMBER(10), b NUMBER(19), f BINARY_DOUBLE, d NUMBER(10,2), ok BOOLEAN, day DATE, at TIMESTAMP(3), atz TIMESTAMP(0) WITH TIME ZONE, t NVARCHAR2(50), g VARCHAR2(50), n NUMBER(10), u VARCHAR2(36), bin RAW(4))",
+        "INSERT INTO kinds(i, b, f, d, ok, day, at, atz, t, g, n, u, bin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, HEXTORAW('0102'))",
+    );
     out
 }
 
@@ -58,8 +67,40 @@ fn connect(url: &str) -> Box<dyn Driver> {
     owndb::connect(url, "site").unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// The rows `sql` gives, its columns named in small letters: Oracle names those it was not given in quotes in
+/// capitals, as its own drivers say them.
 fn rows(db: &mut Box<dyn Driver>, sql: &str) -> Value {
-    db.run(sql, &[], Want::All).unwrap_or_else(|e| panic!("{sql}: {}", e.said)).0
+    let got = db.run(sql, &[], Want::All).unwrap_or_else(|e| panic!("{sql}: {}", e.said)).0;
+    let small = |row: &Value| Value::Object(row.as_object().unwrap().iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect());
+    Value::Array(got.as_array().unwrap().iter().map(small).collect())
+}
+
+/// The server's host and port in an `odbc:` address (`Server=host,port`, `Server=host;Port=port`, or Oracle's
+/// `DBQ=//host:port/service`), and the address with them changed to `127.0.0.1` and `port`.
+fn server(url: &str, port: u16) -> ((String, String), String) {
+    let parts: Vec<&str> = url["odbc:".len()..].split(';').collect();
+    let value = |key: &str| parts.iter().find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim()));
+    let keyed = |p: &&str, keys: &[&str]| p.split_once('=').is_some_and(|(k, _)| keys.contains(&k.trim().to_ascii_lowercase().as_str()));
+    let mut rest: Vec<String> = parts.iter().filter(|p| !keyed(p, &["server", "port", "dbq"])).map(|p| p.to_string()).collect();
+    let at = if let Some(dbq) = value("DBQ").and_then(|d| d.strip_prefix("//")) {
+        let (place, service) = dbq.split_once('/').unwrap_or((dbq, ""));
+        let (host, p) = place.split_once(':').unwrap_or((place, "1521"));
+        rest.push(format!("DBQ=//127.0.0.1:{port}/{service}"));
+        (host.to_string(), p.to_string())
+    } else {
+        let named = value("Server").expect("an address with Server= or DBQ=//");
+        match named.split_once(',') {
+            Some((host, p)) => {
+                rest.push(format!("Server=127.0.0.1,{port}"));
+                (host.to_string(), p.to_string())
+            }
+            None => {
+                rest.push(format!("Server=127.0.0.1;Port={port}"));
+                (named.to_string(), value("Port").expect("an address with Port=").to_string())
+            }
+        }
+    };
+    (at, format!("odbc:{}", rest.join(";")))
 }
 
 /// Makes `table` afresh, out of any transaction (kept where the kind waits for a commit).
@@ -74,7 +115,7 @@ const STAMP: &str = "2026-03-01 10:20:30.5";
 
 fn values(kind: &Kind) -> Vec<Value> {
     let atz = match kind.name {
-        "SQL Server" => "2026-03-01 10:20:30 +00:00",
+        "SQL Server" | "Oracle" => "2026-03-01 10:20:30 +00:00",
         "Postgres" => "2026-03-01 10:20:30+00",
         _ => "2026-03-01 10:20:30",
     };
@@ -96,18 +137,20 @@ fn values_come_back_by_their_type_as_the_native_driver_gives_them() {
         // Numbers as numbers, text as written in any of the server's encodings (`g` is GBK on SQL Server, whose
         // database is Chinese_PRC_CI_AS, and on MySQL), dates and stamps written as Postgres writes them (MySQL's own driver writes
         // every digit of the column: `10:20:30.500`).
-        for (column, want) in [("i", json!(1)), ("b", json!(9_007_199_254_740_991_i64)), ("f", json!(1.5)), ("d", json!("12.30")), ("day", json!("2026-03-01")), ("at", json!(STAMP)), ("t", json!("文字 'quoted' 😀")), ("g", json!("中文汉字")), ("n", Value::Null)] {
+        for (column, want) in [("i", json!(1)), ("b", json!(9_007_199_254_740_991_i64)), ("f", json!(1.5)), ("d", json!("12.30")), ("at", json!(STAMP)), ("t", json!("文字 'quoted' 😀")), ("g", json!("中文汉字")), ("n", Value::Null)] {
             assert_eq!(got[column], want, "{} {column}", kind.name);
         }
         // What differs by kind and driver, as measured.
-        let (ok, atz, u) = match kind.name {
-            "SQL Server" => (json!(true), json!("2026-03-01 10:20:30 +00:00"), json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")),
-            // psqlODBC says a boolean is text unless the address says `BoolsAsChar=0`; a time with its zone it
-            // gives as a stamp in the session's zone, its zone left out.
-            "Postgres" => (if kind.url.contains("BoolsAsChar=0") { json!(true) } else { json!("1") }, json!("2026-03-01 10:20:30"), json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")),
-            _ => (json!(1), json!("2026-03-01 10:20:30"), json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")),
+        let (day, ok, atz, u) = match kind.name {
+            "SQL Server" => (json!("2026-03-01"), json!(true), json!("2026-03-01 10:20:30 +00:00"), json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")),
+            // Oracle's `DATE` holds a time of day; its driver gives a time with its zone in the session's zone, which
+            // the driver sets to UTC.
+            "Oracle" => (json!("2026-03-01 00:00:00"), json!(true), json!("2026-03-01 10:20:30+00"), json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")),
+            // Whether or not the address says `BoolsAsChar=0`, and a time with its zone as Postgres writes it.
+            "Postgres" => (json!("2026-03-01"), json!(true), json!("2026-03-01 10:20:30+00"), json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")),
+            _ => (json!("2026-03-01"), json!(1), json!("2026-03-01 10:20:30"), json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")),
         };
-        assert_eq!((&got["ok"], &got["atz"], &got["u"]), (&ok, &atz, &u), "{}", kind.name);
+        assert_eq!((&got["day"], &got["ok"], &got["atz"], &got["u"]), (&day, &ok, &atz, &u), "{}", kind.name);
         // Bytes that are not text are not read, as on the native drivers.
         let refused = db.run("SELECT bin FROM kinds", &[], Want::All).unwrap_err();
         assert!(refused.said.contains("二进制"), "{}: {}", kind.name, refused.said);
@@ -117,7 +160,9 @@ fn values_come_back_by_their_type_as_the_native_driver_gives_them() {
             let mut theirs = rows(&mut db, "SELECT i, b, f, d, ok, day, at, atz, t, g, n, u FROM kinds")[0].clone();
             println!("{} native:       {theirs}", kind.name);
             let mut ours = got.clone();
-            for column in ["ok", "at", "atz"] {
+            // Postgres: every column the same. MySQL's own driver writes every digit of a stamp (`30.500`).
+            let differ: &[&str] = if kind.name == "Postgres" { &[] } else { &["ok", "at", "atz"] };
+            for &column in differ {
                 ours[column] = Value::Null;
                 theirs[column] = Value::Null;
             }
@@ -143,14 +188,14 @@ fn a_transaction_is_all_or_none_and_a_table_made_in_it_goes_where_the_kind_undoe
         assert_eq!(rows(&mut db, "SELECT id FROM notes"), json!([{ "id": 1 }]), "{}", kind.name);
         db.rollback();
         assert_eq!(db.transactional_ddl(), kind.ddl_undone, "{}", kind.name);
-        let tables = db.tables().unwrap();
+        let tables: Vec<_> = db.tables().unwrap().into_iter().map(|(t, c)| (t.to_lowercase(), c.iter().map(|c| c.to_lowercase()).collect::<Vec<_>>())).collect();
         // MySQL kept the table, and the row of the statement before it (it commits at a change of a table).
         assert_eq!(tables.iter().any(|(t, _)| t == "half"), !kind.ddl_undone, "{}: {tables:?}", kind.name);
         assert_eq!(rows(&mut db, "SELECT count(*) AS n FROM notes")[0]["n"], json!(i32::from(!kind.ddl_undone)), "{}", kind.name);
         // The record of migrations is made once, and is not one of the system's tables.
         db.record_table().unwrap();
         db.record_table().unwrap();
-        let tables = db.tables().unwrap();
+        let tables: Vec<_> = db.tables().unwrap().into_iter().map(|(t, c)| (t.to_lowercase(), c.iter().map(|c| c.to_lowercase()).collect::<Vec<_>>())).collect();
         assert!(tables.contains(&("notes".into(), vec!["id".into(), "text".into()])), "{}: {tables:?}", kind.name);
         assert!(!tables.iter().any(|(t, _)| t.starts_with("_hc_")), "{}: {tables:?}", kind.name);
         db.begin(Begin::Write).unwrap();
@@ -165,15 +210,10 @@ fn a_transaction_is_all_or_none_and_a_table_made_in_it_goes_where_the_kind_undoe
 fn quiet_proxy(url: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
-    let parts: Vec<&str> = url["odbc:".len()..].split(';').collect();
-    let value = |key: &str| parts.iter().find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim()));
-    let server = value("Server").expect("an address with Server=");
-    let target = match server.split_once(',') {
-        Some((host, port)) => format!("{host}:{port}"),
-        None => format!("{server}:{}", value("Port").expect("an address with Port=")),
-    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let ((host, at), moved) = server(url, port);
+    let target = format!("{host}:{at}");
     let quiet = std::sync::Arc::new(AtomicBool::new(false));
     let q = quiet.clone();
     std::thread::spawn(move || {
@@ -195,9 +235,7 @@ fn quiet_proxy(url: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicBo
             }
         }
     });
-    let mut rest: Vec<String> = parts.iter().filter(|p| !p.split_once('=').is_some_and(|(k, _)| ["server", "port"].contains(&k.trim().to_ascii_lowercase().as_str()))).map(|p| p.to_string()).collect();
-    rest.push(if server.contains(',') { format!("Server=127.0.0.1,{port}") } else { format!("Server=127.0.0.1;Port={port}") });
-    (format!("odbc:{}", rest.join(";")), quiet)
+    (moved, quiet)
 }
 
 #[test]
@@ -308,7 +346,7 @@ fn two_runs_that_read_then_write_the_same_row_lose_no_update() {
                 db.stop_at(Some(Instant::now() + Duration::from_secs(10)));
                 for _ in 0..2 {
                     db.begin(Begin::Write).map_err(|e| e.ends)?;
-                    let qty = db.run("SELECT qty FROM lk WHERE id = 1", &[], Want::One).map_err(|e| e.ends)?.0[0]["qty"].as_i64().unwrap();
+                    let qty = db.run("SELECT qty FROM lk WHERE id = 1", &[], Want::One).map_err(|e| e.ends)?.0[0].as_object().unwrap().values().next().unwrap().as_i64().unwrap();
                     std::thread::sleep(Duration::from_millis(200));
                     let done = db.run("UPDATE lk SET qty = ? WHERE id = 1", &[json!(qty + 1)], Want::Run).and_then(|_| db.commit());
                     match done {
@@ -341,9 +379,8 @@ fn a_password_is_never_said() {
         let said = owndb::connect(&wrong, "site").err().expect("refused");
         println!("{}: {said}", kind.name);
         assert!(!said.contains("wrong-marker-9d1e") && said.contains("HC_SYSTEM_DB_SITE"), "{}: {said}", kind.name);
-        let server = value("Server").expect("Server in the address");
-        let host = server.split(',').next().unwrap();
-        for part in [host, &value("UID").expect("UID in the address")] {
+        let ((host, _), _) = server(&kind.url, 0);
+        for part in [host.as_str(), &value("UID").expect("UID in the address")] {
             assert!(!said.contains(part), "{}: {part} in {said}", kind.name);
         }
         let nowhere = format!("odbc:Driver={{No Such Driver}};PWD={pwd}");

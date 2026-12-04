@@ -9,19 +9,26 @@
 //!   registered by file name alone in `/usr/lib` and `/usr/local/lib` only: Debian's packages register theirs so
 //!   (`psqlodbcw.so`), and the address then names the file's whole path (`Driver=/usr/lib/…/odbc/psqlodbcw.so`).
 //! - What an address may need to add, by driver: MariaDB's and MySQL's take one statement per call unless it says
-//!   `OPTION=67108864` (MariaDB's) or `MULTI_STATEMENTS=1` (MySQL's), and a migration is several; psqlODBC hands a
-//!   boolean over as text (`"1"`) unless it says `BoolsAsChar=0`.
+//!   `OPTION=67108864` (MariaDB's) or `MULTI_STATEMENTS=1` (MySQL's), and a migration is several. Oracle's client
+//!   needs `NLS_LANG=.AL32UTF8` in the server's environment (a connection is refused without it: it would read
+//!   Chinese as `????`).
+//! - Set here, by kind, when a connection opens: Postgres and Oracle sessions are in UTC (their drivers read a time
+//!   with its zone into a stamp in the session's zone and leave the zone out), Oracle's dates and numbers are written
+//!   as the other kinds write them.
 //! - A run begins with a statement that asks nothing (`SELECT 1`), so a connection the server ended while it was idle
 //!   is found there and replaced, as on the other kinds; after any failure the driver is asked whether its connection
 //!   is gone (`SQL_ATTR_CONNECTION_DEAD`), whatever words it failed with.
 //! - Each connection has a thread that owns it; statements go to it over a channel and the caller waits for the
 //!   answer until the run's deadline, from the first statement on a new connection on (`connect_until`'s limit holds
 //!   until the caller sets another). A statement still going then is cancelled (`SQLCancel` from the caller's side,
-//!   the way ODBC is made to be cancelled), given a grace to say so, and its connection is given up.
+//!   the way ODBC is made to be cancelled), given a grace to say so, and its connection is given up. Oracle's driver
+//!   answers the cancel and does nothing: its statement is given up after the grace, and the server's session waits
+//!   on until the statement ends.
 //! - Calls are ODBC's wide (UTF-16) ones, so text in any of the server's encodings (GBK included) arrives as the
 //!   driver converts it. Values come back by the type the driver says: integers and floats as numbers, a bit as a
-//!   boolean, a date and a time stamp as text written here as Postgres writes them, a uuid in small letters,
-//!   everything else (a decimal, a time, a time with its zone) as the driver writes it as text. Bytes that are not
+//!   boolean (psqlODBC's, which it gives as text, too), a date, a time stamp and a time with its zone as text written
+//!   here as Postgres writes them, a uuid in small letters, Oracle's integers as numbers and its decimals with every
+//!   digit of their scale, everything else (a decimal, a time) as the driver writes it as text. Bytes that are not
 //!   text are not read, as on the other kinds.
 //! - A run's transaction is SERIALIZABLE (a trial's READ COMMITTED: it keeps nothing and should hold nothing live runs
 //!   wait for): of two runs that read a row and then change it, one is undone as a conflict (`40001`) and run again
@@ -91,6 +98,25 @@ impl Dbms {
             Dbms::Oracle => Some("SELECT 1 FROM DUAL"),
             Dbms::Other => None,
             _ => Some("SELECT 1"),
+        }
+    }
+
+    /// What a new connection is set to first, where the kind needs it. Oracle: dates and stamps read and written as
+    /// the other kinds write them (its own default is `01-MAR-26`), a decimal point whatever the server's language,
+    /// and a table's storage made when the table is (otherwise its first insert, in a SERIALIZABLE run, is refused
+    /// as a conflict: `ORA-08177`).
+    fn setup(self) -> Option<&'static str> {
+        match self {
+            Dbms::Oracle => Some(
+                "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' \
+                 NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,' \
+                 DEFERRED_SEGMENT_CREATION = FALSE TIME_ZONE = '+00:00'",
+            ),
+            // psqlODBC reads a `timestamptz` into a stamp in the session's zone, the zone left out (and refuses it as
+            // bytes): in UTC that is what Postgres's own driver gives, `+00` after it. What the session's zone decides
+            // is then decided in UTC (`now()::timestamp`, a time written with no zone).
+            Dbms::Postgres => Some("SET TIME ZONE 'UTC'"),
+            _ => None,
         }
     }
 
@@ -211,7 +237,7 @@ impl Link {
         let mut stmt = self.statement()?;
         let watched = self.watch(&mut stmt);
         let (names, rows) = match stmt.execute(text, params)? {
-            Some(mut cursor) => match read(&mut cursor, most)? {
+            Some(mut cursor) => match read(&mut cursor, most, self.dbms)? {
                 Ok(got) => got,
                 Err(said) => return Ok(Err(said)),
             },
@@ -233,7 +259,7 @@ impl Link {
                 let mut stmt = self.statement()?;
                 let _watched = self.watch(&mut stmt);
                 let got = match stmt.execute(ask, ())? {
-                    Some(mut cursor) => read(&mut cursor, 1)?.ok().and_then(|(_, r)| r.into_iter().next()?.into_iter().next()),
+                    Some(mut cursor) => read(&mut cursor, 1, self.dbms)?.ok().and_then(|(_, r)| r.into_iter().next()?.into_iter().next()),
                     None => None,
                 };
                 got.filter(|v| v.as_i64().is_some_and(|id| id > 0)).unwrap_or(Value::Null)
@@ -267,7 +293,7 @@ impl Link {
     fn tables(&self, catalog: &str, schema: &str) -> Result<Vec<(String, Vec<String>)>, odbc_api::Error> {
         let mut stmt = self.statement()?;
         let watched = self.watch(&mut stmt);
-        let (_, listed) = read(&mut stmt.tables_cursor(catalog, schema, "%", "TABLE")?, usize::MAX)?.unwrap_or_default();
+        let (_, listed) = read(&mut stmt.tables_cursor(catalog, schema, "%", "TABLE")?, usize::MAX, self.dbms)?.unwrap_or_default();
         drop(watched);
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let ours: Vec<(String, String)> = listed
@@ -279,7 +305,7 @@ impl Link {
         for (s, t) in ours {
             let mut stmt = self.statement()?;
             let _watched = self.watch(&mut stmt);
-            let (_, mut columns) = read(&mut stmt.columns_cursor(catalog, &s, &escape(&t), "%")?, usize::MAX)?.unwrap_or_default();
+            let (_, mut columns) = read(&mut stmt.columns_cursor(catalog, &s, &escape(&t), "%")?, usize::MAX, self.dbms)?.unwrap_or_default();
             // By `ORDINAL_POSITION`, the 17th.
             columns.retain(|c| text(&c[2]) == t);
             columns.sort_by_key(|c| c.get(16).and_then(Value::as_i64).unwrap_or_default());
@@ -301,8 +327,72 @@ fn escape(name: &str) -> String {
 /// Rows: the names of their columns, then each row's values in order.
 type Rows = (Vec<String>, Vec<Vec<Value>>);
 
+/// How a column's values are read, from the type the driver says it has (and its type's name where the type alone
+/// does not tell).
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Unsigned,
+    Signed,
+    Float,
+    Bit,
+    Date,
+    Stamp,
+    /// A time with its zone on Oracle and Postgres, whose drivers give it as a stamp in the session's zone (set to UTC)
+    /// with the zone left out: written as Postgres's own driver writes one, `+00` after it.
+    StampUtc,
+    /// A number with no digits after the point, whose type is a decimal: Oracle's integers (`NUMBER(10)`, `INT`).
+    Whole,
+    /// Oracle's decimal with digits after the point, which it writes with as few as it needs (`12.3`, `.5`):
+    /// written with all of them, as the other kinds write one.
+    Scaled(usize),
+    /// psqlODBC's boolean, which it hands over as `1` or `0` unless its address says otherwise.
+    Flag,
+    Guid,
+    Text,
+}
+
+/// `text` with the harness's record of migrations named as `dbms` takes it: Oracle takes no name that begins with
+/// `_` unless it is in quotes. Only the harness's own statements name it (`appdata` refuses any other that does).
+fn names(text: &str, dbms: Dbms) -> String {
+    if dbms == Dbms::Oracle {
+        text.replace("_hc_migrations", "\"_hc_migrations\"")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Whether a type of this name holds a time with its zone (`timestamptz`, `TIMESTAMP WITH TIME ZONE`), not one
+/// without (`timestamp without time zone`).
+fn zoned(type_name: &str) -> bool {
+    type_name.contains("tz") || (type_name.contains("zone") && !type_name.contains("without"))
+}
+
+/// The name of column `i`'s type as the server calls it (`SQL_DESC_TYPE_NAME`), in small letters; empty where the
+/// driver does not say.
+fn type_name(cursor: &mut impl Cursor, i: u16) -> String {
+    let mut buf = [0u16; 64];
+    let mut bytes: i16 = 0;
+    // SAFETY: the buffer and its length in bytes are this call's own, and the handle is the cursor's.
+    let done = unsafe {
+        sys::SQLColAttributeW(
+            cursor.as_stmt_ref().as_sys(),
+            i,
+            sys::Desc::TypeName,
+            buf.as_mut_ptr() as Pointer,
+            i16::try_from(std::mem::size_of_val(&buf)).unwrap_or(i16::MAX),
+            &mut bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if done != sys::SqlReturn::SUCCESS && done != sys::SqlReturn::SUCCESS_WITH_INFO {
+        return String::new();
+    }
+    let len = (usize::try_from(bytes).unwrap_or(0) / 2).min(buf.len());
+    String::from_utf16_lossy(&buf[..len]).to_lowercase()
+}
+
 /// The rows of `cursor`, at most `most`; `Err` inside for a column read nowhere here.
-fn read(cursor: &mut impl Cursor, most: usize) -> Result<Result<Rows, String>, odbc_api::Error> {
+fn read(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<Rows, String>, odbc_api::Error> {
     let n = u16::try_from(cursor.num_result_cols()?).unwrap_or(0);
     let mut columns = vec![];
     for i in 1..=n {
@@ -310,59 +400,111 @@ fn read(cursor: &mut impl Cursor, most: usize) -> Result<Result<Rows, String>, o
         if matches!(ty, DataType::Binary { .. } | DataType::Varbinary { .. } | DataType::LongVarbinary { .. }) {
             return Ok(Err(format!("第 {i} 列“{name}”是二进制数据，这里读不出来：在 sql 里把它转成文字（比如十六进制）")));
         }
-        let unsigned = matches!(ty, DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt) && cursor.column_is_unsigned(i)?;
-        columns.push((name, ty, unsigned));
+        let how = match ty {
+            DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt => {
+                if cursor.column_is_unsigned(i)? { How::Unsigned } else { How::Signed }
+            }
+            DataType::Real | DataType::Float { .. } | DataType::Double => How::Float,
+            DataType::Bit => How::Bit,
+            DataType::Date => How::Date,
+            // A time with its zone: in UTC where the driver drops the zone, else as the server writes it, zone and all.
+            DataType::Timestamp { .. } if matches!(dbms, Dbms::Oracle | Dbms::Postgres) && zoned(&type_name(cursor, i)) => How::StampUtc,
+            DataType::Timestamp { .. } if zoned(&type_name(cursor, i)) => How::Text,
+            DataType::Timestamp { .. } => How::Stamp,
+            DataType::Decimal { scale: 0, .. } | DataType::Numeric { scale: 0, .. } if dbms == Dbms::Oracle => How::Whole,
+            DataType::Decimal { scale, .. } | DataType::Numeric { scale, .. } if dbms == Dbms::Oracle && scale > 0 => {
+                How::Scaled(usize::try_from(scale).unwrap_or(0))
+            }
+            DataType::Other { data_type: sys::SqlDataType::EXT_GUID, .. } => How::Guid,
+            DataType::Char { .. } | DataType::Varchar { .. } | DataType::WChar { .. } | DataType::WVarchar { .. }
+                if dbms == Dbms::Postgres && type_name(cursor, i) == "bool" =>
+            {
+                How::Flag
+            }
+            _ => How::Text,
+        };
+        columns.push((name, how));
     }
     let mut rows = vec![];
     let mut text = vec![];
     while rows.len() < most {
         let Some(mut row) = cursor.next_row()? else { break };
         let mut values = Vec::with_capacity(columns.len());
-        for (i, (_, ty, unsigned)) in (1..).zip(&columns) {
-            let v = match ty {
-                DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt if *unsigned => {
+        for (i, (_, how)) in (1..).zip(&columns) {
+            let mut text_of = |row: &mut odbc_api::CursorRow| -> Result<Option<String>, odbc_api::Error> {
+                Ok(row.get_wide_text(i, &mut text)?.then(|| String::from_utf16_lossy(&text)))
+            };
+            let v = match how {
+                How::Unsigned => {
                     let mut x = Nullable::<u64>::null();
                     row.get_data(i, &mut x)?;
                     x.into_opt().map(|v| json!(v))
                 }
-                DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt => {
+                How::Signed => {
                     let mut x = Nullable::<i64>::null();
                     row.get_data(i, &mut x)?;
                     x.into_opt().map(|v| json!(v))
                 }
-                DataType::Real | DataType::Float { .. } | DataType::Double => {
+                How::Float => {
                     let mut x = Nullable::<f64>::null();
                     row.get_data(i, &mut x)?;
-                    x.into_opt().map(float)
+                    // Oracle says a number of no declared kind (`count(*)`, `1`) is a float: a whole one is an integer.
+                    x.into_opt().map(|f| match f {
+                        f if dbms == Dbms::Oracle && f.fract() == 0.0 && f.abs() < 9e15 => json!(f as i64),
+                        f => float(f),
+                    })
                 }
-                DataType::Bit => {
+                How::Bit => {
                     let mut x = Nullable::<Bit>::null();
                     row.get_data(i, &mut x)?;
-                    x.into_opt().map(|b| json!(b.as_bool()))
+                    // Not `as_bool`, which panics on a byte other than 0 and 1, as Oracle's driver gives.
+                    x.into_opt().map(|b| json!(b.0 != 0))
                 }
-                DataType::Date => {
+                How::Date => {
                     let mut x = Nullable::<sys::Date>::null();
                     row.get_data(i, &mut x)?;
                     x.into_opt().map(|d| json!(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)))
                 }
                 // Postgres's way on every kind: MySQL's own driver writes a column's every digit (`30.500`), but
                 // MariaDB's ODBC driver says a `DATETIME(3)` has none, so how many there are is not known here.
-                DataType::Timestamp { .. } => {
+                How::Stamp => {
                     let mut x = Nullable::<sys::Timestamp>::null();
                     row.get_data(i, &mut x)?;
                     x.into_opt().map(|t| json!(stamp(&t)))
                 }
-                // In small letters, as Postgres and the uuid standard write it; drivers hand it over in capitals.
-                DataType::Other { data_type: sys::SqlDataType::EXT_GUID, .. } => {
-                    row.get_wide_text(i, &mut text)?.then(|| json!(String::from_utf16_lossy(&text).to_lowercase()))
+                How::StampUtc => {
+                    let mut x = Nullable::<sys::Timestamp>::null();
+                    row.get_data(i, &mut x)?;
+                    x.into_opt().map(|t| json!(format!("{}+00", stamp(&t))))
                 }
-                _ => row.get_wide_text(i, &mut text)?.then(|| json!(String::from_utf16_lossy(&text))),
+                How::Whole => text_of(&mut row)?.map(|t| t.parse::<i64>().map_or_else(|_| json!(t), |n| json!(n))),
+                How::Scaled(scale) => text_of(&mut row)?.map(|t| json!(scaled(&t, *scale))),
+                How::Flag => text_of(&mut row)?.map(|t| json!(matches!(t.as_str(), "1" | "t" | "true"))),
+                // In small letters, as Postgres and the uuid standard write it; drivers hand it over in capitals.
+                How::Guid => text_of(&mut row)?.map(|t| json!(t.to_lowercase())),
+                How::Text => text_of(&mut row)?.map(|t| json!(t)),
             };
             values.push(v.unwrap_or(Value::Null));
         }
         rows.push(values);
     }
-    Ok(Ok((columns.into_iter().map(|(name, _, _)| name).collect(), rows)))
+    Ok(Ok((columns.into_iter().map(|(name, _)| name).collect(), rows)))
+}
+
+/// Whether `NLS_LANG` (`language_territory.charset`) names UTF-8 as the client's character set.
+fn utf8_client(nls_lang: Option<&str>) -> bool {
+    nls_lang.and_then(|v| v.rsplit_once('.')).is_some_and(|(_, set)| matches!(set.to_ascii_uppercase().as_str(), "AL32UTF8" | "UTF8"))
+}
+
+/// A decimal as Oracle writes it, with `scale` digits after the point and one before it.
+fn scaled(text: &str, scale: usize) -> String {
+    let (sign, digits) = text.strip_prefix('-').map_or(("", text), |d| ("-", d));
+    if !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return text.to_string();
+    }
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let whole = if whole.is_empty() { "0" } else { whole };
+    format!("{sign}{whole}.{part:0<scale$}")
 }
 
 fn float(f: f64) -> Value {
@@ -388,6 +530,10 @@ fn param(v: &Value, dbms: Dbms) -> Box<dyn InputParameter> {
     match v {
         Value::Null => Box::new(VarWCharBox::null()),
         Value::Bool(b) if dbms == Dbms::Postgres => wide(if *b { "true" } else { "false" }),
+        // Oracle's driver refuses a 64-bit integer (an error with no words): numbers go as their digits, which the
+        // server reads by the column's type.
+        Value::Bool(b) if dbms == Dbms::Oracle => wide(if *b { "1" } else { "0" }),
+        Value::Number(n) if dbms == Dbms::Oracle => wide(&n.to_string()),
         Value::Bool(b) => Box::new(i64::from(*b)),
         Value::Number(n) => match (n.as_i64(), n.as_f64()) {
             (Some(i), _) => Box::new(i),
@@ -513,6 +659,8 @@ type Job = Box<dyn FnOnce(&mut Link) + Send>;
 pub struct Odbc {
     /// The connection's thread takes these in order; `None` once it is closed.
     jobs: Option<mpsc::Sender<Job>>,
+    /// Closed when the thread has ended its connection.
+    ended: mpsc::Receiver<()>,
     running: Slot,
     deadline: Option<Instant>,
     dbms: Dbms,
@@ -544,6 +692,7 @@ impl Odbc {
         let failed = |why: &str| format!("系统“{name}”的数据库（ODBC）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
+        let (ending, ended) = mpsc::channel::<()>();
         let running: Slot = Arc::default();
         let slot = running.clone();
         let conn = conn.to_string();
@@ -551,6 +700,8 @@ impl Odbc {
         std::thread::Builder::new()
             .name("odbc".into())
             .spawn(move || {
+                // Dropped after the link, once its connection has ended.
+                let _ending = ending;
                 let opened = (|| -> Result<(Link, String, char, String, String), odbc_api::Error> {
                     let env = odbc_api::environment()?;
                     let options = ConnectionOptions { login_timeout_sec: Some(u32::try_from(seconds).unwrap_or(u32::MAX)), ..ConnectionOptions::default() };
@@ -569,6 +720,11 @@ impl Odbc {
                         Err(_) => String::new(),
                     };
                     let mut link = Link { db: std::mem::ManuallyDrop::new(db), running: slot, dbms: Dbms::of(&dbms_name), set: None };
+                    if let Some(setup) = link.dbms.setup() {
+                        // Kept: a setting Postgres sets inside a transaction goes if that is undone.
+                        link.batch(setup)?;
+                        link.db.commit().into_result(&*link.db)?;
+                    }
                     let schema = match link.dbms.schema_query() {
                         Some(ask) => {
                             let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
@@ -618,10 +774,15 @@ impl Odbc {
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(failed("服务器没有回应")),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failed("连接的线程意外结束了")),
         };
-        let _ = dbms_name;
+        // Oracle's client reads text in the character set `NLS_LANG` names, ASCII when it names none: Chinese in a
+        // `VARCHAR2` would read as `????` (and be written back so). Its own setting, read when the driver loads.
+        if Dbms::of(&dbms_name) == Dbms::Oracle && !utf8_client(std::env::var("NLS_LANG").ok().as_deref()) {
+            return Err(failed("Oracle 的驱动按服务器环境变量 NLS_LANG 里的字符集读文字，不是 UTF-8 时中文会读成问号：服务器的环境里要加上 NLS_LANG=.AL32UTF8"));
+        }
         // The limit it was opened with holds for the first statements too, until the caller sets its own.
         Ok(Odbc {
             jobs: Some(jobs),
+            ended,
             running,
             deadline: Some(until),
             dbms: Dbms::of(&dbms_name),
@@ -700,7 +861,7 @@ impl Odbc {
         let said = clean(&message(rec), &self.secrets);
         let kind = self.dbms.name();
         let fail = match (rec.state.as_str(), self.dbms, rec.native_error) {
-            ("40001" | "40P01", _, _) => Fail { said: format!("这次运行和别的运行冲突（死锁，或者读过的数据被别的运行先改了），{kind} 撤回了这一次：请再试一次。"), ends: Ends::Stale },
+            ("40001" | "40P01", _, _) | (_, Dbms::Oracle, 8177 | 60) => Fail { said: format!("这次运行和别的运行冲突（死锁，或者读过的数据被别的运行先改了），{kind} 撤回了这一次：请再试一次。"), ends: Ends::Stale },
             ("25006", _, _) => Fail::statement("这里只能查询，不能改数据。"),
             (s, _, _) if s.starts_with("08") => return self.lost(),
             (_, Dbms::Mysql | Dbms::Mariadb, 1205) | (_, Dbms::SqlServer, 1222) | ("HYT00", _, _) => {
@@ -720,7 +881,7 @@ impl Odbc {
     }
 
     fn simple(&mut self, text: &str) -> Result<(), Fail> {
-        let text = savepoint(text, self.dbms).unwrap_or_else(|| text.to_string());
+        let text = savepoint(text, self.dbms).unwrap_or_else(|| names(text, self.dbms));
         if text.is_empty() {
             return Ok(());
         }
@@ -753,9 +914,14 @@ impl Odbc {
 }
 
 impl Drop for Odbc {
-    /// The thread ends with the channel, after whatever it is doing; what was left open is undone as it ends.
+    /// The thread ends with the channel, after whatever it is doing; what was left open is undone as it ends. A
+    /// connection still of use is waited for that long, as it is quick: a driver whose process ends while it is still
+    /// closing a connection may crash (Oracle's does).
     fn drop(&mut self) {
         self.jobs = None;
+        if !self.broken {
+            let _ = self.ended.recv_timeout(GRACE);
+        }
     }
 }
 
@@ -824,7 +990,7 @@ impl Driver for Odbc {
         let first = first_word(text);
         let dbms = self.dbms;
         let values: Vec<Value> = params.to_vec();
-        let text = text.to_string();
+        let text = names(text, dbms);
         let most = crate::appdata::MAX_ROWS + 1;
         let last_id = want == Want::Run && (first == "insert" || first == "replace");
         let got = self.call(move |link| {
@@ -932,6 +1098,12 @@ mod tests {
         assert_eq!(savepoint("RELEASE SAVEPOINT hc_run", Dbms::Oracle).as_deref(), Some(""));
         assert_eq!(savepoint("SAVEPOINT hc_run", Dbms::Postgres), None);
         assert_eq!(savepoint("CREATE TABLE t(x INT)", Dbms::SqlServer), None);
+        assert_eq!(names("SELECT name FROM _hc_migrations", Dbms::Oracle), "SELECT name FROM \"_hc_migrations\"");
+        assert_eq!(names("SELECT name FROM _hc_migrations", Dbms::Postgres), "SELECT name FROM _hc_migrations");
+        assert_eq!([scaled("12.3", 2), scaled("-.5", 2), scaled("7", 2), scaled("1.25", 2)], ["12.30", "-0.50", "7.00", "1.25"]);
+        assert!(utf8_client(Some(".AL32UTF8")) && utf8_client(Some("SIMPLIFIED CHINESE_CHINA.al32utf8")));
+        assert!(!utf8_client(None) && !utf8_client(Some("AMERICAN_AMERICA.ZHS16GBK")) && !utf8_client(Some("AMERICAN")));
+        assert!(zoned("timestamptz") && zoned("timestamp with local time zone") && !zoned("timestamp without time zone"));
     }
 
     #[test]
