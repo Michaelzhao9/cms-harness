@@ -11,12 +11,14 @@ use crate::App;
 use crate::db::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 
 /// A wrapped project's text files may be as large as its binaries: built scripts often pass 1 MB.
 const MAX_TEXT: usize = site::MAX_BINARY_BYTES;
 /// Where binaries go beside the database (`blobs::on_disk`), a text file may be this large: it is read whole.
 const MAX_TEXT_ON_DISK: u64 = 64 << 20;
+/// And all of a project's text files together: they go into rows of the database, in one transaction.
+pub const MAX_TEXTS_ON_DISK: u64 = 512 << 20;
 /// Folders a build leaves its output in.
 const BUILT: [&str; 5] = ["dist", "build", "out", "_site", "www"];
 /// Lines of a list in a report; a longer list says how many more there are.
@@ -33,10 +35,27 @@ const MAX_LITERAL: usize = 300;
 /// as it came), what was found in them, whether it routes itself, and the files no page reaches, which are kept
 /// but held back from visitors (`mark`).
 pub struct Wrapped {
-    pub files: Vec<(String, site::Stored)>,
+    pub files: Vec<(String, Brought)>,
     pub report: Value,
     pub routes_itself: bool,
     pub held_back: Vec<String>,
+}
+
+/// A file a wrap brings, as its row will hold it: in memory, or, a text where binaries go beside the database, in
+/// a file of its own there until it is staged, so that no more than one text of a project is in memory at a time.
+pub enum Brought {
+    Here(site::Stored),
+    Aside(crate::blobs::Written),
+}
+
+impl Brought {
+    /// As its row will hold it; a text kept aside is read back.
+    pub fn stored(&self) -> Result<std::borrow::Cow<'_, site::Stored>, String> {
+        match self {
+            Brought::Here(s) => Ok(std::borrow::Cow::Borrowed(s)),
+            Brought::Aside(w) => w.text().map(|t| std::borrow::Cow::Owned(site::Stored::Text(t))),
+        }
+    }
 }
 
 fn ext(path: &str) -> &str {
@@ -374,15 +393,18 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
 /// and today's byte limits hold.
 ///
 /// A zip that is not to be trusted is refused whole, before anything is written, by what its central directory
-/// says: more than `site::MAX_ENTRIES` entries, a name that climbs out of its folder, a link, a name twice, a text
-/// file over what is read whole, or more than the disk has room for. One whose files are not as long as it says is
+/// says: more than `site::MAX_ENTRIES` entries (as its end records say, before it is parsed), a name that climbs out
+/// of its folder, a link, a name twice, a text file over what is read whole, texts over `MAX_TEXTS_ON_DISK` in all,
+/// sizes that add up past what a number holds, or more than the disk has room for (a text counted twice). One whose files are not as long as it says is
 /// refused as it is read; what was written of it by then no row names, and goes in the next sweep after its grace.
 pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::path::Path>) -> Result<Wrapped, String> {
     let bad_zip = |e: zip::result::ZipError| format!("压缩包读不出来：{e}。请上传 zip 格式的压缩包。");
     let refused = |why: String| format!("这个压缩包没有放进来，网站上的文件一个都没动：{why}");
     // How many entries it says it has, before they are read: reading them takes memory for each.
-    if let Some(n) = declared_entries(&mut zip).filter(|n| *n > site::MAX_ENTRIES as u64) {
-        return Err(refused(format!("里面有 {n} 项，一次最多 {} 项。", site::MAX_ENTRIES)));
+    match declared_entries(&mut zip) {
+        Some(u64::MAX) => return Err(refused("压缩包结尾的 zip64 记录不在它该在的地方，看不出里面有多少项：压缩包坏了，或者不可信。".into())),
+        Some(n) if n > site::MAX_ENTRIES as u64 => return Err(refused(format!("压缩包结尾写着里面有 {n} 项，一次最多 {} 项。", site::MAX_ENTRIES))),
+        _ => {}
     }
     let mut zip = zip::ZipArchive::new(zip).map_err(bad_zip)?;
     if zip.len() > site::MAX_ENTRIES {
@@ -444,28 +466,47 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
             _ => wanted.push((*i, path.to_string(), *size)),
         }
     }
-    let binaries: u64 = wanted.iter().filter(|(_, p, _)| site::is_binary(p)).map(|(_, _, n)| n).sum();
+    // What it says it holds, added up where nothing wraps: a sum past what a number holds refuses it.
+    let sum = |binary: bool| wanted.iter().filter(|(_, p, _)| site::is_binary(p) == binary).try_fold(0u64, |all, (_, _, n)| all.checked_add(*n));
+    let (Some(binaries), Some(texts)) = (sum(true), sum(false)) else {
+        return Err(refused("里面的文件写的长度加起来大得数不过来：压缩包坏了，或者不可信。".into()));
+    };
     let mb = |n: u64| n.div_ceil(1 << 20);
     match files {
         Some(dir) => {
+            if texts > MAX_TEXTS_ON_DISK {
+                return Err(refused(format!("里面的文本文件（网页、脚本、样式、数据）共 {} MB，一次最多 {} MB。", mb(texts), MAX_TEXTS_ON_DISK >> 20)));
+            }
+            // A text takes the disk twice: kept aside until it is staged, then in its row.
             let room = crate::blobs::room(dir)?;
-            if binaries > room {
-                return Err(refused(format!("里面的图片等文件共 {} MB，磁盘上还能放 {} MB（要留出 2 GB 或 5%）。", mb(binaries), mb(room))));
+            if binaries + 2 * texts > room {
+                return Err(refused(format!("里面的图片等文件共 {} MB、文本文件共 {} MB（要占两份），磁盘上还能放 {} MB（要留出 2 GB 或 5%）。", mb(binaries), mb(texts), mb(room))));
             }
         }
         None => {
-            let total: u64 = wanted.iter().map(|(_, _, n)| n).sum();
-            if total > site::MAX_BUNDLE_BYTES as u64 {
-                return Err(refused(crate::blobs::closed(&format!("这个项目解压后有 {} MB（图片等文件 {} MB）", mb(total), mb(binaries)))));
+            if binaries + texts > site::MAX_BUNDLE_BYTES as u64 {
+                return Err(refused(crate::blobs::closed(&format!("这个项目解压后有 {} MB（图片等文件 {} MB）", mb(binaries + texts), mb(binaries)))));
             }
         }
     }
 
-    let mut texts: Vec<(String, String)> = vec![];
-    let mut binaries: Vec<(String, site::Stored)> = vec![];
+    // Each file is read once, as it is stored: no more bytes than it says it holds, and each text checked, and
+    // what it asks of a back end read, while it is the only one in memory. Nothing is changed: whether the project
+    // routes itself is only read.
+    let base = if end.is_empty() { String::new() } else { format!("/{end}") };
+    let (mut calls, mut inline, mut routes, mut home) = (0usize, 0usize, false, false);
+    let limit = if files.is_some() { MAX_TEXT_ON_DISK as usize } else { MAX_TEXT };
+    let mut brought: Vec<(String, Brought)> = vec![];
     let mut put: Vec<crate::blobs::Written> = vec![];
     for (i, path, size) in wanted {
         let lied = || refused(format!("“{path}”的长度和压缩包里写的 {size} 字节不一样：压缩包坏了，或者不可信。"));
+        // A page is the project's own, never a template of this server's (`site::as_is`): only its path is checked.
+        // So is a binary beside the database, which may be of any kind.
+        let at = stored(end, &path);
+        if let Err(e) = site::check_path(&at) {
+            skip(&path, e);
+            continue;
+        }
         // A way of packing this server does not read (an encrypted file, another compression) leaves that file out.
         let mut f = match zip.by_index(i) {
             Ok(f) => f,
@@ -474,82 +515,79 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
                 continue;
             }
         };
-        // Read at most one byte past what it says it is. A file whose bytes are not what its header says (their
-        // checksum) refuses the zip.
+        // Read at most one byte past what it says it is, as it inflates: a file that says little and inflates to
+        // much costs what it says. A file whose bytes are not what its header says (their checksum) refuses the zip.
         let mut f = (&mut f).take(size + 1);
-        match (site::is_binary(&path), files) {
-            (true, Some(dir)) => {
-                let mut w = crate::blobs::Writer::new(dir)?;
-                std::io::copy(&mut f, &mut w).map_err(|e| refused(format!("“{path}”读不出来：{e}")))?;
-                if w.size() != size {
-                    return Err(lied());
-                }
-                let written = w.finish()?;
-                binaries.push((path, site::Stored::Blob(written.blob.clone())));
-                put.push(written);
+        if let (true, Some(dir)) = (site::is_binary(&path), files) {
+            let mut w = crate::blobs::Writer::new(dir)?;
+            std::io::copy(&mut f, &mut w).map_err(|e| refused(format!("“{path}”读不出来：{e}")))?;
+            if w.size() != size {
+                return Err(lied());
             }
-            (binary, _) => {
-                let mut data = Vec::with_capacity(size.min(MAX_TEXT_ON_DISK) as usize);
-                match f.read_to_end(&mut data) {
-                    Err(e) => return Err(refused(format!("“{path}”读不出来：{e}"))),
-                    Ok(n) if n as u64 != size => return Err(lied()),
-                    Ok(_) => {}
-                }
-                if binary {
-                    use base64::Engine;
-                    binaries.push((path, site::Stored::Text(base64::engine::general_purpose::STANDARD.encode(&data))));
-                } else {
-                    match String::from_utf8(data) {
-                        Ok(text) => texts.push((path, text)),
-                        Err(_) => skip(&path, "不是 UTF-8 文本".into()),
-                    }
-                }
-            }
+            let written = w.finish()?;
+            brought.push((at, Brought::Here(site::Stored::Blob(written.blob.clone()))));
+            put.push(written);
+            continue;
         }
-    }
-    // Under their names and on the disk before a row names any of them (`blobs::place`), all at once.
-    if let Some(dir) = files {
-        crate::blobs::place(dir, put)?;
-    }
-
-    let base = if end.is_empty() { String::new() } else { format!("/{end}") };
-    // Nothing is changed: what the files ask of a back end, and whether the project routes itself, is only read.
-    let (mut calls, mut inline, mut routes) = (0usize, 0usize, false);
-    for (path, text) in &texts {
+        // Grown as it is read, never to what it says.
+        let mut data = vec![];
+        match f.read_to_end(&mut data) {
+            Err(e) => return Err(refused(format!("“{path}”读不出来：{e}"))),
+            Ok(n) if n as u64 != size => return Err(lied()),
+            Ok(_) => {}
+        }
+        if site::is_binary(&path) {
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+            match site::check_file_within(&at, &b64, limit) {
+                Ok(()) => brought.push((at, Brought::Here(site::Stored::Text(b64)))),
+                Err(e) => skip(&path, e),
+            }
+            continue;
+        }
+        let Ok(text) = String::from_utf8(data) else {
+            skip(&path, "不是 UTF-8 文本".into());
+            continue;
+        };
         let (parse_as, scripts) = match path.ends_with(".html") {
-            true => (INLINE, inline_scripts(text)),
-            false if is_script(path) => (path.as_str(), vec![text.as_str()]),
-            false => continue,
+            true => (INLINE, inline_scripts(&text)),
+            false if is_script(&path) => (path.as_str(), vec![text.as_str()]),
+            false => ("", vec![]),
         };
         inline += if parse_as == INLINE { scripts.len() } else { 0 };
         for js in scripts {
             calls += calls_in(parse_as, js);
             routes |= routes_itself(js);
         }
-    }
-    // A project that changes the address by itself draws every address from its home page (`pages`).
-    let routes_itself = routes && texts.iter().any(|(p, _)| p == "index.html");
-
-    let to_disk = files.is_some();
-    let mut files = vec![];
-    for (path, content) in texts.into_iter().map(|(p, t)| (p, site::Stored::Text(t))).chain(binaries) {
-        // A page is the project's own, never a template of this server's (`site::as_is`): only its path is checked.
-        // So is a binary beside the database, which may be of any kind.
-        let at = stored(end, &path);
-        let fits = match &content {
-            _ if path.ends_with(".html") => site::check_path(&at),
-            site::Stored::Blob(_) => site::check_path(&at),
-            site::Stored::Text(t) => site::check_file_within(&at, t, if to_disk { MAX_TEXT_ON_DISK as usize } else { MAX_TEXT }),
-        };
-        match fits {
-            Ok(()) => files.push((at, content)),
-            Err(e) => skipped.push(json!({ "path": path, "why": e })),
+        home |= path == "index.html";
+        if !path.ends_with(".html") {
+            if let Err(e) = site::check_file_within(&at, &text, limit) {
+                skip(&path, e);
+                continue;
+            }
+        }
+        match files {
+            Some(dir) => {
+                let mut w = crate::blobs::Writer::new(dir)?;
+                w.write_all(text.as_bytes()).map_err(|e| format!("把“{path}”放到一边失败：{e}"))?;
+                brought.push((at, Brought::Aside(w.finish()?)));
+            }
+            None => brought.push((at, Brought::Here(site::Stored::Text(text)))),
         }
     }
+    // Under their names and on the disk before a row names any of them (`blobs::place`), all at once.
+    if let Some(dir) = files {
+        crate::blobs::place(dir, put)?;
+    }
+    // A project that changes the address by itself draws every address from its home page (`pages`).
+    let routes_itself = routes && home;
+    let files = brought;
+
     // Kept, and handed back on take-out, but not served: such files often hold passwords or keys.
     let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-    let mut held_back: Vec<String> = unreached(&paths, &mut |i| match &files[i].1 {
-        site::Stored::Text(t) if !site::is_binary(&files[i].0) => Some(t.clone()),
+    let mut held_back: Vec<String> = unreached(&paths, &mut |i| match files[i].1.stored().as_deref() {
+        // One that cannot be read back names nothing: what it would reach stays held back.
+        Ok(site::Stored::Text(t)) if !site::is_binary(&files[i].0) => Some(t.clone()),
         _ => None,
     })
     .into_iter()
@@ -590,30 +628,44 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
     Ok(Wrapped { files, report, routes_itself, held_back })
 }
 
-/// How many entries a zip's end record says it has (its zip64 record's, where that says so), read from its last
-/// 64 KiB; `None` when no end record is found there (`zip` then says what is wrong).
+/// How many entries a zip says it has, read from its end as `zip` reads it, before the archive is: the most that any
+/// end record in its last 64 KiB says (`zip` tries each in turn), and, where a zip64 locator stands before one, its
+/// zip64 record's count too, whatever the end record says. `None` when no end record is there (`zip` then says what
+/// is wrong); `u64::MAX` when one of its fields is at its limit and its zip64 record is neither just before its
+/// locator nor where the locator says, so that the count cannot be known without parsing.
 fn declared_entries<R: Read + std::io::Seek>(r: &mut R) -> Option<u64> {
     use std::io::SeekFrom;
     let len = r.seek(SeekFrom::End(0)).ok()?;
-    let from = len.saturating_sub(22 + 0xFFFF);
+    // The end record and its comment, and before it the zip64 locator (20 bytes) and record (56).
+    let from = len.saturating_sub(22 + 4 + (1 << 16) + 20 + 56);
     r.seek(SeekFrom::Start(from)).ok()?;
     let mut tail = vec![];
     r.take(len - from).read_to_end(&mut tail).ok()?;
-    let _ = r.seek(SeekFrom::Start(0));
-    let at = (0..tail.len().saturating_sub(21)).rev().find(|&i| tail[i..].starts_with(b"PK\x05\x06"))?;
-    let le16 = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as u64;
-    let n = le16(&tail[at + 10..]);
-    if n != 0xFFFF || at < 20 || !tail[at - 20..].starts_with(b"PK\x06\x07") {
-        return Some(n);
+    let le = |b: &[u8], n: usize| b[..n].iter().rev().fold(0u64, |v, x| v << 8 | *x as u64);
+    let mut most = None;
+    for at in (0..tail.len().saturating_sub(21)).filter(|&i| tail[i..].starts_with(b"PK\x05\x06")) {
+        let end = &tail[at..];
+        let mut n = le(&end[8..], 2).max(le(&end[10..], 2));
+        let limit = n == 0xFFFF || le(&end[12..], 4) == 0xFFFF_FFFF || le(&end[16..], 4) == 0xFFFF_FFFF;
+        if at >= 20 && tail[at - 20..].starts_with(b"PK\x06\x07") {
+            let loc = at - 20;
+            let mut rec = [0u8; 56];
+            let found = if loc >= 56 && tail[loc - 56..].starts_with(b"PK\x06\x06") {
+                rec.copy_from_slice(&tail[loc - 56..loc]);
+                true
+            } else {
+                r.seek(SeekFrom::Start(le(&tail[loc + 8..], 8))).is_ok() && r.read_exact(&mut rec).is_ok() && rec.starts_with(b"PK\x06\x06")
+            };
+            match found {
+                true => n = n.max(le(&rec[24..], 8)).max(le(&rec[32..], 8)),
+                false if limit => n = u64::MAX,
+                false => {}
+            }
+        }
+        most = most.max(Some(n));
     }
-    // The zip64 end record, where the locator before the end record says it is.
-    let off = u64::from_le_bytes(tail[at - 12..at - 4].try_into().ok()?);
-    let mut rec = [0u8; 40];
-    r.seek(SeekFrom::Start(off)).ok()?;
-    let read = r.read_exact(&mut rec);
     let _ = r.seek(SeekFrom::Start(0));
-    read.ok()?;
-    rec.starts_with(b"PK\x06\x06").then(|| u64::from_le_bytes(rec[32..40].try_into().unwrap_or_default()))
+    most
 }
 
 /// Records, as drafts like the files, what a wrap brought into `end` (`""`: the site itself): that it holds a front

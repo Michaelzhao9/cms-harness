@@ -336,7 +336,7 @@ pub(super) fn write_site_file(conn: &Connection, actor: &Actor, a: WriteSiteFile
 /// Stages a checked file as a draft, hand edits from the canvas following their elements into it.
 pub(super) fn store_site_file(conn: &Connection, actor: &Actor, path: &str, content: String, note: &str, replace_hand_edits: bool) -> Result<(), String> {
     let files = [(path.to_string(), content)];
-    let canvas = follow_hand_edits(conn, files.iter().map(|(p, c)| (p.as_str(), c.as_str())), replace_hand_edits)?;
+    let canvas = follow_hand_edits(conn, files.iter().map(|(p, c)| Ok((p.as_str(), c.as_str()))), replace_hand_edits)?;
     changes::stage_file(conn, actor, path, &files[0].1, note)?;
     if let Some(doc) = canvas {
         changes::save_draft(conn, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
@@ -373,13 +373,17 @@ pub(super) fn edit_site_file(conn: &Connection, actor: &Actor, a: EditSiteFile) 
 
 /// Hand edits from the canvas follow their elements into new file contents; the AI may not drop them without
 /// the user's say (`replace`). Returns the canvas document to save when it changed.
-pub(super) fn follow_hand_edits<'a>(conn: &Connection, files: impl IntoIterator<Item = (&'a str, &'a str)>, replace: bool) -> Result<Option<Value>, String> {
+pub(super) fn follow_hand_edits<'a, S: AsRef<str>>(conn: &Connection, files: impl IntoIterator<Item = Result<(&'a str, S), String>>, replace: bool) -> Result<Option<Value>, String> {
     let canvas = changes::setting(conn, crate::canvas::KEY, true);
     let mut doc = canvas.clone();
     let mut lost = vec![];
-    for (path, content) in files.into_iter().filter(|(p, _)| p.ends_with(".html")) {
+    for file in files {
+        let (path, content) = file?;
+        if !path.ends_with(".html") {
+            continue;
+        }
         let old = crate::site::file(conn, crate::site::Mode::Preview, path)?.unwrap_or_default();
-        let (moved, gone) = crate::canvas::remap(&doc, path, &old, content);
+        let (moved, gone) = crate::canvas::remap(&doc, path, &old, content.as_ref());
         doc = moved;
         lost.extend(gone);
     }
@@ -396,22 +400,25 @@ pub(super) fn follow_hand_edits<'a>(conn: &Connection, files: impl IntoIterator<
 /// The files a wrap would change (`files`, as it brings them) or delete (`gone`) whose present content was last
 /// written on the canvas (`canvas::BY_HAND`: by hand, taken back or done again, a page made there, or its looks
 /// written in at publish): the draft's note, else the note of the copy that went live last.
-fn made_by_hand(conn: &Connection, files: &[(String, crate::site::Stored)], gone: &[String]) -> Result<Vec<String>, String> {
+fn made_by_hand(conn: &Connection, files: &[(String, crate::wrap::Brought)], gone: &[String]) -> Result<Vec<String>, String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut out = vec![];
-    // Each as its row would hold it: a text, a binary's base64, or a reference.
-    let brought = files.iter().map(|(p, c)| (p.as_str(), Some(match c {
-        crate::site::Stored::Text(t) => json!(t).to_string(),
-        crate::site::Stored::Blob(b) => json!(b).to_string(),
-    })));
+    let brought = files.iter().map(|(p, c)| (p.as_str(), Some(c)));
     for (path, new) in brought.chain(gone.iter().map(|p| (p.as_str(), None))) {
         let row: Option<(Option<String>, bool, Option<String>)> = conn
             .query_row("SELECT coalesce(draft, published), draft IS NOT NULL OR draft_deleted = 1, draft_note FROM site_files WHERE path = ?1 AND draft_deleted = 0", [path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(fail)?;
         let Some((now, drafted, draft_note)) = row else { continue };
-        if new.as_deref().zip(now.as_deref()).is_some_and(|(new, now)| crate::site::same_content(path, now, new)) {
-            continue;
+        // As its row would hold it (a text, a binary's base64, or a reference), read only where there is a row.
+        if let (Some(new), Some(now)) = (new, now.as_deref()) {
+            let new = match &*new.stored()? {
+                crate::site::Stored::Text(t) => json!(t).to_string(),
+                crate::site::Stored::Blob(b) => json!(b).to_string(),
+            };
+            if crate::site::same_content(path, now, &new) {
+                continue;
+            }
         }
         let last = match drafted {
             true => draft_note,
@@ -446,7 +453,7 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
     }
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
     crate::ends::check_inside(&sys.name, conn, &paths)?;
-    let canvas = follow_hand_edits(conn, files.iter().map(|(p, c)| (p.as_str(), c.as_str())), a.replace_hand_edits)?;
+    let canvas = follow_hand_edits(conn, files.iter().map(|(p, c)| Ok((p.as_str(), c.as_str()))), a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let mut deleted = 0;
@@ -510,11 +517,14 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
         return Err(format!("这个项目里没有一个文件能放进来：{}", wrapped.report["skipped"]));
     }
     let paths: Vec<String> = wrapped.files.iter().map(|(p, _)| p.clone()).collect();
-    let texts = wrapped.files.iter().filter_map(|(p, c)| match c {
-        crate::site::Stored::Text(t) => Some((p.as_str(), t.as_str())),
-        crate::site::Stored::Blob(_) => None,
+    // One page at a time: a text kept aside is read back only when it is its turn.
+    let pages = wrapped.files.iter().filter(|(p, _)| p.ends_with(".html")).map(|(p, c)| {
+        c.stored().map(|c| match c.into_owned() {
+            crate::site::Stored::Text(t) => (p.as_str(), t),
+            crate::site::Stored::Blob(_) => (p.as_str(), String::new()),
+        })
     });
-    let canvas = follow_hand_edits(conn, texts, a.replace_hand_edits)?;
+    let canvas = follow_hand_edits(conn, pages, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let ends = crate::ends::load(conn, true);
     let mut gone: Vec<String> = vec![];
@@ -548,7 +558,7 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     }
     let mut written = 0;
     for (path, content) in &wrapped.files {
-        written += changes::stage_file(&tx, actor, path, content, note)? as usize;
+        written += changes::stage_file(&tx, actor, path, &*content.stored()?, note)? as usize;
     }
     crate::wrap::mark(&tx, actor, end, &wrapped, note)?;
     if let Some(doc) = canvas {

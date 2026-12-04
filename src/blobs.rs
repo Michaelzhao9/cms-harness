@@ -102,6 +102,14 @@ pub struct Written {
     pub blob: Blob,
 }
 
+impl Written {
+    /// The text written, read back from where it waits (a text a wrap keeps aside until it is staged).
+    pub(crate) fn text(&self) -> Result<String, String> {
+        let tmp = self.tmp.as_deref().ok_or("已经放好了，不在临时文件夹里")?;
+        std::fs::read_to_string(tmp).map_err(|e| format!("读不了“{}”：{e}", tmp.display()))
+    }
+}
+
 impl Drop for Written {
     fn drop(&mut self) {
         if let Some(tmp) = self.tmp.take() {

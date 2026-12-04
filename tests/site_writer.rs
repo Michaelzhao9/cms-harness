@@ -162,16 +162,23 @@ fn every_blob_a_row_names_after_a_wrap_is_there_whole() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(wrapped.files.len(), 3202);
     let names: Vec<_> = wrapped.files.iter().filter_map(|(p, s)| match s {
-        cms_harness::site::Stored::Blob(b) => Some((p.clone(), b.clone())),
-        cms_harness::site::Stored::Text(_) => None,
+        cms_harness::wrap::Brought::Here(cms_harness::site::Stored::Blob(b)) => Some((p.clone(), b.clone())),
+        _ => None,
     }).collect();
     assert_eq!(names.len(), 201);
+    // Each text is in a file of its own until it is staged, never all of them in memory; read back as it came.
+    let aside = wrapped.files.iter().filter(|(_, s)| matches!(s, cms_harness::wrap::Brought::Aside(_))).count();
+    assert_eq!((aside, blobs_in(&sys.site_files()).1.len()), (3001, 3001));
+    let home = wrapped.files.iter().find(|(p, _)| p == "index.html").unwrap();
+    assert_eq!(*home.1.stored().unwrap(), cms_harness::site::Stored::Text("<h1>home</h1>".into()));
     for (p, b) in &names {
         let bytes = std::fs::read(cms_harness::site::blob_path(&sys.site_files(), &b.blob)).unwrap();
         assert_eq!((bytes.len() as u64, BlobHash::of(&bytes)), (b.size, b.blob.clone()), "{p}");
     }
     let video = names.iter().find(|(p, _)| p == "video/intro.mp4").unwrap();
     assert_eq!(video.1.blob, BlobHash::of(&big));
+    drop(wrapped);
+    assert_eq!(blobs_in(&sys.site_files()).1.len(), 0);
     // Its 60 MB are not left in the temporary folder.
     let _ = std::fs::remove_dir_all(&app.data_dir);
 }
@@ -223,8 +230,9 @@ fn a_zip_that_is_not_to_be_trusted_is_refused_before_anything_is_written() {
     let page: &[u8] = b"<h1>x</h1>";
     // A text file read whole, over what may be: as its central directory says.
     refused(&app, &declaring(zip_of(&[("index.html", page), ("a.png", &png), ("big.js", b"var a")]), |n| (n == "big.js").then_some(65 << 20)), "big.js");
-    // More than the disk has room for.
-    let many: Vec<(String, Vec<u8>)> = (0..1000).map(|i| (format!("{i}.png"), picture(10, i as u8))).collect();
+    // More than the disk has room for, whatever disk this runs on.
+    let room = cms_harness::blobs::room(&app.site().site_files()).unwrap();
+    let many: Vec<(String, Vec<u8>)> = (0..room / 0xFFFF_0000 + 2).map(|i| (format!("{i}.png"), picture(10, i as u8))).collect();
     let mut all: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
     all.push(("index.html", page));
     refused(&app, &declaring(zip_of(&all), |n| n.ends_with(".png").then_some(0xFFFF_0000)), "磁盘上还能放");
@@ -258,9 +266,73 @@ fn a_zip_that_is_not_to_be_trusted_is_refused_before_anything_is_written() {
     for i in 0..=cms_harness::site::MAX_ENTRIES {
         w.start_file(format!("{i}"), stored).unwrap();
     }
-    refused(&app, &w.finish().unwrap().into_inner(), "200001");
+    let many = w.finish().unwrap().into_inner();
+    refused(&app, &many, "压缩包结尾写着里面有 200001 项");
+    // Its end record says one, and a field at its limit sends a reader to its zip64 record, which says the rest.
+    let end = (0..many.len() - 4).rev().find(|&i| many[i..].starts_with(b"PK\x05\x06")).unwrap();
+    let mut hidden = many.clone();
+    hidden[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
+    hidden[end + 16..end + 20].copy_from_slice(&[0xFF; 4]);
+    refused(&app, &hidden, "压缩包结尾写着里面有 200001 项");
+    // And one whose zip64 record is not where it is always written cannot say how many: refused too.
+    let mut lost = hidden.clone();
+    lost[end - 20 - 56] = b'X';
+    lost[end - 20 + 8..end - 20 + 16].copy_from_slice(&7u64.to_le_bytes());
+    refused(&app, &lost, "不在它该在的地方");
     // Still nothing is in.
     assert!(!app.site().site_files().join(".parts").exists());
+}
+
+/// A zip in which each binary named by `huge` says, in its zip64 field, that it holds 2^63 bytes.
+fn saying_huge(entries: &[(&str, &[u8])], huge: &[&str]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+    for (name, data) in entries {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    let mut zip = w.finish().unwrap().into_inner();
+    for at in central(&zip) {
+        let (name_len, extra_len) = (u16::from_le_bytes([zip[at + 28], zip[at + 29]]) as usize, u16::from_le_bytes([zip[at + 30], zip[at + 31]]) as usize);
+        let name = String::from_utf8(zip[at + 46..at + 46 + name_len].to_vec()).unwrap();
+        let mut x = at + 46 + name_len;
+        while x < at + 46 + name_len + extra_len {
+            let (id, len) = (u16::from_le_bytes([zip[x], zip[x + 1]]), u16::from_le_bytes([zip[x + 2], zip[x + 3]]) as usize);
+            if id == 1 && huge.contains(&name.as_str()) {
+                zip[x + 4..x + 12].copy_from_slice(&(1u64 << 63).to_le_bytes());
+            }
+            x += 4 + len;
+        }
+    }
+    zip
+}
+
+#[test]
+fn what_a_zip_says_it_holds_is_added_up_where_nothing_wraps_and_its_texts_have_a_ceiling() {
+    let app = open_app();
+    let page: &[u8] = b"<h1>x</h1>";
+    // Two binaries that say 2^63 bytes each: together, past what a number holds.
+    let (a, b) = (picture(100, 1), picture(100, 2));
+    refused(&app, &saying_huge(&[("index.html", page), ("a.png", &a), ("b.png", &b)], &["a.png", "b.png"]), "大得数不过来");
+    // Texts each under the ceiling of one, together over that of all: refused before one is read.
+    let scripts: Vec<String> = (0..10).map(|i| format!("s{i}.js")).collect();
+    let mut all: Vec<(&str, &[u8])> = scripts.iter().map(|n| (n.as_str(), b"var a" as &[u8])).collect();
+    all.push(("index.html", page));
+    refused(&app, &declaring(zip_of(&all), |n| n.ends_with(".js").then_some(60 << 20)), "一次最多 512 MB");
+    // And counted against the disk twice, kept aside and then in their rows, with the binaries.
+    let room = cms_harness::blobs::room(&app.site().site_files()).unwrap();
+    let texts: u64 = 8 * (60 << 20);
+    let binaries = room - 720 * (1 << 20);
+    let parts = binaries / 0xF000_0000 + 1;
+    let pictures: Vec<String> = (0..parts).map(|i| format!("p{i}.png")).collect();
+    let mut all: Vec<(&str, &[u8])> = pictures.iter().map(|n| (n.as_str(), b"x" as &[u8])).collect();
+    all.extend(scripts[..8].iter().map(|n| (n.as_str(), b"var a" as &[u8])));
+    all.push(("index.html", page));
+    let size = |n: &str| match n.strip_prefix('p').and_then(|n| n.strip_suffix(".png")).and_then(|i| i.parse::<u64>().ok()) {
+        Some(i) => Some((binaries / parts + if i == 0 { binaries % parts } else { 0 }) as u32),
+        None => n.ends_with(".js").then_some((texts / 8) as u32),
+    };
+    refused(&app, &declaring(zip_of(&all), size), "要占两份");
 }
 
 #[test]
