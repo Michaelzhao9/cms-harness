@@ -1300,3 +1300,26 @@ async fn a_form_s_address_closes_when_no_published_page_has_the_form() {
     assert!(!get_with(&app, "/admin/env/fit?end=", Some(&s.0)).await.2.contains(kept_said));
     assert_eq!(kept(&app), 3);
 }
+
+/// A form whose back end cannot be drafted (here the interface text would pass what one file may hold) is said so
+/// on the form, and recognizing does not fail for it; a form sent to an address the harness answers itself
+/// (uploads, a collection's own form post, the sitemap, robots.txt) is given none.
+#[test]
+fn a_back_end_that_cannot_be_drafted_is_said_on_its_form() {
+    let app = app();
+    let page = |body: &str| format!("<!DOCTYPE html><html><head><title>T</title></head><body>{body}</body></html>");
+    let form = |to: &str| format!("<form action=\"{to}\" method=\"post\"><input name=\"name\"><button>Send</button></form>");
+    let body: String = ["send.php", "/uploads/send", "/news/new", "/sitemap.xml", "/robots.txt"].iter().map(|to| form(to)).collect();
+    let described = format!("# 接口说明\n\n{}\n", "说明".repeat(174_700));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/interface.md", "content": described, "note": "长的说明" }));
+    let out = wrap(&app, &[("index.html".to_string(), page(&body).into_bytes())], false);
+    let forms = out["recognized"]["forms"].as_array().unwrap_or_else(|| panic!("{out:#}")).clone();
+    let of = |action: &str| forms.iter().find(|f| f["action"] == action).unwrap_or_else(|| panic!("no {action}: {forms:#?}")).clone();
+    let send = of("POST /send.php");
+    assert!(send["stores_into"].is_null() && send["not_stored"].as_str().is_some_and(|w| w.starts_with("表单没有自动接上：")), "{send:#}");
+    for action in ["POST /uploads/send", "POST /news/new", "POST /sitemap.xml", "POST /robots.txt"] {
+        let f = of(action);
+        assert!(f["stores_into"].is_null() && f["not_stored"].is_null(), "{f:#}");
+    }
+    assert!(!ok(&app, &builder(), "list_pending", json!({})).to_string().contains("inbox_"), "nothing of a back end drafted");
+}

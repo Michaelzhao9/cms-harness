@@ -2382,9 +2382,18 @@ const BROKE: &str = "认网站的时候程序出了错（已经拦住了）：�
 fn keep(sys: &crate::System, conn: &Connection, actor: &Actor, end: &str, new: &Value, note: &str, summary: &mut Value) -> Result<(), String> {
     let had = crate::site::exists(conn, Mode::Preview, LENS);
     let mut new = new.clone();
-    let plan = if actor.ends.is_none() { crate::inbox::plan(conn, &sys.name, end, &summary["forms"], &new)? } else { Default::default() };
+    let mut plan = if actor.ends.is_none() { crate::inbox::plan(conn, &sys.name, end, &summary["forms"], &new)? } else { Default::default() };
     for (i, why) in &plan.why {
         summary["forms"][*i]["not_stored"] = json!(why);
+    }
+    // A back end that cannot be drafted (a file of it past what such a file may hold) is said on its forms; the
+    // lens is kept all the same.
+    if let Some(e) = plan.files.iter().find_map(|(path, content)| crate::site::check_file(path, content).err()) {
+        let drafted: Vec<Value> = plan.entries.iter().map(|h| h["form"].clone()).collect();
+        for f in summary["forms"].as_array_mut().into_iter().flatten().filter(|f| drafted.contains(&f["action"])) {
+            f["not_stored"] = json!(format!("表单没有自动接上：{e}"));
+        }
+        plan = Default::default();
     }
     if !plan.entries.is_empty() {
         let mut all = new[crate::inbox::KEY].as_array().cloned().unwrap_or_default();
@@ -2412,9 +2421,6 @@ fn keep(sys: &crate::System, conn: &Connection, actor: &Actor, end: &str, new: &
         return Ok(());
     }
     crate::site::check_file(LENS, &text)?;
-    for (path, content) in &plan.files {
-        crate::site::check_file(path, content)?;
-    }
     let tx = conn.unchecked_transaction().map_err(|e| format!("写入失败：{e}"))?;
     for (path, content) in &plan.files {
         crate::changes::stage_file(&tx, actor, path, content, note)?;

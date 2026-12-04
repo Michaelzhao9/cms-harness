@@ -2327,3 +2327,4 @@ held_back 里的文件上线了，或者从不对外的列表里拿掉了，但�
 这个端的表单没有自动接上：只有网站本身的表单会自动接上。要接住它，请让 AI 写它的后端。	This surface's form is not answered by itself: only the site's own forms are. To answer it, ask the AI to write its back end.
 这个系统的数据在 {} 上：表单没有自动接上。要接住它，请让 AI 写它的后端。	This system's data is on {}: the form is not answered by itself. To answer it, ask the AI to write its back end.
 _server/routes.json 或 _server/forms.json 不是一个 JSON 列表：表单没有自动接上。改好它们再认一次。	_server/routes.json or _server/forms.json is not a JSON list: the form is not answered by itself. Fix them and recognize again.
+表单没有自动接上：{}	The form is not answered by itself: {}

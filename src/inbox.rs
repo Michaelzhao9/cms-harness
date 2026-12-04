@@ -84,9 +84,11 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
         if f["method"] != "POST" || f["elsewhere"] == true || had.contains(&action) || !plain {
             continue;
         }
-        // Answered already: by the harness, a function, or a route of the system.
+        // Answered already: by the harness (its API, accounts, uploads, a collection's own form post at `/<name>/new`,
+        // the sitemap and robots.txt), a function, or a route of the system.
         let rel = to.trim_start_matches('/');
-        if crate::appdata::reserved(to) || ["api/v1/", "account/"].iter().any(|p| rel.starts_with(p)) || crate::func::file_of(conn, Mode::Preview, to).is_some() || crate::appdata::find(&routes, "POST", to).is_some() {
+        let harness = ["api/v1/", "account/", "uploads/"].iter().any(|p| rel.starts_with(p)) || ["sitemap.xml", "robots.txt"].contains(&rel) || (to.matches('/').count() == 2 && to.ends_with("/new"));
+        if crate::appdata::reserved(to) || harness || crate::func::file_of(conn, Mode::Preview, to).is_some() || crate::appdata::find(&routes, "POST", to).is_some() {
             continue;
         }
         let fields: Vec<&Value> = f["fields"].as_array().into_iter().flatten().collect();
