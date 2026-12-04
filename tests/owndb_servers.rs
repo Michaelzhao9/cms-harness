@@ -1071,8 +1071,9 @@ async fn a_run_whose_own_commit_failed_is_still_one_that_used_its_own_database()
         let path = "/_server/_fn/both";
         let learnt = || (site.fn_writes.lock().unwrap().contains(path), site.fn_quick.lock().unwrap().contains(path));
         let to_check = || site.read().query_row("SELECT count(*) FROM runs_to_check", [], |r| r.get::<_, i64>(0)).unwrap();
-        // Learnt as one that writes.
-        assert_eq!(get(&app, "/api/both", None).await.0.as_u16(), 200, "{}", kind.name);
+        // As if its earlier runs had been learnt as ones that write. Not by a run: it would leave its connection idle,
+        // straight to the database, and the runs below would take it and not go through their proxy.
+        site.fn_writes.lock().unwrap().insert(path.to_string());
         for (cut, said) in [(Cut::Gone(b"COMMIT"), "不知道"), (Cut::Ask(b"COMMIT"), "没有确认提交")] {
             owndb::connect(&kind.url, "site").unwrap().batch("DELETE FROM notes").unwrap();
             let proxy = Proxy::before(&kind.url);
@@ -1090,7 +1091,12 @@ async fn a_run_whose_own_commit_failed_is_still_one_that_used_its_own_database()
             assert_eq!(to_check() - checked, i64::from(said == "不知道"), "{} ({said}): a run whose commit is not known leaves its row to check", kind.name);
             std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
         }
-        // Kept there; the harness's half, the row that names that commit with it, refused.
+        // Kept there; the harness's half, the row that names that commit with it, refused. On an app of its own: the
+        // connections left idle through the proxies above are closed, and a run would take one.
+        let app = on(&kind);
+        let site = app.site();
+        let learnt = || (site.fn_writes.lock().unwrap().contains(path), site.fn_quick.lock().unwrap().contains(path));
+        site.fn_writes.lock().unwrap().insert(path.to_string());
         site.conn().execute_batch("CREATE TRIGGER no_note BEFORE INSERT ON own_commits BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;").unwrap();
         site.fn_quick.lock().unwrap().insert(path.to_string());
         let (status, _, body) = get(&app, "/api/both", None).await;
