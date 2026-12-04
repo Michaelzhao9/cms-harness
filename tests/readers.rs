@@ -489,6 +489,9 @@ async fn a_busy_systems_own_requests_wait_for_its_routes_and_limits_as_published
     };
     let max = taken.recv().unwrap();
     assert!(max > 0 && b.readers() == (max, 0, max), "every one of b's readers is out: {:?}", b.readers());
+    // Asked meanwhile from outside b (another system's address): the routes from before, which b's own requests
+    // must not then go by.
+    assert_eq!(b.routes_now().len(), 1);
     let (a, c) = (app.clone(), app.clone());
     let orders = tokio::spawn(async move { posted(&a, host, "/orders", 2, b"x".to_vec()).await });
     let large = tokio::spawn(async move { posted(&c, host, "/echo", 3, vec![b'x'; 2 << 20]).await });

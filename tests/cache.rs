@@ -377,4 +377,9 @@ async fn a_draft_of_a_live_record_leaves_the_time_visitors_are_told() {
     ok(&app, &editor(), "update_record", json!({ "id": id, "data": { "title": "Draft" }, "note": "改" }));
     let k = key(&app, &[]);
     assert_eq!((get(&app, &path, Some(&k)).await.2["_updated_at"].clone(), get(&app, &path, None).await.2["_updated_at"].clone()), (kept.clone(), kept));
+    // Nor does dropping the draft, or a deletion waiting to be published.
+    let at = || app.conn().query_row("SELECT updated_at FROM records WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+    ok(&app, &editor(), "discard_draft", json!({ "target": format!("record:{id}"), "note": "不改了" }));
+    ok(&app, &editor(), "delete_record", json!({ "id": id, "note": "删" }));
+    assert_eq!(at(), "2000-01-01 00:00:00");
 }
