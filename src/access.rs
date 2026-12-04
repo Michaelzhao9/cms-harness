@@ -161,8 +161,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     let id = insert_live(conn, &def, std::slice::from_ref(&doc), owner, true, &actor, "访客提交")?[0];
     crate::hooks::fire(conn, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
     // A system whose content lives in its own database: there first.
-    crate::owncoll::moved::push(conn)?;
-    whole.release().map_err(db)?;
+    pushed(conn, whole)?;
     Ok(id)
 }
 
@@ -357,6 +356,20 @@ fn broken(e: String) -> Refused {
     (Refusal::Broken, e)
 }
 
+/// The write's transaction `whole` committed, after its records went to the system's own database, when its
+/// content lives there (`owncoll::moved::push`). Refused for a conflict, it is undone and what the system's
+/// database changed is copied in (`settle`), so that a try again is not refused for the same change.
+fn pushed(conn: &Connection, whole: crate::db::Savepoint<'_>) -> Result<(), crate::owncoll::moved::NotPushed> {
+    if let Err(e) = crate::owncoll::moved::push(conn) {
+        whole.rollback();
+        if e.changed {
+            crate::owncoll::moved::settle(conn);
+        }
+        return Err(e);
+    }
+    whole.release().map_err(|e| crate::owncoll::moved::NotPushed { changed: false, said: db(e) })
+}
+
 /// A write the system's own database did not take (`owncoll::moved::push`): a conflict when it changed the same
 /// record meanwhile.
 fn unpushed(e: crate::owncoll::moved::NotPushed) -> Refused {
@@ -427,8 +440,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
     }
     write_live(conn, &def, id, &text, draft.as_deref(), data, &doc, expect, &actor, "访客修改")?;
     conn.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
-    crate::owncoll::moved::push(conn).map_err(unpushed)?;
-    whole.release().map_err(|e| broken(db(e)))
+    pushed(conn, whole).map_err(unpushed)
 }
 
 /// What every change of a live record does, whoever makes it (a visitor or member through `update`, a function):
@@ -482,8 +494,7 @@ pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> 
     let (def, text, _, _, _, key, actor) = permitted(conn, collection, id, who, "删除", |a| a.delete.as_deref(), None)?;
     remove_live(conn, &def, id, &text, &actor, "访客删除")?;
     conn.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
-    crate::owncoll::moved::push(conn).map_err(unpushed)?;
-    whole.release().map_err(|e| broken(db(e)))
+    pushed(conn, whole).map_err(unpushed)
 }
 
 /// What every removal of a live record does, whoever makes it: refused while another live record points at it or

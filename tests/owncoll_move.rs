@@ -117,11 +117,17 @@ fn a_system_moves_its_content_in_and_back_and_every_write_reaches_its_own_databa
     let refused = access::update(&app.conn(), "notes", id, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap_err();
     assert_eq!(refused.0, Refusal::Conflict, "{}", refused.1);
     assert_eq!(outside.query_row("SELECT stars FROM notes WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap(), 2);
-    // Copied in at the next start, the version as it is there.
-    moved::catch_up(&sys).unwrap();
+    // Its change is here once the write is refused, the version as it is there; tried again, the write is kept.
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     assert!(here.iter().any(|l| l.contains("外面改的") && l.contains(&format!("|{v}|"))), "{here:?}");
+    access::update(&app.conn(), "notes", id, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{id}|'外面改的'|1|{}|", v + 1))), "{here:?}");
+    // At start there is nothing left to copy.
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(both(&app, &dir).0, here);
 
     // Back: data.db is what is live again, the system's tables are gone, and data.db keeps nothing of the move.
     let said = moved::move_out(&sys).unwrap();
@@ -162,6 +168,28 @@ fn a_move_that_stopped_half_way_is_done_again_and_one_changed_since_is_refused()
     let e = moved::move_in(&sys).unwrap_err();
     assert!(e.contains("之后又被改过"), "{e}");
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE stars = 9"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_record_left_in_the_outbox_that_another_program_changed_refuses_one_write_not_every_one() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let id: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    // A writer that does not push yet (a publish here) leaves the record in the outbox; another program changes it.
+    app.conn().execute("UPDATE records SET slug = 'renamed' WHERE id = ?1", [id]).unwrap();
+    app_db(&dir).execute("UPDATE notes SET title = '外面改的' WHERE id = ?1", [id]).unwrap();
+    let new = json!({"title": "第二次", "stars": 1});
+    let refused = access::submit(&app.conn(), "notes", &new, &Submitter::Member(member)).unwrap_err();
+    assert!(refused.contains("别的程序改过"), "{refused}");
+    // Settled as at start: the system's record is live here, what was here is its draft, and the next write is kept.
+    let (live, draft): (String, String) = app.conn().query_row("SELECT published, draft FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(live.contains("外面改的") && draft.contains("后台一"), "{live} / {draft}");
+    access::submit(&app.conn(), "notes", &new, &Submitter::Member(member)).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -202,12 +202,26 @@ pub fn push(data: &Connection) -> Result<(), NotPushed> {
 /// holds (a writer that did not push, a previous program after a fallback) is written there, late. A record both
 /// changed keeps the system's, and data.db's becomes its draft.
 pub fn catch_up(sys: &crate::System) -> Result<(), String> {
-    let data = sys.conn();
-    let Some((home, name)) = located(&data)? else { return Ok(()) };
-    let mut app = open(&home, &name, LONG)?;
+    caught_up(&sys.conn(), LONG)
+}
+
+/// A write here refused for a conflict (`push`), once it is undone: caught up as at start, so that a try again
+/// reads what the system's database has and is not refused for the same change, and outbox rows left from before
+/// (a writer that did not push) do not refuse every write after them.
+pub fn settle(data: &Connection) {
+    if !data.in_transaction() {
+        if let Err(e) = caught_up(data, WAIT) {
+            eprintln!("{} {e}", crate::appdata::utc_now());
+        }
+    }
+}
+
+fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
+    let Some((home, name)) = located(data)? else { return Ok(()) };
+    let mut app = open(&home, &name, wait)?;
     let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
     app.begin(Begin::Write).map_err(said)?;
-    if let Err(e) = exchange(&data, &mut *app, Both::Theirs, true) {
+    if let Err(e) = exchange(data, &mut *app, Both::Theirs, true) {
         app.rollback();
         return Err(e.said);
     }
