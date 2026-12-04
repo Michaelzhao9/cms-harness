@@ -562,6 +562,46 @@ async fn the_admin_page_sends_a_zip_in_parts_and_wraps_it() {
     assert!(row(&app, "index.html").is_some() && row(&app, "a.png").unwrap().1.unwrap().starts_with("{\"blob\""));
 }
 
+#[tokio::test]
+async fn a_zip_coming_in_in_parts_holds_its_room_from_the_start_open_ones_are_few_and_only_who_may_wrap_sends_one() {
+    let app = open_app();
+    let sys = app.site();
+    let start = |who: &str, size: u64| cms_harness::blobs::start(&sys, who, size, "a.zip");
+    // Each fits the room alone; the second finds what the first will write taken, though no byte of it came.
+    let room = cms_harness::blobs::room(&sys.site_files()).unwrap();
+    let first = start("key:a", room / 4 * 3).unwrap();
+    let e = start("key:b", room / 4 * 3).unwrap_err();
+    assert!(e.contains("还在传的压缩包还要占"), "{e}");
+    cms_harness::blobs::forget(&sys, &first);
+    // A system takes a few at once.
+    for who in ["key:a", "key:b", "key:c", "key:d"] {
+        start(who, 10).unwrap();
+    }
+    let e = start("key:e", 10).unwrap_err();
+    assert!(e.contains("4 个压缩包在分段传"), "{e}");
+    // One key or account has two coming at once: a third and the one whose bytes came last longest ago goes.
+    let other = open_app();
+    let sys = other.site();
+    let start = |size: u64| cms_harness::blobs::start(&sys, "key:x", size, "a.zip").unwrap();
+    let (x1, x2) = (start(10), start(10));
+    aged(&sys.site_files().join(".parts").join(format!("{x1}.part")), DAY / 2);
+    let x3 = start(10);
+    let here = |id: &str| cms_harness::blobs::status(&sys, "key:x", id).is_ok();
+    assert_eq!((here(&x1), here(&x2), here(&x3)), (false, true, true));
+
+    // An editor, who may not wrap, sends no byte either.
+    let app = open_app();
+    let id = cms_harness::blobs::start(&app.site(), "editor@test", 10, "a.zip").unwrap();
+    let (cookie, csrf) = admin_session(&app, "editor").await;
+    let (s, _, b) = post_form(&app, "/admin/env/uploads", Some(&(cookie.clone(), csrf.clone())), &[("size", "10"), ("name", "a.zip")]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let put = Request::put(format!("/admin/env/uploads/{id}?at=0")).header(header::COOKIE, &cookie).header("x-csrf-token", &csrf);
+    assert_eq!(call(&app, put, vec![1; 10]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Request::get(format!("/admin/env/uploads/{id}")).header(header::COOKIE, &cookie), vec![]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(cms_harness::blobs::status(&app.site(), "editor@test", &id).unwrap().1, 0);
+    assert_eq!(std::fs::read_dir(app.site().site_files().join(".parts")).unwrap().count(), 2);
+}
+
 /// A body that says whether anything read a byte of it.
 fn watched() -> (axum::body::Body, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

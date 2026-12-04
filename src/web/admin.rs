@@ -496,11 +496,20 @@ fn csrf_header(user: &AdminUser, headers: &HeaderMap) -> Option<Response> {
     session::check_csrf(user, token).err().map(|s| crate::api::error_response(s, content::CSRF_FAIL.into()))
 }
 
+/// A project's zip comes in only from who may wrap it (`wrap_project` asks for `structure`): before a byte of it.
+fn may_wrap(user: &AdminUser) -> Option<Response> {
+    let no = format!("“{}”没有权限包进项目：需要 structure 权限（管理员才有）。", user.email);
+    (!user.actor().can(crate::auth::Scope::Structure)).then(|| crate::api::error_response(StatusCode::FORBIDDEN, no))
+}
+
 /// `POST /admin/env/uploads` (`csrf`, `size`, `name`): the page starts sending a project's zip in parts
 /// (`blobs::start`), as the API does (`/api/v1/uploads`); it then wraps it with `upload` in place of `file`.
 pub async fn upload_start(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<StartForm>) -> Response {
     if let Err(s) = session::check_csrf(&user, &f.csrf) {
         return crate::api::error_response(s, content::CSRF_FAIL.into());
+    }
+    if let Some(r) = may_wrap(&user) {
+        return r;
     }
     let sys = app.sys.clone();
     match tokio::task::spawn_blocking(move || crate::blobs::start(&sys, &user.actor().name, f.size, &f.name)).await.unwrap_or_else(|e| Err(e.to_string())) {
@@ -517,7 +526,7 @@ pub struct At {
 
 /// `PUT /admin/env/uploads/{id}?at=<offset>`: the next part, as the raw body.
 pub async fn upload_part(app: Office, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<String>, Query(q): Query<At>, headers: HeaderMap, body: axum::body::Body) -> Response {
-    if let Some(r) = csrf_header(&user, &headers) {
+    if let Some(r) = csrf_header(&user, &headers).or_else(|| may_wrap(&user)) {
         return r;
     }
     crate::api::appended(crate::blobs::append(app.sys.clone(), user.actor().name, id, q.at, body).await)
@@ -525,6 +534,9 @@ pub async fn upload_part(app: Office, Extension(user): Extension<AdminUser>, axu
 
 /// `GET /admin/env/uploads/{id}`: how many bytes of it are here, of how many.
 pub async fn upload_length(app: Office, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    if let Some(r) = may_wrap(&user) {
+        return r;
+    }
     match crate::blobs::status(&app.sys, &user.actor().name, &id) {
         Ok((up, len, _)) => axum::Json(json!({ "ok": true, "length": len, "size": up.size, "name": up.name })).into_response(),
         Err(e) => crate::api::error_response(StatusCode::NOT_FOUND, e),

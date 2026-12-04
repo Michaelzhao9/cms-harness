@@ -383,8 +383,37 @@ fn part_files(files: &Path, id: &str) -> Result<(PathBuf, PathBuf), String> {
     Ok((dir.join(format!("{id}.json")), dir.join(format!("{id}.part"))))
 }
 
+/// Zips coming in in parts into one system at once.
+pub const MAX_OPEN: usize = 4;
+/// Zips one key or account sends in parts at once, into the whole environment: their oldest goes when they start
+/// one more.
+pub const MAX_OPEN_OF_ONE: usize = 2;
+
+/// One start at a time: each counts what those before it hold.
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// The zips coming in in parts into any system of the environment at `home`: (its `.json`, what it said, how many
+/// of its bytes are here, when the last of them came).
+fn open_uploads(home: &Path) -> Vec<(PathBuf, Upload, u64, SystemTime)> {
+    let systems = std::fs::read_dir(home.join("systems")).into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok());
+    let mut out = vec![];
+    for name in std::iter::once(crate::systems::SITE.to_string()).chain(systems) {
+        for e in std::fs::read_dir(crate::site::files_dir(home, &name).join(PARTS)).into_iter().flatten().filter_map(|e| e.ok()) {
+            let meta = e.path();
+            let Some(up) = (meta.extension().is_some_and(|x| x == "json")).then(|| std::fs::read(&meta).ok()).flatten().and_then(|b| serde_json::from_slice::<Upload>(&b).ok()) else { continue };
+            if let Ok(m) = std::fs::metadata(meta.with_extension("part")) {
+                out.push((meta, up, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+            }
+        }
+    }
+    out
+}
+
 /// Starts a zip coming in in parts for `actor` into system `sys`: `size` bytes, named `name`. Refused before a byte
-/// is sent when the disk has no room for it, or when binaries go into rows and it is over today's 50 MB.
+/// is sent when binaries go into rows and it is over today's 50 MB, when `MAX_OPEN` are coming into the system
+/// already, or when the disk has no room for it beside what the zips still coming will write. The disk's room is
+/// theirs as soon as they start. An actor who has `MAX_OPEN_OF_ONE` coming already loses the one whose bytes
+/// came last longest ago.
 pub fn start(sys: &crate::System, actor: &str, size: u64, name: &str) -> Result<String, String> {
     if size == 0 {
         return Err("压缩包是空的。".into());
@@ -394,9 +423,26 @@ pub fn start(sys: &crate::System, actor: &str, size: u64, name: &str) -> Result<
         return Err(closed(&format!("这个压缩包有 {} MB", mb(size))));
     }
     let files = sys.site_files();
+    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut open = open_uploads(&sys.home);
+    let mut mine: Vec<(SystemTime, PathBuf)> = open.iter().filter(|(_, up, ..)| up.actor == actor).map(|(m, .., t)| (*t, m.clone())).collect();
+    // Theirs past the cap with this one, the one whose bytes came last longest ago first.
+    mine.sort();
+    mine.truncate((mine.len() + 1).saturating_sub(MAX_OPEN_OF_ONE));
+    let dropped: Vec<PathBuf> = mine.into_iter().map(|(_, m)| m).collect();
+    open.retain(|(m, ..)| !dropped.contains(m));
+    let here = files.join(PARTS);
+    if open.iter().filter(|(m, ..)| m.parent() == Some(here.as_path())).count() >= MAX_OPEN {
+        return Err(format!("这个系统已经有 {MAX_OPEN} 个压缩包在分段传：等它们传完、包进来再传（一天没动的会清掉）。"));
+    }
+    let held = open.iter().map(|(_, up, len, _)| up.size.saturating_sub(*len)).fold(0u64, u64::saturating_add);
     let room = room(&files)?;
-    if size > room {
-        return Err(format!("磁盘空间不够：这个压缩包有 {} MB，磁盘上还能放 {} MB（要留出 2 GB 或 5%）。", mb(size), mb(room)));
+    if size.saturating_add(held) > room {
+        return Err(format!("磁盘空间不够：这个压缩包有 {} MB，还在传的压缩包还要占 {} MB，磁盘上还能放 {} MB（要留出 2 GB 或 5%）。", mb(size), mb(held), mb(room)));
+    }
+    for m in dropped {
+        let _ = std::fs::remove_file(m.with_extension("part"));
+        let _ = std::fs::remove_file(m);
     }
     let id = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
     let (meta, bytes) = part_files(&files, &id)?;
