@@ -2230,3 +2230,10 @@ AI 助理	AI assistant
 手动调整写下来已经太大了，不能再加：请先发布或清掉一些。	The hand edits have grown too large: no more can be added. Publish or clear some first.
 这个元素在几个页面共用的模板里：脚本在每一页画的东西不一样，它的样子只能按这一页改。请刷新预览再改。	This element is in a template several pages share: its script draws something different on each page, so its looks change for this page only. Reload the preview and change it again.
 这一页是原样包进来的：它的样子只能整页一起改（发布时写进它自己的文件），不能只改某个网址。	This page came in as it was: its looks change for the whole page (written into its own file at publish), not for one address alone.
+还在认这 {} 个页面：认完会自己记下来。	Still recognizing these {} pages: what is found is kept by itself once done.
+认网站的时候程序出了错（已经拦住了）：这次没认出来，网站的文件一个字节也没动。	Something went wrong while recognizing the site (it was caught): nothing was recognized this time, and not one byte of the site's files changed.
+这次认网站停下了：又包进来一次，或者认得太久。	Recognizing the site stopped this time: it was wrapped again, or it took too long.
+没能开始认网站：{}	Could not start recognizing the site: {}
+认网站的时候 _server/lens.json 一直在被改：这次认出来的没有记下来，免得盖掉改过的内容。再包进来一次就会重新认。	_server/lens.json kept being changed while the site was being recognized: what was found was not kept, so as not to write over those changes. Wrap it again to recognize it again.
+认出来的没有记下来：_server/lens.json 记着每个端认出来的规则，只有管理整个环境的管理员能改它。请这样的管理员再包进来一次。	What was found was not kept: _server/lens.json holds what was recognized on every surface, and only an admin of the whole environment may change it. Ask such an admin to wrap it again.
+没有叫“{}”的一组页面：不写 list，read_recognized 会列出每一组。	There is no group of pages called “{}”: without list, read_recognized lists every group.

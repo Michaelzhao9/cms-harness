@@ -230,9 +230,17 @@ pub(super) struct ReadRecognized {
     /// The surface's name; empty for the site itself.
     #[serde(default)]
     pub(super) end: String,
-    /// How many rows of each list, and how many pictures, to give; 5 when not given. Each count is given whatever this is.
+    /// How many of each list to give (lists, the rows of each, pictures, forms, other pages, list pages), 200 at
+    /// most; 5 when not given. What is left out of a list is told in `truncated` (its whole length), and each count
+    /// is given whatever this is.
     #[serde(default)]
     pub(super) rows: Option<usize>,
+    /// Where each list given starts (0 when not given): to read on from where an answer stopped.
+    #[serde(default)]
+    pub(super) offset: Option<usize>,
+    /// One list's id (as `lists` gives it): only that list, its rows from `offset`.
+    #[serde(default)]
+    pub(super) list: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -483,6 +491,6 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     out["unchanged"] = json!(paths.len() - written);
     out["deleted"] = json!(deleted);
     out["check"] = crate::wrap::check(app, sys, conn, end)?;
-    out["recognized"] = crate::recognize::after_wrap(conn, actor, end, note);
+    out["recognized"] = crate::recognize::after_wrap(app, sys, conn, actor, end, note);
     Ok(out)
 }

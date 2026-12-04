@@ -150,6 +150,52 @@ fn what_came_in_is_recognized_by_itself() {
     assert!(cms_harness::site::file(&other.conn(), cms_harness::site::Mode::Preview, LENS).unwrap().is_none());
 }
 
+/// What was recognized, read back through `read_recognized` as the assistant reads it (REST and MCP call the same
+/// tool): each list's rows and their values, the pictures with the rows that show them, the forms, the pages of no
+/// list. `rows` and `offset` page through them, `list` through one list's rows; a person's correction shows once
+/// recognized again.
+#[test]
+fn what_was_recognized_reads_back_through_the_tool() {
+    let app = app();
+    wrap(&app, &site(), false);
+    let read = |args: Value| ok(&app, &reader(), "read_recognized", args);
+    let first = read(json!({ "rows": 2 }));
+    let products = first["lists"].as_array().unwrap().iter().find(|l| l["name"] == "Products").unwrap_or_else(|| panic!("{first:#}")).clone();
+    let id = products["id"].as_str().unwrap().to_string();
+    let field_id = |pick: &dyn Fn(&Value) -> bool| products["fields"].as_array().unwrap().iter().find(|f| pick(f)).unwrap_or_else(|| panic!("{products:#}"))["id"].as_str().unwrap().to_string();
+    let (model, cover) = (field_id(&|f| f["name"] == "Model"), field_id(&|f| f["kind"] == "picture"));
+    let rows = products["rows"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|r| r["page"].as_str().unwrap()).collect::<Vec<_>>(), ["item-1.html", "item-2.html"], "in the order a person counts");
+    assert_eq!((&rows[0]["values"][&model], &rows[0]["values"][&cover]), (&json!("W-10"), &json!("img/w1.jpg")), "{products:#}");
+    assert_eq!(first["truncated"][format!("{id}.rows")], 12, "{}", first["truncated"]);
+    assert_eq!((first["other_pages"].as_array().unwrap().len(), &first["truncated"]["other_pages"]), (2, &json!(5)), "{first:#}");
+    assert_eq!(first["forms"][0]["action"], "POST /contact.php");
+    assert_eq!(first["picture_count"], 21);
+
+    // One list, read on from where it stopped.
+    let next = read(json!({ "rows": 2, "list": id, "offset": 10 }));
+    let pages: Vec<&str> = next["lists"][0]["rows"].as_array().unwrap().iter().map(|r| r["page"].as_str().unwrap()).collect();
+    assert_eq!(pages, ["item-11.html", "item-12.html"]);
+    assert!(err(&app, &reader(), "read_recognized", json!({ "list": "nope" })).contains("nope"));
+
+    // Every picture, with the rows that show it and the pages and stylesheets that name it.
+    let all = read(json!({ "rows": 200 }));
+    let picture = |path: &str| all["pictures"].as_array().unwrap().iter().find(|p| p["path"] == path).cloned().unwrap_or_else(|| panic!("no {path}: {all:#}"));
+    let w1 = picture("img/w1.jpg");
+    assert_eq!(w1["used_by"], json!([{ "list": id, "page": "item-1.html", "field": cover }]), "{w1:#}");
+    assert_eq!(w1["pages"], json!(["item-1.html", "products.html"]));
+    assert_eq!(picture("img/bg.png")["stylesheets"], json!(["css/site.css"]));
+    assert_eq!(picture("img/unused.png")["on_pages"], 0);
+
+    // A person's word shows once the site is recognized again.
+    correct(&app);
+    rerun(&app);
+    let after = read(json!({ "rows": 1 }));
+    let goods = after["lists"].as_array().unwrap().iter().find(|l| l["id"] == id.as_str()).unwrap_or_else(|| panic!("{after:#}"));
+    assert_eq!(goods["name"], "Goods");
+    assert!(goods["fields"].as_array().unwrap().iter().any(|f| f["id"] == model.as_str() && f["name"] == "Code"), "{goods:#}");
+}
+
 #[test]
 fn recognizing_changes_no_byte_of_the_site() {
     let app = app();
@@ -395,6 +441,37 @@ fn files_under(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// All that `read_recognized` gives of the site itself, read on (`offset`, and `list` for a list's rows) until
+/// every list is whole.
+fn read_whole(app: &Shared) -> Value {
+    let call = |args: Value| ok(app, &reader(), "read_recognized", args);
+    let mut seen = call(json!({ "rows": 200 }));
+    let ids: Vec<String> = seen["lists"].as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap().to_string()).collect();
+    for (k, id) in ids.iter().enumerate() {
+        let mut rows: Vec<Value> = vec![];
+        loop {
+            let got = call(json!({ "rows": 200, "list": id, "offset": rows.len() }))["lists"][0]["rows"].as_array().cloned().unwrap_or_default();
+            if got.is_empty() {
+                break;
+            }
+            rows.extend(got);
+        }
+        seen["lists"][k]["rows"] = json!(rows);
+    }
+    for name in ["listings", "other_pages", "pictures", "forms"] {
+        let mut all = seen[name].as_array().cloned().unwrap_or_default();
+        loop {
+            let got = call(json!({ "rows": 200, "offset": all.len() }))[name].as_array().cloned().unwrap_or_default();
+            if got.is_empty() {
+                break;
+            }
+            all.extend(got);
+        }
+        seen[name] = json!(all);
+    }
+    seen
+}
+
 fn sha256(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -428,7 +505,7 @@ fn a_generated_static_export_is_recognized_as_its_expected_admin_says() {
         s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
     };
     let before = all_rows(&app);
-    let seen = ok(&app, &reader(), "read_recognized", json!({ "end": "", "rows": 1000 }));
+    let seen = read_whole(&app);
     assert_eq!(all_rows(&app), before, "reading what was recognized writes nothing, the lens included");
     assert_eq!(seen["lens"], LENS);
 
@@ -485,7 +562,7 @@ fn a_generated_static_export_is_recognized_as_its_expected_admin_says() {
 
     // Every picture file once, each item picture used by the row of the page that shows it.
     let pictures = seen["pictures"].as_array().unwrap();
-    assert_eq!(json!(pictures.len()), seen["picture_count"], "rows 1000 gives every picture");
+    assert_eq!(json!(pictures.len()), seen["picture_count"], "read on, every picture is given");
     let also: Vec<&str> = expected["pictures"]["may_also_show"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     let distinct: std::collections::HashSet<&String> = pictures.iter().map(|p| &sha_of[p["path"].as_str().unwrap()]).filter(|s| !also.contains(&s.as_str())).collect();
     assert_eq!(json!(distinct.len()), expected["pictures"]["count"]);

@@ -229,7 +229,11 @@ pub fn call_in(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: 
         Some(reach) => scoped::call(app, sys, conn, actor, &reach, name, args.clone()),
         None => dispatch(app, sys, conn, actor, name, args.clone()),
     };
-    let out = if ON_READER.contains(&name) { run(&sys.read()) } else { run(&sys.conn()) };
+    let mut out = if ON_READER.contains(&name) { run(&sys.read()) } else { run(&sys.conn()) };
+    // A wrap's answer waits for what is recognized in what came in only now, with the writer let go.
+    if name == "wrap_project" {
+        crate::recognize::waited(&mut out);
+    }
     out
 }
 
@@ -604,7 +608,10 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
         }
         "read_recognized" => {
             let a: ReadRecognized = parse(name, args)?;
-            crate::recognize::read(conn, a.end.trim(), a.rows.unwrap_or(5))
+            if a.end.trim().is_empty() && sys.name != SITE {
+                return Err(crate::ends::no_root(&sys.name));
+            }
+            crate::recognize::read(sys, conn, a.end.trim(), a.rows.unwrap_or(5), a.offset.unwrap_or(0), a.list.as_deref().map(str::trim))
         }
         "read_front_end" => {
             let a: CheckEnd = parse(name, args)?;
