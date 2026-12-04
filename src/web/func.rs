@@ -346,8 +346,15 @@ fn events(heard: tokio::sync::broadcast::Receiver<func::Signal>, me: Option<i64>
 async fn run(app: Shared, req: Request, route: Option<(String, serde_json::Map<String, Value>)>) -> Response {
     let (parts, body) = req.into_parts();
     let sys = super::Sys::of(&app, &parts.extensions);
-    let s = sys.clone();
-    let limit = tokio::task::spawn_blocking(move || crate::appdata::max_body(&s.read())).await.unwrap_or(func::BODY);
+    // As last read, while nothing was written since (`cache::Recent`): most calls take no connection for it.
+    let limit = match sys.fns.max_body.fresh(sys.cache.writes()) {
+        Some(limit) => limit,
+        None => {
+            let s = sys.clone();
+            let read = move || s.fns.max_body.get(s.cache.writes(), || Some(crate::appdata::max_body(&s.read()))).map_or(func::BODY, |(limit, _)| limit);
+            tokio::task::spawn_blocking(read).await.unwrap_or(func::BODY)
+        }
+    };
     let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, &format!("请求的内容太大了：最多 {} MB。", limit >> 20));
     };

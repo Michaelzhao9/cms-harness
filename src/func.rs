@@ -31,11 +31,10 @@
 use crate::schema::{fill_defaults, normalize, project, CollectionDef};
 use crate::site::Mode;
 use crate::{access, changes, query};
-use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
+use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime, WriteOptions};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,14 +162,23 @@ fn imports_late(name: &str, js: &str) -> bool {
     seen.0
 }
 
-/// A function file made ready to run: the script as the engine takes it, and what it imports.
+/// A function file made ready to run: the script as the engine takes it, what it imports, and the engine's own
+/// compiled form of it (`declare`), made by the first run that loads it.
 #[derive(Clone)]
 struct Prepared {
     js: Arc<str>,
     imports: Arc<[String]>,
+    code: Arc<std::sync::OnceLock<Vec<u8>>>,
 }
 
-/// The most source kept made ready, all files together.
+impl Prepared {
+    /// A script that is not kept (`compute`, a declaration's asker): compiled each time it runs.
+    fn once(js: String) -> Prepared {
+        Prepared { js: js.into(), imports: Arc::default(), code: Arc::default() }
+    }
+}
+
+/// The most source kept made ready, all files together. What the engine compiles of it is about as large again.
 const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
 
 /// `ready` and `imports` of a function file, worked out once for each content it has had: a function called again
@@ -188,7 +196,7 @@ fn prepared(name: &str, source: &str) -> Result<Prepared, String> {
         return Ok(hit.clone());
     }
     let js = ready(name, source)?;
-    let made = Prepared { imports: imports(name, &js).into(), js: js.into() };
+    let made = Prepared { imports: imports(name, &js).into(), js: js.into(), code: Arc::default() };
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     if kept.1 + made.js.len() > MAX_PREPARED_BYTES {
         *kept = Default::default();
@@ -230,7 +238,7 @@ struct Gather<'a> {
     mode: Mode,
     /// The function, then the chain of imports that led to the file being read.
     trail: Vec<String>,
-    out: Vec<(String, String)>,
+    out: Vec<(String, Prepared)>,
     bytes: usize,
     /// A file (its path and content) as it is about to be written: read in place of the stored one.
     new: Option<(&'a str, &'a str)>,
@@ -264,7 +272,7 @@ impl Gather<'_> {
             self.trail.push(to.clone());
             self.walk(&made.imports)?;
             self.trail.pop();
-            self.out.push((to, made.js.to_string()));
+            self.out.push((to, made));
         }
         Ok(())
     }
@@ -284,6 +292,11 @@ fn modules_with(conn: &Connection, mode: Mode, name: &str, js: &str, new: Option
 
 /// `modules_with` for a file whose imports (as written in it) are already known.
 fn gather(conn: &Connection, mode: Mode, name: &str, imports: &[String], new: Option<(&str, &str)>) -> Result<Vec<(String, String)>, String> {
+    Ok(gather_made(conn, mode, name, imports, new)?.into_iter().map(|(file, made)| (file, made.js.to_string())).collect())
+}
+
+/// `gather`, each file as it is made ready to run.
+fn gather_made(conn: &Connection, mode: Mode, name: &str, imports: &[String], new: Option<(&str, &str)>) -> Result<Vec<(String, Prepared)>, String> {
     let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0, new };
     all.walk(imports)?;
     Ok(all.out)
@@ -685,6 +698,11 @@ impl Clock {
     fn wait(&self, waited: Duration) {
         self.limit.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     }
+
+    /// Its time is up now: the server ended the run (`halt`).
+    fn end(&self) {
+        self.limit.store(0, Ordering::Relaxed);
+    }
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
@@ -692,13 +710,142 @@ const WRITES: [&str; 15] = ["create", "update", "delete", "set_member", "create_
 /// What `relay` answers: what a function keeps going between its runs.
 const RELAY: [&str; 7] = ["wait_set", "wait_stop", "wait_get", "ask", "secret_get", "secret_set", "member_stamp"];
 
-/// What the script's thread sends to this one.
-enum ToHost {
+/// What a script asks of the server while it runs.
+enum Ask {
     /// A data call: its name and its arguments as JSON. Answered with `{"ok": …}` or `{"error": "…"}`.
     Data(String, String),
+    /// A line it logged; the answer is not read.
     Log(String),
-    /// The run is over: the answer as JSON, or what went wrong.
-    Done(Result<String, String>),
+}
+
+/// Who answers what a script asks (`engine`): the server's side of the run, on the run's own thread.
+type Host<'a> = dyn FnMut(Ask) -> String + 'a;
+
+/// What a script is told when it asks after its run has ended.
+const ENDED: &str = r#"{"error":"这次运行已经结束。"}"#;
+
+thread_local! {
+    /// The host of the run under way on this thread, while it runs (`Hosting`): what the script's `__host` and
+    /// `__log` ask.
+    static HOST: std::cell::Cell<Option<std::ptr::NonNull<Host<'static>>>> = const { std::cell::Cell::new(None) };
+    /// The engine this thread keeps between its runs (`engine`).
+    static ENGINE: std::cell::RefCell<Option<Engine>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What a thread keeps of the engine between runs: QuickJS's runtime, with a context made ready for the next run
+/// and the one the last run used, still to be let go of (`tidy`).
+// ponytail: one engine for each thread that has run a function, kept while the thread lives (the blocking pool lets
+// an idle thread go after ten seconds): a few hundred KB each. Cap them if a server keeps hundreds of threads.
+struct Engine {
+    rt: Runtime,
+    ready: Option<Context>,
+    spent: Option<Context>,
+    /// What it holds, with a ready context and no other, when last measured; and the runs since.
+    held: usize,
+    runs: u32,
+}
+
+/// The most a kept engine may hold between runs, a ready context and nothing else in it: one that holds more is
+/// let go, and a new one made.
+const KEPT_ENGINE: usize = 4 * 1024 * 1024;
+
+impl Engine {
+    fn new() -> Result<Engine, String> {
+        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        rt.set_max_stack_size(STACK);
+        Ok(Engine { rt, ready: None, spent: None, held: 0, runs: 0 })
+    }
+
+    /// The last run's context let go of, and the next run's made ready. What it holds then is measured now and
+    /// again every so many runs (measuring walks all of it); `false` when that is more than it may keep, or no
+    /// context could be made.
+    fn tidy(&mut self) -> bool {
+        if self.spent.take().is_some() {
+            // A context's own objects point at each other: only a collection frees them. What is let go may have
+            // asked to be told (`FinalizationRegistry`): a job that would run in the next run, so the engine with
+            // it is let go too.
+            self.rt.run_gc();
+            if self.rt.is_job_pending() {
+                return false;
+            }
+        }
+        if self.ready.is_none() {
+            // Nothing of any run is in it: the language and the prelude, the same for every run.
+            self.ready = Context::full(&self.rt).ok().filter(|ctx| ctx.with(|ctx| prelude(&ctx)).is_ok());
+        }
+        if self.runs.is_multiple_of(32) {
+            self.held = self.rt.memory_usage().malloc_size.max(0) as usize;
+        }
+        self.ready.is_some() && self.held < KEPT_ENGINE
+    }
+}
+
+/// What every run's context has before its script: `__host` and `__log`, which ask the run's host (`ask`), and the
+/// prelude on them.
+fn prelude(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    ctx.globals().set("__host", Function::new(ctx.clone(), |op: String, args: String| ask(Ask::Data(op, args)))?)?;
+    ctx.globals().set("__log", Function::new(ctx.clone(), |line: String| drop(ask(Ask::Log(line))))?)?;
+    declare(ctx, "hc:prelude", &PRELUDE_MADE)?.eval()?.1.finish::<()>()
+}
+
+/// How many runs the engine this thread keeps has had: 0 when it keeps none. What shows a test that one run's
+/// engine is the next one's.
+#[doc(hidden)]
+pub fn engine_runs() -> u32 {
+    ENGINE.with(|e| e.borrow().as_ref().map_or(0, |engine| engine.runs))
+}
+
+/// Lets go of what this thread's last run left in its engine and makes the next run's context ready: called once
+/// the thread holds no connection, so that making and clearing a run's box is no part of the time a reader or the
+/// writer is held. A run that finds it not done does it first.
+pub fn tidy() {
+    ENGINE.with(|e| {
+        let mut kept = e.borrow_mut();
+        if kept.as_mut().is_some_and(|engine| !engine.tidy()) {
+            *kept = None;
+        }
+    });
+}
+
+/// A run's host made the one this thread's script asks, for as long as this lives; the one before it (a run that
+/// started another on the same thread) is the host again afterwards.
+struct Hosting<'a> {
+    before: Option<std::ptr::NonNull<Host<'static>>>,
+    _host: std::marker::PhantomData<&'a mut Host<'a>>,
+}
+
+impl<'a> Hosting<'a> {
+    fn new(host: &'a mut Host<'_>) -> Hosting<'a> {
+        let at: std::ptr::NonNull<Host<'_>> = std::ptr::NonNull::from(host);
+        // SAFETY: only the lifetime is erased. The pointer is reachable through `HOST` only while this lives, which
+        // the borrow of `host` outlasts, and only on this thread; `drop` takes it out again.
+        let at = unsafe { std::mem::transmute::<std::ptr::NonNull<Host<'_>>, std::ptr::NonNull<Host<'static>>>(at) };
+        Hosting { before: HOST.with(|h| h.replace(Some(at))), _host: std::marker::PhantomData }
+    }
+}
+
+impl Drop for Hosting<'_> {
+    fn drop(&mut self) {
+        HOST.with(|h| h.set(self.before));
+    }
+}
+
+/// Asks this thread's run host. Taken out while it answers: an answer runs no script, and were one ever to, the
+/// script would find no host rather than a second way into this one.
+fn ask(what: Ask) -> String {
+    let Some(mut at) = HOST.with(|h| h.take()) else { return ENDED.into() };
+    // SAFETY: `Hosting` put it there from a live `&mut` on this very thread, and takes it out before that ends.
+    let said = unsafe { at.as_mut() }(what);
+    HOST.with(|h| h.set(Some(at)));
+    said
+}
+
+/// The server ends a run from its side (`why`): the script is cut off at its next step, and whatever it asks
+/// meanwhile is refused.
+fn halt(stopped: &mut Option<String>, clock: &Clock, why: String) -> String {
+    clock.end();
+    stopped.get_or_insert(why);
+    ENDED.into()
 }
 
 /// What a script sees besides the language itself.
@@ -851,32 +998,57 @@ fn explain(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
     }
 }
 
-/// The script's thread: build the box, run the function, report.
-#[allow(clippy::too_many_arguments)]
-fn engine(name: String, source: String, modules: Vec<(String, String)>, req: String, clock: Clock, memory: usize, to_host: Sender<ToHost>, answers: Receiver<String>) {
-    let run = || -> Result<String, String> {
-        let rt = Runtime::new().map_err(|e| e.to_string())?;
-        rt.set_memory_limit(memory);
-        rt.set_max_stack_size(STACK);
-        let ticking = clock.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || ticking.over())));
-        let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+/// `file` declared in `ctx` as a module: from what the engine made of it the first time (its bytecode), or from
+/// its script, keeping what is made for the next time. Loading the bytecode is the work of compiling it, done once.
+fn declare<'js>(ctx: &Ctx<'js>, file: &str, made: &Prepared) -> rquickjs::Result<Module<'js>> {
+    if let Some(code) = made.code.get() {
+        // SAFETY: the bytes are what `write` made of this very script in this very program, never anything that
+        // came from outside it.
+        return unsafe { Module::load(ctx.clone(), code) };
+    }
+    let module = Module::declare(ctx.clone(), file, &*made.js)?;
+    if let Ok(code) = module.write(WriteOptions::default()) {
+        let _ = made.code.set(code);
+    }
+    Ok(module)
+}
+
+/// `PRELUDE` as a module, compiled by the first run of the program and loaded by every one.
+static PRELUDE_MADE: std::sync::LazyLock<Prepared> = std::sync::LazyLock::new(|| Prepared::once(PRELUDE.into()));
+
+/// Builds the box, runs the function in it on this thread and gives back its answer as JSON; `host` answers what
+/// the script asks meanwhile. The engine (QuickJS's runtime, with its limits) is this thread's own, kept from the
+/// run before (`Engine`); the box is a context of the run's own in it, with globals and modules of its own, never
+/// used again once the run ends. The engine is kept for the next run only when this one ended well and left
+/// nothing behind: no job still waiting (a promise it did not wait for would go on in the next run), and its
+/// memory back near where it began (`Engine::tidy`).
+fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str, clock: &Clock, memory: usize, host: &mut Host<'_>) -> Result<String, String> {
+    let kept = ENGINE.with(|e| e.borrow_mut().take()).and_then(|mut kept| kept.tidy().then_some(kept));
+    let mut engine = match kept {
+        Some(kept) => kept,
+        None => {
+            let mut made = Engine::new()?;
+            made.tidy();
+            made
+        }
+    };
+    let ctx = engine.ready.take().ok_or("启动运行环境失败。")?;
+    engine.runs += 1;
+    let rt = &engine.rt;
+    // The run's room, over what the engine holds already.
+    rt.set_memory_limit(engine.held + memory);
+    let ticking = clock.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || ticking.over())));
+    let hosting = Hosting::new(host);
+    let out = {
         ctx.with(|ctx| {
-            let (data, log) = (to_host.clone(), to_host.clone());
             let inner = || -> rquickjs::Result<String> {
-                let host = Function::new(ctx.clone(), move |op: String, args: String| -> String {
-                    let _ = data.send(ToHost::Data(op, args));
-                    answers.recv().unwrap_or_else(|_| json!({ "error": "这次运行已经结束。" }).to_string())
-                })?;
-                ctx.globals().set("__host", host)?;
-                ctx.globals().set("__log", Function::new(ctx.clone(), move |line: String| drop(log.send(ToHost::Log(line))))?)?;
-                ctx.eval::<(), _>(PRELUDE)?;
                 // What the function imports is handed over by name, each before its importers; the engine has no
                 // loader of its own, so a name not among these is found nowhere.
-                for (file, js) in modules {
-                    Module::declare(ctx.clone(), file, js)?;
+                for (file, made) in modules {
+                    declare(&ctx, file, made)?;
                 }
-                let (module, loaded) = Module::declare(ctx.clone(), name, source)?.eval()?;
+                let (module, loaded) = declare(&ctx, name, main)?.eval()?;
                 loaded.finish::<rquickjs::Value>()?;
                 let handler: rquickjs::Value = module.get("default")?;
                 if !handler.is_function() {
@@ -893,7 +1065,13 @@ fn engine(name: String, source: String, modules: Vec<(String, String)>, req: Str
             inner().map_err(|e| explain(&ctx, e))
         })
     };
-    let _ = to_host.send(ToHost::Done(run()));
+    drop(hosting);
+    rt.set_interrupt_handler(None);
+    if out.is_ok() && !rt.is_job_pending() {
+        engine.spent = Some(ctx);
+        ENGINE.with(|e| *e.borrow_mut() = Some(engine));
+    }
+    out
 }
 
 /// The definition a function works against: what is live, or in a trial run what the drafts say.
@@ -954,7 +1132,8 @@ fn hashed(op: &str, args: Value) -> Result<Value, String> {
 #[allow(clippy::too_many_arguments)]
 /// `accounts`: whose accounts the function's surface takes (`ends::accounts_at`): the only ones it can make, read
 /// or change; any other is nobody to it. `mark`: what is added to the note of each write (an assistant's call).
-fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str, mark: &str) -> Result<Value, String> {
+/// `defs`: the definitions this run has read so far, by collection (nothing a run does changes one).
+fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str, mark: &str, defs: &mut std::collections::HashMap<String, CollectionDef>) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
     // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
@@ -1012,12 +1191,15 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
         return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
     }
     let collection = args[0].as_str().ok_or("第一个参数是集合的名字。")?;
-    let def = def_of(conn, collection, dry)?;
+    let def: &CollectionDef = match defs.entry(collection.to_string()) {
+        std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+        std::collections::hash_map::Entry::Vacant(new) => new.insert(def_of(conn, collection, dry)?),
+    };
     match op {
         "query" => {
             let o = &args[1];
             let q = query::Query {
-                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(&def, f)).transpose()?.unwrap_or_default(),
+                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(def, f)).transpose()?.unwrap_or_default(),
                 status: vec![],
                 sort: o["sort"].as_str().map(|s| match s.strip_prefix('-') {
                     Some(f) => (f.to_string(), true),
@@ -1034,10 +1216,10 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             let item = query::Row::item;
             // `total: false`: no count, only whether more come after this page.
             if o["total"] == json!(false) {
-                let (rows, more) = query::page(conn, &def, &q, !dry)?;
+                let (rows, more) = query::page(conn, def, &q, !dry)?;
                 return Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "more": more }));
             }
-            let (rows, total) = query::run(conn, &def, &q, !dry)?;
+            let (rows, total) = query::run(conn, def, &q, !dry)?;
             let more = q.offset + (rows.len() as i64) < total;
             Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "total": total, "more": more }))
         }
@@ -1045,7 +1227,7 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             let o = &args[1];
             let names = |key: &str| o[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>();
             let q = query::Query {
-                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(&def, f)).transpose()?.unwrap_or_default(),
+                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(def, f)).transpose()?.unwrap_or_default(),
                 status: vec![],
                 sort: None,
                 limit: 1,
@@ -1058,11 +1240,11 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             };
             let size = |k: &str| o[k].as_u64().map(|n| n as usize);
             let t = query::Totals { group_by: o["group_by"].as_str().map(String::from), sum: names("sum"), avg: names("avg"), min: names("min"), max: names("max"), group_limit: size("group_limit"), group_offset: size("group_offset") };
-            query::totals(conn, &def, &q, !dry, &t)
+            query::totals(conn, def, &q, !dry, &t)
         }
-        "get" => Ok(match if dry { drafted(conn, &def, id_of(&args[1])?)? } else { stored(conn, &def, id_of(&args[1])?)? } {
+        "get" => Ok(match if dry { drafted(conn, def, id_of(&args[1])?)? } else { stored(conn, def, id_of(&args[1])?)? } {
             Some(live) => {
-                let mut item = project(&def, &serde_json::from_str(&live.text).unwrap_or(Value::Null));
+                let mut item = project(def, &serde_json::from_str(&live.text).unwrap_or(Value::Null));
                 item["id"] = args[1].clone();
                 item["_version"] = json!(live.version);
                 item["_updated_at"] = json!(query::iso(&live.updated_at));
@@ -1089,8 +1271,8 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             }
             let (mut docs, mut refused) = (Vec::with_capacity(list.len()), None);
             for data in list {
-                let doc = normalize(&def, &json!({}), data).and_then(|d| fill_defaults(&def, d)).map(|d| access::clean(&def, d));
-                match doc.and_then(|doc| crate::media::check_fields(sys, &def, data).map(|()| doc)) {
+                let doc = normalize(def, &json!({}), data).and_then(|d| fill_defaults(def, d)).map(|d| access::clean(def, d));
+                match doc.and_then(|doc| crate::media::check_fields(sys, def, data).map(|()| doc)) {
                     Ok(doc) => docs.push(doc),
                     Err(e) => {
                         refused = Some((docs.len(), e));
@@ -1098,32 +1280,32 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
                     }
                 }
             }
-            if let Some((i, e)) = access::check_new(conn, &def, &docs)?.or(refused) {
+            if let Some((i, e)) = access::check_new(conn, def, &docs)?.or(refused) {
                 return Err(if many.is_some() { format!("第 {} 条：{e}", i + 1) } else { e });
             }
             if many.is_none() {
-                return access::insert_live(conn, &def, &docs, owner, !timer, actor, &format!("函数写入{mark}")).map(|ids| json!(ids[0]));
+                return access::insert_live(conn, def, &docs, owner, !timer, actor, &format!("函数写入{mark}")).map(|ids| json!(ids[0]));
             }
             // The savepoint around a data call is kept whatever the call answers: a list's writes need one of their own.
             let all = conn.savepoint("hc_fn_many").map_err(db)?;
-            let ids = access::insert_live(conn, &def, &docs, owner, !timer, actor, &format!("函数写入{mark}"))?;
+            let ids = access::insert_live(conn, def, &docs, owner, !timer, actor, &format!("函数写入{mark}"))?;
             all.release().map_err(db)?;
             Ok(json!(ids))
         }
         "update" => {
             let id = id_of(&args[1])?;
-            let Live { text, draft, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
+            let Live { text, draft, .. } = stored(conn, def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
             let old: Value = serde_json::from_str(&text).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
-            let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
-            crate::media::check_fields(sys, &def, &args[2])?;
+            let doc = access::clean(def, normalize(def, &old, &args[2])?);
+            crate::media::check_fields(sys, def, &args[2])?;
             // `db.update(collection, id, data, { version })`: refused when the record moved on since that version.
-            access::write_live(conn, &def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, &format!("函数修改{mark}")).map_err(|(_, e)| e)?;
+            access::write_live(conn, def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, &format!("函数修改{mark}")).map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         "delete" => {
             let id = id_of(&args[1])?;
-            let Live { text, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
-            access::remove_live(conn, &def, id, &text, actor, &format!("函数删除{mark}")).map_err(|(_, e)| e)?;
+            let Live { text, .. } = stored(conn, def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
+            access::remove_live(conn, def, id, &text, actor, &format!("函数删除{mark}")).map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         other => Err(format!("没有叫 db.{other} 的操作。")),
@@ -1172,7 +1354,8 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// writer is not held while a service is waited for. A trial run (`dry`) sends nothing to a service and signs
 /// nothing for real: a draft reaches nothing outside before a person publishes it.
 pub fn run(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
-    run_as(conn, sys, name, source, call, if dry { How::Draft } else { How::Live }, None, None)
+    let mode = if dry { Mode::Preview } else { Mode::Live };
+    run_as(conn, sys, load(conn, mode, name, source), call, if dry { How::Draft } else { How::Live }, None, None)
 }
 
 /// Several trial runs as one (`trial_requests`): what one writes the next one reads, in the environment's data
@@ -1187,8 +1370,8 @@ pub(crate) struct Chain {
 /// with everything it writes undone and nothing sent to an outside service (as in a trial run). What a member's
 /// assistant shows that member before they approve a change. Unlike a trial run (`run` with `dry`) it reads no
 /// draft: a member is never shown what is not published.
-pub fn rehearse(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call) -> Outcome {
-    run_as(conn, sys, name, source, call, How::Rehearse, None, None)
+pub fn rehearse(conn: &Connection, sys: &crate::System, found: Result<Arc<Loaded>, String>, call: &Call) -> Outcome {
+    run_as(conn, sys, found, call, How::Rehearse, None, None)
 }
 
 /// How a run goes about it.
@@ -1207,13 +1390,111 @@ enum How {
 /// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
 /// to the writer, takes its turn there, and goes on, reading and writing there from then on.
 pub fn run_reading(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
-    run_as(conn, sys, name, source, call, How::Live, Some(on), None)
+    run_as(conn, sys, load(conn, Mode::Live, name, source), call, How::Live, Some(on), None)
+}
+
+/// A run of a function already loaded (`live`, `load`): `run`, or with `reading`, `run_reading`.
+pub fn run_found(conn: &Connection, sys: &crate::System, found: Result<Arc<Loaded>, String>, call: &Call, dry: bool, reading: Option<&OnReader<'_>>) -> Outcome {
+    run_as(conn, sys, found, call, if dry { How::Draft } else { How::Live }, reading, None)
+}
+
+/// A function file as a run takes it: made ready with everything it imports (each before whatever imports it), and
+/// the limits its system sets (`appdata::run_limits`). Read as `mode` sees them.
+pub struct Loaded {
+    pub name: String,
+    main: Prepared,
+    modules: Vec<(String, Prepared)>,
+    time: Option<Duration>,
+    calls: Option<u32>,
+}
+
+/// The function file `name` (its content `source`) loaded as a run takes it.
+pub fn load(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<Arc<Loaded>, String> {
+    let (time, calls) = crate::appdata::run_limits(conn, mode == Mode::Live);
+    let main = prepared(name, source)?;
+    let modules = gather_made(conn, mode, name, &main.imports, None)?;
+    Ok(Arc::new(Loaded { name: name.to_string(), main, modules, time, calls }))
+}
+
+/// The live functions of one system as `live` last loaded them, by address; the largest request body its
+/// functions take (`appdata::max_body`) as last read; and how many of its runs hold one of the server's threads now
+/// (`calls::run_live`).
+#[derive(Default)]
+pub struct Kept {
+    found: std::sync::Mutex<std::collections::HashMap<(String, bool), Found>>,
+    pub max_body: crate::cache::Recent<usize>,
+    pub running: AtomicUsize,
+}
+
+/// What an address was found to be: the counters it was read under (`epochs`, keys and their sum), and the
+/// function, if any, with what loading it said.
+struct Found {
+    keys: Vec<String>,
+    sum: i64,
+    loaded: Option<Result<Arc<Loaded>, String>>,
+}
+
+/// Addresses kept for one system: past this many, what was learnt is learnt again.
+const MAX_KEPT: usize = 10_000;
+
+impl Kept {
+    /// Forgets every function (after a restore swaps the database under it: its counters may count from anywhere).
+    pub fn clear(&self) {
+        self.found.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// The sum of the counters `keys` (`cache::TRIGGERS`): each moves on whenever the published state it counts changes,
+/// in the same transaction, and never back, so the sum moves when any of them does.
+fn counted(conn: &Connection, keys: &[String]) -> Result<i64, String> {
+    let marks = vec!["?"; keys.len()].join(",");
+    conn.query_row(&format!("SELECT total(n) FROM epochs WHERE key IN ({marks})"), crate::db::params_from_iter(keys), |r| r.get::<_, f64>(0))
+        .map(|n| n as i64)
+        .map_err(db)
+}
+
+/// The published function that answers `path` (`find`), loaded as a run takes it (`load`): `None` when none does.
+/// Kept for the system (`kept`) until something it was read from is published again: which file answers (any
+/// function file published or taken down moves `routes`), its content and what it imports (`f:` each), and the
+/// system's settings (`appdata::SETTINGS`). So a run that finds it kept asks the database one small question in
+/// place of reading every file again. Asked on the connection the run is on, in the view it reads in.
+pub fn live(conn: &Connection, kept: &Kept, path: &str, private: bool) -> Option<Result<Arc<Loaded>, String>> {
+    let at = (path.to_string(), private);
+    let held = kept.found.lock().unwrap_or_else(|e| e.into_inner()).get(&at).map(|f| (f.keys.clone(), f.sum, f.loaded.clone()));
+    if let Some((keys, sum, loaded)) = held {
+        if counted(conn, &keys).is_ok_and(|now| now == sum) {
+            return loaded;
+        }
+    }
+    // The counters and the files are read in one view, so what is kept is never newer than the counters it is kept
+    // under.
+    let view = if conn.in_transaction() { None } else { conn.savepoint("hc_fn_look").ok() };
+    let loaded = find(conn, Mode::Live, path, private).map(|(name, source)| load(conn, Mode::Live, &name, &source));
+    let mut keys = vec!["routes".to_string(), format!("f:{}", crate::appdata::SETTINGS)];
+    if let Some(Ok(l)) = &loaded {
+        keys.extend(std::iter::once(&l.name).chain(l.modules.iter().map(|(file, _)| file)).map(|file| format!("f:{file}")));
+    }
+    // What failed to load is not kept: the reason is read again each time, as it may lie in a draft being fixed.
+    if let (Some(Ok(_)) | None, Ok(sum)) = (&loaded, counted(conn, &keys)) {
+        let mut found = kept.found.lock().unwrap_or_else(|e| e.into_inner());
+        if found.len() >= MAX_KEPT {
+            found.clear();
+        }
+        found.insert(at, Found { keys, sum, loaded: loaded.clone() });
+    }
+    drop(view);
+    loaded
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, how: How, reading: Option<&OnReader<'_>>, chain: Option<&Chain>) -> Outcome {
+fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, String>, call: &Call, how: How, reading: Option<&OnReader<'_>>, chain: Option<&Chain>) -> Outcome {
     // `dry`: the drafts are what it reads. `trial`: nothing it does counts.
     let (dry, trial) = (how == How::Draft, how != How::Live);
+    let loaded = match loaded {
+        Ok(l) => l,
+        Err(e) => return Outcome { status: 500, error: Some(e), ..Default::default() },
+    };
+    let name = loaded.name.as_str();
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
     // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
     // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
@@ -1221,21 +1502,14 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // after: waiting is not running.
     let whole = conn.savepoint("hc_fn");
     // The system's own limits (`appdata::run_limits`); a route's time is that route's.
-    let (own_time, own_calls) = crate::appdata::run_limits(conn, !dry);
-    let limit = call.time.or(own_time).unwrap_or(TIME);
-    let most_calls = own_calls.unwrap_or(MAX_CALLS);
+    let limit = call.time.or(loaded.time).unwrap_or(TIME);
+    let most_calls = loaded.calls.unwrap_or(MAX_CALLS);
     let clock = Clock::new(limit);
     let started = clock.started;
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, ..Default::default() };
     let whole = match whole {
         Ok(s) => s,
         Err(e) => return failed(db(e), vec![]),
-    };
-    // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
-    let mode = if dry { Mode::Preview } else { Mode::Live };
-    let (source, modules) = match prepared(name, source).and_then(|made| gather(conn, mode, name, &made.imports, None).map(|all| (made.js.to_string(), all))) {
-        Ok(both) => both,
-        Err(e) => return failed(e, vec![]),
     };
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     // Writing the request out for the script is not the script running either (`engine` reads it in likewise).
@@ -1255,34 +1529,34 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // to its end, what the run writes there kept or undone with the rest of it. A preview's trial uses the drafts'
     // version of it (`appdata::draft`); in a chain of trials, the one the run before this one wrote to.
     let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()));
-    let (to_host, from_script) = channel();
-    let (answer, answers) = channel();
-    let script = name.to_string();
-    let ticking = clock.clone();
     // Room for what the request brought, several times over (as text, parsed, as bytes), besides the run's own.
     let memory = MEMORY + 6 * (call.bytes.len() + call.files.iter().map(|f| f.bytes.len()).sum::<usize>());
-    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, ticking, memory, to_host, answers));
     // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
     let writer: std::cell::OnceCell<Option<crate::Writer<'_>>> = std::cell::OnceCell::new();
     let mut moved: Option<crate::db::Savepoint<'_>> = None;
     // Where its keys open: the data folder's own key.
     let data_dir = sys.home.as_path();
     let accounts_of: std::cell::OnceCell<String> = std::cell::OnceCell::new();
+    // The definitions it has read, as the connection it is on has them (`data_call`).
+    let mut defs = std::collections::HashMap::new();
     let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
     let mut signals: Vec<Signal> = vec![];
     let mut refused_logins: Vec<(String, String)> = vec![];
-    let result = match spawned {
-        Err(e) => Err(format!("启动运行环境失败：{e}")),
-        Ok(_) => loop {
-            // The script's own clock stops it; this is for a thread that died or will not come back.
-            match from_script.recv_timeout(clock.deadline().saturating_duration_since(Instant::now()) + Duration::from_secs(2)) {
-                Ok(ToHost::Log(line)) => {
+    // Why the server ended the run itself (`halt`), when it did.
+    let mut stopped: Option<String> = None;
+    let result = {
+        let mut host = |ask: Ask| -> String {
+            match ask {
+                Ask::Log(line) => {
                     if logs.len() < MAX_LOG_LINES {
                         logs.push(line.chars().take(500).collect());
                     }
+                    String::new()
                 }
-                Ok(ToHost::Data(op, args)) => {
+                // A run the server has ended is told nothing more.
+                Ask::Data(..) if stopped.is_some() => ENDED.into(),
+                Ask::Data(op, args) => {
                     // The system's own database needs no turn at the writer: each run has a connection of its own
                     // there (`appdata::Own`). A run that holds a write there and then moves to the writer may meet a
                     // run at the writer that waits for that write: the one at the writer gives up when its time is up.
@@ -1291,7 +1565,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             if asked == 0 && !on.at_once {
                                 wrote = true;
                                 again = Again::AtWriter;
-                                break Err("这次运行要写数据，换到写入的连接上重新运行。".to_string());
+                                return halt(&mut stopped, &clock, "这次运行要写数据，换到写入的连接上重新运行。".to_string());
                             }
                             // Waiting for its turn at the writer is not running, as before a run starts.
                             let waited = Instant::now();
@@ -1304,13 +1578,16 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             clock.wait(waited.elapsed());
                             match taken {
                                 Ok(s) => moved = s,
-                                Err(e) => break Err(db(e)),
+                                Err(e) => return halt(&mut stopped, &clock, db(e)),
                             }
+                            // The writer may have had a definition published since the reader's snapshot.
+                            defs.clear();
                         }
                         wrote = true;
                     }
                     // Where it reads and writes: the writer, once it has moved there.
                     let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
+                    let inside = at.in_transaction();
                     // `crypto` reads and writes nothing, and a service's requests have a limit of their own.
                     calls += u32::from(op != "crypto" && op != "service");
                     let out = if calls > most_calls {
@@ -1322,7 +1599,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                         if own.stale() && asked == 0 && reading.is_some_and(|on| !on.at_once) {
                             wrote = true;
                             again = Again::AtWriter;
-                            break Err("这次运行读过的数据被别的运行改了，换到写入的连接上重新运行。".to_string());
+                            return halt(&mut stopped, &clock, "这次运行读过的数据被别的运行改了，换到写入的连接上重新运行。".to_string());
                         }
                         out
                     } else if op == "signal" {
@@ -1391,7 +1668,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string())
                         } else if reading.is_none() && !trial {
                             again = Again::OnReader;
-                            break Err("这次运行要调外部服务，换到只读的连接上重新运行。".to_string());
+                            return halt(&mut stopped, &clock, "这次运行要调外部服务，换到只读的连接上重新运行。".to_string());
                         } else if asked >= MAX_SERVICE_CALLS {
                             Err(format!("一次运行最多调 {MAX_SERVICE_CALLS} 次外部服务。"))
                         } else {
@@ -1462,8 +1739,6 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             let login = op == "member_login";
                             at.stop_at(if login { None } else { Some(clock.deadline()) }).map_err(db)?;
                             let began = Instant::now();
-                            // On Postgres a statement that fails spoils everything up to the nearest savepoint.
-                            let one = at.savepoint("hc_fn_call").map_err(db)?;
                             // The system's own back end answers no one 端: the accounts are those of whoever calls it.
                             let path = call.path.trim_start_matches('/');
                             // Worked out once: nothing a run does changes where its accounts are.
@@ -1472,7 +1747,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                                 _ => crate::ends::accounts_at(at, path, dry),
                             });
                             let env = call.timer.is_some() || call.wait.is_some() || call.turn.is_some();
-                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, accounts, &mark);
+                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, accounts, &mark, &mut defs);
                             if login {
                                 clock.wait(began.elapsed());
                             }
@@ -1481,30 +1756,36 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                                     refused_logins.push((a[0].as_str().unwrap_or_default().to_string(), accounts.clone()));
                                 }
                             }
-                            match one.release() {
-                                Ok(()) => out,
-                                Err(e) => out.and(Err(db(e))),
-                            }
+                            out
                         })
                     };
                     // A call made past the limit, or stopped at it: the run is over, as when the script's own clock
                     // stops it. The script is not told, so it cannot carry on as if all were well.
                     if clock.over() {
-                        break Err(too_long());
+                        return halt(&mut stopped, &clock, too_long());
+                    }
+                    // A statement that failed so badly that SQLite undid the whole transaction (a full disk) ends the
+                    // run: nothing after it would be part of the run.
+                    if inside && !at.in_transaction() {
+                        return halt(&mut stopped, &clock, format!("数据库出错，这次运行的改动都撤回了：{}", out.err().unwrap_or_default()));
                     }
                     let reply = match out {
                         Ok(v) => json!({ "ok": v }),
                         Err(e) => json!({ "error": e }),
                     };
-                    if answer.send(reply.to_string()).is_err() {
-                        break Err("运行环境意外结束了。".to_string());
-                    }
+                    reply.to_string()
                 }
-                Ok(ToHost::Done(r)) => break r,
-                Err(RecvTimeoutError::Timeout) => break Err(too_long()),
-                Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
             }
-        },
+        };
+        engine(name, &loaded.main, &loaded.modules, &req, &clock, memory, &mut host)
+    };
+    // What the server ended the run for, whatever the script made of being cut off. The engine looks at the clock
+    // between steps of the script, not inside one: a run whose last step (a huge BigInt written out) ended past the
+    // limit ran out of time all the same.
+    let result = match stopped {
+        Some(why) => Err(why),
+        None if clock.over() => Err(too_long()),
+        None => result,
     };
     // What comes after (the commit, the log) is not on the clock.
     let _ = conn.stop_at(None);
@@ -1618,28 +1899,13 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
         "const __f = (\n{script}\n);\nexport default function (records) {{\n  if (typeof __f !== 'function') throw new TypeError('script 要写成一个函数：r => ({{ 字段: 新值 }})');\n  return records.map(r => __f(r) ?? null);\n}}"
     );
     let clock = Clock::new(COMPUTE_TIME);
-    let (to_host, from_script) = channel();
-    let (answer, answers) = channel();
     let req = Value::Array(records.to_vec()).to_string();
-    std::thread::Builder::new()
-        .name("hc-compute".into())
-        .stack_size(4 * STACK)
-        .spawn(move || engine("script.js".into(), source, vec![], req, clock, MEMORY, to_host, answers))
-        .map_err(|e| format!("启动运行环境失败：{e}"))?;
     let slow = || format!("script 算完这些记录超过了 {} 秒：缩小范围分几次做，或者把它写得简单些。", COMPUTE_TIME.as_secs());
-    let text = loop {
-        match from_script.recv_timeout(COMPUTE_TIME + Duration::from_secs(2)) {
-            Ok(ToHost::Log(_)) => {}
-            Ok(ToHost::Data(..)) => {
-                if answer.send(json!({ "error": "script 只能按记录本身算出新的值，不能读写数据、发通知或用 crypto。" }).to_string()).is_err() {
-                    break Err("运行环境意外结束了。".to_string());
-                }
-            }
-            Ok(ToHost::Done(r)) => break r.map_err(|e| if e == too_long() { slow() } else { format!("script 出错了：{e}") }),
-            Err(RecvTimeoutError::Timeout) => break Err(slow()),
-            Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
-        }
-    }?;
+    let mut refuse = |ask: Ask| match ask {
+        Ask::Data(..) => json!({ "error": "script 只能按记录本身算出新的值，不能读写数据、发通知或用 crypto。" }).to_string(),
+        Ask::Log(_) => String::new(),
+    };
+    let text = engine("script.js", &Prepared::once(source), &[], &req, &clock, MEMORY, &mut refuse).map_err(|e| if e == too_long() { slow() } else { format!("script 出错了：{e}") })?;
     // `__run` hands back its envelope: the results are its plain value.
     match serde_json::from_str::<Value>(&text).map(|v| v["value"].clone()) {
         Ok(Value::Array(out)) if out.len() == records.len() => Ok(out),
@@ -1650,9 +1916,14 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
 /// A function file as the engine takes it, with everything it imports, each file before whatever imports it and
 /// the file itself last: (file, script). What the file is, whole, as `mode` sees it.
 pub fn whole(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(whole_made(conn, mode, name, source)?.into_iter().map(|(file, made)| (file, made.js.to_string())).collect())
+}
+
+/// `whole`, each file as it is made ready to run.
+fn whole_made(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<Vec<(String, Prepared)>, String> {
     let made = prepared(name, source)?;
-    let mut modules = gather(conn, mode, name, &made.imports, None)?;
-    modules.push((name.to_string(), made.js.to_string()));
+    let mut modules = gather_made(conn, mode, name, &made.imports, None)?;
+    modules.push((name.to_string(), made));
     Ok(modules)
 }
 
@@ -1662,7 +1933,7 @@ pub fn whole(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<
 /// call made while the file loads is refused.
 pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export: &str) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
-    let modules = whole(conn, mode, name, source)?;
+    let modules = whole_made(conn, mode, name, source)?;
     // Worked out once for each content the file and what it imports have had: a surface's declarations are asked
     // for at every turn of every member's assistant, and they change only when something is published.
     // ponytail: emptied whole at `MAX_DECLARED`; an LRU if a site ever has more declarations than that.
@@ -1670,8 +1941,8 @@ pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export:
     type Kept = std::collections::HashMap<[u8; 32], Result<Value, String>>;
     static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
     let mut hash = Sha256::new().chain_update(export).chain_update([0]);
-    for (file, js) in &modules {
-        hash = hash.chain_update(file).chain_update([0]).chain_update(js).chain_update([0]);
+    for (file, made) in &modules {
+        hash = hash.chain_update(file).chain_update([0]).chain_update(&*made.js).chain_update([0]);
     }
     let key: [u8; 32] = hash.finalize().into();
     if let Some(hit) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -1687,32 +1958,17 @@ pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export:
 }
 
 /// `declared`, once the file and what it imports are in hand (the file itself last among `modules`).
-fn evaluate(name: &str, modules: Vec<(String, String)>, export: &str) -> Result<Value, String> {
+fn evaluate(name: &str, modules: Vec<(String, Prepared)>, export: &str) -> Result<Value, String> {
     // A file of its own beside the function, so that `./` in it means the function's folder.
     let (dir, file) = name.rsplit_once('/').map_or(("", name), |(dir, file)| (dir, file));
     let asker = format!("{dir}{}__hc_declared.js", if dir.is_empty() { "" } else { "/" });
     let source = format!("import * as m from \"./{file}\";\nexport default function () {{ return m[{}] ?? null; }}", json!(export));
     let clock = Clock::new(TIME);
-    let (to_host, from_script) = channel();
-    let (answer, answers) = channel();
-    std::thread::Builder::new()
-        .name("hc-declared".into())
-        .stack_size(4 * STACK)
-        .spawn(move || engine(asker, source, modules, "null".into(), clock, MEMORY, to_host, answers))
-        .map_err(|e| format!("启动运行环境失败：{e}"))?;
-    let text = loop {
-        match from_script.recv_timeout(TIME + Duration::from_secs(2)) {
-            Ok(ToHost::Log(_)) => {}
-            Ok(ToHost::Data(..)) => {
-                if answer.send(json!({ "error": "读函数文件的声明时不能读写数据：把这些放进函数里面。" }).to_string()).is_err() {
-                    break Err("运行环境意外结束了。".to_string());
-                }
-            }
-            Ok(ToHost::Done(r)) => break r,
-            Err(RecvTimeoutError::Timeout) => break Err(too_long()),
-            Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
-        }
-    }?;
+    let mut refuse = |ask: Ask| match ask {
+        Ask::Data(..) => json!({ "error": "读函数文件的声明时不能读写数据：把这些放进函数里面。" }).to_string(),
+        Ask::Log(_) => String::new(),
+    };
+    let text = engine(&asker, &Prepared::once(source), &modules, "null", &clock, MEMORY, &mut refuse)?;
     // `__run` hands back its envelope: the declaration is its plain value.
     serde_json::from_str::<Value>(&text).map(|v| v["value"].clone()).map_err(|e| format!("声明读不出来：{e}"))
 }
@@ -1915,7 +2171,7 @@ fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&
         Ok(found) => found,
         Err(answer) => return Ok(answer),
     };
-    let run_it = |call: &Call| run_as(conn, sys, &found.name, &found.source, call, How::Draft, None, chain);
+    let run_it = |call: &Call| run_as(conn, sys, load(conn, Mode::Preview, &found.name, &found.source), call, How::Draft, None, chain);
     // As a timer calls it: the environment itself, with no visitor, no request and no door.
     if timer {
         if member_id.is_some() || as_member.is_some() {
