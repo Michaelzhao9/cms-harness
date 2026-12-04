@@ -387,6 +387,10 @@ async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() 
     let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style(one, "li", "color", "#00ff00")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#7 li.row"), ("tag", "li"), ("prop", "font-size"), ("value", "20px"), ("tier", "mobile")]).await;
+    // One named by what an attribute says it is.
+    let attr = "index.html#7 > button.add[data-action=\"add\"]";
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", attr), ("tag", "button"), ("prop", "color"), ("value", "#0000ff")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     // The preview: the template element carries the mark, the sheet the rules under it.
     let id = cms_harness::canvas::id("index.html#7");
@@ -445,9 +449,16 @@ async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() 
     let kind = live.find(&format!(":where([data-hc-style=\"{id}\"] li.row){{color:#ff0000 !important}}")).expect(&live);
     let alone = live.find(&format!(":where([data-hc-style=\"{id}\"] > ul.list > li.row:nth-of-type(2)){{color:#00ff00 !important}}")).expect(&live);
     assert!(kind < alone, "{live}");
+    assert!(live.contains(&format!(":where([data-hc-style=\"{id}\"] > button.add[data-action=\"add\"]){{color:#0000ff !important}}")), "{live}");
     assert!(get_text(&app, "/app.js").await.contains(">添加一项</button>"));
     // Clearing one takes it out of the file again. The file holds its edits' stylesheet now: the app's element is the 8th.
     let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#8 li.row"), ("tag", "li"), ("prop", "color"), ("value", "")]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["old"], "#ff0000");
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#8 > button.add[data-action=\"add\"]"), ("tag", "button"), ("prop", "color"), ("value", "")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["old"], "#0000ff");
+    publish_all(&app);
+    let live = get_text(&app, "/").await;
+    assert!(!live.contains("#0000ff") && !live.contains("#ff0000") && live.contains("li.row:nth-of-type(2)){color:#00ff00"), "{live}");
 }

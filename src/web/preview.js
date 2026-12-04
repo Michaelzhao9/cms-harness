@@ -463,9 +463,10 @@
   const classesOf = (e) => Array.from(e.classList).filter((c) => NAME.test(c) && !STATE.test(c)).slice(0, 4);
   // An id with a number in it is likely counted out by the script (row-17): drawn again, it names another.
   const idOf = (e) => (NAME.test(e.id) && !/\d/.test(e.id) ? e.id : "");
-  // data-/aria- attributes that name what an element is (data-action="save"), not which one or how it is now
-  // (data-id="17", aria-selected="true", data-state="open").
-  const attrsOf = (e) => Array.from(e.attributes).filter((a) => /^(?:data-(?!hc)[a-z][a-z0-9-]*|aria-[a-z]+)$/.test(a.name) && NAME.test(a.value) && !/\d/.test(a.value) && !/^(?:true|false)$/.test(a.value) && !STATE.test(a.value))
+  // data- attributes and aria-label that name what an element is (data-action="save"), not which one or how it is
+  // now (data-id="17", data-state="closed", aria-current="page": the other aria- attributes are states or ids).
+  const STATED = /^data-(?:hc|(?:state|status|active|selected|open|opened|closed|current|checked|expanded|collapsed|visible|hidden|disabled|loading|focused|pressed|index|count|page)$)/;
+  const attrsOf = (e) => Array.from(e.attributes).filter((a) => (a.name === "aria-label" || (/^data-[a-z][a-z0-9-]*$/.test(a.name) && !STATED.test(a.name))) && NAME.test(a.value) && !/\d/.test(a.value) && !/^(?:true|false)$/.test(a.value) && !STATE.test(a.value))
     .slice(0, 2).map((a) => `[${a.name}="${a.value}"]`);
   const nthOf = (e) => {
     let n = 0, at = 0;
@@ -519,7 +520,8 @@
   const looks = new Map(); // key -> Map(property -> value)
   const sheet = document.createElement("style");
   const render = () => {
-    const one = (k) => /:nth-of-type|#/.test(splitKey(k)[1]);
+    // As the server ranks them when it writes them into the page (canvas::bake): one alone is the one with a place.
+    const one = (k) => splitKey(k)[1].includes(":nth-of-type(");
     sheet.textContent = [...looks].filter(([, m]) => m.size).sort(([a], [b]) => one(a) - one(b)).map(([k, m]) => {
       const [base, sub] = splitKey(k), q = CSS.escape(base);
       return `[data-hc-src="${q}"] ${sub}, [data-hc-body="${q}"] ${sub} { ${[...m].map(([p, v]) => `${p}: ${v} !important`).join("; ")} }`;
@@ -863,7 +865,10 @@
       return;
     }
     if (picking || tool || e.button !== 0 || editing && editing.contains(e.target)) return;
-    const handle = e.target instanceof Element && e.target.closest(".hc-handle");
+    // An open modal dialog makes everything outside it inert, the handles too: the press goes to the dialog. A
+    // handle is then found where it shows.
+    const near = (h) => { const r = h.getBoundingClientRect(); return !h.hidden && Math.abs(e.clientX - (r.left + r.right) / 2) <= 6 && Math.abs(e.clientY - (r.top + r.bottom) / 2) <= 6; };
+    const handle = (e.target instanceof Element && e.target.closest(".hc-handle")) || (sel && handles.find(near));
     if (handle && sel) {
       e.preventDefault();
       const b = sel.getBoundingClientRect();
@@ -1106,7 +1111,9 @@
       nudged = setTimeout(() => { nudgeFrom = null; send({ type: "hc:move", src: key, x: nx, y: ny, from }); }, 400);
     }
   }, true);
-  document.addEventListener("focusout", (e) => { if (editing && e.target === editing) finishEdit(true); }, true);
+  // Chrome says focus left also when the page takes the element away: that edit goes on where the page draws it
+  // again (refind). Focus has left only when the element is still there.
+  document.addEventListener("focusout", (e) => { if (editing && e.target === editing) setTimeout(() => { if (editing === e.target && e.target.isConnected) finishEdit(true); }); }, true);
 
   // ---- pictures dragged or pasted in: the admin uploads each and places it where it landed ----
   // Dropped on a picture, it takes that picture's place.
