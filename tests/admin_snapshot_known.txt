@@ -1,0 +1,39 @@
+# What tests/admin_snapshot.rs knows the admin still shows differently from the generated export's
+# EXPECTED-ADMIN.json (small preset). One difference a line: what removes it, " | ", then the difference as
+# admin-check.mjs prints it after "FAIL  " (or as the test words it, for "snapshot:" lines).
+# What removes it is a recognizer stage (come-recognize.md, "Stages") or the pending choice rule. The test fails
+# on a difference that is not here and on a line here that no longer happens: each change deletes its lines.
+
+choice rule | list Products: field Clay is choice, want text
+choice rule | list Products: field Glaze is choice, want text
+
+stage 3 | list Pages: 3 rows, want 2
+stage 3 | list Pages: no row where {"Title":{"en":"About us"}}
+stage 3 | list Pages: no row where {"Title":{"en":"Contact"}}
+
+stage 4 | form Inquiry: stores into nothing, want Inquiries
+stage 4 | list Inquiries: not in the admin
+
+stage 5 | list Products: not in the admin by any of its names; checked as list Teaware · Vases · Tableware · Tiles, which has all its fields
+
+stage 7 | list News: field 内容 has no en version
+stage 7 | list News: field 内容 has no zh version
+stage 7 | list News: field 标题 has no en version
+stage 7 | list News: field 标题 has no zh version
+stage 7 | list News: no row where {"Title":{"zh":"11月窑火开放日"},"Date":"2021-11-30"}
+stage 7 | list News: no row where {"Title":{"zh":"2020年6月烧制记录"},"Date":"2020-06-23"}
+stage 7 | list Pages: field 内容 has no en version
+stage 7 | list Pages: field 内容 has no zh version
+stage 7 | list Pages: field 标题 has no en version
+stage 7 | list Pages: field 标题 has no zh version
+stage 7 | list Products: field Clay has no en version
+stage 7 | list Products: field Clay has no zh version
+stage 7 | list Products: field Glaze has no en version
+stage 7 | list Products: field Glaze has no zh version
+stage 7 | list Products: field Size has no en version
+stage 7 | list Products: field Size has no zh version
+stage 7 | list Products: field 内容 has no en version
+stage 7 | list Products: field 内容 has no zh version
+stage 7 | list Products: field 标题 has no en version
+stage 7 | list Products: field 标题 has no zh version
+stage 7 | snapshot: two lists named 页面, so a picture's used_by may name the wrong one

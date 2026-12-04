@@ -115,5 +115,9 @@ EXPORT=/tmp/export-large node tests/fixtures/existing/admin-check.mjs export sna
 5. What its admin shows (snapshot format: top of `../admin-check.mjs`). Take the snapshot before any journey
    runs: `EXPECTED-ADMIN.json` counts what was handed over (no inquiries yet).
 
+`cargo test --test admin_snapshot` hands the small preset to the harness, writes what it recognizes as a snapshot
+and runs `admin-check.mjs` on it. The differences still expected are in `tests/admin_snapshot_known.txt`, each with
+the stage that removes it.
+
 `browser.mjs` takes the same `SITE`, `EXPORT` and `BASE`. Without `EXPORT`, the small preset is generated
 into a temporary folder first, so a server at `BASE` must have been handed the small preset's `site/`.
