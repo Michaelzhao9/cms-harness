@@ -52,6 +52,13 @@ fn gone() -> Fail {
     Fail::run("和 Postgres 服务器的连接断了，这次运行的改动全部撤回了：请再试一次。")
 }
 
+/// What every connection is opened with. Keepalive after a minute quiet, as MySQL's: a server that vanished
+/// without closing its connections is found out in minutes, not the driver's two hours, and the threads of the
+/// connections given up on it stop counting against `owndb::THREADS`.
+fn settings(config: &mut postgres::Config) {
+    config.connect_timeout(super::CONNECTING).keepalives_idle(std::time::Duration::from_secs(60));
+}
+
 impl Postgres {
     /// The database at `url`, connected. A failure says what went wrong in words that hold nothing of the
     /// address, which has a password in it; the server's own words go to its log.
@@ -67,7 +74,7 @@ impl Postgres {
                 failed("地址的写法 Postgres 读不懂")
             }
         })?;
-        config.connect_timeout(super::CONNECTING);
+        settings(&mut config);
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
         let tls_kept = tls.clone();
@@ -626,11 +633,14 @@ impl Driver for Postgres {
             let said = pg.query_one("SELECT txid_status($1::text::bigint)", &[&id]).map(|r| r.get::<_, Option<String>>(0));
             // Not finished: the commit may not have reached the server, and the connection that sent it be open
             // there still, its transaction and its locks with it (a network that lost what was sent, not the
-            // connection). That process is the one the ticket names: it holds the transaction, so it has not ended
-            // and its number is not another's. Ended, the transaction ends one way or the other, and is asked after
-            // again.
+            // connection). It is ended by the process the ticket names, and only while that process holds the
+            // ticket's transaction (its low 32 bits, as the server shows it): after a failover the number may be
+            // another session's. Ended, the transaction ends one way or the other, and is asked after again.
             if matches!(&said, Ok(Some(s)) if s == "in progress") {
-                let _ = pg.execute("SELECT pg_terminate_backend($1)", &[&pid]);
+                let _ = pg.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND backend_xid::text::bigint = $2::text::bigint % 4294967296",
+                    &[&pid, &id],
+                );
             }
             said
         });
@@ -809,6 +819,14 @@ impl Driver for Postgres {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_whose_server_vanished_is_found_out_in_minutes() {
+        let mut config = postgres::Config::new();
+        settings(&mut config);
+        assert_eq!(config.get_keepalives_idle(), std::time::Duration::from_secs(60));
+        assert_eq!(config.get_connect_timeout(), Some(&super::super::CONNECTING));
+    }
 
     #[test]
     fn placeholders_are_numbered_only_in_code() {

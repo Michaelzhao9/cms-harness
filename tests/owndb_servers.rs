@@ -762,6 +762,37 @@ fn a_commit_after_a_failed_statement_keeps_nothing_and_says_so() {
     }
 }
 
+/// A commit still open after its connection was lost is ended on the server by the process the ticket names,
+/// and only while that process holds the ticket's transaction: after a failover the number may be another
+/// session's, which is left alone.
+#[test]
+fn asking_after_a_lost_commit_ends_only_the_session_that_holds_it() {
+    let Some(kind) = kinds().into_iter().find(|k| k.name == "Postgres") else { return };
+    let _one = ONE.blocking_lock();
+    let mut held = owndb::connect(&kind.url, "site").unwrap();
+    held.batch(kind.reset).unwrap();
+    held.batch("CREATE TABLE half(id INTEGER PRIMARY KEY)").unwrap();
+    held.begin(Begin::Write).unwrap();
+    held.run("INSERT INTO half VALUES (1)", &[], Want::Run).unwrap();
+    assert_eq!(held.written(), Some(true));
+    let ticket = held.ticket("t1", None).unwrap();
+    let mut other = owndb::connect(&kind.url, "site").unwrap();
+    let (pid, _) = other.run("SELECT pg_backend_pid() AS pid", &[], Want::One).unwrap();
+    let mut asker = owndb::connect(&kind.url, "site").unwrap();
+    // The ticket's transaction, with the number of a session that does not hold it.
+    let (xid, _) = ticket.split_once(':').unwrap();
+    assert_eq!(asker.committed(&format!("{xid}:{}", pid[0]["pid"])), None);
+    assert!(other.run("SELECT 1 AS one", &[], Want::One).is_ok(), "another session was ended");
+    // The ticket as it is: that session is ended, and its transaction with it.
+    assert_eq!(asker.committed(&ticket), None);
+    let started = Instant::now();
+    while asker.committed(&ticket) != Some(false) {
+        assert!(started.elapsed() < Duration::from_secs(60), "never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(held.commit().is_err());
+}
+
 /// The oldest Postgres the harness takes (`HC_TEST_PG_OLDEST_URL`, Postgres 10) keeps what a run wrote and says
 /// whether it wrote; one older (`HC_TEST_PG_TOO_OLD_URL`, 9.6) is refused as it is connected, in a plain sentence.
 #[test]
