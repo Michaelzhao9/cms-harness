@@ -407,6 +407,11 @@ impl System {
         (pool.made, pool.idle.len(), pool.max)
     }
 
+    /// Whether its reads go apart from its writer: a database more than one connection can open, readers allowed.
+    pub fn has_readers(&self) -> bool {
+        self.readers.open.lock().unwrap_or_else(|e| e.into_inner()).is_some() && self.readers.lock().max > 0
+    }
+
     /// How many readers there may be (`HC_READERS`). With none, every read uses the writer.
     pub fn set_readers(&self, max: usize) {
         let mut pool = self.readers.lock();
@@ -808,7 +813,7 @@ pub fn delete(app: &App, name: &str) -> Result<Value, String> {
         let known: Vec<String> = app.systems().iter().map(|s| s.name.clone()).collect();
         return Err(format!("没有叫“{name}”的系统。现有的系统：{}。", known.join("、")));
     };
-    let saved = crate::backup::save_system(app, &system)?;
+    let saved = crate::backup::save_system(app, &system).map_err(|e| format!("没有删“{name}”：删之前要先备份它，这份备份没有写成（{e}）。"))?;
     take_out(app, name, system)?;
     Ok(json!({ "name": name, "deleted": true, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
 }

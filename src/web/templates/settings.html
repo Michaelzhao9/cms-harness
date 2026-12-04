@@ -460,7 +460,7 @@
 </form>
 <form class="fields" method="post" action="/admin/settings/restore" enctype="multipart/form-data">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<div class="fd"><label class="lb" for="bk-file">{{ "从备份恢复"|t }}</label><input id="bk-file" type="file" name="file" accept=".zip,application/zip" required></div>
+<div class="fd"><label class="lb" for="bk-file">{{ "从备份恢复"|t }}</label><input id="bk-file" type="file" name="file" accept=".zip,application/zip" required>{% if disk_backups %}<span class="small">{{ "备份里的文件存在磁盘上时（图片、视频等不在数据库里），恢复以后这台服务器不能再退回 0.6.2 之前的版本。"|t }}</span>{% endif %}</div>
 {% if nav.systems %}<label class="check"><input type="checkbox" name="only" value="1"> {{ "只恢复这个系统，别的系统不动"|t }}</label>{% endif %}
 <label class="check"><input type="checkbox" name="confirm" value="yes" required> {{ "我知道这会用备份替换现在的全部内容"|t }}</label>
 <div class="actions"><button type="submit" class="btn">{{ "恢复"|t }}</button></div>

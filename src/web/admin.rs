@@ -468,19 +468,86 @@ pub async fn wrap(app: Office, Extension(user): Extension<AdminUser>, req: Reque
     };
     content::blocking(move || {
         use base64::Engine;
-        let Some((_, _, bytes)) = posted.files.iter().find(|(input, _, _)| input == "file") else {
-            return Err(Out::Fail(StatusCode::BAD_REQUEST, "请选择项目的 zip 压缩包。".into()));
+        // Sent in parts by the page before (`upload_start`), or, without its script, in this form.
+        let upload = posted.one("upload").trim().to_string();
+        let zip = match posted.files.iter().find(|(input, _, bytes)| input == "file" && !bytes.is_empty()) {
+            _ if !upload.is_empty() => String::new(),
+            Some((_, _, bytes)) => base64::engine::general_purpose::STANDARD.encode(bytes),
+            None => return Err(Out::Fail(StatusCode::BAD_REQUEST, "请选择项目的 zip 压缩包。".into())),
         };
         let (end, title) = (posted.one("end").trim().to_string(), posted.one("title").trim());
         let args = json!({
             "end": end, "title": if title.is_empty() { Value::Null } else { json!(title) }, "replace": posted.one("replace") == "1",
-            "zip_base64": base64::engine::general_purpose::STANDARD.encode(bytes), "note": "在后台把现成的项目包进来",
+            "zip_base64": zip, "upload": upload, "note": "在后台把现成的项目包进来",
         });
         let report = content::tool(&app, &user, "wrap_project", args).map_err(|e| Out::Fail(StatusCode::BAD_REQUEST, e))?;
         let check = report["check"].clone();
         Ok(fit_page(&app, &user, &end, report, check))
     })
     .await
+}
+
+#[derive(Deserialize)]
+pub struct StartForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    name: String,
+}
+
+/// The CSRF token a piece of an upload carries: in a header, its body being the bytes.
+fn csrf_header(user: &AdminUser, headers: &HeaderMap) -> Option<Response> {
+    let token = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    session::check_csrf(user, token).err().map(|s| crate::api::error_response(s, content::CSRF_FAIL.into()))
+}
+
+/// A project's zip comes in only from who may wrap it (`wrap_project` asks for `structure`): before a byte of it.
+fn may_wrap(user: &AdminUser) -> Option<Response> {
+    let no = format!("“{}”没有权限包进项目：需要 structure 权限（管理员才有）。", user.email);
+    (!user.actor().can(crate::auth::Scope::Structure)).then(|| crate::api::error_response(StatusCode::FORBIDDEN, no))
+}
+
+/// `POST /admin/env/uploads` (`csrf`, `size`, `name`): the page starts sending a project's zip in parts
+/// (`blobs::start`), as the API does (`/api/v1/uploads`); it then wraps it with `upload` in place of `file`.
+pub async fn upload_start(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<StartForm>) -> Response {
+    if let Err(s) = session::check_csrf(&user, &f.csrf) {
+        return crate::api::error_response(s, content::CSRF_FAIL.into());
+    }
+    if let Some(r) = may_wrap(&user) {
+        return r;
+    }
+    let sys = app.sys.clone();
+    match tokio::task::spawn_blocking(move || crate::blobs::start(&sys, &user.actor().name, f.size, &f.name)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(id) => axum::Json(json!({ "ok": true, "id": id, "part": crate::blobs::PART })).into_response(),
+        Err(e) => crate::api::error_response(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct At {
+    #[serde(default)]
+    at: u64,
+}
+
+/// `PUT /admin/env/uploads/{id}?at=<offset>`: the next part, as the raw body.
+pub async fn upload_part(app: Office, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<String>, Query(q): Query<At>, headers: HeaderMap, body: axum::body::Body) -> Response {
+    if let Some(r) = csrf_header(&user, &headers).or_else(|| may_wrap(&user)) {
+        return r;
+    }
+    crate::api::appended(crate::blobs::append(app.sys.clone(), user.actor().name, id, q.at, body).await)
+}
+
+/// `GET /admin/env/uploads/{id}`: how many bytes of it are here, of how many.
+pub async fn upload_length(app: Office, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    if let Some(r) = may_wrap(&user) {
+        return r;
+    }
+    match crate::blobs::status(&app.sys, &user.actor().name, &id) {
+        Ok((up, len, _)) => axum::Json(json!({ "ok": true, "length": len, "size": up.size, "name": up.name })).into_response(),
+        Err(e) => crate::api::error_response(StatusCode::NOT_FOUND, e),
+    }
 }
 
 /// The page that says how a surface fits: what a hand-over did (`report`, when it just happened) and what is still

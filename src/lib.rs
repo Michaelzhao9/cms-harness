@@ -41,6 +41,7 @@ pub mod relay;
 pub mod release;
 pub mod access;
 pub mod backup;
+pub mod blobs;
 pub mod cache;
 pub mod convert;
 pub mod ends;
@@ -127,6 +128,8 @@ pub struct App {
     pub shield: shield::Shield,
     /// What the server has been doing, for the page that shows it (`/admin/ops`). Decides nothing.
     pub ops: ops::Ops,
+    /// The harness itself, for work a call leaves running behind it (`shared`).
+    me: std::sync::Weak<App>,
 }
 
 /// `app.conn()`, `app.read()`, `app.cache` and the rest of a system's are system `site`'s: for the tests written
@@ -184,7 +187,8 @@ impl App {
         let site = Arc::new(System::new("site", data_dir.clone(), data_dir.clone(), site));
         let harness_id = harness_id(&ledger);
         let _ = site.harness.set(harness_id.clone());
-        Arc::new(App {
+        Arc::new_cyclic(|me| App {
+            me: me.clone(),
             harness_id,
             ledger: System::new("ledger", data_dir.clone(), data_dir.clone(), ledger),
             systems: RwLock::new(BTreeMap::from([(site.name.clone(), site.clone())])),
@@ -215,6 +219,11 @@ impl App {
     /// connection while holding the ledger's writer (a restore takes them in that order).
     pub fn ledger(&self) -> &System {
         &self.ledger
+    }
+
+    /// The harness as it is shared, for a thread that goes on after the call that started it (`recognize::behind`).
+    pub fn shared(&self) -> Option<Shared> {
+        self.me.upgrade()
     }
 
     /// System `site`: the one every environment has, and the one a request or a call that names none is for.

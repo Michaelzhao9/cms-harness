@@ -154,7 +154,7 @@ pub async fn new_page(app: Office, Extension(user): Extension<AdminUser>, Path(w
             return Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into()));
         }
         // Only system `site` has a site of its own to put a project into.
-        let ctx = json!({ "what": what, "root": app.sys.name == crate::systems::SITE, "error": content::said_error(&user, &q) });
+        let ctx = json!({ "what": what, "root": app.sys.name == crate::systems::SITE, "error": content::said_error(&user, &q), "kept": crate::blobs::kept_line(&app.sys.home) });
         Ok(Out::Page(StatusCode::OK, "new.html", content::shell(&app, &user, &format!("new:{what}"), ctx)))
     })
     .await

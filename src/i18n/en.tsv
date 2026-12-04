@@ -1131,7 +1131,8 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 上传 zip	Upload a zip
 已经有一个做好的网站或网页应用？把它的文件夹压成 zip 交过来。构建结果原样放进一个端，一个字节都不改，放不进来的会列出来。进来以后都是草稿。	Already have a website or web app? Zip its folder and hand it over. The built output goes into a surface exactly as it is, not a byte changed, and whatever cannot come in is listed. Everything arrives as a draft.
 项目的 zip	The project's zip
-最大 50 MB	up to 50 MB
+文件存放：磁盘	Files kept: on disk
+文件存放：数据库（一次最多 50 MB）	Files kept: in the database (up to 50 MB at a time)
 放进哪个端	Which surface it goes into
 留空是网站本身	empty: the site itself
 这个端叫什么	What the surface is called
@@ -1140,6 +1141,8 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 包进来	Bring it in
 它在草稿里已经能照原样工作。	It already works as it is in the drafts.
 它还有地方要补，补完才能照原样工作。	Some things are still missing before it works as it did.
+还在检查它：项目很大，检查还没做完。	Still checking it: the project is large and the check has not finished.
+过一会儿再看适配情况	Look at how it fits again in a moment
 这次包进来的	What just came in
 认出来的	What was recognized
 分类	Category
@@ -1198,7 +1201,9 @@ _fn 文件夹留给这里的服务器端函数	the _fn folder is kept for server
 原样保留、由系统后端接住的调用	Back-end calls kept as they are, for the system's back end to answer
 这个项目自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。	This project routes itself: its home page (index.html) answers every address in it that names no file.
 这个端自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。	This surface routes itself: its home page (index.html) answers every address in it that names no file.
-没有页面用到的脚本、数据和说明文件（unreached 里列的，比如 server.js、config.json、package.json）也原样存进来了，拿出去时会带上，但访客打不开：它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。	Scripts, data and notes no page seems to use (listed under unreached, such as server.js, config.json, package.json) are kept as they came and go with a take-out, but visitors cannot open them: they often hold passwords or keys. If a page does use one (a file name a script puts together is beyond this check), make sure nothing in it must stay private, then take it off held_back with set_site_settings.
+unreached 里列的文件也原样存进来了，拿出去时会带上，但访客打不开：没有页面用到的脚本、数据和说明文件（比如 server.js、config.json、package.json），和浏览器一般不会来要、也没有页面提到的文件（比如 .key、.sqlite、.yml、.zip、.py），它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。	The files listed under unreached are kept as they came and go with a take-out, but visitors cannot open them: scripts, data and notes no page seems to use (such as server.js, config.json, package.json), and files a browser does not ask for unless a page names them, which none does (such as .key, .sqlite, .yml, .zip, .py). They often hold passwords or keys. If a page does use one (a file name a script puts together is beyond this check), make sure nothing in it must stay private, then take it off held_back with set_site_settings.
+没有页面用到它	No page uses it
+浏览器一般不会来要这种文件，也没有页面提到它	A browser does not ask for this kind of file, and no page names it
 unreached 里的文件存着、拿出去时会带上，但访客打不开（held_back）。哪个其实是页面要用的，确认里面没有密码、密钥以后，用 set_site_settings 把它从 held_back 里去掉。	The files under unreached are kept and go with a take-out, but visitors cannot open them (held_back). If a page does use one, make sure it holds no passwords or keys, then take it off held_back with set_site_settings.
 它自己管网址，却不是为这个端的网址构建的	It routes itself, but was not built for this surface's address
 前端不改：让每个端用自己的域名（设置 → 网址），或者把它包成网站本身。	The front end stays as it is: give each surface its own domain (Settings → Address), or bring it in as the site itself.
@@ -2321,3 +2326,4 @@ AI 助理	AI assistant
 读不出现在哪些文件不对外：没有改。	Could not read which files are held back now: nothing was changed.
 读不出哪些文件不对外。	Could not read which files are held back.
 held_back 里的文件上线了，或者从不对外的列表里拿掉了，但访客还是打不开：包进来时它们被留着不对外，只有放开它们的改动发布了才对外。要放开，确认里面没有密码、密钥以后，用 set_site_settings 把它们从 held_back 里去掉，再发布 setting:held_back 和 setting:un_held（要能改网站设置的人来发布）。	The files under held_back went live, or came off the list of files held back, but visitors still cannot open them: they were held back when they came in, and only a published un-hold opens one. To open one, make sure nothing in it must stay private, take it off held_back with set_site_settings, then publish setting:held_back and setting:un_held (someone who can change the site's settings publishes them).
+备份里的文件存在磁盘上时（图片、视频等不在数据库里），恢复以后这台服务器不能再退回 0.6.2 之前的版本。	When the backup keeps its files on the disk (pictures and videos not in the database), this server cannot go back to a release before 0.6.2 once it is restored.

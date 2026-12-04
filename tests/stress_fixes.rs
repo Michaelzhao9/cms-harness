@@ -513,9 +513,11 @@ async fn a_program_is_refused_in_json_and_a_browser_in_words() {
     let (status, headers, body) = fetch(&app, "/api/v1/content/news", &[]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json") && serde_json::from_str::<Value>(&body).unwrap()["error"].is_string(), "{body}");
-    // The bearer-key API answers nothing without a valid key: a shut-out address keeps it (its owner may be
-    // publishing from there), slowed but not refused.
-    assert_ne!(fetch(&app, "/mcp", &[]).await.0, StatusCode::FORBIDDEN);
+    // The bearer-key API stays open to a shut-out address with a valid key (its owner may be publishing from
+    // there), slowed but not refused. Without one it is refused like the rest.
+    assert_eq!(fetch(&app, "/mcp", &[]).await.0, StatusCode::FORBIDDEN);
+    let k = format!("Bearer {}", key(&app, &[]));
+    assert_ne!(fetch(&app, "/api/v1/tools", &[("authorization", &k)]).await.0, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

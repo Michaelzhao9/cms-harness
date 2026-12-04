@@ -727,7 +727,7 @@ async fn site_pictures_are_grouped_and_replaced_everywhere_or_in_one_place() {
     let sys = app.site();
     let kept = [PNG, &[7u8; 3000][..]].concat();
     let hash = sha256(&kept);
-    let at = cms_harness::site::blob_path(&sys.site_files(), &hash);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     std::fs::write(&at, &kept).unwrap();
     let reference = json!({ "blob": hash, "size": kept.len() }).to_string();

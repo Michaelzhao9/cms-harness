@@ -49,7 +49,9 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/env", get(admin::env))
         .route("/admin/env/fit", get(admin::fit))
         .route("/admin/env/routine/{id}", get(admin::routine_run))
-        .route("/admin/env/wrap", post(admin::wrap).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES + (1 << 20))))
+        .route("/admin/env/wrap", post(admin::wrap).layer(DefaultBodyLimit::max(crate::blobs::MAX_ONE_REQUEST + (1 << 20))))
+        .route("/admin/env/uploads", post(admin::upload_start))
+        .route("/admin/env/uploads/{id}", get(admin::upload_length).put(admin::upload_part))
         .route("/_hc/shield.js", get(shield::script))
         .route("/admin/prefs", post(admin::prefs))
         .route("/admin/canvas/style", post(canvas::style))
@@ -147,7 +149,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/backup", post(settings::download_backup))
         .route("/admin/settings/web-search", post(settings::save_web_search))
         .route("/admin/settings/languages", post(settings::save_languages))
-        .route("/admin/settings/restore", post(settings::restore_backup).layer(DefaultBodyLimit::max(crate::backup::MAX_ARCHIVE)))
+        .route("/admin/settings/restore", post(settings::restore_backup).layer(DefaultBodyLimit::disable()))
         .route("/admin/settings/password", post(settings::change_password))
         .route("/admin/settings/admins", post(settings::add_admin))
         .route("/admin/settings/admins/{id}/reset", post(settings::reset_admin))
@@ -261,10 +263,32 @@ pub async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Respo
     let (began, path) = (std::time::Instant::now(), req.uri().path().to_string());
     let resp = guard_in(app.clone(), req, next).await;
     // The page that shows these counts asks for them every few seconds: not counted, or it would draw itself.
-    if path != "/admin/ops/data" {
-        app.ops.record(&path, resp.status().as_u16(), resp.body().size_hint().exact().unwrap_or(0), began.elapsed(), std::time::Instant::now());
+    if path == "/admin/ops/data" {
+        return resp;
     }
-    resp
+    let size = resp.body().size_hint().exact();
+    app.ops.record(&path, resp.status().as_u16(), size.unwrap_or(0), began.elapsed(), std::time::Instant::now());
+    if size.is_some() {
+        return resp;
+    }
+    // A body that streams (a file beside the database) is counted as it is sent. Its size stays unknown, so
+    // `gzip` still lets it through as it is.
+    use futures_util::StreamExt;
+    struct Tally(Shared, u64);
+    impl Drop for Tally {
+        fn drop(&mut self) {
+            self.0.ops.sent(self.1, std::time::Instant::now());
+        }
+    }
+    resp.map(|body| {
+        let counted = body.into_data_stream().scan(Tally(app, 0), |t, chunk| {
+            if let Ok(b) = &chunk {
+                t.1 += b.len() as u64;
+            }
+            std::future::ready(Some(chunk))
+        });
+        axum::body::Body::from_stream(counted)
+    })
 }
 
 /// Writes one stopped request down (`shield_events`).
@@ -316,7 +340,7 @@ async fn routed(app: &Shared, method: &Method, path: &str) -> bool {
 /// The shield, before anything else looks at the request: `None` lets it through, else the answer it gets and,
 /// when it is worth keeping in `shield_events`, the record: (client, kind, path, user agent).
 #[allow(clippy::type_complexity)]
-fn shielded(app: &Shared, req: &Request, client: &str, routed: bool) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
+fn shielded(app: &Shared, req: &Request, client: &str, routed: bool, unkeyed: bool) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
     use crate::shield::{self, Verdict};
     let client = client.to_string();
     let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -329,7 +353,7 @@ fn shielded(app: &Shared, req: &Request, client: &str, routed: bool) -> Option<(
     let page_made = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") || req.headers().get("sec-fetch-dest").is_some_and(|v| v != "document");
     let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
     let session = members::session_token(req.headers());
-    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, &ua, passed, page_made, now);
+    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, unkeyed, &ua, passed, page_made, now);
     // A program calling the API, a function or a system's route reads its refusal as JSON, a page's visitor as words.
     let program = routed || path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
     let refuse = |status: StatusCode, said: &'static str| match program {
@@ -597,6 +621,9 @@ fn scoped_page(sys: &crate::System, user: &session::AdminUser, method: &Method, 
         ["new", "content"] | ["env", "fit"] | ["tools"] => get,
         // What these change is checked where it is changed, by the tool each of them calls (`tools::scoped`).
         ["env", "end" | "wrap" | "collection"] | ["tools", _] => !get,
+        // A project's zip coming in in parts, before it is wrapped (`env/wrap`): only bytes, theirs alone.
+        ["env", "uploads"] => !get,
+        ["env", "uploads", _] => true,
         // The pages cut themselves down to their surfaces (`ops::may`, `admin::timers`).
         ["timers"] | ["ops"] | ["ops", "data"] | ["env", "routine", _] => get,
         // The editors within their reach (`settings::manages`).
@@ -618,7 +645,10 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     let client = client_key(req.headers(), peer, trust_proxy());
     let routed = routed(&app, req.method(), &path).await;
-    if let Some((stopped, record)) = shielded(&app, &req, &client, routed) {
+    // A call to the key API is looked up first: one without a valid key is any other call to the shield.
+    // ponytail: a valid key is looked up twice, here and by its handler; hand the actor on if that ever shows.
+    let unkeyed = crate::shield::Shield::keyed(req.method().as_str(), &path) && crate::api::actor(&app, req.headers()).await.is_err();
+    if let Some((stopped, record)) = shielded(&app, &req, &client, routed, unkeyed) {
         if let Some((client, kind, path, ua)) = record {
             noted(app.clone(), client, kind, path, ua).await;
         }

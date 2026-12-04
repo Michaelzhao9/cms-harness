@@ -370,7 +370,7 @@ fn each_listed_picture_says_the_hash_and_size_of_its_bytes() {
     let sys = app.site();
     let other: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
     let hash = hex::encode(sha2::Sha256::digest(&other));
-    let at = cms_harness::site::blob_path(&sys.site_files(), &hash);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     std::fs::write(&at, &other).unwrap();
     sys.conn().execute("UPDATE site_files SET draft = ?1 WHERE path = 'img/w2.jpg'", [json!({ "blob": hash, "size": other.len() }).to_string()]).unwrap();

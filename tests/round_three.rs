@@ -209,7 +209,7 @@ async fn a_backup_from_the_admin_lets_writes_through_and_restores() {
     // It is a backup like any other: it brings back the site as it was, and the upload.
     std::fs::remove_file(&pipe).unwrap();
     assert_eq!(notes(&app).len(), 2);
-    cms_harness::backup::restore_live(&app, &bytes).unwrap();
+    cms_harness::backup::restore_live(&app, std::io::Cursor::new(&bytes)).unwrap();
     assert_eq!(notes(&app), ["备份之前"]);
     assert_eq!(std::fs::read(&pipe).unwrap(), b"png bytes");
 }

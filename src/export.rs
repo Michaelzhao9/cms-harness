@@ -62,6 +62,10 @@ async fn get_on(app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusC
         Err(never) => match never {},
     };
     let status = resp.status();
+    // A file beside the database may be of any size: it is read from there.
+    if let Some(bytes) = crate::pages::read_on_disk(&resp) {
+        return Ok((status, bytes.map_err(|e| format!("读取 {path} 失败：{e}"))?));
+    }
     let body = axum::body::to_bytes(resp.into_body(), 64 << 20).await.map_err(|e| format!("读取 {path} 失败：{e}"))?;
     Ok((status, body.to_vec()))
 }
@@ -76,20 +80,24 @@ enum Source<'a> {
 
 impl Source<'_> {
     async fn get(&self, app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusCode, Vec<u8>), String> {
-        use futures_util::FutureExt;
         let Source::Copy(sys) = self else { return get_on(app, path, host).await };
-        // On a reader, as the live site draws a page.
-        let conn = sys.read();
-        conn.one_view();
-        // Asked for as the router asks the site, the address as a browser sends it.
-        let path = crate::routes::encode(path);
-        let v = crate::pages::Visit { app, sys, conn: &conn, writes: conn.writes(), mode: crate::site::Mode::Live, base: "", path: &path, query: &[], if_none_match: None,
-            framers: "'self'".into(), member: None, lang: crate::i18n::Lang::Zh, admin_url: "/admin".into(), host: host.unwrap_or_default().to_string(),
-            accept_language: String::new(), site: Default::default() };
-        let resp = v.respond();
+        let resp = {
+            // On a reader, as the live site draws a page.
+            let conn = sys.read();
+            conn.one_view();
+            // Asked for as the router asks the site, the address as a browser sends it.
+            let path = crate::routes::encode(path);
+            let v = crate::pages::Visit { app, sys, conn: &conn, writes: conn.writes(), mode: crate::site::Mode::Live, base: "", path: &path, query: &[], if_none_match: None,
+                framers: "'self'".into(), member: None, lang: crate::i18n::Lang::Zh, admin_url: "/admin".into(), host: host.unwrap_or_default().to_string(),
+                accept_language: String::new(), site: Default::default() };
+            v.respond()
+        };
         let status = resp.status();
-        // Every site response is built in memory, so its body is ready at once.
-        let body = axum::body::to_bytes(resp.into_body(), 64 << 20).now_or_never().and_then(Result::ok).map(|b| b.to_vec()).unwrap_or_default();
+        // A file beside the database is read from there, whatever its size; the rest is built in memory.
+        if let Some(bytes) = crate::pages::read_on_disk(&resp) {
+            return Ok((status, bytes.map_err(|e| format!("读取 {path} 失败：{e}"))?));
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 64 << 20).await.map(|b| b.to_vec()).unwrap_or_default();
         Ok((status, body))
     }
 }

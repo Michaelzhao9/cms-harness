@@ -198,6 +198,17 @@ pub fn discard(conn: &Connection, target: &Target) -> Result<(), String> {
 
 /// `discard` inside a transaction the caller holds.
 pub fn discard_in(tx: &Connection, target: &Target) -> Result<(), String> {
+    // A file a wrap held back, or a page wrapped as it came, that still waits keeps its mark: the mark's draft goes
+    // back to what is live with the entries for those files (`marks_for`), never past them.
+    if let Some(key) = mark_of(target) {
+        let mut stmt = tx.prepare("SELECT path FROM site_files WHERE draft IS NOT NULL AND draft_deleted = 0").map_err(|e| db(target, e))?;
+        let waiting: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(|e| db(target, e))?.collect::<Result<_, _>>().map_err(|e| db(target, e))?;
+        if let Some(kept) = marks_for(tx, key, &waiting) {
+            let (table, k, val, _) = target.row();
+            tx.execute(&format!("UPDATE {table} SET draft = ?1 WHERE {k} = ?2"), params![kept.to_string(), val]).map_err(|e| db(target, e))?;
+            return Ok(());
+        }
+    }
     if !liveness(tx, target)?.1 && !matches!(target, Target::Notes) {
         if let Target::Collection(name) = target {
             // Discarding a collection that was never published would wipe its records without the count that
@@ -216,6 +227,71 @@ pub fn discard_in(tx: &Connection, target: &Target) -> Result<(), String> {
         }
         clear_draft(tx, target)
     }
+}
+
+/// The marks a wrap leaves beside the files it brings: which of them are held back from visitors
+/// (`site::HELD_BACK`), and which 端 hold a front end as it came (`site::AS_IS`). A file goes live only with them.
+const MARKS: [&str; 2] = [crate::site::HELD_BACK, crate::site::AS_IS];
+
+/// The key of `target` when it is one of the `MARKS`.
+fn mark_of(target: &Target) -> Option<&str> {
+    match target {
+        Target::Setting(k) if MARKS.contains(&k.as_str()) => Some(k),
+        _ => None,
+    }
+}
+
+/// Mark `key` as it is live, with what its draft says of files `paths` taken in: each of them the draft holds
+/// back, and the 端 each of them lies in as the draft has it wrapped. `None` when nothing of that is new.
+fn marks_for(conn: &Connection, key: &str, paths: &[String]) -> Option<Value> {
+    let (draft, live) = (setting(conn, key, true), setting(conn, key, false));
+    let mut changed = false;
+    let new = if key == crate::site::HELD_BACK {
+        let mut list: Vec<Value> = live.as_array().cloned().unwrap_or_default();
+        for p in draft.as_array().into_iter().flatten().filter(|p| p.as_str().is_some_and(|p| paths.iter().any(|f| f == p))) {
+            if !list.contains(p) {
+                list.push(p.clone());
+                changed = true;
+            }
+        }
+        Value::Array(list)
+    } else {
+        let mut all = live.as_object().cloned().unwrap_or_default();
+        for p in paths {
+            if let Some((end, said)) = crate::site::as_is(conn, crate::site::Mode::Preview, p) {
+                if all.get(&end) != Some(&said) {
+                    all.insert(end, said);
+                    changed = true;
+                }
+            }
+        }
+        Value::Object(all)
+    };
+    changed.then_some(new)
+}
+
+/// A file a wrap held back, or a page of a front end wrapped as it came, goes live only with its mark, whoever
+/// publishes it and whatever they reach: the release carries each mark as it is live with the entries for its
+/// files (`marks_for`). The rest of a mark's draft still waits: returned, to be put back once the release is written.
+fn carry_marks(tx: &Connection, actor: &Actor, chosen: &mut Vec<Target>) -> Result<Vec<(Target, Slot)>, String> {
+    let files: Vec<String> = chosen.iter().filter_map(|t| if let Target::File(p) = t { Some(p.clone()) } else { None }).collect();
+    let mut waiting = vec![];
+    if files.is_empty() {
+        return Ok(waiting);
+    }
+    for key in MARKS {
+        let target = Target::Setting(key.into());
+        if chosen.contains(&target) {
+            continue;
+        }
+        let Some(new) = marks_for(tx, key, &files) else { continue };
+        if let Some(s) = slot(tx, &target)?.filter(|s| s.draft.is_some()) {
+            waiting.push((target.clone(), s));
+        }
+        save_draft(tx, actor, &target, &new, "随它说到的文件一起上线")?;
+        chosen.push(target);
+    }
+    Ok(waiting)
 }
 
 struct CollRow {
@@ -1301,6 +1377,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     if chosen.contains(&Target::Setting(crate::canvas::KEY.into())) {
         bake_canvas(&tx, actor, &mut chosen)?;
     }
+    let marks_waiting = carry_marks(&tx, actor, &mut chosen)?;
     // The collection and the draft's starting point of every record in the release, read together: a trip to the
     // database for each thousand records rather than several for each one.
     let record_ids: Vec<i64> = chosen.iter().filter_map(|t| if let Target::Record(id) = t { Some(*id) } else { None }).collect();
@@ -1556,6 +1633,14 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         values.extend(some.iter().flatten().cloned());
         tx.execute(&format!("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES {marks}"), values).map_err(fail)?;
     }
+    // What else the marks' drafts said waits as it did.
+    for (target, s) in marks_waiting {
+        let parsed = |d: Option<String>| d.and_then(|d| serde_json::from_str::<Value>(&d).ok());
+        if parsed(s.draft.clone()) != parsed(live_copy(&target)?) {
+            let (table, key, val, _) = target.row();
+            tx.execute(&format!("UPDATE {table} SET draft = ?1, draft_actor = ?2, draft_note = ?3 WHERE {key} = ?4"), params![s.draft, s.actor, s.note, val]).map_err(fail)?;
+        }
+    }
     // Records rewritten by a definition change, but not themselves part of the release, get a version too.
     for (id, before, collection) in rewritten {
         let target = Target::Record(id);
@@ -1643,10 +1728,11 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
             let def = current_def(conn, &collection)?.ok_or_else(|| format!("记录 {id} 所属的集合“{collection}”没有定义，无法恢复。"))?;
             crate::schema::fit(&def, &doc).map_err(|e| format!("{what}不符合集合“{collection}”现在的定义，没有恢复：{e}"))?
         }
-        // What was stored once goes back whatever its size or extension (a later release stores any). A binary must
+        // What was stored once goes back whatever its size or extension (a later release stores any), checked as a
+        // write of it is now: a page of a front end wrapped as it came is never read as a template. A binary must
         // still be bytes: its base64, or a reference to bytes that are still there.
         Target::File(path) if !crate::site::is_binary(path) => {
-            crate::site::check_file_within(path, doc.as_str().unwrap_or_default(), usize::MAX)?;
+            crate::site::check_written_within(conn, path, doc.as_str().unwrap_or_default(), usize::MAX)?;
             doc
         }
         Target::File(path) => {
@@ -1655,9 +1741,8 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
                 crate::site::Stored::Text(text) if crate::site::decode_binary(&text).is_some_and(|b| !b.is_empty()) => {}
                 crate::site::Stored::Text(_) => return Err(format!("{what}已损坏：不是有效的 base64，没有恢复。")),
                 crate::site::Stored::Blob(b) => {
-                    let kept = conn.system().map(|(home, name)| crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob));
-                    if kept.is_some_and(|at| !at.is_file()) {
-                        return Err(format!("{what}的内容已经不在了（{}/{}），没有恢复。", crate::site::FILES_DIR, b.blob));
+                    if bytes_gone(conn, path, &doc.to_string()) {
+                        return Err(format!("{what}的内容已经不在了或不完整（{}/{}），没有恢复。", crate::site::FILES_DIR, b.blob));
                     }
                 }
             }
@@ -1666,6 +1751,12 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
         _ => doc,
     };
     save_draft(conn, actor, target, &doc, note)
+}
+
+/// Whether a file's stored form `json` names bytes that are not in its system's folder whole.
+pub(crate) fn bytes_gone(conn: &Connection, path: &str, json: &str) -> bool {
+    let Ok(crate::site::Stored::Blob(b)) = crate::site::Stored::parse(path, json) else { return false };
+    conn.system().is_some_and(|(home, name)| std::fs::metadata(crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob)).map(|m| m.len()).ok() != Some(b.size))
 }
 
 /// Undoing a release: what each object it changed was before it, back in the draft, so that publishing undoes the
@@ -1702,7 +1793,13 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
             (Target::File(path), Some(live), Some(doc)) => crate::site::same_content(path, live, doc),
             _ => live == doc,
         };
-        if waiting || stays || !same {
+        // A file whose bytes from before are no longer there whole is left as it is, like one changed since: the
+        // rest of the release still goes back.
+        let gone = match (&target, &prev) {
+            (Target::File(path), Some(prev)) => bytes_gone(&tx, path, prev),
+            _ => false,
+        };
+        if waiting || stays || !same || gone {
             left.push(name);
             continue;
         }
@@ -1757,9 +1854,9 @@ pub fn to_current(conn: &Connection, collection: &str, doc: &Value) -> Result<Va
 /// Puts `content` into the draft of a site file, already checked. Content equal to the live copy drops any draft
 /// or pending deletion instead, so nothing waits to be published. Returns false when nothing changed. Equal is the
 /// same bytes: a binary's base64 is equal to a reference to them (`site::same_content`).
-pub fn stage_file(conn: &Connection, actor: &Actor, path: &str, content: &str, note: &str) -> Result<bool, String> {
+pub fn stage_file<'a>(conn: &Connection, actor: &Actor, path: &str, content: impl Into<crate::site::Put<'a>>, note: &str) -> Result<bool, String> {
     let target = Target::File(path.to_string());
-    let doc = Value::String(content.to_string());
+    let doc = file_doc(conn, path, content.into())?;
     let json = doc.to_string();
     let s = slot(conn, &target)?;
     let (published, draft, deleting) = s.map_or((None, None, false), |s| (s.published, s.draft, s.draft_deleted));
@@ -1784,7 +1881,34 @@ pub fn stage_bytes(conn: &Connection, actor: &Actor, path: &str, bytes: &[u8], n
     use base64::Engine;
     let content = base64::engine::general_purpose::STANDARD.encode(bytes);
     crate::site::check_file(path, &content)?;
-    stage_file(conn, actor, path, &content, note)
+    stage_file(conn, actor, path, crate::site::Put::Bytes(bytes), note)
+}
+
+/// A site file's content as its row holds it. A binary's bytes go beside the database (`blobs::put`), flushed to
+/// the disk before the row that names them is written, where this environment writes them there
+/// (`blobs::on_disk`); else into the row as base64, as every release reads it. Text, and bytes put already, as they
+/// are.
+fn file_doc(conn: &Connection, path: &str, put: crate::site::Put) -> Result<Value, String> {
+    use crate::site::Put;
+    use base64::Engine;
+    let b64 = &base64::engine::general_purpose::STANDARD;
+    let place = conn.system().map(|(home, name)| (crate::blobs::on_disk(&home), crate::site::files_dir(&home, &name)));
+    let disk = place.as_ref().filter(|(on, _)| *on).map(|(_, files)| files);
+    let reference = |b: &crate::site::Blob| serde_json::to_value(b).map_err(|e| e.to_string());
+    let bytes: Vec<u8> = match put {
+        Put::Text(t) if !crate::site::is_binary(path) => return Ok(Value::String(t.to_string())),
+        Put::Text(t) if disk.is_none() => return Ok(Value::String(t.to_string())),
+        Put::Text(t) => crate::site::decode_binary(t).ok_or_else(|| format!("站点文件“{path}”不是有效的 base64。"))?,
+        Put::Bytes(b) if disk.is_none() => return Ok(Value::String(b64.encode(b))),
+        Put::Bytes(b) => b.to_vec(),
+        Put::Blob(b) if disk.is_some() => return reference(b),
+        // Put while this environment wrote bytes beside the database, staged once it no longer does: into the row.
+        Put::Blob(b) => {
+            let files = place.map(|(_, f)| f).ok_or_else(|| format!("站点文件“{path}”的内容不在这个系统里。"))?;
+            return Ok(Value::String(b64.encode(crate::site::Stored::Blob(b.clone()).bytes(path, &files)?)));
+        }
+    };
+    reference(&crate::blobs::put(disk.expect("on disk"), &bytes)?)
 }
 
 pub fn setting_title(key: &str) -> &'static str {

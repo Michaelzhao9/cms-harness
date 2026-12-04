@@ -15,14 +15,18 @@ type Params = Query<Vec<(String, String)>>;
 type Fail = (StatusCode, String);
 
 const MIB: usize = 1024 * 1024;
+/// The most a tool call (`/api/v1/tools/…`, `/mcp`) may send.
+const TOOL_CALL: usize = 8 * MIB;
 
 pub fn router(app: Shared) -> Router {
     let routes = Router::new()
         .route("/api/v1/tools", get(list_tools))
-        .route("/api/v1/tools/{name}", post(call_tool).layer(DefaultBodyLimit::max(8 * MIB)))
-        .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(8 * MIB)))
-        .route("/api/v1/site/bundle", post(site_bundle).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES)))
-        .route("/api/v1/ends/wrap", post(wrap_project).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES)))
+        .route("/api/v1/tools/{name}", post(call_tool))
+        .route("/mcp", post(mcp))
+        .route("/api/v1/site/bundle", post(site_bundle))
+        .route("/api/v1/ends/wrap", post(wrap_project))
+        .route("/api/v1/uploads", post(upload_start))
+        .route("/api/v1/uploads/{id}", get(upload_length).put(upload_part))
         .route("/api/v1/content/{collection}", get(list).post(submit).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024)))
         .route("/api/v1/content/{collection}/changes", get(changes))
         .route("/api/v1/content/{collection}/changes/stream", get(stream))
@@ -846,7 +850,7 @@ fn keyed(app: &crate::App, key: Option<&str>) -> bool {
 
 /// The actor behind the request's key, or a 401 response. A key is looked up by a reader: a wrong one is refused,
 /// and the list of tools given, without waiting for the writer. (A tool then takes the writer itself.)
-async fn actor(app: &Shared, headers: &HeaderMap) -> Result<Actor, Box<Response>> {
+pub(crate) async fn actor(app: &Shared, headers: &HeaderMap) -> Result<Actor, Box<Response>> {
     let key = bearer(headers);
     let a = app.clone();
     tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.ledger().read(), &k)))
@@ -881,9 +885,13 @@ async fn list_tools(State(app): State<Shared>, headers: HeaderMap) -> Response {
     Json(json!({ "ok": true, "tools": list })).into_response()
 }
 
-async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, TOOL_CALL).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let args: Value = if body.is_empty() {
@@ -902,10 +910,14 @@ async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers:
 
 /// `POST /api/v1/site/bundle?note=…&replace=1`: a zip as the raw body, for bundles too large for a tool call.
 /// The same tool, the same rules and scope check as `upload_site_bundle`.
-async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
+async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
     use base64::Engine;
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, crate::site::MAX_BUNDLE_BYTES).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
@@ -921,21 +933,111 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
 
 /// `POST /api/v1/ends/wrap?end=…&title=…&note=…&replace=1`: a project's zip as the raw body, wrapped into a surface.
 /// The same tool, the same rules and scope check as `wrap_project`.
-async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
+async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
     use base64::Engine;
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
         Err(r) => return *r,
     };
+    let body = match read_body(body, crate::blobs::MAX_ONE_REQUEST).await {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
     let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let yes = |k: &str| matches!(param(k).as_deref(), Some("1" | "true"));
+    // A zip sent in parts before (`upload_start`) is named by its id; else the body is the zip.
+    let (zip, upload) = match param("upload") {
+        Some(id) => (String::new(), id),
+        None => (base64::engine::general_purpose::STANDARD.encode(&body), String::new()),
+    };
     let args = json!({
         "system": param("system"), "end": param("end").unwrap_or_default(), "title": param("title"), "note": param("note").unwrap_or_default(),
-        "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "replace": yes("replace"), "replace_hand_edits": yes("replace_hand_edits"),
+        "zip_base64": zip, "upload": upload, "replace": yes("replace"), "replace_hand_edits": yes("replace_hand_edits"),
     });
     match run_tool(&app, actor, "wrap_project".into(), args).await {
         Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
         Err(e) => error_response(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// A raw body, read only once its sender has a valid key (a body read by the extractor would be held before the
+/// key is looked at): at most `limit` bytes.
+async fn read_body(body: axum::body::Body, limit: usize) -> Result<Bytes, Box<Response>> {
+    axum::body::to_bytes(body, limit)
+        .await
+        .map_err(|_| {
+            let more = match crate::blobs::rows_only() {
+                true => format!("这个版本一个压缩包最多 {} MB，比一次请求大的分段传（POST /api/v1/uploads）", crate::site::MAX_BUNDLE_BYTES >> 20),
+                false => "更大的 zip 请分段传（POST /api/v1/uploads）".to_string(),
+            };
+            Box::new(error_response(StatusCode::PAYLOAD_TOO_LARGE, format!("请求体超过 {} MB，或没有传完：{more}。", limit >> 20)))
+        })
+}
+
+/// Who sends a zip in parts, and into which system (`system`, else their own): one who may wrap a project there.
+async fn uploader(app: &Shared, headers: &HeaderMap, p: &[(String, String)]) -> Result<(Actor, std::sync::Arc<crate::System>), Box<Response>> {
+    let actor = actor(app, headers).await?;
+    if !actor.can(Scope::Structure) {
+        return Err(Box::new(error_response(StatusCode::FORBIDDEN, format!("“{}”没有权限包进项目：需要 structure 权限。", actor.name))));
+    }
+    let named = p.iter().find(|(n, _)| n == "system").map(|(_, v)| v.as_str());
+    match crate::systems::for_actor(app, &actor, named) {
+        Ok(sys) => Ok((actor, sys)),
+        Err(e) => Err(Box::new(error_response(StatusCode::NOT_FOUND, e))),
+    }
+}
+
+/// `POST /api/v1/uploads?system=…` `{"size": bytes, "name": "site.zip"}`: a zip too large for one request starts
+/// coming in in parts. Answers its id and the size of a part; then `PUT /api/v1/uploads/{id}?at=<offset>` with
+/// each part in order, and `POST /api/v1/ends/wrap?upload=<id>&…` once all are there.
+async fn upload_start(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
+    let (actor, sys) = match uploader(&app, &headers, &p).await {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, MIB).await {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let said: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let (size, name) = (said["size"].as_u64().unwrap_or(0), said["name"].as_str().unwrap_or("project.zip").to_string());
+    match tokio::task::spawn_blocking(move || crate::blobs::start(&sys, &actor.name, size, &name)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(id) => Json(json!({ "ok": true, "id": id, "part": crate::blobs::PART })).into_response(),
+        Err(e) => error_response(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// The answer to a piece of an upload (`blobs::append`), here and in the admin: the length its bytes have now, 409
+/// when the piece did not continue where they end.
+pub(crate) fn appended(a: crate::blobs::Appended) -> Response {
+    match a {
+        crate::blobs::Appended::Done(n) => Json(json!({ "ok": true, "length": n })).into_response(),
+        crate::blobs::Appended::Elsewhere(n) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "length": n, "error": "这一段接不上：从 length 接着传。" }))).into_response(),
+        crate::blobs::Appended::Refused(e) => error_response(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// `PUT /api/v1/uploads/{id}?at=<offset>`: the next part, as the raw body.
+async fn upload_part(State(app): State<Shared>, Path(id): Path<String>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
+    let (actor, sys) = match uploader(&app, &headers, &p).await {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let Some(at) = p.iter().find(|(n, _)| n == "at").and_then(|(_, v)| v.parse().ok()) else {
+        return error_response(StatusCode::BAD_REQUEST, "要说这一段从第几个字节接着传：?at=<offset>。".into());
+    };
+    appended(crate::blobs::append(sys, actor.name, id, at, body).await)
+}
+
+/// `GET /api/v1/uploads/{id}`: how many bytes of it are here, of how many.
+async fn upload_length(State(app): State<Shared>, Path(id): Path<String>, Query(p): Params, headers: HeaderMap) -> Response {
+    let (actor, sys) = match uploader(&app, &headers, &p).await {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    match crate::blobs::status(&sys, &actor.name, &id) {
+        Ok((up, len, _)) => Json(json!({ "ok": true, "length": len, "size": up.size, "name": up.name })).into_response(),
+        Err(e) => error_response(StatusCode::NOT_FOUND, e),
     }
 }
 
@@ -953,9 +1055,13 @@ fn rpc_error(id: &Value, code: i64, message: String) -> Response {
     Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })).into_response()
 }
 
-async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, TOOL_CALL).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let req: Value = match serde_json::from_slice(&body) {
