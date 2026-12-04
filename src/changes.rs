@@ -198,6 +198,17 @@ pub fn discard(conn: &Connection, target: &Target) -> Result<(), String> {
 
 /// `discard` inside a transaction the caller holds.
 pub fn discard_in(tx: &Connection, target: &Target) -> Result<(), String> {
+    // A file a wrap held back, or a page wrapped as it came, that still waits keeps its mark: the mark's draft goes
+    // back to what is live with the entries for those files (`marks_for`), never past them.
+    if let Some(key) = mark_of(target) {
+        let mut stmt = tx.prepare("SELECT path FROM site_files WHERE draft IS NOT NULL AND draft_deleted = 0").map_err(|e| db(target, e))?;
+        let waiting: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(|e| db(target, e))?.collect::<Result<_, _>>().map_err(|e| db(target, e))?;
+        if let Some(kept) = marks_for(tx, key, &waiting) {
+            let (table, k, val, _) = target.row();
+            tx.execute(&format!("UPDATE {table} SET draft = ?1 WHERE {k} = ?2"), params![kept.to_string(), val]).map_err(|e| db(target, e))?;
+            return Ok(());
+        }
+    }
     if !liveness(tx, target)?.1 && !matches!(target, Target::Notes) {
         if let Target::Collection(name) = target {
             // Discarding a collection that was never published would wipe its records without the count that
@@ -216,6 +227,71 @@ pub fn discard_in(tx: &Connection, target: &Target) -> Result<(), String> {
         }
         clear_draft(tx, target)
     }
+}
+
+/// The marks a wrap leaves beside the files it brings: which of them are held back from visitors
+/// (`site::HELD_BACK`), and which 端 hold a front end as it came (`site::AS_IS`). A file goes live only with them.
+const MARKS: [&str; 2] = [crate::site::HELD_BACK, crate::site::AS_IS];
+
+/// The key of `target` when it is one of the `MARKS`.
+fn mark_of(target: &Target) -> Option<&str> {
+    match target {
+        Target::Setting(k) if MARKS.contains(&k.as_str()) => Some(k),
+        _ => None,
+    }
+}
+
+/// Mark `key` as it is live, with what its draft says of files `paths` taken in: each of them the draft holds
+/// back, and the 端 each of them lies in as the draft has it wrapped. `None` when nothing of that is new.
+fn marks_for(conn: &Connection, key: &str, paths: &[String]) -> Option<Value> {
+    let (draft, live) = (setting(conn, key, true), setting(conn, key, false));
+    let mut changed = false;
+    let new = if key == crate::site::HELD_BACK {
+        let mut list: Vec<Value> = live.as_array().cloned().unwrap_or_default();
+        for p in draft.as_array().into_iter().flatten().filter(|p| p.as_str().is_some_and(|p| paths.iter().any(|f| f == p))) {
+            if !list.contains(p) {
+                list.push(p.clone());
+                changed = true;
+            }
+        }
+        Value::Array(list)
+    } else {
+        let mut all = live.as_object().cloned().unwrap_or_default();
+        for p in paths {
+            if let Some((end, said)) = crate::site::as_is(conn, crate::site::Mode::Preview, p) {
+                if all.get(&end) != Some(&said) {
+                    all.insert(end, said);
+                    changed = true;
+                }
+            }
+        }
+        Value::Object(all)
+    };
+    changed.then_some(new)
+}
+
+/// A file a wrap held back, or a page of a front end wrapped as it came, goes live only with its mark, whoever
+/// publishes it and whatever they reach: the release carries each mark as it is live with the entries for its
+/// files (`marks_for`). The rest of a mark's draft still waits: returned, to be put back once the release is written.
+fn carry_marks(tx: &Connection, actor: &Actor, chosen: &mut Vec<Target>) -> Result<Vec<(Target, Slot)>, String> {
+    let files: Vec<String> = chosen.iter().filter_map(|t| if let Target::File(p) = t { Some(p.clone()) } else { None }).collect();
+    let mut waiting = vec![];
+    if files.is_empty() {
+        return Ok(waiting);
+    }
+    for key in MARKS {
+        let target = Target::Setting(key.into());
+        if chosen.contains(&target) {
+            continue;
+        }
+        let Some(new) = marks_for(tx, key, &files) else { continue };
+        if let Some(s) = slot(tx, &target)?.filter(|s| s.draft.is_some()) {
+            waiting.push((target.clone(), s));
+        }
+        save_draft(tx, actor, &target, &new, "随它说到的文件一起上线")?;
+        chosen.push(target);
+    }
+    Ok(waiting)
 }
 
 struct CollRow {
@@ -1298,6 +1374,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     if chosen.contains(&Target::Setting(crate::canvas::KEY.into())) {
         bake_canvas(&tx, actor, &mut chosen)?;
     }
+    let marks_waiting = carry_marks(&tx, actor, &mut chosen)?;
     // The collection and the draft's starting point of every record in the release, read together: a trip to the
     // database for each thousand records rather than several for each one.
     let record_ids: Vec<i64> = chosen.iter().filter_map(|t| if let Target::Record(id) = t { Some(*id) } else { None }).collect();
@@ -1549,6 +1626,14 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         let mut values = params![release];
         values.extend(some.iter().flatten().cloned());
         tx.execute(&format!("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES {marks}"), values).map_err(fail)?;
+    }
+    // What else the marks' drafts said waits as it did.
+    for (target, s) in marks_waiting {
+        let parsed = |d: Option<String>| d.and_then(|d| serde_json::from_str::<Value>(&d).ok());
+        if parsed(s.draft.clone()) != parsed(live_copy(&target)?) {
+            let (table, key, val, _) = target.row();
+            tx.execute(&format!("UPDATE {table} SET draft = ?1, draft_actor = ?2, draft_note = ?3 WHERE {key} = ?4"), params![s.draft, s.actor, s.note, val]).map_err(fail)?;
+        }
     }
     // Records rewritten by a definition change, but not themselves part of the release, get a version too.
     for (id, before, collection) in rewritten {
