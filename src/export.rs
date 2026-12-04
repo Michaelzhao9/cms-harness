@@ -161,7 +161,11 @@ fn put(to: &Path, got: &Got) -> Result<(), String> {
     ready(to)?;
     let failed = |e: std::io::Error| format!("复制 {} 到 {} 失败：{e}", at.display(), to.display());
     let from = std::fs::File::open(at).map_err(failed)?;
-    let copied = std::io::copy(&mut std::io::Read::take(from, len + 1), &mut std::fs::File::create(to).map_err(failed)?).map_err(failed)?;
+    // A copy that breaks off (a full disk) leaves no part of it behind, as one of the wrong length does not.
+    let copied = std::fs::File::create(to).and_then(|mut out| std::io::copy(&mut std::io::Read::take(from, len + 1), &mut out)).map_err(|e| {
+        let _ = std::fs::remove_file(to);
+        failed(e)
+    })?;
     if copied != len {
         let _ = std::fs::remove_file(to);
         return Err(format!("{} 的内容不完整：应有 {len} 字节，有 {copied} 字节。", at.display()));
