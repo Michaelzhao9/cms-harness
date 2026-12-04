@@ -91,7 +91,7 @@ src/auth.rs | pub const BUSY: &str = "这个邮箱正被很多地址尝试登录
 src/auth.rs | pub const CROWDED: &str = "这个地址正同时登录好几次，请稍后再试。"; | error text 这个地址正同时登录好几次，请稍后再试。 (functions)
 src/members.rs | return Err("注册太频繁，请过一会儿再试。".into()); | error text 注册太频繁，请过一会儿再试。
 src/members.rs | return Err("现在注册的人太多了，请过一会儿再试。".into()); | error text 现在注册的人太多了，请过一会儿再试。 (400)
-src/members.rs | return Err("这个邮箱已经注册过了，请直接登录。".into()); | error text 这个邮箱已经注册过了，请直接登录。
+src/members.rs | pub const TAKEN: &str = "这个邮箱已经注册过了，请直接登录。"; | error text 这个邮箱已经注册过了，请直接登录。
 src/members.rs | let (local, domain) = e.split_once('@').ok_or("邮箱格式不对。")?; | error text 邮箱格式不对。
 src/members.rs | return Err(format!("密码至少 {MIN_PASSWORD} 个字符。")); | error text 密码至少 N 个字符。
 src/members.rs | format!("读取数据库失败：{e}") | error text 读取数据库失败：…
@@ -185,7 +185,7 @@ src/func.rs | let a = if op == "member_login" { json!([a[0], a[1], call.ip]) } e
 src/web/mod.rs | headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok(); | last address of the last X-Forwarded-For line
 src/export.rs | hooks.push(json!({ "kind": h["kind"], "host": h["host"], "events": serde_json::from_str::<Value>(&events).unwrap_or(Value::Null) })); | system.json hooks carry kind, host, events only
 src/hooks.rs | pub const EVENTS: [(&str, &str); 8] = [("submit", "有人提交了内容"), ("publish", "发布了修改"), ("member", "有新会员注册"), ("notify", "函数里的 notify()"), ("timer", "定时任务出错了"), ("publish_request", "助手申请发布，等你同意"), ("routine", "例行任务没做成"), ("upgrade", "有新版本")]; | the subscribable events (test is not one)
-src/access.rs | crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc })); | submit data keys, fired in the submit transaction
+src/access.rs | crate::hooks::fire(conn, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc })); | submit data keys, fired in the submit transaction
 src/web/mod.rs | .route("/{collection}/new", get(site::serve).post(members::submit_form) | form POST /<collection>/new
 src/api.rs | crate::access::submit(&conn, &c, &data, &who) | content API submit fires submit too
 src/func.rs | crate::hooks::fire(at, "notify", &text, json!({ "function": call.path })); | notify data.function is the function's path
