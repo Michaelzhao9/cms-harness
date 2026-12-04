@@ -258,10 +258,32 @@ pub async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Respo
     let (began, path) = (std::time::Instant::now(), req.uri().path().to_string());
     let resp = guard_in(app.clone(), req, next).await;
     // The page that shows these counts asks for them every few seconds: not counted, or it would draw itself.
-    if path != "/admin/ops/data" {
-        app.ops.record(&path, resp.status().as_u16(), resp.body().size_hint().exact().unwrap_or(0), began.elapsed(), std::time::Instant::now());
+    if path == "/admin/ops/data" {
+        return resp;
     }
-    resp
+    let size = resp.body().size_hint().exact();
+    app.ops.record(&path, resp.status().as_u16(), size.unwrap_or(0), began.elapsed(), std::time::Instant::now());
+    if size.is_some() {
+        return resp;
+    }
+    // A body that streams (a file beside the database) is counted as it is sent. Its size stays unknown, so
+    // `gzip` still lets it through as it is.
+    use futures_util::StreamExt;
+    struct Tally(Shared, u64);
+    impl Drop for Tally {
+        fn drop(&mut self) {
+            self.0.ops.sent(self.1, std::time::Instant::now());
+        }
+    }
+    resp.map(|body| {
+        let counted = body.into_data_stream().scan(Tally(app, 0), |t, chunk| {
+            if let Ok(b) = &chunk {
+                t.1 += b.len() as u64;
+            }
+            std::future::ready(Some(chunk))
+        });
+        axum::body::Body::from_stream(counted)
+    })
 }
 
 /// Writes one stopped request down (`shield_events`).

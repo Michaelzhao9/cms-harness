@@ -21,8 +21,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/v1/tools", get(list_tools))
         .route("/api/v1/tools/{name}", post(call_tool).layer(DefaultBodyLimit::max(8 * MIB)))
         .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(8 * MIB)))
-        .route("/api/v1/site/bundle", post(site_bundle).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES)))
-        .route("/api/v1/ends/wrap", post(wrap_project).layer(DefaultBodyLimit::max(crate::blobs::MAX_ONE_REQUEST)))
+        .route("/api/v1/site/bundle", post(site_bundle))
+        .route("/api/v1/ends/wrap", post(wrap_project))
         .route("/api/v1/uploads", post(upload_start))
         .route("/api/v1/uploads/{id}", get(upload_length).put(upload_part))
         .route("/api/v1/content/{collection}", get(list).post(submit).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024)))
@@ -904,10 +904,14 @@ async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers:
 
 /// `POST /api/v1/site/bundle?note=…&replace=1`: a zip as the raw body, for bundles too large for a tool call.
 /// The same tool, the same rules and scope check as `upload_site_bundle`.
-async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
+async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
     use base64::Engine;
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, crate::site::MAX_BUNDLE_BYTES).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
@@ -923,10 +927,14 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
 
 /// `POST /api/v1/ends/wrap?end=…&title=…&note=…&replace=1`: a project's zip as the raw body, wrapped into a surface.
 /// The same tool, the same rules and scope check as `wrap_project`.
-async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
+async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
     use base64::Engine;
     let actor = match actor(&app, &headers).await {
         Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let body = match read_body(body, crate::blobs::MAX_ONE_REQUEST).await {
+        Ok(b) => b,
         Err(r) => return *r,
     };
     let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
@@ -944,6 +952,14 @@ async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: Head
         Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
         Err(e) => error_response(StatusCode::BAD_REQUEST, e),
     }
+}
+
+/// A raw body, read only once its sender has a valid key (a body read by the extractor would be held before the
+/// key is looked at): at most `limit` bytes.
+async fn read_body(body: axum::body::Body, limit: usize) -> Result<Bytes, Box<Response>> {
+    axum::body::to_bytes(body, limit)
+        .await
+        .map_err(|_| Box::new(error_response(StatusCode::PAYLOAD_TOO_LARGE, format!("请求体超过 {} MB，或没有传完：更大的 zip 请分段传（POST /api/v1/uploads）。", limit >> 20))))
 }
 
 /// Who sends a zip in parts, and into which system (`system`, else their own): one who may wrap a project there.

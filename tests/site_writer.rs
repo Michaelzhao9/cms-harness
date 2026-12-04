@@ -481,6 +481,61 @@ async fn the_admin_page_sends_a_zip_in_parts_and_wraps_it() {
     assert!(row(&app, "index.html").is_some() && row(&app, "a.png").unwrap().1.unwrap().starts_with("{\"blob\""));
 }
 
+/// A body that says whether anything read a byte of it.
+fn watched() -> (axum::body::Body, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r = read.clone();
+    let part = futures_util::stream::once(async move {
+        r.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![7u8; 1 << 20]))
+    });
+    (axum::body::Body::from_stream(part), read)
+}
+
+#[tokio::test]
+async fn a_part_or_a_zip_sent_without_a_valid_key_is_never_read() {
+    let app = open_app();
+    let auth = format!("Bearer {}", key(&app, &[cms_harness::auth::Scope::Write, cms_harness::auth::Scope::Structure]));
+    let (s, _, b) = call(&app, Request::post("/api/v1/uploads").header(header::AUTHORIZATION, &auth), json!({ "size": 4 << 20 }).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let id = said(&b)["id"].as_str().unwrap().to_string();
+    let writer = format!("Bearer {}", cms_harness::auth::create_key(&app.ledger().conn(), "writer", &[cms_harness::auth::Scope::Write]).unwrap());
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let part = format!("/api/v1/uploads/{id}?at=0");
+    let admin_part = format!("/admin/env/uploads/{id}?at=0");
+    let sent: Vec<(axum::http::request::Builder, StatusCode)> = vec![
+        (Request::put(&part), StatusCode::UNAUTHORIZED),
+        (Request::put(&part).header(header::AUTHORIZATION, "Bearer hc_not_a_key"), StatusCode::UNAUTHORIZED),
+        (Request::put(&part).header(header::AUTHORIZATION, &writer), StatusCode::FORBIDDEN),
+        (Request::post("/api/v1/ends/wrap?end=x&title=x&note=x"), StatusCode::UNAUTHORIZED),
+        (Request::post("/api/v1/ends/wrap?end=x&title=x&note=x").header(header::AUTHORIZATION, "Bearer hc_not_a_key"), StatusCode::UNAUTHORIZED),
+        (Request::post("/api/v1/site/bundle?note=x"), StatusCode::UNAUTHORIZED),
+        (Request::put(&admin_part).header(header::COOKIE, &cookie).header("x-csrf-token", "wrong"), StatusCode::FORBIDDEN),
+    ];
+    for (req, status) in sent {
+        let (body, read) = watched();
+        let resp = cms_harness::api::router(app.clone()).oneshot(req.body(body).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), status);
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst), "a byte was read before the key was checked ({status})");
+    }
+    // No session at all: sent to sign in, the body never touched either.
+    let (body, read) = watched();
+    let resp = cms_harness::api::router(app.clone()).oneshot(Request::put(&admin_part).body(body).unwrap()).await.unwrap();
+    assert!(resp.status().is_redirection() || resp.status().is_client_error(), "{}", resp.status());
+    assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
+    // Nothing of any of them reached the disk.
+    let (s, _, b) = call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &auth), vec![]).await;
+    assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::OK, Some(0)));
+    let parts = app.site().site_files().join(".parts");
+    let held: u64 = std::fs::read_dir(&parts).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
+    assert!(held < 4096, "{held} bytes under .parts");
+    // The same body with the key is read: the watch above sees a read when there is one.
+    let (body, read) = watched();
+    let resp = cms_harness::api::router(app.clone()).oneshot(Request::put(&part).header(header::AUTHORIZATION, &auth).body(body).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(read.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 async fn ranged(app: &Shared, path: &str, method: &str, range: Option<&str>, if_range: Option<&str>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut req = Request::builder().method(method).uri(path);
     if let Some(r) = range {
@@ -498,8 +553,12 @@ async fn a_file_beside_the_database_is_sent_in_parts_as_asked() {
     let video = picture(1000, 15);
     ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<video src=\"/v.mp4\"></video>"), ("v.mp4", &video)])));
     publish_all(&app);
+    let sent = || app.ops.snapshot(std::time::Instant::now())["total"]["bytes"].as_u64().unwrap();
+    let before = sent();
     let (s, h, b) = ranged(&app, "/v.mp4", "GET", None, None).await;
     assert_eq!((s, b.as_slice(), h[header::ACCEPT_RANGES].to_str().unwrap(), h[header::CONTENT_LENGTH].to_str().unwrap()), (StatusCode::OK, video.as_slice(), "bytes", "1000"));
+    // The request log counts what streamed, once it is sent.
+    assert_eq!(sent() - before, 1000);
     let etag = h[header::ETAG].to_str().unwrap().to_string();
     // What a browser's video asks first, and a seek.
     for (asked, first, last) in [("bytes=0-1", 0, 1), ("bytes=990-", 990, 999), ("bytes=-5", 995, 999), ("bytes=100-5000", 100, 999)] {
