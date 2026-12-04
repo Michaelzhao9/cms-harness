@@ -2176,7 +2176,16 @@ pub fn record(conn: &Connection, call: &Call, out: &Outcome) {
     // nothing to ask by.
     if let Some((id, ticket)) = &out.unsure {
         let state = if ticket.is_some() { "asking" } else { "unknown" };
-        let _ = conn.execute("INSERT OR IGNORE INTO runs_to_check(id, method, path, ticket, state) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, call.method, call.path, ticket, state]);
+        if let Err(e) = conn.execute("INSERT OR IGNORE INTO runs_to_check(id, method, path, ticket, state) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, call.method, call.path, ticket, state]) {
+            // Nothing will ask after it: said where whoever looks into it finds it, with what it is asked after by.
+            eprintln!(
+                "{} the run {} {} whose own database's commit got no answer could not be written down to be asked after ({e}): run {id}, ticket {}",
+                crate::appdata::utc_now(),
+                call.method,
+                call.path,
+                ticket.as_deref().unwrap_or("none")
+            );
+        }
     }
     // A run to check is kept even when its line could not be written.
     if !out.unrecorded() || log_line(conn, call, out).is_ok() || out.unsure.is_some() {

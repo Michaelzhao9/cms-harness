@@ -1803,6 +1803,8 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
 /// not), `undone` (nothing of it was kept) or `unknown` (it could not be found out). `found`: a run found by its
 /// row in `_hc_commits` (`at`, and `run` as method and path), which may have no row here yet. Whether it was new.
 fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, found: Option<(&str, &str)>) -> bool {
+    // One commit: the row and its line in the function log, or neither, and the next look says it.
+    let Ok(whole) = conn.savepoint("hc_noted") else { return false };
     let changed = match found {
         None => conn.query_row("UPDATE runs_to_check SET state = ?2, ticket = NULL WHERE id = ?1 AND state = 'asking' RETURNING at, method, path", [id, state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))),
         Some((at, run)) => {
@@ -1820,8 +1822,11 @@ fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, foun
         "undone" => ("had its commit lost, and its own database did not keep it: nothing of it was kept", format!("{at} 的这次运行提交时没有得到回答；后来问清楚了，系统自己的数据库没有存下，这次运行什么都没有留下。")),
         _ => ("had its commit lost, and whether its own database kept it could not be found out", format!("{at} 的这次运行提交时没有得到回答，一个小时里也没能问清楚系统自己的数据库有没有存下：请对照系统自己的数据看一下。")),
     };
+    let logged = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path.as_str(), method.as_str(), said.as_str()]);
+    if logged.is_err() || whole.release().is_err() {
+        return false;
+    }
     eprintln!("system {system}: the run {method} {path} of {at} UTC {log}");
-    let _ = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path.as_str(), method.as_str(), said.as_str()]);
     true
 }
 
