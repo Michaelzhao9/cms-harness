@@ -64,7 +64,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fork } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
+import vm from 'node:vm';
+import v8 from 'node:v8';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SITE = path.join(ROOT, 'site');
@@ -108,14 +112,11 @@ const num = (v) => (typeof v === 'bigint' ? Number(v) : v);
 
 const q = (name) => `"${String(name).replaceAll('"', '""')}"`;
 const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-const unsupported = (what) => () => { throw new Error(`standalone/server.mjs 不提供 ${what}：见这个文件的开头。`); };
 
-// A call after the run's answer is decided (a promise of it waking later, or a run past its time) is refused: it
-// would not be undone.
-let over = false;
-function live() {
-  if (over) throw new Error('这次运行已经结束了：它后来做的事都不算。');
-}
+// The run under way in this process. A host call from any other run's context (a promise or a timer of a run whose
+// answer is decided, or of one before it) is refused: it would not be undone, or would land in another run.
+let current = null;
+const ENDED = '这次运行已经结束了：它后来做的事都不算。';
 
 // A value as SQLite takes it: true and false as 1 and 0, a list or an object as its JSON.
 function param(v) {
@@ -135,7 +136,6 @@ function statement(text) {
   return prep(t);
 }
 function sqlCall(text, p, want) {
-  live();
   const st = statement(text);
   const args = params(p ?? []);
   const call = (method) => (Array.isArray(args) ? st[method](...args) : st[method](args));
@@ -150,7 +150,6 @@ const sql = Object.freeze(Object.assign((text, p) => sqlCall(text, p, 'all'), {
   one: (text, p) => sqlCall(text, p, 'one'),
   run: (text, p) => sqlCall(text, p, 'run'),
   many: (text, rows) => {
-    live();
     db.exec('SAVEPOINT many');
     let changes = 0, last = null;
     try {
@@ -170,7 +169,6 @@ const sql = Object.freeze(Object.assign((text, p) => sqlCall(text, p, 'all'), {
 
 // db.*: the collections, one table each in `content` (README.md says how a record is kept there).
 function def(collection) {
-  live();
   const d = defs.get(collection);
   if (!d) throw new Error(`没有集合“${collection}”。`);
   return d;
@@ -313,7 +311,6 @@ const dbApi = Object.freeze({
     const total = count(collection, owner, args);
     return { items, total, more: offset + items.length < total };
   },
-  aggregate: unsupported('db.aggregate'),
   get(collection, id) {
     const d = def(collection);
     return record(d, prep(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id)));
@@ -351,36 +348,132 @@ const dbApi = Object.freeze({
   },
 });
 
-// The host API, as globals, before any function file is loaded (HOST-API.md).
-const replies = new WeakSet();
-function host() {
+// The host API (HOST-API.md), as a run's context has it. This function's text is compiled once and run in every
+// run's context, so it refers to nothing of this file: `host` answers its calls with text and `bytes` gives the
+// request's bytes, the only ways out. Nothing of this process (an object, an error, a function) reaches a run's
+// script, or a run could leave something on it for the next run, as the harness never lets one.
+function prelude(host, bytes) {
+  'use strict';
+  const call = (op, ...args) => {
+    const r = JSON.parse(host(op, JSON.stringify(args)));
+    if ('error' in r) throw new Error(r.error);
+    return r.ok;
+  };
+  const no = (what) => () => { throw new Error(`standalone/server.mjs 不提供 ${what}：见这个文件的开头。`); };
+  const why = (e) => { try { return String(e?.stack ?? e); } catch { return '（说不出来的错误）'; } };
+  const line = (error) => (...parts) => call('log', parts.map((p) => (typeof p === 'string' ? p : p instanceof Error ? why(p) : JSON.stringify(p))).join(' '), error);
+  const made = new WeakSet();
+  const timers = new Map();
   Object.assign(globalThis, {
-    db: dbApi,
-    sql,
-    reply: (status, body, options) => { const r = { status, body, headers: options?.headers ?? null }; replies.add(r); return r; },
-    signal: () => null,
-    notify: (text) => console.log(`[notify] ${text}`),
-    members: new Proxy({}, { get: (_, name) => unsupported(`members.${String(name)}`) }),
-    files: Object.freeze({ text: unsupported('files.text'), save: unsupported('files.save') }),
-    waits: Object.freeze({ set: unsupported('waits.set'), stop: unsupported('waits.stop'), get: unsupported('waits.get') }),
-    ai: Object.freeze({ say: unsupported('ai.say'), decide: unsupported('ai.decide'), stop: unsupported('ai.stop'), reset: unsupported('ai.reset') }),
-    secrets: Object.freeze({ get: unsupported('secrets.get'), set: unsupported('secrets.set') }),
-    services: Object.freeze({ call: unsupported('services.call'), hmac: unsupported('services.hmac'), sign: unsupported('services.sign'), verify: unsupported('services.verify') }),
-    qr: Object.freeze({ svg: unsupported('qr.svg') }),
-  });
-  Object.defineProperty(globalThis, 'crypto', {
-    configurable: true,
-    value: Object.freeze({
-      randomUUID: () => crypto.randomUUID(),
-      random: (n) => crypto.randomBytes(n).toString('hex'),
-      sha256: (text) => crypto.createHash('sha256').update(String(text)).digest('hex'),
-      hmac: (key, text) => crypto.createHmac('sha256', String(key)).update(String(text)).digest('hex'),
-      equal: (a, b) => {
-        const h = (s) => crypto.createHash('sha256').update(String(s)).digest();
-        return crypto.timingSafeEqual(h(a), h(b));
-      },
+    db: Object.freeze({
+      query: (collection, options) => call('query', collection, options ?? {}),
+      get: (collection, id) => call('get', collection, id),
+      create: (collection, data, opts) => call('create', collection, data, opts ?? null),
+      update: (collection, id, data, opts) => call('update', collection, id, data, opts ?? null),
+      delete: (collection, id) => call('delete', collection, id),
+      aggregate: no('db.aggregate'),
     }),
+    sql: Object.freeze(Object.assign((text, params) => call('sql', text, params, 'all'), {
+      one: (text, params) => call('sql', text, params, 'one'),
+      run: (text, params) => call('sql', text, params, 'run'),
+      many: (text, rows) => call('sql', text, rows, 'many'),
+    })),
+    reply: (status, body, options) => { const r = { status, body, headers: options?.headers ?? null }; made.add(r); return r; },
+    signal: () => null,
+    notify: (text) => call('notify', text),
+    members: new Proxy({}, { get: (_, name) => no(`members.${String(name)}`) }),
+    files: Object.freeze({ text: no('files.text'), save: no('files.save') }),
+    waits: Object.freeze({ set: no('waits.set'), stop: no('waits.stop'), get: no('waits.get') }),
+    ai: Object.freeze({ say: no('ai.say'), decide: no('ai.decide'), stop: no('ai.stop'), reset: no('ai.reset') }),
+    secrets: Object.freeze({ get: no('secrets.get'), set: no('secrets.set') }),
+    services: Object.freeze({ call: no('services.call'), hmac: no('services.hmac'), sign: no('services.sign'), verify: no('services.verify') }),
+    qr: Object.freeze({ svg: no('qr.svg') }),
+    crypto: Object.freeze({
+      randomUUID: () => call('crypto', 'uuid'),
+      random: (n) => call('crypto', 'random', n),
+      sha256: (text) => call('crypto', 'sha256', text),
+      hmac: (key, text) => call('crypto', 'hmac', key, text),
+      equal: (a, b) => call('crypto', 'equal', a, b),
+    }),
+    console: Object.freeze({ log: line(false), info: line(false), warn: line(true), error: line(true) }),
+    // ponytail: setTimeout and clearTimeout alone of Node's timers (the harness has none), ended with the run.
+    setTimeout: (fn, ms, ...args) => { const id = call('timer', Number(ms) || 0); timers.set(id, () => fn(...args)); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
   });
+  return {
+    fire(id) {
+      const f = timers.get(id);
+      timers.delete(id);
+      try { f?.(); } catch (e) { line(true)('一个定时器里的函数出错了：', why(e)); }
+    },
+    // A function file made a script (`scriptOf`): run with the exports of what it imports, in the order it names
+    // them, it gives its own.
+    evaluate(fn, deps, specs, url) {
+      const get = (i, name) => {
+        if (!(name in deps[i])) throw new SyntaxError(`“${specs[i]}”没有导出“${name}”。`);
+        return deps[i][name];
+      };
+      const done = (own, stars) => {
+        const out = Object.defineProperties(Object.create(null), Object.getOwnPropertyDescriptors(own));
+        for (const i of stars) for (const k of Object.keys(deps[i])) if (k !== 'default' && !(k in out)) Object.defineProperty(out, k, { enumerable: true, get: () => deps[i][k] });
+        return Object.freeze(out);
+      };
+      return fn(Object.freeze({ get, ns: (i) => deps[i], meta: Object.freeze({ url }), done }));
+    },
+    // The run: its request as text, its answer to `done` as text (a reply's binary body beside it), or why it failed.
+    go(handler, text, done) {
+      const req = JSON.parse(text);
+      req.bytes = () => { const from = bytes(); const out = new Uint8Array(from.length); out.set(from); return out; };
+      new Promise((ok) => ok(handler(req))).then((r) => {
+        if (!(r && typeof r === 'object' && made.has(r))) return done(JSON.stringify({ value: r }), null);
+        const body = r.body, bin = body instanceof ArrayBuffer || ArrayBuffer.isView(body);
+        done(JSON.stringify({ reply: { status: r.status, headers: r.headers, body: bin ? null : body } }), bin ? new Uint8Array(body.buffer ?? body, body.byteOffset ?? 0, body.byteLength) : null);
+      }).catch((e) => done(null, null, why(e)));
+    },
+  };
+}
+const PRELUDE = new vm.Script(`(${prelude})`);
+
+// What a run's context asks of this process, by name; each answered while that run is the one under way.
+const OPS = {
+  sql: (text, p, want) => (want === 'many' ? sql.many(text, p) : sqlCall(text, p, want)),
+  query: (...a) => dbApi.query(...a),
+  get: (...a) => dbApi.get(...a),
+  create: (...a) => dbApi.create(...a),
+  update: (...a) => dbApi.update(...a),
+  delete: (...a) => dbApi.delete(...a),
+  notify: (text) => console.log(`[notify] ${text}`),
+  log: (text, error) => (error ? console.error : console.log)(text),
+  crypto: (kind, a, b) => {
+    const h = (s) => crypto.createHash('sha256').update(String(s)).digest();
+    if (kind === 'uuid') return crypto.randomUUID();
+    if (kind === 'random') return crypto.randomBytes(a).toString('hex');
+    if (kind === 'sha256') return h(a).toString('hex');
+    if (kind === 'hmac') return crypto.createHmac('sha256', String(a)).update(String(b)).digest('hex');
+    return crypto.timingSafeEqual(h(a), h(b));
+  },
+};
+// A run's way to this process, closed into its context alone.
+function hostFor(run) {
+  return (op, args) => {
+    if (current !== run) return JSON.stringify({ error: ENDED });
+    try {
+      const a = JSON.parse(args);
+      return JSON.stringify({ ok: (op === 'timer' ? later(run, a[0]) : OPS[op](...a)) ?? null });
+    } catch (e) {
+      return JSON.stringify({ error: String(e?.message ?? e) });
+    }
+  };
+}
+// A run's timer: it fires only while that run is under way, and the run's end clears it.
+function later(run, ms) {
+  const id = ++run.timed;
+  const t = setTimeout(() => {
+    run.timers.delete(t);
+    if (current === run) run.api.fire(id);
+  }, ms);
+  run.timers.add(t);
+  return id;
 }
 
 const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
@@ -429,10 +522,11 @@ function code(name) {
 const FRAMING = ['content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-connection'];
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const json = (v) => Buffer.from(JSON.stringify(v === undefined ? null : v) ?? 'null');
-function answerOf(out) {
-  if (!(out && typeof out === 'object' && replies.has(out))) return { status: 200, headers: { 'content-type': JSON_TYPE }, bytes: json(out) };
+// `out` is what the prelude's `go` sent: a plain value, or a reply with its binary body (`data`) beside it.
+function answerOf({ value, reply: out }, data) {
+  if (!out) return { status: 200, headers: { 'content-type': JSON_TYPE }, bytes: json(value) };
   const status = Number.isInteger(out.status) && out.status >= 200 && out.status < 600 ? out.status : 200;
-  const bin = out.body instanceof ArrayBuffer || ArrayBuffer.isView(out.body);
+  const bin = data !== null;
   const given = out.headers;
   if ((given === null || given === undefined) && !bin) return { status, headers: { 'content-type': JSON_TYPE }, bytes: json(out.body) };
   if (given !== null && given !== undefined && (typeof given !== 'object' || Array.isArray(given))) throw new Error('reply 的第三个参数是 { headers: { "Content-Type": "text/plain" } }。');
@@ -464,7 +558,7 @@ function answerOf(out) {
   const typed = typeof headers['content-type'] === 'string' ? headers['content-type'].toLowerCase() : null;
   let bytes;
   if (bin) {
-    bytes = Buffer.from(out.body instanceof ArrayBuffer ? new Uint8Array(out.body) : new Uint8Array(out.body.buffer, out.body.byteOffset, out.body.byteLength));
+    bytes = Buffer.from(data);
     if (!typed) headers['content-type'] = 'application/octet-stream';
   } else if (typeof out.body === 'string' && typed && !typed.includes('json')) {
     bytes = Buffer.from(out.body, 'utf8');
@@ -475,64 +569,137 @@ function answerOf(out) {
   return { status, headers, bytes };
 }
 
-// A process for one run, started ahead: it opens the databases, then waits for its run. A process, not a thread: one
-// that runs out of memory in a single step, or is stuck inside one SQL statement, is ended alone (a thread can take
-// the whole server with it, or never stop). Starting one takes tens of milliseconds, so a few wait ready; each runs
-// one function file once, so the file is made afresh every run.
-// ponytail: 4 kept ready (about 23 MB each), for about 60 runs a second (README.md); one process running many runs would be faster, and
-// would keep a function file's state from one run to the next, which the harness never does.
+// The processes runs go to, started ahead. A process, not a thread: one that runs out of memory in a single step, or
+// is stuck inside one SQL statement, is ended alone (a thread can take the whole server with it, or never stop). Each
+// takes one run at a time, many in its life, every run in a context of its own (`serve`). It is ended, and another
+// started, after a run that was stopped at its time or by its memory, or once it holds more than `KEEP_MB`.
+// ponytail: 4 kept ready, each at most `SPARE_MB + KEEP_MB` of script memory; reads in parallel would need more.
 const SPARES = 4;
-// Room for a request body of up to 1/6 MB with them (below); a run with a larger body starts a process of its own.
+// The least room a run has in one, beside what the process holds: the harness's, and a request body of up to 1/6 MB
+// (below). A run with a larger body starts a process of its own, ended after it.
 const SPARE_MB = MEMORY_MB + 1;
+// What a process may hold between runs. Node never lets go of a module it compiled for a context (`vm`'s
+// SourceTextModule, Node 22 to 26), so every run leaves its context behind, about 150 KB, and what its file keeps.
+// ponytail: a process holding more than this after a run is ended (one in about 70 runs of a small function).
+const KEEP_MB = 16;
 // How long past its time a run that never lets go (a loop, one long SQL statement) has before it is ended from here.
 // ponytail: a commit that itself takes longer than this is ended halfway and answered 500, though SQLite may have
 // kept it; none takes near a second.
 const GRACE_MS = 1000;
 const spares = [];
+// The process taking runs now: the one writer. Runs are sent to it as they come, and it takes them in order, one at
+// a time, without waiting for this process between them.
+let writer = null;
+const fill = () => { while (spares.length < SPARES) spares.push(runner(SPARE_MB + KEEP_MB)); };
+// A process for runs. It says 'ready' once it can take them, each run's answer in the order they were sent, and
+// 'bye' before it ends itself having started nothing more.
 function runner(memory) {
-  const c = fork(fileURLToPath(import.meta.url), ['--run'], { execArgv: [...process.execArgv, `--max-old-space-size=${memory}`], serialization: 'advanced' });
+  const c = fork(fileURLToPath(import.meta.url), ['--run'], {
+    execArgv: [...process.execArgv, `--max-old-space-size=${memory}`, '--experimental-vm-modules', '--expose-internals', '--disable-warning=ExperimentalWarning'],
+    serialization: 'advanced',
+  });
+  const me = { c, sent: [], ready: false, bye: false };
+  c.on('message', (m) => {
+    if (m === 'ready') me.ready = true;
+    else if (m === 'bye') {
+      me.bye = true;
+      if (writer === me) writer = null;
+    } else {
+      const job = me.sent.shift();
+      clearTimeout(job.timer);
+      job.done(m.out);
+      arm(me);
+    }
+  });
   c.on('error', (e) => console.error('一次运行出错了：', e));
-  return { c, ready: new Promise((done) => c.once('message', done)), gone: new Promise((done) => c.once('exit', done)) };
+  // Why a process ended in the middle of a run: V8 aborts it when the run's script is past its memory.
+  c.once('exit', (code, signal) => {
+    const job = me.sent[0];
+    if (job && me.ready && !me.bye && signal !== 'SIGKILL') console.error(`${path.relative(ROOT, job.file)}：${signal === 'SIGABRT' ? `用掉的内存超过了上限（${memory - KEEP_MB} MB），停下了。` : `运行它的进程意外结束了（${signal ?? code}）。`}`);
+  });
+  // `close` comes after the last of what it said was read. The run it was on failed, and its transaction went with
+  // it; the runs after it never started, and go to the next process.
+  c.once('close', () => {
+    if (writer === me) writer = null;
+    if (spares.includes(me)) spares.splice(spares.indexOf(me), 1);
+    const left = me.sent.splice(0);
+    left.forEach((job) => clearTimeout(job.timer));
+    if (left.length && me.ready && !me.bye) left.shift().done(null);
+    fill();
+    for (const job of left) (job.tries++ < SPARES ? dispatch(job) : job.done(null));
+  });
+  return me;
 }
-const fill = () => { while (spares.length < SPARES) spares.push(runner(SPARE_MB)); };
+// The time limit of the run a process is on now: past it and its grace, the process is ended.
+function arm(me) {
+  const job = me.sent[0];
+  if (!job || job.timer) return;
+  job.timer = setTimeout(() => {
+    console.error(`${path.relative(ROOT, job.file)}：运行超过了 ${job.timeMs} 毫秒，停下了。`);
+    me.c.kill('SIGKILL');
+  }, job.timeMs + GRACE_MS);
+}
+function dispatch(job, to) {
+  if (!to) {
+    if (!writer) {
+      const at = Math.max(0, spares.findIndex((s) => s.ready));
+      writer = spares.splice(at, 1)[0] ?? runner(SPARE_MB + KEEP_MB);
+      fill();
+    }
+    to = writer;
+  }
+  to.sent.push(job);
+  to.c.send({ file: job.file, req: job.req, bytes: job.bytes, timeMs: job.timeMs });
+  arm(to);
+}
 
-// One run, in a process of its own: `answered`, its answer, or null when it failed or was stopped (at its time, or
-// past its memory); `gone`, when the process is gone, and its transaction with it: the next run starts after that.
-function call(file, req, bytes, timeMs) {
+// One run (`req` as JSON text): its answer, or null when it failed or was stopped (at its time, or past its memory).
+// A run with a larger body than a process ready can take waits for every run before it, and every run after it
+// waits for it: a process of its own, ended after it, never writes beside the writer.
+const inflight = new Set();
+let alone = null;
+async function call(file, req, bytes, timeMs) {
   // The harness's room for a run: its own, and the request's body six times over (as text, parsed, as bytes).
   const memory = MEMORY_MB + Math.ceil((6 * bytes.length) / 1048576);
-  const { c, ready, gone } = memory <= SPARE_MB && spares.length ? spares.shift() : runner(memory);
-  let timer;
-  const answered = new Promise((done) => {
-    ready.then(() => {
-      c.on('message', (m) => {
-        done(m);
-        c.kill('SIGKILL');
-      });
-      c.send({ file, req, bytes, timeMs });
-      timer = setTimeout(() => {
-        console.error(`${path.relative(ROOT, file)}：运行超过了 ${timeMs} 毫秒，停下了。`);
-        c.kill('SIGKILL');
-      }, timeMs + GRACE_MS);
-    });
-    gone.then(() => done(null));
-  });
-  // The next process is started once this run is over, not while it runs.
-  gone.then(() => {
-    clearTimeout(timer);
-    fill();
-  });
-  return { answered, gone };
+  while (alone) await alone;
+  const job = { file, req, bytes, timeMs, tries: 0 };
+  const answered = new Promise((done) => (job.done = done));
+  if (memory <= SPARE_MB) {
+    inflight.add(answered);
+    answered.then(() => inflight.delete(answered));
+    dispatch(job);
+    return answered;
+  }
+  let over;
+  alone = new Promise((done) => (over = done));
+  while (inflight.size) await Promise.all(inflight);
+  const me = runner(memory + KEEP_MB);
+  dispatch(job, me);
+  const out = await answered;
+  me.c.kill('SIGKILL');
+  alone = null;
+  over();
+  return out;
 }
 
-// The run's side of `call`. It alone decides whether its run is kept: at its time (its own timer, or the check
-// before the commit when it was too busy for the timer) it is undone and answered null.
-async function runOne() {
-  // node:sqlite says once per process that it is new; a line in the log for every run says nothing.
-  const warn = process.emitWarning;
-  process.emitWarning = () => {};
+// The run's side of `call`: a process that takes runs one at a time, in the order they came. Every run has a context
+// of its own (`vm`), as in the harness: its own globals and built-ins (`Array.prototype`, …), its own copy of the
+// function file and what it imports, and timers that end with it. The run alone decides whether it is kept: at its
+// time (its own timer, or the check before the commit when it was too busy for the timer) it is undone and answered
+// null.
+async function serve() {
+  const queue = [];
+  let take = () => {};
+  process.on('message', (job) => {
+    queue.push(job);
+    take();
+  });
+  // The server gone, nothing waits for this one. One killed alone (`kill -9`) leaves this process running on, and
+  // a run busy in a loop or inside one SQL statement never hears of it: a thread of its own sees that its parent is
+  // gone and ends it, so that it does not go on holding the database.
+  process.on('disconnect', () => process.exit(0));
+  new Worker("const { workerData } = require('node:worker_threads'); setInterval(() => process.ppid !== workerData && process.kill(process.pid, 'SIGKILL'), 100);", { eval: true, workerData: process.ppid }).unref();
   const { DatabaseSync } = await import('node:sqlite');
-  process.emitWarning = warn;
   const appDb = path.join(ROOT, 'data', 'app.db'), contentDb = path.join(ROOT, 'data', 'collections.db');
   db = new DatabaseSync(fs.existsSync(appDb) ? appDb : ':memory:');
   db.exec('PRAGMA busy_timeout = 5000');
@@ -541,35 +708,181 @@ async function runOne() {
   try {
     for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
   } catch {}
-  host();
+  const internal = (name) => { try { return createRequire(import.meta.url)(`internal/deps/acorn/${name}`); } catch { return null; } };
+  const acorn = internal('acorn/dist/acorn'), walk = internal('acorn-walk/dist/walk');
+  parser = acorn && walk && { acorn, walk };
+  // `gc` for this process alone: a context made once the flag is off again has none.
+  v8.setFlagsFromString('--expose-gc');
+  const gc = vm.runInNewContext('gc');
+  v8.setFlagsFromString('--no-expose-gc');
+  const held = () => v8.getHeapStatistics().used_heap_size > KEEP_MB * 1048576;
   process.on('unhandledRejection', (e) => console.error('一个没有人等的 Promise 失败了：', e));
-  // The server gone, nothing waits for this one.
-  process.on('disconnect', () => process.exit(0));
-  const run = new Promise((done) => process.once('message', done));
-  process.send('ready');
-  const { file, req, bytes, timeMs } = await run;
-  const end = performance.now() + timeMs;
-  db.exec('BEGIN IMMEDIATE');
-  const finish = (answer) => {
-    if (over) return;
-    over = true;
-    clearTimeout(stop);
-    const sent = performance.now() <= end ? answer : null;
-    db.exec(sent && sent.status < 400 ? 'COMMIT' : 'ROLLBACK');
-    process.send(sent);
+  // The next run's context, made while nothing runs.
+  const fresh = () => {
+    const run = { timers: new Set(), timed: 0, bytes: null, ctx: vm.createContext(vm.constants.DONT_CONTEXTIFY) };
+    run.api = PRELUDE.runInContext(run.ctx)(hostFor(run), () => run.bytes);
+    return run;
   };
-  const stop = setTimeout(() => {
-    console.error(`${path.relative(ROOT, file)}：运行超过了 ${timeMs} 毫秒，停下了。`);
-    finish(null);
-  }, timeMs);
+  let next = fresh(), busy = false;
+  // After a run's answer: a run stopped at its time may still be going (a promise waiting), and a process holding
+  // too much has no room to give the next run. Either ends this process; else the next run.
+  const after = (late) => {
+    if (!late && held()) gc();
+    if (late || held()) return process.send('bye', () => process.exit(0));
+    next = fresh();
+    busy = false;
+    take();
+  };
+  const runOne = async ({ file, req, bytes, timeMs }) => {
+    const run = next;
+    const end = performance.now() + timeMs;
+    run.bytes = bytes;
+    current = run;
+    db.exec('BEGIN IMMEDIATE');
+    const finish = (answer) => {
+      if (current !== run) return;
+      current = null;
+      clearTimeout(stop);
+      for (const t of run.timers) clearTimeout(t);
+      const late = performance.now() > end;
+      const sent = late ? null : answer;
+      db.exec(sent && sent.status < 400 ? 'COMMIT' : 'ROLLBACK');
+      process.send({ out: sent });
+      setImmediate(() => after(late));
+    };
+    const stop = setTimeout(() => {
+      console.error(`${path.relative(ROOT, file)}：运行超过了 ${timeMs} 毫秒，停下了。`);
+      finish(null);
+    }, timeMs);
+    try {
+      const handler = (await load(run, file)).default;
+      if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
+      run.api.go(handler, req, (text, data, why) => {
+        if (why !== undefined) {
+          if (current === run) console.error(why);
+          return finish(null);
+        }
+        try {
+          finish(answerOf(JSON.parse(text), data));
+        } catch (e) {
+          console.error(e);
+          finish(null);
+        }
+      });
+    } catch (e) {
+      if (current === run) console.error(e);
+      finish(null);
+    }
+  };
+  take = () => {
+    if (busy || !queue.length) return;
+    busy = true;
+    runOne(queue.shift());
+  };
+  process.send('ready');
+  take();
+}
+
+// A function file as a script a context can run again and again (`vm.Script`, compiled once): its imports and
+// exports turned into calls on `__hc` (the prelude's `evaluate`), found by Node's own parser (acorn, reached with
+// `--expose-internals`). Kept by the file's text, so an edited file is made again.
+// ponytail: an imported name is the value it had once its file ran (a module that changes an exported `let` later is
+// not followed); every text kept until 500 are, then all let go.
+const SCRIPTS = new Map();
+function scriptOf(acorn, walk, file, text) {
+  const kept = SCRIPTS.get(text);
+  if (kept) return kept;
+  let ast;
   try {
-    const handler = (await import(pathToFileURL(file).href)).default;
-    if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
-    finish(answerOf(await handler({ ...req, bytes: () => new Uint8Array(bytes) })));
+    ast = acorn.parse(text, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
   } catch (e) {
-    if (!over) console.error(e);
-    finish(null);
+    throw new SyntaxError(`${path.relative(ROOT, file)}：${e.message}`);
   }
+  const specs = [], edits = [], top = [], own = [], stars = [];
+  const dep = (source) => (specs.includes(source.value) ? specs.indexOf(source.value) : specs.push(source.value) - 1);
+  const key = (n) => JSON.stringify(n.type === 'Literal' ? n.value : n.name);
+  const get = (i, name) => `__hc.get(${i}, ${name})`;
+  // A statement taken out, its lines kept: a line number in an error is the file's own.
+  const blank = (n) => edits.push([n.start, n.end, text.slice(n.start, n.end).replace(/[^\n]/g, '')]);
+  const names = (p) => (p.type === 'Identifier' ? [p.name] : p.type === 'ObjectPattern' ? p.properties.flatMap((q) => names(q.type === 'RestElement' ? q.argument : q.value))
+    : p.type === 'ArrayPattern' ? p.elements.filter(Boolean).flatMap(names) : p.type === 'RestElement' ? names(p.argument) : p.type === 'AssignmentPattern' ? names(p.left) : []);
+  for (const n of ast.body) {
+    if (n.type === 'ImportDeclaration') {
+      const i = dep(n.source);
+      for (const s of n.specifiers) top.push(`const ${s.local.name} = ${s.type === 'ImportNamespaceSpecifier' ? `__hc.ns(${i})` : get(i, s.type === 'ImportDefaultSpecifier' ? '"default"' : key(s.imported))};`);
+      blank(n);
+    } else if (n.type === 'ExportAllDeclaration') {
+      const i = dep(n.source);
+      if (n.exported) own.push(`get [${key(n.exported)}]() { return __hc.ns(${i}); }`);
+      else stars.push(i);
+      blank(n);
+    } else if (n.type === 'ExportNamedDeclaration' && n.declaration) {
+      const d = n.declaration;
+      for (const name of d.type === 'VariableDeclaration' ? d.declarations.flatMap((x) => names(x.id)) : [d.id.name]) own.push(`get ${JSON.stringify(name)}() { return ${name}; }`);
+      edits.push([n.start, d.start, '']);
+    } else if (n.type === 'ExportNamedDeclaration') {
+      const i = n.source ? dep(n.source) : -1;
+      for (const s of n.specifiers) {
+        if (i >= 0) top.push(`${get(i, key(s.local))};`);
+        own.push(`get [${key(s.exported)}]() { return ${i >= 0 ? get(i, key(s.local)) : s.local.name}; }`);
+      }
+      blank(n);
+    } else if (n.type === 'ExportDefaultDeclaration') {
+      const d = n.declaration;
+      if (d.id && (d.type === 'FunctionDeclaration' || d.type === 'ClassDeclaration')) {
+        own.push(`get default() { return ${d.id.name}; }`);
+        edits.push([n.start, d.start, '']);
+      } else {
+        own.push('get default() { return __hc_default; }');
+        edits.push([n.start, d.start, 'const __hc_default = ('], [d.end, d.end, ');']);
+      }
+    }
+  }
+  if (text.includes('import.meta')) walk.simple(ast, { MetaProperty: (m) => m.meta.name === 'import' && edits.push([m.start, m.end, '__hc.meta']) });
+  let body = text;
+  for (const [a, b, s] of edits.sort((x, y) => y[0] - x[0] || y[1] - x[1])) body = body.slice(0, a) + s + body.slice(b);
+  const source = `(async function (__hc) {'use strict';${top.join('')}${body}\n;return __hc.done({ ${own.join(', ')} }, [${stars}]);\n})`;
+  if (SCRIPTS.size >= 500) SCRIPTS.clear();
+  const made = { specs, script: new vm.Script(source, { filename: file }) };
+  SCRIPTS.set(text, made);
+  return made;
+}
+
+// A file's text, as the engine takes it: TypeScript with its types taken out.
+const source = (file) => (file.endsWith('.ts') ? stripTypeScriptTypes(fs.readFileSync(file, 'utf8')) : fs.readFileSync(file, 'utf8'));
+// Node's own parser, for `scriptOf`; null in a Node that no longer has it where this looks.
+let parser = null;
+
+// The function file and what it imports, each read as it is now and run afresh in the run's context: their exports.
+async function load(run, file, made = new Map(), trail = []) {
+  if (!parser) return loadModules(run.ctx, file);
+  if (trail.includes(file)) throw new Error(`函数文件的引入绕成了一圈（${[...trail, file].map((f) => path.relative(BACK, f)).join(' → ')}）：把两边都要用的部分放到另一个文件里。`);
+  if (!made.has(file)) {
+    const { specs, script } = scriptOf(parser.acorn, parser.walk, file, source(file));
+    const deps = [];
+    for (const spec of specs) deps.push(await load(run, imported(file, spec), made, [...trail, file]));
+    made.set(file, await run.api.evaluate(script.runInContext(run.ctx), deps, specs, pathToFileURL(file).href));
+  }
+  return made.get(file);
+}
+// Without the parser: each file a module of its own (`vm`'s SourceTextModule). The same, but Node never lets go of
+// one, so a process is ended sooner (`KEEP_MB`).
+async function loadModules(ctx, file) {
+  const made = new Map();
+  const module = (f) => {
+    if (!made.has(f)) made.set(f, new vm.SourceTextModule(source(f), { context: ctx, identifier: pathToFileURL(f).href }));
+    return made.get(f);
+  };
+  const main = module(file);
+  await main.link((spec, from) => module(imported(fileURLToPath(from.identifier), spec)));
+  await main.evaluate();
+  return main.namespace;
+}
+// The file an import names, read against the file that imports it, as the harness reads it (`func::resolve`).
+function imported(from, spec) {
+  const to = path.resolve(path.dirname(from), spec);
+  if (/^\.\.?\//.test(spec) && EXTS.includes(path.extname(to)) && to.startsWith(BACK + path.sep) && isFile(to)) return to;
+  throw new Error(`函数文件“${path.relative(BACK, from)}”不能引入“${spec}”：只能引入 _fn 文件夹里的函数文件（.js、.mjs、.ts），用相对路径并写出扩展名，比如 "./_lib.js" 或 "../_shared/money.js"。`);
 }
 
 function send(res, status, body, headers = {}) {
@@ -619,8 +932,6 @@ function upload(res, name) {
   res.end(fs.readFileSync(file));
 }
 
-// Runs, one at a time; the pages and files do not wait for them.
-let line = Promise.resolve();
 const PORTS = new Map();
 // The site (`end` ''), or a wrapped 端 at the root of its own port.
 const handler = (end) => (req, res) => {
@@ -699,9 +1010,7 @@ async function answer(req, res, end) {
     ip: req.socket.remoteAddress, timer: false, assistant: false, params: found.params, wait: null, turn: null,
   };
   const target = found.file ?? code(found.route.fn);
-  const job = line.then(() => call(target, run, bytes, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS));
-  line = job.then((j) => j.gone, () => null);
-  const out = await (await job).answered;
+  const out = await call(target, JSON.stringify(run), bytes, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS);
   if (!out) return send(res, 500, { error: FAILED });
   res.writeHead(out.status, { 'cache-control': 'no-store', ...out.headers });
   res.end(req.method === 'HEAD' ? undefined : out.bytes);
@@ -721,5 +1030,5 @@ if (process.argv[2] !== '--run') {
   for (const end of WRAPPED) console.log(`${end}: http://localhost:${PORTS.get(end)}`);
   console.log(`http://localhost:${PORTS.get('')}`);
 } else {
-  await runOne();
+  await serve();
 }

@@ -706,16 +706,20 @@ struct Standalone {
     child: std::process::Child,
     port: u16,
     ends: Vec<(String, u16)>,
+    /// Where what it says on stderr goes (beside the take-out), and is printed from when a test fails.
+    err: std::path::PathBuf,
 }
 
 impl Standalone {
     fn start(dir: &std::path::Path) -> Standalone {
         use std::io::BufRead;
+        let err = dir.with_extension("err");
         let mut child = std::process::Command::new("node")
             .arg(dir.join("standalone/server.mjs"))
             .arg("0")
             .current_dir(std::env::temp_dir())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(&err).unwrap())
             .spawn()
             .unwrap();
         let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
@@ -726,9 +730,14 @@ impl Standalone {
             said.read_line(&mut line).unwrap();
             match line.split_once(": http://") {
                 Some((end, _)) => ends.push((end.to_string(), port_of(&line))),
-                None => return Standalone { child, port: port_of(&line), ends },
+                None => return Standalone { child, port: port_of(&line), ends, err },
             }
         }
+    }
+
+    /// What it has said on stderr so far.
+    fn said(&self) -> String {
+        std::fs::read_to_string(&self.err).unwrap_or_default()
     }
 }
 
@@ -736,6 +745,10 @@ impl Drop for Standalone {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!("server.mjs said:\n{}", self.said());
+        }
+        let _ = std::fs::remove_file(&self.err);
     }
 }
 
@@ -1187,19 +1200,126 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     assert_eq!(exchange(server.port, "GET", "/api/spin?n=4", ""), (200, "\"spun\"".to_string()), "and the next run has the database");
     assert_eq!(exchange(server.port, "GET", "/api/count-up", "").0, 500, "a run inside one SQL statement that never ends is stopped too");
-    // Before the time limit and its grace (2500 ms) could: the memory limit stopped them.
-    for f in ["/_fn/hog", "/_fn/long"] {
-        let started = std::time::Instant::now();
-        assert_eq!(exchange(server.port, "GET", f, "").0, 500, "{f}: a run that fills its memory is stopped");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{f}: by its memory, not its time: {:?}", started.elapsed());
+    // The memory limit stopped them, not the time limit: the server says which.
+    for f in ["/_fn/hog", "/_fn/long", "/_fn/huge"] {
+        let before = server.said().len();
+        assert_eq!(exchange(server.port, "GET", f, "").0, 500, "{f}: a run that fills its memory, or asks for it all at once, is stopped");
+        let said = server.said()[before..].to_string();
+        assert!(said.contains("：用掉的内存超过了上限（") && !said.contains("：运行超过了"), "{f}: by its memory, not its time: {said}");
     }
-    assert_eq!(exchange(server.port, "GET", "/_fn/huge", "").0, 500, "one that asks for it all at once too");
     assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "and the server is still up");
     std::thread::sleep(std::time::Duration::from_millis(2000));
     let (s, items) = exchange(server.port, "GET", "/_fn/count", "");
     assert_eq!((s, serde_json::from_str::<Value>(&items).unwrap()), (200, json!(["spin", "slow"])), "what a stopped run wrote, before or after, is not kept");
     assert_eq!(exchange_raw(server.port, "POST", "/_fn/count", &vec![b'x'; 2 << 20]).0, 413, "a body over the limit is refused before it runs");
     assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "still up");
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The harness runs every function in a context of its own: nothing a run leaves behind is there in the next. The
+/// Node back end keeps its processes from one run to the next, and gives the same: each pair is a run that leaves
+/// something and a run that looks for it, asked of both.
+#[tokio::test]
+async fn nothing_one_run_leaves_is_there_in_the_next_in_the_standalone_back_end() {
+    if !has_node("nothing_one_run_leaves_is_there_in_the_next_in_the_standalone_back_end") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "public_read": true, "fields": [{ "name": "item", "title": "货", "type": "text", "index": true }], "note": "t" }));
+    // (what is left, the run that leaves it, the run that looks for it)
+    let items = [
+        ("a module's own state", "let n = 0;\nexport default () => ++n;", "let n = 0;\nexport default () => ++n;"),
+        ("the state of a module it imports", "import { up } from './_state.js';\nexport default () => up();", "import { up } from './_state.js';\nexport default () => up();"),
+        ("a global", "export default () => { globalThis.left = 1; return 'left'; }", "export default () => typeof left"),
+        ("a built-in's prototype", "export default () => { Array.prototype.left = 1; return 'left'; }", "export default () => [].left ?? null"),
+        ("the prototype of a value the host gave", "export default () => { Object.getPrototypeOf(sql('SELECT 1 AS one')).left = 1; return 'left'; }", "export default () => sql('SELECT 1 AS one').left ?? null"),
+        // The harness has no timers: there the look waits for nothing, and the leaving starts nothing.
+        (
+            "a timer or a promise still waiting",
+            "export default () => {\n  const late = () => db.create('orders', { item: 'late' });\n  if (typeof setTimeout === 'function') setTimeout(late, 20);\n  if (typeof Atomics === 'object' && typeof Atomics.waitAsync === 'function') Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20).value.then(late);\n  return 'left';\n}",
+            "export default async () => {\n  if (typeof setTimeout === 'function') await new Promise((r) => setTimeout(r, 200));\n  return db.query('orders', { filter: { item: 'late' } }).total;\n}",
+        ),
+    ];
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/_state.js", "content": "let n = 0;\nexport const up = () => ++n;", "note": "t" }));
+    for (i, (_, leave, look)) in items.iter().enumerate() {
+        ok(&app, &b, "write_site_file", json!({ "path": format!("_fn/leave{i}.js"), "content": leave, "note": "t" }));
+        ok(&app, &b, "write_site_file", json!({ "path": format!("_fn/look{i}.js"), "content": look, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("afresh");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let server = Standalone::start(&dir);
+    let mut differ = vec![];
+    for (i, (what, _, _)) in items.iter().enumerate() {
+        let (leave, look) = (format!("/_fn/leave{i}"), format!("/_fn/look{i}"));
+        let harness = [in_harness(&app, "GET", &leave, b"").await, in_harness(&app, "GET", &look, b"").await].map(|a| (a.0, String::from_utf8_lossy(&a.2).into_owned()));
+        let node = [exchange(server.port, "GET", &leave, ""), exchange(server.port, "GET", &look, "")];
+        assert_eq!(harness[0].0, 200, "{what}: {harness:?}");
+        if node != harness {
+            differ.push(format!("{what}:\n  harness: {harness:?}\n  node:    {node:?}"));
+        }
+    }
+    assert!(differ.is_empty(), "left by one run, there in the next:\n{}", differ.join("\n"));
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A run busy in a loop when its server alone is killed (`kill -9 <pid>`) does not go on holding the database.
+#[tokio::test]
+async fn a_run_ends_with_its_standalone_server_when_the_server_alone_is_killed() {
+    if !has_node("a_run_ends_with_its_standalone_server_when_the_server_alone_is_killed") {
+        return;
+    }
+    /// The processes of the runs, ended whatever the test found: none is left behind.
+    struct Runs(Vec<String>);
+    impl Drop for Runs {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                let _ = std::process::Command::new("kill").args(["-9", pid]).status();
+            }
+        }
+    }
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "public_read": true, "fields": [{ "name": "item", "title": "货", "type": "text" }], "note": "t" }));
+    for (path, content) in [
+        ("index.html", "<h1>店</h1>"),
+        // Its own time limit is far off: only the server's end can end it.
+        ("_server/server.json", r#"{"run": {"time_ms": 600000}}"#),
+        ("_fn/spin.js", "export default () => { db.create('orders', { item: 'spin' }); for (;;); }"),
+    ] {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("orphan");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let mut server = Standalone::start(&dir);
+    let port = server.port;
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut ask = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = ask.write_all(b"GET /_fn/spin HTTP/1.1\r\nhost: localhost\r\n\r\n");
+        let _ = std::io::Read::read(&mut ask, &mut [0; 64]);
+    });
+    let data = rusqlite::Connection::open(dir.join("data/collections.db")).unwrap();
+    let held = |busy: u64| {
+        data.busy_timeout(std::time::Duration::from_millis(busy)).unwrap();
+        data.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err()
+    };
+    let asked = std::time::Instant::now();
+    while !held(0) {
+        assert!(asked.elapsed() < std::time::Duration::from_secs(30), "the run never took the database");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let listed = std::process::Command::new("pgrep").args(["-P", &server.child.id().to_string()]).output().unwrap();
+    let _runs = Runs(String::from_utf8_lossy(&listed.stdout).split_whitespace().map(String::from).collect());
+    assert!(!_runs.0.is_empty(), "the runs' processes: {listed:?}");
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    assert!(!held(20_000), "the run went on holding the database after its server was killed");
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
 }
