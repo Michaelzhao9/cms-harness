@@ -838,5 +838,7 @@ src/export/server.mjs | const MAX_TEXT = 100_000, MAX_RICHTEXT = 1_000_000, MAX_
 src/shield.rs | let twice = percent_encoding::percent_decode_str(&once) | server.mjs: the address decoded twice, as the shield decodes it
 src/export/server.mjs | if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) return send(res, 403 | server.mjs: refuses ../ like the shield, with its 403
 src/export/server.mjs | const MEMORY_MB = 32; | server.mjs: a worker's heap is the harness's 32 MB
+src/export/server.mjs | const SPARES = 4; | README: it keeps 4 processes ready
+src/export/server.mjs | const GRACE_MS = 1000; | README: a run that never lets go is ended a second after its time
 src/export/server.mjs | MEMORY_MB + Math.ceil((6 * bytes.length) / 1048576) | server.mjs: and six times the request body more, as func.rs gives it
 src/export/server.mjs | const strange = !routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..'); | server.mjs: outside a route, an address part with a slash, backslash, NUL, . or .. is refused

@@ -17,15 +17,15 @@
 //   and a module (a name, or a folder below `_fn`, beginning with `_`) have none of their own.
 // - One run is one transaction over both files, undone when the run throws, replies with a status of 400 or more,
 //   gives an answer that cannot be sent (checked as the harness checks it), or runs past its time. Runs go one at a
-//   time, each in a worker thread of its own (a few are started ahead), so a function file is loaded afresh for every
+//   time, each in a process of its own (a few are started ahead), so a function file is loaded afresh for every
 //   run, as in the harness.
 //
 // Its guards, at the top of the file: what `back-end/_server/server.json` says, else the harness's own defaults.
-// - `TIME_MS` (a route's `time_ms` for its function): a run still going then is stopped, whatever it is doing (a
-//   loop that never waits included), undone and answered 500.
-// - `MEMORY_MB`: a run's script gets the harness's 32 MB (one more in a worker started ahead), and six times its
-//   request body more, as in the harness; one that needs more is stopped and answered 500.
-//   Byte buffers (`ArrayBuffer`, `Buffer`) are kept outside that limit in Node: only the time limit stops them.
+// - `TIME_MS` (a route's `time_ms` for its function): a run still going then is undone and answered 500. One that
+//   never lets go (a loop that never waits, one long SQL statement) is ended `GRACE_MS` later.
+// - `MEMORY_MB`: a run's script gets the harness's 32 MB (one more in a process started ahead), and six times its
+//   request body more, as in the harness; one that needs more is ended and answered 500. Byte buffers
+//   (`ArrayBuffer`, `Buffer`) are kept outside that limit in Node: only the time limit stops them.
 // - `MAX_BODY`: a function takes a request body up to it; a larger one is answered 413. Elsewhere a body is read to
 //   its end and dropped, as the harness does not look at it.
 // - An address that climbs out of its folder (`../`, encoded once or twice) is refused (403), as the harness's
@@ -46,10 +46,10 @@
 //   `aggregate`, no access rules (`RULES.md`), no slugs for new records. What a function writes is checked as the
 //   harness checks it (type, options, dates, required fields, defaults, relations, picture paths and that the file
 //   is there); a unique field is held by its UNIQUE index in `data/collections.db`. Rich text is kept only as plain
-//   text: one with markup (`<`, `>`, `&`, a carriage return, a no-break space) fails the run, as there is nothing
-//   here to clean it with as the harness does. A filter or sort on a field without an index is not refused
-//   (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as in the
-//   harness.
+//   text: one with markup (`<`, `>`, `&`, a carriage return, a no-break space, a U+FEFF first) fails the run, as
+//   there is nothing here to clean it with as the harness does. A filter or sort on a field without an index is not
+//   refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as
+//   in the harness.
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; `sql(…)` runs
 //   the first statement of its text and ignores what follows a `;`; a function's script also sees Node's globals.
@@ -61,7 +61,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { Worker, isMainThread, parentPort } from 'node:worker_threads';
+import { fork } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -97,7 +97,7 @@ const trimmed = (v) => (typeof v === 'string' ? v.trim() : '');
 const routes = readJson(path.join(BACK, '_server', 'routes.json'), []).map((r) => ({
   ...r, method: (typeof r.method === 'string' ? r.method : 'GET').trim().toUpperCase(), path: trimmed(r.path), fn: trimmed(r.fn).replace(/(\.js)+$/, ''),
 }));
-// In a run's worker: one connection, the system's own tables in `main`, the collections attached as `content`;
+// In a run's process: one connection, the system's own tables in `main`, the collections attached as `content`;
 // the collections' definitions.
 let db, defs;
 // Every integer read exactly, then given as a number: one past 2^53 as the nearest, as the harness's engine gives it.
@@ -108,7 +108,8 @@ const q = (name) => `"${String(name).replaceAll('"', '""')}"`;
 const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const unsupported = (what) => () => { throw new Error(`standalone/server.mjs 不提供 ${what}：见这个文件的开头。`); };
 
-// A call after the run's answer is decided (a promise of it waking later) is refused: it would not be undone.
+// A call after the run's answer is decided (a promise of it waking later, or a run past its time) is refused: it
+// would not be undone.
 let over = false;
 function live() {
   if (over) throw new Error('这次运行已经结束了：它后来做的事都不算。');
@@ -235,7 +236,7 @@ function checked(f, value, kept) {
     if (s?.includes('\0')) throw bad(v, '文字里不能有空字符（U+0000），请去掉它。');
     const is = {
       text: s !== null && chars(s) <= MAX_TEXT,
-      richtext: s !== null && chars(s) <= MAX_RICHTEXT && (kept || !/[<>&\r\u00a0]/.test(s)),
+      richtext: s !== null && chars(s) <= MAX_RICHTEXT && (kept || !/[<>&\r\u00a0]|^\ufeff/.test(s)),
       number: typeof v === 'number' && Number.isFinite(v),
       boolean: typeof v === 'boolean',
       date: s !== null && validDate(s),
@@ -243,7 +244,7 @@ function checked(f, value, kept) {
       media: s !== null && ((s.startsWith('/uploads/') && !s.includes('..')) || s.startsWith('http://') || s.startsWith('https://')),
       relation: Number.isInteger(v) && v > 0,
     }[f.type];
-    if (is === false) throw bad(v, f.type === 'richtext' && s !== null ? '富文本里有标记（<、>、&、回车、不换行空格）：harness 会清理它，standalone/server.mjs 没有清理的办法，只收纯文字。' : `不是“${f.type}”字段能存的值（HOST-API.md 说每种字段收什么）。`);
+    if (is === false) throw bad(v, f.type === 'richtext' && s !== null ? '富文本里有标记（<、>、&、回车、不换行空格，或者开头的 U+FEFF）：harness 会清理它，standalone/server.mjs 没有清理的办法，只收纯文字。' : `不是“${f.type}”字段能存的值（HOST-API.md 说每种字段收什么）。`);
     return v;
   };
   if (!f.multiple) return one(value);
@@ -472,46 +473,49 @@ function answerOf(out) {
   return { status, headers, bytes };
 }
 
-// A worker for one run, started ahead: it opens the databases, then waits for its run. Starting one takes tens of
-// milliseconds, so a few wait ready; each still runs one function file once, so the file is made afresh every run.
-// ponytail: 4 kept ready, for about 100 runs a second (README.md); a warm worker running many runs would be faster,
-// and would keep a function file's state from one run to the next, which the harness never does.
+// A process for one run, started ahead: it opens the databases, then waits for its run. A process, not a thread: one
+// that runs out of memory in a single step, or is stuck inside one SQL statement, is ended alone (a thread can take
+// the whole server with it, or never stop). Starting one takes tens of milliseconds, so a few wait ready; each runs
+// one function file once, so the file is made afresh every run.
+// ponytail: 4 kept ready (about 23 MB each), for about 60 runs a second (README.md); one process running many runs would be faster, and
+// would keep a function file's state from one run to the next, which the harness never does.
 const SPARES = 4;
-// Room for a request body of up to 1/6 MB with them (below); a run with a larger body starts a worker of its own.
+// Room for a request body of up to 1/6 MB with them (below); a run with a larger body starts a process of its own.
 const SPARE_MB = MEMORY_MB + 1;
+// How long past its time a run that never lets go (a loop, one long SQL statement) has before it is ended from here.
+// ponytail: a commit that itself takes longer than this is ended halfway and answered 500, though SQLite may have
+// kept it; none takes near a second.
+const GRACE_MS = 1000;
 const spares = [];
-function worker(memory) {
-  const w = new Worker(new URL(import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: memory } });
-  w.on('error', (e) => console.error('一次运行出错了：', e));
-  return { w, ready: new Promise((done) => w.once('message', done)), gone: new Promise((done) => w.once('exit', done)) };
+function runner(memory) {
+  const c = fork(fileURLToPath(import.meta.url), ['--run'], { execArgv: [...process.execArgv, `--max-old-space-size=${memory}`], serialization: 'advanced' });
+  c.on('error', (e) => console.error('一次运行出错了：', e));
+  return { c, ready: new Promise((done) => c.once('message', done)), gone: new Promise((done) => c.once('exit', done)) };
 }
-const fill = () => { while (spares.length < SPARES) spares.push(worker(SPARE_MB)); };
+const fill = () => { while (spares.length < SPARES) spares.push(runner(SPARE_MB)); };
 
-// One run, in a worker of its own: `answered`, its answer, or null when it failed or was stopped (at its time, or
-// past its memory); `gone`, when the worker is gone, and its transaction with it: the next run starts after that.
+// One run, in a process of its own: `answered`, its answer, or null when it failed or was stopped (at its time, or
+// past its memory); `gone`, when the process is gone, and its transaction with it: the next run starts after that.
 function call(file, req, bytes, timeMs) {
   // The harness's room for a run: its own, and the request's body six times over (as text, parsed, as bytes).
   const memory = MEMORY_MB + Math.ceil((6 * bytes.length) / 1048576);
-  const { w, ready, gone } = memory <= SPARE_MB && spares.length ? spares.shift() : worker(memory);
-  // Who decides first: the run finishing (1) or its time running out (2). Neither undoes the other.
-  const turn = new Int32Array(new SharedArrayBuffer(4));
+  const { c, ready, gone } = memory <= SPARE_MB && spares.length ? spares.shift() : runner(memory);
   let timer;
   const answered = new Promise((done) => {
     ready.then(() => {
-      w.on('message', (m) => {
+      c.on('message', (m) => {
         done(m);
-        w.terminate();
+        c.kill('SIGKILL');
       });
-      w.postMessage({ file, req, bytes, turn });
+      c.send({ file, req, bytes, timeMs });
       timer = setTimeout(() => {
-        if (Atomics.compareExchange(turn, 0, 0, 2) !== 0) return;
         console.error(`${path.relative(ROOT, file)}：运行超过了 ${timeMs} 毫秒，停下了。`);
-        w.terminate();
-      }, timeMs);
+        c.kill('SIGKILL');
+      }, timeMs + GRACE_MS);
     });
     gone.then(() => done(null));
   });
-  // The next worker is started once this run is over, not while it runs.
+  // The next process is started once this run is over, not while it runs.
   gone.then(() => {
     clearTimeout(timer);
     fill();
@@ -519,9 +523,10 @@ function call(file, req, bytes, timeMs) {
   return { answered, gone };
 }
 
-// The worker's side of `call`.
+// The run's side of `call`. It alone decides whether its run is kept: at its time (its own timer, or the check
+// before the commit when it was too busy for the timer) it is undone and answered null.
 async function runOne() {
-  // node:sqlite says once per thread that it is new; a line in the log for every run says nothing.
+  // node:sqlite says once per process that it is new; a line in the log for every run says nothing.
   const warn = process.emitWarning;
   process.emitWarning = () => {};
   const { DatabaseSync } = await import('node:sqlite');
@@ -536,22 +541,33 @@ async function runOne() {
   } catch {}
   host();
   process.on('unhandledRejection', (e) => console.error('一个没有人等的 Promise 失败了：', e));
-  const run = new Promise((done) => parentPort.once('message', done));
-  parentPort.postMessage('ready');
-  const { file, req, bytes, turn } = await run;
+  // The server gone, nothing waits for this one.
+  process.on('disconnect', () => process.exit(0));
+  const run = new Promise((done) => process.once('message', done));
+  process.send('ready');
+  const { file, req, bytes, timeMs } = await run;
+  const end = performance.now() + timeMs;
   db.exec('BEGIN IMMEDIATE');
-  let answer = null;
+  const finish = (answer) => {
+    if (over) return;
+    over = true;
+    clearTimeout(stop);
+    const sent = performance.now() <= end ? answer : null;
+    db.exec(sent && sent.status < 400 ? 'COMMIT' : 'ROLLBACK');
+    process.send(sent);
+  };
+  const stop = setTimeout(() => {
+    console.error(`${path.relative(ROOT, file)}：运行超过了 ${timeMs} 毫秒，停下了。`);
+    finish(null);
+  }, timeMs);
   try {
     const handler = (await import(pathToFileURL(file).href)).default;
     if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
-    answer = answerOf(await handler({ ...req, bytes: () => new Uint8Array(bytes) }));
+    finish(answerOf(await handler({ ...req, bytes: () => new Uint8Array(bytes) })));
   } catch (e) {
-    console.error(e);
+    if (!over) console.error(e);
+    finish(null);
   }
-  if (Atomics.compareExchange(turn, 0, 0, 1) !== 0) return;
-  over = true;
-  db.exec(answer && answer.status < 400 ? 'COMMIT' : 'ROLLBACK');
-  parentPort.postMessage(answer);
 }
 
 function send(res, status, body, headers = {}) {
@@ -689,7 +705,7 @@ async function answer(req, res, end) {
   res.end(req.method === 'HEAD' ? undefined : out.bytes);
 }
 
-if (isMainThread) {
+if (process.argv[2] !== '--run') {
   const ends = ['', ...WRAPPED];
   const servers = ends.map((end) => http.createServer(handler(end)));
   try {

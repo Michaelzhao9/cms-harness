@@ -956,7 +956,7 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         // A module's own state: the harness makes the file afresh for every run.
         ("_fn/counter.js", "let n = 0;\nexport default () => ++n;"),
         ("_fn/undef.js", "export default () => reply(200, 'x', { headers: { 'Content-Type': 'text/plain', 'X-A': undefined } })"),
-        ("_fn/size.js", "export default (req) => [req.raw.length, req.body]"),
+        ("_fn/size.js", "export default (req) => [req.raw.length, req.body.length]"),
         ("_fn/raw.js", "export default (req) => ({ body: req.body, raw: req.raw, bytes: [...req.bytes()] })"),
     ];
     for (path, content) in files {
@@ -971,7 +971,8 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     let dir = out("same-shape");
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
 
-    let big = "x".repeat(5 << 20);
+    // As text and parsed, the run holds it twice: past 32 MB, within the room the harness adds for a body.
+    let big = format!("\"{}\"", "x".repeat(19 << 20));
     let past = "x".repeat((1 << 20) + 1);
     // (method, address, body, whether the whole answer is compared: else only its status, as for a refusal)
     let asks: Vec<(&str, String, &str, bool)> = vec![
@@ -1006,7 +1007,8 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("GET", "/_fn/counter".into(), "", true),
         ("GET", "/_fn/counter".into(), "", true),
         ("GET", "/_fn/undef".into(), "", true),
-        // A function takes a body of up to 20 MB; any other address answers as it would without one.
+        // A function takes a body of up to 20 MB, and has room for it; any other address answers as it would without
+        // one.
         ("POST", "/_fn/size".into(), &big, true),
         ("POST", "/nothing".into(), &past, false),
         ("POST", "/".into(), &past, false),
@@ -1144,12 +1146,15 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     let files = [
         ("index.html", "<h1>店</h1>"),
         ("_server/server.json", r#"{"max_body_mb": 1, "run": {"time_ms": 1500}}"#),
-        ("_server/routes.json", r#"[{"method":"GET","path":"/api/quick","fn":"quick","time_ms":300},{"method":"GET","path":"/api/spin","fn":"spin","time_ms":300}]"#),
-        ("_server/interface.md", "- GET /api/quick：快的\n- GET /api/spin：转圈\n"),
+        ("_server/routes.json", r#"[{"method":"GET","path":"/api/quick","fn":"quick","time_ms":300},{"method":"GET","path":"/api/spin","fn":"spin","time_ms":300},{"method":"GET","path":"/api/count-up","fn":"count_up","time_ms":300}]"#),
+        ("_server/interface.md", "- GET /api/quick：快的\n- GET /api/spin：转圈\n- GET /api/count-up：数数\n"),
+        // One SQL statement that never ends: no script runs while it does.
+        ("_server/_fn/count_up.js", "export default () => { db.create('orders', { item: 'count' }); return sql('WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c'); }"),
         // A loop that never waits, as a visitor's input can make one: `?n=1` never reaches 0.
         ("_server/_fn/spin.js", "export default (req) => { db.create('orders', { item: 'spin' }); let n = Number(req.query.n); while (n !== 0) n -= 2; return 'spun'; }"),
         ("_fn/hog.js", "export default () => { db.create('orders', { item: 'hog' }); const a = []; while (true) a.push({ n: a.length, s: 'x'.repeat(64) + a.length }); }"),
-        ("_fn/long.js", "export default () => { db.create('orders', { item: 'long' }); let s = 'x'; while (true) s = s + s + s.length; }"),
+        ("_fn/long.js", "export default () => { db.create('orders', { item: 'long' }); const a = []; while (true) a.push(new Array(1 << 20).fill('x').join('')); }"),
+        ("_fn/huge.js", "export default () => { db.create('orders', { item: 'huge' }); return new Array(1e8).fill(0).length; }"),
         ("_server/_fn/quick.js", "export default async () => { db.create('orders', { item: 'quick' }); await new Promise((r) => setTimeout(r, 900)); return 'quick'; }"),
         ("_fn/slow.js", "export default async () => { await new Promise((r) => setTimeout(r, 900)); db.create('orders', { item: 'slow' }); return 'slow'; }"),
         ("_fn/hang.js", "export default () => { db.create('orders', { item: 'hang' }); return new Promise(() => {}); }"),
@@ -1180,8 +1185,15 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     assert_eq!(exchange(server.port, "GET", "/api/spin?n=1", "").0, 500, "a run that never waits is stopped at its time too");
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     assert_eq!(exchange(server.port, "GET", "/api/spin?n=4", ""), (200, "\"spun\"".to_string()), "and the next run has the database");
-    assert_eq!(exchange(server.port, "GET", "/_fn/hog", "").0, 500, "a run that fills its memory is stopped");
-    assert_eq!(exchange(server.port, "GET", "/_fn/long", "").0, 500, "a text that grows past it too");
+    assert_eq!(exchange(server.port, "GET", "/api/count-up", "").0, 500, "a run inside one SQL statement that never ends is stopped too");
+    // Well within the time limit (1500 ms): the memory limit stopped them.
+    for f in ["/_fn/hog", "/_fn/long"] {
+        let started = std::time::Instant::now();
+        assert_eq!(exchange(server.port, "GET", f, "").0, 500, "{f}: a run that fills its memory is stopped");
+        assert!(started.elapsed() < std::time::Duration::from_millis(1200), "{f}: by its memory, not its time: {:?}", started.elapsed());
+    }
+    assert_eq!(exchange(server.port, "GET", "/_fn/huge", "").0, 500, "one that asks for it all at once too");
+    assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "and the server is still up");
     std::thread::sleep(std::time::Duration::from_millis(2000));
     let (s, items) = exchange(server.port, "GET", "/_fn/count", "");
     assert_eq!((s, serde_json::from_str::<Value>(&items).unwrap()), (200, json!(["spin", "slow"])), "what a stopped run wrote, before or after, is not kept");
@@ -1463,6 +1475,7 @@ async fn the_standalone_back_end_checks_what_a_function_writes_as_the_harness_do
         ("put", thing(json!({ "r": "  lead and trail  " })), 200),
         ("put", thing(json!({ "r": "a\tb\nc\u{c}d\u{1}e" })), 200),
         ("put", thing(json!({ "r": "\"双\" '单' \u{feff}bom 行\u{2028}分" })), 200),
+        ("put", thing(json!({ "r": "\u{feff}bom first" })), 0),
         ("put", thing(json!({ "r": "", "k": "给了" })), 200),
         ("put", thing(json!({ "r": null })), 200),
         ("put", thing(json!({ "m": pic, "mm": [pic, pic], "rel": tag })), 200),
