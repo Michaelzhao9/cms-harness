@@ -485,32 +485,40 @@ fn drawn_words<'a>(was: &'a str, text: &'a str) -> [(&'static str, &'a str); 4] 
 /// a message from the page's own script could otherwise rewrite another page's words, or an address.
 #[tokio::test]
 async fn drawn_words_are_changed_in_the_page_s_own_files_and_never_in_its_code() {
-    let (app, s) = app_page("fetch('/api/orders');\n", APP_PAGE).await;
+    let (app, s) = app_page("fetch('/api/orders');\nconst api = 'api.shop.com/v1';\n", APP_PAGE).await;
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("别处的字", "改掉了")).await;
     assert!(status == StatusCode::BAD_REQUEST && body.starts_with("网页文件里没有这段字"), "{body}");
     assert!(draft(&app, "other.js").contains("'别处的字'"));
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("/api/orders", "https://elsewhere.test/")).await;
     assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字是程序用的值（"), "{body}");
     assert!(draft(&app, "app.js").contains("fetch('/api/orders')"));
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("api.shop.com/v1", "api.shop.com/v2")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字是程序用的值（"), "{body}");
     // The page's own words, written without spaces: changed.
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("新建一项", "添加一项")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// Words a record holds come from data even where a file writes them once; a string the script compares with, or
-/// names a key with, is never the one changed.
+/// A string the script compares with, looks for in a list or names a key with is never the one changed. Words written
+/// once in the page as words it shows are, even where a record holds the same: the preview looks again once the page
+/// has drawn, and takes the edit back if the element still shows the old words (admin.js, `checking`).
 #[tokio::test]
-async fn drawn_words_a_record_holds_or_the_script_compares_are_not_changed_in_a_file() {
-    let (app, s) = app_page("if (rows[0].state === '已归档') draw();\nconst names = { '待办': 'todo' };\n", APP_PAGE).await;
-    ok(&app, &builder(), "create_collection", json!({ "name": "tasks", "title": "事项", "read": "public", "note": "n", "fields": [{ "name": "name", "title": "名字", "type": "text" }] }));
-    ok(&app, &editor(), "create_record", json!({ "collection": "tasks", "note": "n", "data": { "name": "新建一项" } }));
-    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("新建一项", "添加一项")).await;
-    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字来自数据"), "{body}");
-    for was in ["已归档", "待办"] {
+async fn drawn_words_the_script_compares_or_looks_for_are_not_changed_in_a_file() {
+    let code = "if (rows[0].state === '已归档') draw();\nconst names = { '待办': 'todo' };\nif (seen.includes('已读')) draw();\n";
+    let (app, s) = app_page(code, APP_PAGE).await;
+    for was in ["已归档", "待办", "已读"] {
         let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words(was, "别的")).await;
         assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字是程序用的值（"), "{was}: {body}");
     }
-    assert_eq!(draft(&app, "app.js"), format!("{APP_JS}if (rows[0].state === '已归档') draw();\nconst names = {{ '待办': 'todo' }};\n"));
+    assert_eq!(draft(&app, "app.js"), format!("{APP_JS}{code}"));
+    ok(&app, &builder(), "create_collection", json!({ "name": "tasks", "title": "事项", "read": "public", "note": "n", "fields": [{ "name": "name", "title": "名字", "type": "text" }] }));
+    ok(&app, &editor(), "create_record", json!({ "collection": "tasks", "note": "n", "data": { "name": "新建一项" } }));
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("新建一项", "添加一项")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(draft(&app, "app.js").contains("添加一项"));
+    // Words no file writes now, that a record holds: from data.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("新建一项", "别的")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字来自数据"), "{body}");
 }
 
 /// A script inside a page's template is the template's text: words put into one of its strings cannot open the
@@ -527,6 +535,72 @@ async fn drawn_words_in_a_template_s_script_cannot_open_its_marks() {
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("提示", "说明")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(draft(&app, "index.html").contains("title = '说明'"));
+}
+
+/// A file a template pulls in (`{% include %}`) is the template's text too, whatever its name: words put into one of
+/// its strings cannot open the template's marks.
+#[tokio::test]
+async fn drawn_words_in_a_file_a_template_includes_cannot_open_its_marks() {
+    let app = app();
+    let page = APP_PAGE.replace("</body>", "<script>{% include \"js/inline.js\" %}</script></body>");
+    ok(&app, &builder(), "write_site_file", json!({ "path": "js/inline.js", "content": "document.querySelector('.add').title = '提示';\n", "note": "面板" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": page, "note": "面板" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "app.js", "content": APP_JS, "note": "面板" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("提示", "{{ 7 * 7 }}")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段文字来自数据或模板代码"), "{body}");
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("提示", "说明")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(draft(&app, "js/inline.js").contains("title = '说明'"));
+}
+
+/// A page laid out by a layout others share: `base.html` writes the body and a box the app fills, `index.html` brings
+/// the app, `other.html` only the layout.
+async fn layout_pages() -> (cms_harness::Shared, (String, String)) {
+    let app = app();
+    let layout = "<!doctype html><html><head><title>面板</title></head><body><main id=\"app\"></main>{% block main %}{% endblock %}</body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "base.html", "content": layout, "note": "面板" }));
+    let toast = "const t = document.createElement('div');\nt.textContent = '已保存';\ndocument.body.appendChild(t);\n";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "app.js", "content": format!("{APP_JS}{toast}"), "note": "面板" }));
+    for (path, main) in [("index.html", "<script src=\"/app.js\"></script>"), ("other.html", "<p>别处</p>")] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": path, "content": format!("{{% extends \"base.html\" %}}{{% block main %}}{main}{{% endblock %}}"), "note": "面板" }));
+    }
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    (app, s)
+}
+
+/// Words drawn in an element of a layout are looked for in the files of the page being shown: the layout alone does
+/// not bring the page's scripts.
+#[tokio::test]
+async fn drawn_words_in_a_layout_are_looked_for_in_the_page_shown() {
+    let (app, s) = layout_pages().await;
+    // html head title body: the body is the 4th element of the layout.
+    let words = |page: &'static str| [("src", "base.html#4 > div"), ("tag", "div"), ("was", "已保存"), ("text", "保存好了"), ("page", page)];
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &words("")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("网页文件里没有这段字"), "{body}");
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &words("index.html")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(draft(&app, "app.js").contains("t.textContent = '保存好了'"));
+}
+
+/// In a layout other pages share, a kind named by its tags alone would take in what they write there: only one alone,
+/// or a kind with a name, is changed.
+#[tokio::test]
+async fn a_kind_named_by_tags_alone_is_not_taken_in_a_shared_layout() {
+    let (app, s) = layout_pages().await;
+    let style = |src: &'static str| [("src", src), ("tag", "li"), ("prop", "color"), ("value", "#ff0000")];
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style("base.html#5 > ul > li")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这个元素在几个页面共用的模板里"), "{body}");
+    for src in ["base.html#5 > ul.list > li.row", "base.html#5 > ul > li:nth-of-type(2)"] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style(src)).await;
+        assert_eq!(status, StatusCode::OK, "{src}: {body}");
+    }
+    // A page's own element: its kinds are its own.
+    let (app, s) = app_page("", APP_PAGE).await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style("index.html#7 > ul > li")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// What the preview shows is what goes live: the rules a publish writes into the page are the preview's, of the same
@@ -594,6 +668,19 @@ async fn an_element_takes_edits_for_so_many_things_drawn_in_it() {
     }
 }
 
+/// Under ever new elements too: the whole system takes edits for so many things drawn.
+#[tokio::test]
+async fn the_system_takes_edits_for_so_many_things_drawn() {
+    let (app, s) = app_page("", APP_PAGE).await;
+    let els: serde_json::Map<String, Value> = (0..1000).map(|n| (format!("page{}.html#7 > li:nth-of-type({})", n / 100, n % 100 + 1), json!({ "style": { "all": { "color": "#ff0000" } } }))).collect();
+    app.conn().execute("INSERT INTO options(key, draft) VALUES ('canvas', ?1)", [json!({ "els": els }).to_string()]).unwrap();
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#7 > ul.list > li.row"), ("tag", "li"), ("prop", "color"), ("value", "#00ff00")]).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.contains("已经有 1000 处手动调整"), "{body}");
+    // The element itself still takes edits.
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#7"), ("tag", "div"), ("prop", "color"), ("value", "#00ff00")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// The frame's own naming of what a script draws (preview.js, run as it is in QuickJS over a few stand-in elements):
 /// a kind is not narrowed by attributes a script writes for some views only, and this one alone is bound to its place
 /// even where the page shows one of its kind.
@@ -634,13 +721,14 @@ JSON.stringify([subsOf(links[1]), subsOf(act), subsOf(login), subsOf(toast)])
     let out: String = ctx.with(|ctx| ctx.eval(script)).unwrap();
     let out: Value = serde_json::from_str(&out).unwrap();
     // The nav's own data-for="" in some views: its links are "nav.nav > a" in every one.
-    assert_eq!(out[0], json!({ "base": "index.html#7", "kind": "> nav.nav > a", "one": "> nav.nav > a:nth-of-type(2)", "wide": false }), "{out}");
+    assert_eq!(out[0], json!({ "base": "index.html#7", "kind": "> nav.nav > a", "one": "> nav.nav > a:nth-of-type(2)", "wide": false, "bare": false }), "{out}");
     // No class, no id: its attributes name it, those that say a state left out.
     assert_eq!(out[1]["kind"], "> button[data-act=\"as\"][data-v=\"sales\"]", "{out}");
     // Alone among its kind here, it can still be meant alone: bound to its place, all the way to its anchor.
     assert_eq!((&out[2]["kind"], &out[2]["one"]), (&json!("button.btn.dark"), &json!("> form.login > button.btn.dark:nth-of-type(1)")), "{out}");
-    // Its kind would take in the template's own boxes too: it is meant alone unless asked otherwise.
-    assert_eq!(out[3], json!({ "base": "index.html#4", "kind": "> div", "one": "> div:nth-of-type(2)", "wide": true }), "{out}");
+    // Its kind would take in the template's own boxes too: it is meant alone unless asked otherwise. Named by its tag
+    // alone, the admin does not offer its kind where other pages share the anchor's template.
+    assert_eq!(out[3], json!({ "base": "index.html#4", "kind": "> div", "one": "> div:nth-of-type(2)", "wide": true, "bare": true }), "{out}");
     for sub in [&out[0]["kind"], &out[0]["one"], &out[1]["kind"], &out[2]["kind"], &out[2]["one"]] {
         let sub = sub.as_str().unwrap();
         assert_eq!(cms_harness::canvas::check_sub(sub), Ok(()), "{sub}");

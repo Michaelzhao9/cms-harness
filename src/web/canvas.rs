@@ -80,6 +80,9 @@ pub struct TextForm {
     /// `1`: the text was ended with Enter in a record's rich text, so the next paragraph begins after it.
     #[serde(default)]
     next: String,
+    /// The template of the page the preview shows, as the preview's own script read it before the page's scripts ran.
+    #[serde(default)]
+    page: String,
 }
 
 fn bad(msg: impl Into<String>) -> Out {
@@ -117,8 +120,10 @@ fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String
     Ok((path, source, tag))
 }
 
-/// How many of the things a page's script draws inside one element may have hand edits of their own.
+/// How many of the things a page's script draws inside one element may have hand edits of their own; and inside all
+/// of them.
 const DRAWN_KEYS: usize = 100;
+const DRAWN_ALL: usize = 1000;
 
 /// What can be done to an element a page's script draws, besides its look and its words.
 const DRAWN: &str = "这个元素是页面的脚本画出来的：在画板上只能改它的样子（也可以在某个宽度隐藏它）和写死在网页文件里的字；删掉、复制、挪位置、加东西进去，请在对话里说。";
@@ -453,11 +458,22 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
                 return done(&conn, json!({ "old": was, "entry": entry, "reload": true }));
             }
         }
-        // What a script draws can be named in endless ways: an element takes edits for so many of them, no more.
-        let base = key(&path, &tag);
-        let drawn = old["els"].as_object().into_iter().flatten().filter(|(key, _)| key.strip_prefix(base.as_str()).is_some_and(|r| r.starts_with(' '))).count();
-        if sub.is_some() && value.is_some() && old["els"].get(&k).is_none() && drawn >= DRAWN_KEYS {
-            return Err(bad(format!("这个元素里脚本画的东西已经有 {DRAWN_KEYS} 处手动调整了，不能再加：请先清掉一些，或者在对话里说。")));
+        // What a script draws can be named in endless ways: an element takes edits for so many of them, and the site
+        // for so many in all, no more.
+        if let (Some(sub), Some(_), None) = (&sub, value, old["els"].get(&k)) {
+            let base = key(&path, &tag);
+            let drawn: Vec<&String> = old["els"].as_object().into_iter().flat_map(|m| m.keys()).filter(|key| key.contains(' ')).collect();
+            if drawn.iter().filter(|key| key.strip_prefix(base.as_str()).is_some_and(|r| r.starts_with(' '))).count() >= DRAWN_KEYS {
+                return Err(bad(format!("这个元素里脚本画的东西已经有 {DRAWN_KEYS} 处手动调整了，不能再加：请先清掉一些，或者在对话里说。")));
+            }
+            if drawn.len() >= DRAWN_ALL {
+                return Err(bad(format!("脚本画的东西已经有 {DRAWN_ALL} 处手动调整了，不能再加：请先清掉一些，或者在对话里说。")));
+            }
+            // A kind named by its tags alone, under an element of a template other pages use too (the body in a layout):
+            // it would land on what those pages' templates write there.
+            if canvas::bare_kind(sub) && canvas::pages_using(&draft_texts(&conn)?, &path) > 1 {
+                return Err(bad("这个元素在几个页面共用的模板里：只按标签认出的“同类”会落到别的页面上。请改成只改这一个。"));
+            }
         }
         let doc = canvas::set_style(&old, &k, &fp, page, &f.tier, &f.prop, value).map_err(bad)?;
         let entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?;
@@ -607,10 +623,12 @@ fn from_record(app: &Office, user: &AdminUser, was: &str, text: &str) -> Result<
     done(&conn, json!({ "reload": true, "entry": entry, "record": { "id": id, "collection": collection, "field": title } })).map_err(|_| "".to_string())
 }
 
-/// A text typed into an element the page's script draws: changed where the system's files write it, when that is
-/// one place (`canvas::find_text`), as a hand edit of that file. Otherwise refused with the reason: a text that
-/// comes from data is not a design edit, and one written in several places (or used by the server's programs)
-/// could be the wrong one, or a value the programs compare.
+/// A text typed into an element the page's script draws: changed where the files of the page shown write it, when
+/// that is one place (`canvas::find_text`), as a hand edit of that file. Otherwise refused with the reason: one no
+/// file writes that a record holds comes from data, and one written in several places (or used by the server's
+/// programs, or compared by the code) could be the wrong one. Words a file writes once may still be a value the code
+/// looks for, or data too: once the page has drawn again the preview looks whether the element shows the new words,
+/// and the admin takes the edit back when it does not (admin.js, `checking`).
 fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
     allowed(user, &f.csrf)?;
     if !f.pieces.is_empty() {
@@ -622,15 +640,19 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     if was == f.text.split_whitespace().collect::<Vec<_>>().join(" ") {
         return done(&conn, json!({}));
     }
-    // Only the files this page is made of and runs: a message from the page can name no other file's words.
-    let files = canvas::page_files(draft_texts(&conn)?, &path);
-    let found = canvas::find_text(&files, &was);
-    // A text a record holds is shown from data, even where a file happens to write the same words.
-    if matches!(found, Ok(_) | Err(canvas::NotFound::Nowhere)) && in_records(&conn, &was) {
-        return Err(bad("这段字来自数据：内容里有它，它不是网页的设计。请到那条内容里改，或者在对话里说。"));
-    }
-    let (i, a, b, spot) = found.map_err(|why| {
+    // Only the files the page shown is made of and runs, from its own template: an element (and the anchor it names)
+    // can be written into the page by its script, the template the server drew it from cannot. Without it, the
+    // anchor's.
+    let all = draft_texts(&conn)?;
+    // A file any template pulls in is template text, wherever this page loads it from.
+    let templates = canvas::templated(&all);
+    let start = if all.iter().any(|(p, _)| *p == f.page) { f.page.clone() } else { path.clone() };
+    let files = canvas::page_files(all, &start);
+    // Words found once as words a page shows are changed; the preview looks at the page again after, and an edit
+    // that changed some other thing than these words (a value the script compares, data) is taken back there.
+    let (i, a, b, spot) = canvas::find_text(&files, &was).map_err(|why| {
         bad(match why {
+            canvas::NotFound::Nowhere if in_records(&conn, &was) => "这段字来自数据：内容里有它，它不是网页的设计。请到那条内容里改，或者在对话里说。".to_string(),
             canvas::NotFound::Nowhere => "网页文件里没有这段字：它来自数据，或是脚本拼出来的。请在对话里说要怎么改。".to_string(),
             canvas::NotFound::Many(n) => format!("这段字在文件里有 {n} 处：也许还是程序要比对的值，不知道该改哪一处。请在对话里说。"),
             canvas::NotFound::Server(file) => format!("这段字是程序用的值：它写在服务器的程序里（{file}），不是网页上的字。请在对话里说。"),
@@ -638,7 +660,7 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
         })
     })?;
     let (file, old) = &files[i];
-    let new = canvas::put_text(old, a, b, spot, &f.text, file.ends_with(".html")).map_err(bad)?;
+    let new = canvas::put_text(old, a, b, spot, &f.text, templates.contains(file)).map_err(bad)?;
     let what = json!({ "kind": "text", "src": key_of(&path, &tag, sub.as_deref()), "el": { "tag": f.tag.to_ascii_lowercase(), "text": was.chars().take(32).collect::<String>() }, "new": f.text.trim().chars().take(200).collect::<String>() });
     let entry = stage(app, &conn, user, file, &new, &what)?;
     // A page's own template keeps the hand edits of its elements.

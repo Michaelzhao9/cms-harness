@@ -580,9 +580,11 @@ impl Visit<'_> {
             html = rewrite_html(&html, self.base);
             let changes = rendered.page_changes.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
             // Not deferred: it wraps fetch() before the page's own scripts run; the rest waits for the DOM.
+            // The template it was drawn from, for the canvas (`canvas::page_files`): read before the page's scripts run.
             inject.push_str(&format!(
-                "<link rel=\"stylesheet\" href=\"/_hc/preview.css\"><script src=\"/_hc/preview.js\" data-hc-base=\"{}\" data-hc-page=\"{changes}\"{}></script>",
+                "<link rel=\"stylesheet\" href=\"/_hc/preview.css\"><script src=\"/_hc/preview.js\" data-hc-base=\"{}\" data-hc-page=\"{changes}\" data-hc-file=\"{}\"{}></script>",
                 self.base,
+                crate::canvas::attr(template),
                 if live { " data-hc-live" } else { "" }
             ));
             Some(preview_map(self.conn, self.base))

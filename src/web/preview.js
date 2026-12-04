@@ -1,9 +1,10 @@
 // cms-harness preview: draws change markers over the page and talks to the admin that frames it.
 //
 // The page is served under the admin's preview entry, /_hc/preview/<token>/… on the admin's own address, in a
-// sandbox without allow-same-origin, so its own origin is opaque ("null"). It never reaches the admin's DOM: the
-// only channel is postMessage with window.parent. Outgoing messages are addressed to the address it was served
-// from (the admin's); incoming ones are accepted only from window.parent and from that origin.
+// sandbox without allow-same-origin, so its own origin is opaque ("null"). It never reaches the admin's DOM. The
+// page's own scripts share its window, so the admin takes nothing posted to its window: as the page loads, the admin
+// posts a port of a MessageChannel of its own here ({type:"hc:port"}, from window.parent and the admin's origin),
+// which this script takes before any page script can see it. Every message below goes through that port.
 // The server keeps the page's own absolute paths under the preview (attributes, CSS, the import map); this script
 // does the same for fetch() and XMLHttpRequest, and reports paths without the prefix.
 //
@@ -11,12 +12,14 @@
 //                   {type:"hc:style", src, prop, value} {type:"hc:deselect"} {type:"hc:edit", src} {type:"hc:scroll-back"}
 // preview -> admin: {type:"hc:ready", path, changes, canBack, canForward} {type:"hc:picked", items:[{path, selector, text, change}]}
 //                   {type:"hc:navigated", path, canBack, canForward}
-//                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next}
+//                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next, page, el}
 //                   {type:"hc:drop", file, src, tag, replace, field, x, y, sx, sy} (a picture dropped or pasted in)
 //                   {type:"hc:add", kind, src, place, x, y, w, h, sx, sy} (the pen: a click, or a box drawn to size)
 //                   {type:"hc:open", what:"image", src} (a picture was double-clicked)
 // admin -> preview: {type:"hc:tool", kind, flow} {type:"hc:choose", src} {type:"hc:place", src, x, y, w, h, sx, sy}
 //                   {type:"hc:scope", one} (a drawn element: every one of its kind, or this one alone)
+//                   {type:"hc:check", el, was, text} -> {type:"hc:checked", el, shows} (does a drawn element show its new words?)
+// preview -> admin: {type:"hc:bye"} (the page is left: the next page loaded gets a port of its own)
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit. An element is
 // named by its key: `<file>#<n>` for one a template writes, `<file>#<n> <selector>` for one the page's script draws.
 
@@ -63,8 +66,46 @@
   const script = document.currentScript;
   const pageChanges = ((script && script.dataset.hcPage) || "").split(",").filter(Boolean).map(Number);
   const BASE = (script && script.dataset.hcBase) || "";
+  // The template the page was drawn from (the server says so): the files its words are looked for in.
+  const FILE = (script && script.dataset.hcFile) || "";
 
-  const send = (msg) => { if (framed) window.parent.postMessage(msg, ORIGIN); };
+  // The admin's own channel: a port it hands this script as the page loads, taken here first, before the page's
+  // scripts run and can listen (the first listener, which stops the message there). The functions it needs are kept
+  // from now, so a page script that changes them later changes nothing here. Until the port comes, what is said
+  // waits.
+  const apply = Reflect.apply, PARENT = window.parent;
+  // What a gesture began is often finished later (a timer, the next frame): a page script that replaces these
+  // later cannot take that up.
+  const { setTimeout, clearTimeout, requestAnimationFrame } = window;
+  const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const dataOf = getter(MessageEvent.prototype, "data"), portsOf = getter(MessageEvent.prototype, "ports");
+  const fromOf = getter(MessageEvent.prototype, "source"), originOf = getter(MessageEvent.prototype, "origin");
+  const stopNow = Event.prototype.stopImmediatePropagation, portPost = MessagePort.prototype.postMessage;
+  const onPort = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage").set;
+  let port = null;
+  let fromAdmin = () => {};
+  const waiting = [];
+  // Every message is an object literal written here, its type last: no function a page script can replace builds it.
+  const send = (msg) => {
+    if (!framed) return;
+    if (port) apply(portPost, port, [msg]);
+    else waiting[waiting.length] = msg;
+  };
+  apply(EventTarget.prototype.addEventListener, window, ["message", (e) => {
+    if (!e.isTrusted || apply(fromOf, e, []) !== PARENT || apply(originOf, e, []) !== ORIGIN) return;
+    const m = apply(dataOf, e, []);
+    if (!m || m.type !== "hc:port") return;
+    apply(stopNow, e, []);
+    const ports = apply(portsOf, e, []);
+    // One port for the page as it loaded.
+    if (port || ports.length !== 1) return;
+    port = ports[0];
+    apply(onPort, port, [(ev) => { const d = apply(dataOf, ev, []); if (d && typeof d === "object") fromAdmin(d); }]);
+    for (let i = 0; i < waiting.length; i++) apply(portPost, port, [waiting[i]]);
+    waiting.length = 0;
+  }, true]);
+  // Leaving the page: the admin hands the next one a port of its own.
+  apply(EventTarget.prototype.addEventListener, window, ["pagehide", (e) => { if (e.isTrusted) send({ type: "hc:bye" }); }]);
 
   // A project that routes itself reads its own address: it must see the one it will have when live, not the
   // preview's. The server made the page's relative addresses absolute, and requests are kept in the preview below.
@@ -399,7 +440,7 @@
     if (n !== pointed) { pointed = n; redraw(); }
   }, true);
   document.addEventListener("click", (e) => {
-    if (!picking || !(e.target instanceof Element)) return;
+    if (!e.isTrusted || !picking || !(e.target instanceof Element)) return;
     // While picking, a click selects: links do not navigate and forms do not submit.
     e.preventDefault();
     e.stopPropagation();
@@ -501,12 +542,14 @@
     let k = chain.findIndex((e) => classesOf(e).length || attrsOf(e).length || (e !== el && idOf(e)));
     if (k < 0) k = top;
     // A kind that also takes in elements of the template itself (`> div` under the body) is made longer, up to the
-    // anchor; one that still does is this one alone unless asked otherwise (`wide`).
+    // anchor; one that still does is this one alone unless asked otherwise (`wide`). One named by its tags alone
+    // (`bare`) may be written by the other pages that share the anchor's template: the admin does not offer it then.
     const wide = (sub) => { try { return Array.from(a.querySelectorAll(":scope " + sub)).some((e) => e.dataset.hcSrc); } catch (x) { return false; } };
     let kind = write(k, false);
     while (k < top && wide(kind)) kind = write(++k, false);
     const one = write(top, true);
-    return kind.length <= 600 && one.length <= 600 ? { base: a.dataset.hcSrc || a.dataset.hcBody, kind, one, wide: wide(kind) } : null;
+    const bare = !/[.#[]/.test(kind);
+    return kind.length <= 600 && one.length <= 600 ? { base: a.dataset.hcSrc || a.dataset.hcBody, kind, one, wide: wide(kind), bare } : null;
   }
   const splitKey = (key) => { const at = key.indexOf(" "); return at < 0 ? [key, ""] : [key.slice(0, at), key.slice(at + 1)]; };
   // Every element on the page a key names.
@@ -532,8 +575,13 @@
       const [base, sub] = splitKey(k), q = CSS.escape(base);
       return `[data-hc-src="${q}"] ${sub}, [data-hc-body="${q}"] ${sub} { ${[...m].map(([p, v]) => `${p}: ${v} !important`).join("; ")} }`;
     }).join("\n");
-    // Last of the page, after the server's sheet (which may stand in the body): it shows what is being changed now.
-    if (!sheet.isConnected) document.documentElement.appendChild(sheet);
+    // Right after the server's sheet of edits (which may stand in the body), where a publish writes them: it shows
+    // what is being changed now over what is kept, and a style the page's script adds later still comes after it.
+    if (!sheet.isConnected) {
+      const kept = document.querySelectorAll("style[data-hc-canvas]");
+      if (kept.length) kept[kept.length - 1].after(sheet);
+      else (document.head || document.documentElement).appendChild(sheet);
+    }
   };
   const paint = (key, prop, v) => {
     let m = looks.get(key);
@@ -605,7 +653,7 @@
     // Drawn: how many of its kind the page shows, whether this one alone is meant, and whether its words are one
     // piece (the only words the canvas can look for in the page's files).
     // `el` is which one it is, whichever of the two is meant.
-    const drawn = subs ? { kinds: matches(subs.base + " " + subs.kind).length, one: selOne, write: textOnly(el), el: subs.base + " " + subs.one } : null;
+    const drawn = subs ? { kinds: matches(subs.base + " " + subs.kind).length, one: selOne, write: textOnly(el), el: subs.base + " " + subs.one, bare: subs.bare } : null;
     send({ type: "hc:select", src: selKey, tag: el.localName, text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: menu || null, own,
       path: pathOf(el), child: !!childOf(el), img, same: same.length, view: { w: innerWidth, h: innerHeight }, drawn });
     redraw();
@@ -760,7 +808,7 @@
       editHost.replaceChildren(editNode);
       editNode.data = rawBefore;
       editNode = null;
-      if (keep && text !== before) send({ type: "hc:text", src: editKey, text, was: before, field: "", next: false });
+      if (keep && text !== before) send({ type: "hc:text", src: editKey, text, was: before, field: "", next: false, page: FILE, el: keyOf(editHost) });
       redraw();
       return;
     }
@@ -776,7 +824,7 @@
   }
   // Inside a mixed text, only words go in: pasted markup becomes its text, and Enter ends the edit.
   document.addEventListener("paste", (e) => {
-    if (!editing || !mixed) return;
+    if (!e.isTrusted || !editing || !mixed) return;
     e.preventDefault();
     document.execCommand("insertText", false, (e.clipboardData?.getData("text/plain") || "").replace(/\s*\n\s*/g, " "));
   }, true);
@@ -866,6 +914,7 @@
     return best;
   };
   document.addEventListener("pointerdown", (e) => {
+    if (!e.isTrusted) return;
     // A press on the page: what the admin has open over it (a menu) closes, as it would for a press beside it.
     if (e.button === 0) send({ type: "hc:down" });
     if (tool && e.button === 0 && !picking) {
@@ -898,6 +947,7 @@
     press = { x: e.clientX, y: e.clientY, t: performance.now(), el, key: el ? keyOf(el) : "", target: e.target, field };
   }, true);
   document.addEventListener("pointermove", (e) => {
+    if (!e.isTrusted) return;
     if (drawing) {
       e.preventDefault();
       const far = Math.hypot(e.clientX - drawing.x0, e.clientY - drawing.y0) > MOVE;
@@ -931,6 +981,7 @@
     redraw();
   }, true);
   document.addEventListener("pointerup", (e) => {
+    if (!e.isTrusted) return;
     if (drawing) {
       const d = drawing;
       drawing = null;
@@ -963,7 +1014,8 @@
     if (performance.now() - p.t > HOLD) { swallowNext(); select(pressed(p)); }
   }, true);
   // A gesture the browser takes over (scrolling, a system gesture) ends ours without a save.
-  document.addEventListener("pointercancel", () => {
+  document.addEventListener("pointercancel", (e) => {
+    if (!e.isTrusted) return;
     // Back to exactly what it was when the gesture began.
     if (drag) putBack(drag);
     press = null;
@@ -1057,6 +1109,7 @@
     return document.elementsFromPoint(x, y).map(sourceOf).find(Boolean) || near();
   }
   document.addEventListener("click", (e) => {
+    if (!e.isTrusted) return;
     // With a tool, the press that ended just now has said where (pointerup): its click does nothing.
     if (tool) { e.preventDefault(); e.stopPropagation(); return; }
     if (picking) return;
@@ -1073,7 +1126,7 @@
     select(el);
   }, true);
   document.addEventListener("dblclick", (e) => {
-    if (picking) return;
+    if (!e.isTrusted || picking) return;
     const el = pickOf(e.target);
     if (!el || inControl(e.target)) return;
     e.preventDefault();
@@ -1084,13 +1137,14 @@
     startEdit(el);
   }, true);
   document.addEventListener("contextmenu", (e) => {
-    if (picking) return;
+    if (!e.isTrusted || picking) return;
     const el = pickOf(e.target);
     if (!el) return;
     e.preventDefault();
     select(el, { x: e.clientX, y: e.clientY });
   }, true);
   document.addEventListener("keydown", (e) => {
+    if (!e.isTrusted) return;
     if (tool && e.key === "Escape") { e.preventDefault(); drawing = null; send({ type: "hc:key", key: "escape" }); redraw(); return; }
     if (editing) {
       if (e.key === "Escape") { e.preventDefault(); finishEdit(false); }
@@ -1133,7 +1187,7 @@
   }, true);
   // Chrome says focus left also when the page takes the element away: that edit goes on where the page draws it
   // again (refind). Focus has left only when the element is still there.
-  document.addEventListener("focusout", (e) => { if (editing && e.target === editing) setTimeout(() => { if (editing === e.target && e.target.isConnected) finishEdit(true); }); }, true);
+  document.addEventListener("focusout", (e) => { if (e.isTrusted && editing && e.target === editing) setTimeout(() => { if (editing === e.target && e.target.isConnected) finishEdit(true); }); }, true);
 
   // ---- pictures dragged or pasted in: the admin uploads each and places it where it landed ----
   // Dropped on a picture, it takes that picture's place.
@@ -1148,7 +1202,7 @@
     send({ type: "hc:drop", file, src: at.dataset.hcSrc, tag: at.localName, replace, field: own ? own.dataset.hcField : "", x: point ? x + scrollX : null, y: point ? y + scrollY : null, sx: scrollX, sy: scrollY });
   }
   document.addEventListener("dragover", (e) => {
-    if (!hasFiles(e)) return;
+    if (!e.isTrusted || !hasFiles(e)) return;
     // Never the browser's own drop, which would open the file in place of the page.
     e.preventDefault();
     if (picking) return;
@@ -1160,7 +1214,7 @@
     if (!e.relatedTarget && dropOver) { dropOver = null; redraw(); }
   }, true);
   document.addEventListener("drop", (e) => {
-    if (!hasFiles(e)) return;
+    if (!e.isTrusted || !hasFiles(e)) return;
     e.preventDefault();
     dropOver = null;
     redraw();
@@ -1171,7 +1225,7 @@
   }, true);
   // Pasted, it goes into the selected element, else into what is in the middle of the view.
   document.addEventListener("paste", (e) => {
-    if (editing || picking || inControl(e.target)) return;
+    if (!e.isTrusted || editing || picking || inControl(e.target)) return;
     const file = imageIn(e.clipboardData && e.clipboardData.files);
     // No picture: the element copied on this page a moment ago is pasted (the admin knows which).
     if (!file) return send({ type: "hc:key", key: "paste" });
@@ -1214,10 +1268,8 @@
   let checkTimer = 0;
   const checkSoon = () => { clearTimeout(checkTimer); checkTimer = setTimeout(check, 300); };
 
-  // ---- messages from the admin ----
-  window.addEventListener("message", (e) => {
-    if (e.source !== window.parent || e.origin !== ORIGIN || !e.data || typeof e.data !== "object") return;
-    const m = e.data;
+  // ---- messages from the admin, through its port ----
+  fromAdmin = (m) => {
     if (m.type === "hc:activate") activate(m.n == null ? null : Number(m.n), true);
     else if (m.type === "hc:pick") setPicking(m.on);
     else if (m.type === "hc:back" && hist.i > 0) history.back();
@@ -1262,10 +1314,24 @@
     else if (m.type === "hc:mark-color" && typeof m.color === "string" && CSS.supports("color", m.color)) {
       document.documentElement.style.setProperty("--mark", m.color);
     }
-  });
+    // The words of a drawn element were changed in a file and the page loaded again: does it show them now? Still
+    // the old ones, and what changed was something else (a value the script looks for, data). Up to 3 s, for the
+    // page to fetch and draw.
+    else if (m.type === "hc:check" && typeof m.el === "string") {
+      const squash = (t) => String(t || "").replace(/\s+/g, " ").trim();
+      const want = squash(m.text), was = squash(m.was), t0 = performance.now();
+      const look = () => {
+        const shown = matches(m.el).map((e) => squash(e.textContent));
+        if (shown.includes(want)) return send({ type: "hc:checked", el: m.el, shows: "new" });
+        if (performance.now() - t0 < 3000) return setTimeout(look, 150);
+        send({ type: "hc:checked", el: m.el, shows: shown.includes(was) ? "old" : "" });
+      };
+      look();
+    }
+  };
 
   // In-page navigation (hash links, history.pushState by a site script followed by popstate).
-  const moved = () => { hist.stack[hist.i] = path(); save(); send(Object.assign({ type: "hc:navigated" }, where())); redraw(); };
+  const moved = () => { hist.stack[hist.i] = path(); save(); send({ ...where(), type: "hc:navigated" }); redraw(); };
   window.addEventListener("hashchange", moved);
   window.addEventListener("popstate", moved);
 
@@ -1296,9 +1362,9 @@
     if (window.ResizeObserver) new ResizeObserver(redraw).observe(document.documentElement);
     draw();
     const changes = Array.from(new Set(marks().map((el) => Number(el.dataset.hcChange)).concat(pageChanges))).sort((a, b) => a - b);
-    if (!firstLoad) send(Object.assign({ type: "hc:navigated" }, where()));
+    if (!firstLoad) send({ ...where(), type: "hc:navigated" });
     // On a record's own page what the pen adds goes into that record's text, which holds less than a page does.
-    send(Object.assign({ type: "hc:ready", changes, rich: !!document.querySelector('[data-hc-own="rich"]') }, where()));
+    send({ ...where(), type: "hc:ready", changes, rich: !!document.querySelector('[data-hc-own="rich"]') });
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
