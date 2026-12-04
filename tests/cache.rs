@@ -336,3 +336,29 @@ async fn a_kept_api_answer_follows_its_relations_rules_and_access() {
     publish_all(&app);
     assert_eq!(api(&app, books, None, None).await.0, 401, "a collection made private refuses visitors at once");
 }
+
+/// A visitor past the shield's budget for records is told so as readably from another site's page on a kept answer
+/// as on one drawn for them, and nothing they ask for meanwhile is kept (each new `?offset=` would push pages out).
+#[tokio::test]
+async fn a_visitor_past_the_records_budget_is_refused_readably_and_keeps_nothing() {
+    use axum::http::StatusCode;
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({"name": "news", "title": "新闻", "read": "public", "note": "x",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/fill.js", "note": "x",
+        "content": "export default function () { db.create('news', Array.from({ length: 100 }, (_, i) => ({ title: 't' + i }))); return {}; }"}));
+    publish_all(&app);
+    assert!(post_json(&app, "/_fn/fill", None, json!({})).await.0.is_success());
+    let page = "/api/v1/content/news?limit=100&total=false";
+    for i in 0..cms_harness::shield::RECORDS_PER_MINUTE / 100 {
+        assert_eq!(get(&app, page, None).await.0, StatusCode::OK, "page {i}");
+    }
+    let (status, headers, _) = get(&app, page, None).await;
+    let allowed = headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok());
+    assert_eq!((status, allowed), (StatusCode::TOO_MANY_REQUESTS, Some("*")), "the kept answer's refusal, as the answer itself goes out");
+    let held = app.cache.bytes();
+    for n in 0..5 {
+        assert_eq!(get(&app, &format!("{page}&offset={}", 1000 + n), None).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(app.cache.bytes(), held, "what a refused visitor asked for is not kept");
+}

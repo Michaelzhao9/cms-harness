@@ -262,7 +262,7 @@ async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: Strin
     if let Some(hit) = kept.as_deref().and_then(|k| sys.cache.peek(k)) {
         return from_cache(&app, hit, visitor.as_deref());
     }
-    let a = app.clone();
+    let (a, who) = (app.clone(), visitor.clone());
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
         let conn = sys.read();
@@ -273,16 +273,19 @@ async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: Strin
         }
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
         let (public, got, deps) = read_blocking(&conn, &collection, id, &params, viewer, None, true);
+        // Counted before it is kept: a visitor past the budget adds nothing to the cache (a new `?offset=` each time
+        // would push pages out).
+        let got = metered(&a, who.as_deref(), viewer == crate::access::Viewer::Key, got);
         let kept = match (kept, &got) {
             (Some(k), Ok(v)) if !deps.contains(crate::site::CLOCK) => Some(keep(&sys, &conn, k, deps, public, v)),
             _ => None,
         };
-        Ok((public, got, viewer == crate::access::Viewer::Key, kept))
+        Ok((public, got, kept))
     })
     .await;
     let (public, result, kept) = match done {
         Ok(Err(hit)) => return from_cache(&app, hit, visitor.as_deref()),
-        Ok(Ok((public, got, keyed, kept))) => (public, metered(&app, visitor.as_deref(), keyed, got), kept),
+        Ok(Ok(made)) => made,
         Err(e) => (false, Err(db(e)), None),
     };
     let mut resp = match (result, kept) {
@@ -326,7 +329,14 @@ fn keep(sys: &crate::System, conn: &Connection, key: String, deps: std::collecti
 fn from_cache(app: &App, hit: std::sync::Arc<crate::cache::Entry>, visitor: Option<&crate::web::Visitor>) -> Response {
     match spend(app, visitor, hit.items) {
         Ok(()) => crate::pages::kept(hit, None),
-        Err((s, m)) => error_response(s, m),
+        Err((s, m)) => {
+            // As the answer it stands for would: a page of another site reads the refusal, not a failed request.
+            let mut resp = error_response(s, m);
+            if let Some((name, value)) = hit.headers.iter().find(|(name, _)| *name == header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+                resp.headers_mut().insert(name.clone(), value.clone());
+            }
+            resp
+        }
     }
 }
 
