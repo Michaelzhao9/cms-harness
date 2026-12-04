@@ -534,6 +534,9 @@ pub(super) fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
     let data: String = zip_base64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     // Sent in one request: what the proxy in front lets through (`blobs::MAX_ONE_REQUEST`). A larger one comes in parts.
     if data.len() > crate::blobs::MAX_ONE_REQUEST / 3 * 4 + 8 {
+        if crate::blobs::rows_only() {
+            return Err(crate::blobs::closed(&format!("压缩包超过 {} MB", crate::blobs::MAX_ONE_REQUEST >> 20)));
+        }
         return Err(format!("压缩包太大：一次请求最多 {} MB，更大的分段传（/api/v1/uploads）。", crate::blobs::MAX_ONE_REQUEST >> 20));
     }
     base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| format!("zip_base64 不是有效的 base64：{e}。"))

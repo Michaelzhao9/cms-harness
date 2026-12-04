@@ -355,21 +355,30 @@ fn a_file_longer_or_shorter_than_its_zip_says_refuses_the_zip() {
 #[test]
 fn where_binaries_go_into_rows_todays_limits_hold_and_say_how_to_lift_them() {
     let app = pooled_app();
-    // A binary over 5 MB is left out, as before, and the rest comes in; the reason says how to lift the limit.
+    // Below the first reader, which this build is, the words say what this release does and leave the rest to the
+    // next: no setting it would ignore. From the first reader on, they name the setting.
+    let lifts = |s: &str| match cms_harness::blobs::rows_only() {
+        true => s.contains("这个版本的站点文件都存在数据库里") && s.contains("下一个版本") && !s.contains("HC_SITE_FILES") && !s.contains(cms_harness::blobs::FIRST_READER),
+        false => s.contains("HC_SITE_FILES=disk"),
+    };
+    let first = cms_harness::blobs::FIRST_READER;
+    let (below, from) = (cms_harness::upgrade::as_version("0.6.1", || cms_harness::blobs::closed("x")), cms_harness::upgrade::as_version(first, || cms_harness::blobs::closed("x")));
+    assert!(below.contains("下一个版本") && !below.contains("HC_SITE_FILES") && from.contains("HC_SITE_FILES=disk") && !from.contains("下一个版本"), "{below} / {from}");
+    // A binary over 5 MB is left out, as before, and the rest comes in; the reason says so.
     let big = picture(6 << 20, 9);
     let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>x</h1>"), ("a.png", &big)])));
     let skipped = out["skipped"].to_string();
-    assert!(skipped.contains("a.png") && skipped.contains("5 MB") && skipped.contains("HC_SITE_FILES=disk"), "{out}");
+    assert!(skipped.contains("a.png") && skipped.contains("5 MB") && lifts(&skipped), "{out}");
     assert!(row(&app, "index.html").is_some() && row(&app, "a.png").is_none(), "{out}");
     // More than 50 MB in all is still refused whole.
     let many: Vec<(String, Vec<u8>)> = (0..14).map(|i| (format!("p{i}.png"), picture(4 << 20, i as u8))).collect();
     let mut files: Vec<(&str, &[u8])> = many.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
     files.push(("index.html", b"<h1>y</h1>"));
     let e = err(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
-    assert!(e.contains("HC_SITE_FILES=disk") && e.contains("MB"), "{e}");
+    assert!(lifts(&e) && e.contains("MB"), "{e}");
     assert!(row(&app, "p0.png").is_none());
     let e = cms_harness::blobs::start(&app.site(), "builder", 60 << 20, "site.zip").err().unwrap();
-    assert!(e.contains("HC_SITE_FILES=disk") && e.contains("60 MB"), "{e}");
+    assert!(lifts(&e) && e.contains("60 MB"), "{e}");
     assert!(cms_harness::blobs::start(&app.site(), "builder", 40 << 20, "site.zip").is_ok());
     // Where they go beside the database, the size alone is no reason.
     assert!(cms_harness::blobs::start(&open_app().site(), "builder", 60 << 20, "site.zip").is_ok());

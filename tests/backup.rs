@@ -123,6 +123,8 @@ async fn only_the_top_account_downloads_and_restores_from_settings() {
     let (status, _, page) = post_form(&app, "/admin/settings/restore", Some(&s), &[("confirm", "yes")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(page.contains("请先选择一个备份文件"), "{page}");
+    // Backups that keep files beside the database come from a release that reads them: only that one speaks of them.
+    assert_eq!(page.contains("备份里的文件存在磁盘上时"), !cms_harness::blobs::rows_only(), "{page}");
     // Anyone else, a builder among them: a backup holds every admin's account and which one is the top, so whoever
     // could take one and put an edited one back would be appointing themselves.
     for other in [admin_session(&app, "builder").await, admin_session(&app, "editor").await] {

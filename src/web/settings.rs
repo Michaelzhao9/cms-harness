@@ -317,6 +317,8 @@ fn settings_page(app: &Office, user: &AdminUser, extra: Extra) -> Result<Out, Ou
         "error": extra.error,
         "saved": extra.saved,
         "open": extra.open,
+        // Backups with files beside the database exist only from the release that reads them.
+        "disk_backups": !crate::blobs::rows_only(),
     });
     let builder = user.role == "builder";
     // An admin has the accounts they manage, whatever their own reach.

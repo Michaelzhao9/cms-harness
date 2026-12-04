@@ -965,7 +965,13 @@ async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: Head
 async fn read_body(body: axum::body::Body, limit: usize) -> Result<Bytes, Box<Response>> {
     axum::body::to_bytes(body, limit)
         .await
-        .map_err(|_| Box::new(error_response(StatusCode::PAYLOAD_TOO_LARGE, format!("请求体超过 {} MB，或没有传完：更大的 zip 请分段传（POST /api/v1/uploads）。", limit >> 20))))
+        .map_err(|_| {
+            let more = match crate::blobs::rows_only() {
+                true => format!("这个版本一个压缩包最多 {} MB，比一次请求大的分段传（POST /api/v1/uploads）", crate::site::MAX_BUNDLE_BYTES >> 20),
+                false => "更大的 zip 请分段传（POST /api/v1/uploads）".to_string(),
+            };
+            Box::new(error_response(StatusCode::PAYLOAD_TOO_LARGE, format!("请求体超过 {} MB，或没有传完：{more}。", limit >> 20)))
+        })
 }
 
 /// Who sends a zip in parts, and into which system (`system`, else their own): one who may wrap a project there.

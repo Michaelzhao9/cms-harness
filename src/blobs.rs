@@ -39,13 +39,21 @@ fn by_setting(home: &Path, set: bool) -> bool {
 /// Why more than today's limits cannot come in while binaries go into rows (`on_disk` false): `what` says how
 /// much there is.
 pub fn closed(what: &str) -> String {
-    let me = crate::upgrade::me();
-    let how = match crate::upgrade::older(&me, FIRST_READER) {
-        true => format!("这个程序是 {me}：先升级到 {FIRST_READER} 或更新的版本，再请运维设置 `{SETTING}=disk`（确认不再退回 {FIRST_READER} 之前的版本以后）"),
-        false => format!("请运维设置 `{SETTING}=disk`（确认不再退回 {FIRST_READER} 之前的版本以后）"),
-    };
-    format!("{what}，文件还存在数据库里，一次最多 50 MB、一个文件最多 5 MB。{how}；用应用内升级的服务器，确认新版以后会自动打开。")
+    if rows_only() {
+        return format!("{what}：{ROWS}。");
+    }
+    format!("{what}，文件还存在数据库里，一次最多 50 MB、一个文件最多 5 MB。请运维设置 `{SETTING}=disk`（确认不再退回 {FIRST_READER} 之前的版本以后）；用应用内升级的服务器，确认新版以后会自动打开。")
 }
+
+/// Whether this program keeps every binary in its row, wherever it runs: it is below `FIRST_READER`, which it can
+/// keep no data folder to (`by_setting`), so the setting does nothing and today's limits hold everywhere. What a
+/// person reads then says what this release does, and leaves the rest to the next (`ROWS`).
+pub fn rows_only() -> bool {
+    crate::upgrade::older(&crate::upgrade::me(), FIRST_READER)
+}
+
+/// This release's rule where it keeps binaries in rows (`rows_only`), in the words a person reads.
+pub const ROWS: &str = "这个版本的站点文件都存在数据库里：一次最多 50 MB，一个文件最多 5 MB，更大的放不进来；存在磁盘上、放得下更大的项目，是下一个版本的事";
 
 /// The line the upload box shows: where a binary's bytes go.
 pub fn kept_line(home: &Path) -> &'static str {
