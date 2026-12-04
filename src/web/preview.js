@@ -87,6 +87,14 @@
   const onMessage = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage").set;
   const [port1, port2] = ["port1", "port2"].map((n) => Object.getOwnPropertyDescriptor(MessageChannel.prototype, n).get);
   const Channel = MessageChannel;
+  // A list of one port, for postMessage: an array would be read through its iterator, which a page script can
+  // replace by the time a hello is offered again, and so hand the admin a port of its own.
+  const ITER = Symbol.iterator;
+  const listOf = (x) => {
+    let given = false;
+    const it = { next: () => (given ? { done: true, value: undefined } : ((given = true), { done: false, value: x })) };
+    return { [ITER]: () => it };
+  };
   const up = framed ? window.parent : null;
   const upPost = up && up.postMessage;
   let fromAdmin = () => {};
@@ -117,7 +125,7 @@
       if (mine === port && d.type !== "hc:welcome") fromAdmin(d);
     }]);
     offered[offered.length] = mine;
-    apply(upPost, up, [{ once: ONCE, type: "hc:hello" }, ORIGIN, [apply(port2, ch, [])]]);
+    apply(upPost, up, [{ once: ONCE, type: "hc:hello" }, ORIGIN, listOf(apply(port2, ch, []))]);
     setTimeout(offer, offered.length < 20 ? 150 : 1000);
   };
   if (up && ONCE) offer();

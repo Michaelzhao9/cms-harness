@@ -794,7 +794,7 @@ async fn framed(app: &cms_harness::Shared, path: &str) -> (StatusCode, axum::htt
 }
 
 /// Whatever answers under the preview's address (a page, a function's page, one that has a policy of its own, what is
-/// not there) is in the preview's sandbox, opened in the admin's frame or in a tab of its own: none shares the admin's
+/// not there, a drafted route of the back end) is in the preview's sandbox, opened in the admin's frame or in a tab of its own: none shares the admin's
 /// origin. A page's policy still lets its scripts reach the server by its address (Safari matches nothing to `'self'`
 /// from an opaque origin).
 #[tokio::test]
@@ -804,13 +804,19 @@ async fn every_answer_under_the_preview_s_address_is_in_its_sandbox() {
     ok(&app, &builder(), "write_site_file", json!({ "path": "_fn/page.js", "content": fn_page(""), "note": "n" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "_fn/own.js", "content": fn_page("sandbox allow-scripts allow-same-origin; default-src 'self'"), "note": "n" }));
     publish_all(&app);
+    // A route of the system's back end, still a draft.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/hi.js", "content": fn_page(""), "note": "n" }));
+    write_routes(&app, "site", r#"[{"method": "GET", "path": "/api/hi", "fn": "hi"}]"#);
     let s = admin_session(&app, "builder").await;
     let base = preview_base(&app, &s.0).await;
-    for path in ["/", "/_fn/page", "/_fn/own", "/nowhere"] {
+    for path in ["/", "/_fn/page", "/_fn/own", "/nowhere", "/api/hi"] {
         let (_, headers, body) = get_with(&app, &format!("{base}{path}"), None).await;
         let policies: Vec<&str> = headers.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap()).collect();
         let ours = policies.iter().filter(|p| p.split(';').next().unwrap().trim() == "sandbox allow-scripts allow-forms allow-popups").count();
         assert!(ours >= 1, "{path}: {policies:?} {body}");
+        if path.starts_with("/_fn/") || path == "/api/hi" {
+            assert!(body.contains("<p>ran</p>"), "{path}: {body}");
+        }
         if path == "/_fn/own" {
             assert!(policies.len() == 2 && policies.iter().any(|p| p.contains("allow-same-origin")), "{policies:?}");
         }
