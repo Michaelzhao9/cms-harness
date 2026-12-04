@@ -889,6 +889,16 @@ pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<Path
             break;
         }
     }
+    // What was drawn and cached from a database swapped above is of the one before it: forgotten now, before any
+    // step below can fail and leave it (`settle` does it again for the systems it reaches).
+    for (i, sys) in systems.iter().enumerate() {
+        sys.cache.clear();
+        sys.fns.clear();
+        crate::site::forget_checks(&held[i]);
+    }
+    for (_, _, conn) in &made {
+        crate::site::forget_checks(conn);
+    }
     let ledger_in = done
         .and_then(|()| put(&mut ledger, &ledger_file, &saved, true))
         .and_then(|()| unpacked.systems.iter().try_for_each(|(name, _, _)| put_app(&app.data_dir, name, unpacked.app(name))));
