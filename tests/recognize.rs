@@ -1241,3 +1241,21 @@ async fn a_site_s_form_takes_what_a_visitor_s_own_submission_takes() {
     assert_eq!(sent(&app, ip(4), "zh-CN", "name=other").await.0, axum::http::StatusCode::SEE_OTHER, "another address");
     assert_eq!(kept(&app), 21);
 }
+
+/// The rows a function keeps are listed with a short cut of each value, once: a page of 20 rows stays small
+/// whatever was sent, and the whole value is on the row's own page.
+#[tokio::test]
+async fn a_list_of_rows_shows_a_short_cut_of_each_value_once() {
+    let app = app();
+    contact_site(&app, "");
+    let value = "abcdefghij".repeat(6 * 1024);
+    for n in 1..=20 {
+        assert_eq!(sent(&app, [203, 0, 113, n], "zh-CN", &format!("name={value}&message=hi")).await.0, axum::http::StatusCode::SEE_OTHER, "row {n}");
+    }
+    let s = admin_session(&app, "builder").await;
+    let list = get_with(&app, "/admin/d/inbox_send", Some(&s.0)).await.2;
+    assert!(list.len() < 64 * 1024, "20 rows of 60 KiB: {} bytes", list.len());
+    assert_eq!(list.matches(&format!("{}…", "abcdefghij".repeat(8))).count(), 20, "80 characters a cell, once");
+    let row = get_with(&app, "/admin/d/inbox_send/1", Some(&s.0)).await.2;
+    assert!(row.contains(&value) && row.len() < 300 * 1024, "the whole value on its own page: {} bytes", row.len());
+}

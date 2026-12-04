@@ -147,6 +147,15 @@ fn show(f: &Field, v: &Value, links: &HashMap<String, String>) -> String {
     }
 }
 
+/// A list cell's text: its first 80 characters, whatever kind the column is. The whole value is on the row's own
+/// page; a page of rows stays small whatever a function kept.
+fn cut(text: String) -> String {
+    match text.char_indices().nth(80) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
 /// An uploaded picture's address, to show it small.
 fn thumb(f: &Field, v: &Value) -> Option<String> {
     v.as_str().filter(|p| f.kind == "picture" && p.starts_with("/uploads/") && !p.ends_with(".pdf")).map(str::to_string)
@@ -259,7 +268,7 @@ fn list_ctx(app: &Office, user: &AdminUser, form: &mut Form, params: &Params, cu
         .iter()
         .map(|i| {
             let key = key_text(&i["key"]);
-            let cells: Vec<Value> = shown.iter().map(|f| json!({ "text": show(f, &i["row"][&f.column], named.get(&f.column).unwrap_or(&none)), "thumb": thumb(f, &i["row"][&f.column]) })).collect();
+            let cells: Vec<Value> = shown.iter().map(|f| json!({ "text": cut(show(f, &i["row"][&f.column], named.get(&f.column).unwrap_or(&none))), "thumb": thumb(f, &i["row"][&f.column]) })).collect();
             // A row nothing names (a table without a primary key) has no page of its own.
             json!({ "key": key, "href": keyed.then(|| format!("{base}/{}", enc(&key))), "cells": cells, "current": current == Some(key.as_str()) })
         })
