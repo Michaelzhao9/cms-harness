@@ -5,6 +5,7 @@
 //       every site: start the original back end on a fresh database, run browser.json in a fresh profile.
 //   BASE=http://127.0.0.1:8080 SITE=notes node tests/fixtures/existing/browser.mjs
 //       one site, against a server already running at BASE on a freshly loaded database.
+//   EXPORT=<out>: for the export site, the generated folder to use (as in check.mjs).
 //
 // Stops a site at its first failing step and prints why; exits 1 if anything failed.
 import fs from 'node:fs';
@@ -13,9 +14,10 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startOriginal, subst } from './journey.mjs';
+import { exportDir } from './export/generate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const SITES = ['shop', 'clinic', 'notes'];
+const SITES = ['shop', 'clinic', 'notes', 'export'];
 const { BASE, SITE } = process.env;
 if (BASE && !SITE) { console.error('BASE needs SITE (one of: ' + SITES.join(', ') + ')'); process.exit(2); }
 const CHROME = process.env.CHROME || ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => fs.existsSync(p));
@@ -47,7 +49,8 @@ async function launch() {
     ws.close();
     const gone = new Promise((r) => chrome.once('exit', r));
     chrome.kill('SIGKILL'); await gone;
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+    // Chrome's helper processes can still be writing the cache for a moment; a leftover temp folder is harmless.
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   };
   return { send, close };
 }
@@ -120,7 +123,7 @@ async function run(siteDir, base) {
 
 let failed = 0;
 for (const site of SITE ? [SITE] : SITES) {
-  const siteDir = path.join(here, site);
+  const siteDir = site === 'export' ? await exportDir() : path.join(here, site);
   console.log(`\n== ${site}${BASE ? ` at ${BASE}` : ' (original back end)'}`);
   if (BASE) { failed += await run(siteDir, BASE.replace(/\/$/, '')); continue; }
   const journey = JSON.parse(fs.readFileSync(path.join(siteDir, 'journey.json'), 'utf8'));

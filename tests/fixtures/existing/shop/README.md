@@ -12,6 +12,7 @@ db/               schema.sql + seed.sql (SQLite), postgres.sql, mysql.sql (same 
 record.mjs        drives the original back end and writes journey.json
 journey.json      the recorded HTTP journey (replayed by ../check.mjs)
 browser.json      the same journey as browser steps (run by ../browser.mjs)
+EXPECTED-ADMIN.json  what the admin must show once the site is handed over: lists, pictures, forms (checked by ../admin-check.mjs)
 ```
 
 ## Running it

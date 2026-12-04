@@ -1,0 +1,118 @@
+{
+  "site": "shop",
+  "about": "What the admin must show once the Quillmoor Tea Co. shop (front/, back/, db/ with db/uploads/) is handed over, from the shop's point of view: the people who run it look after products, orders and customers. Money is in dollars (the database keeps cents). Times are UTC. Checked by ../admin-check.mjs.",
+  "lists": [
+    {
+      "names": ["Products", "Product"],
+      "rows": 60,
+      "about": "Every product, the two hidden ones (is_active = 0: Osmanthus Oolong, Office Sampler 24 Bags) included and shown as not active.",
+      "fields": [
+        { "names": ["Name", "Title", "Product name"], "kind": "text" },
+        { "names": ["Category"], "kind": ["link", "choice"] },
+        { "names": ["Description"], "kind": ["long_text", "text", "rich_text"] },
+        { "names": ["Price"], "kind": "money" },
+        { "names": ["Stock", "In stock", "Quantity in stock"], "kind": "number" },
+        { "names": ["Active", "Is active", "Visible", "Shown", "Published"], "kind": "boolean" },
+        { "names": ["Pictures", "Images", "Photos"], "kind": "pictures" },
+        { "names": ["Slug", "URL name", "Address"], "kind": "text", "optional": true },
+        { "names": ["Created", "Created at", "Added"], "kind": "datetime", "optional": true }
+      ],
+      "samples": [
+        { "where": { "Name": "Misty Ridge Sencha" },
+          "values": { "Category": "Green tea", "Price": 12.45, "Stock": 5, "Active": true, "Slug": "misty-ridge-sencha", "Created": "2024-01-15T16:00:24Z",
+            "Description": "Misty Ridge Sencha. Pan-fired leaves with a chestnut note. Packed in a resealable 50 g pouch.",
+            "Pictures": ["b1a6710093b6fc08654eb1eadb2255b23b20a1b10a82db2437c4e9bf29731900"] } },
+        { "where": { "Name": "Kiln-Fired Hojicha" },
+          "values": { "Price": 14.95, "Stock": 54, "Pictures": ["504dac2c0dec7539416978a53cc691645934fd46fa91f065dc2c71da364f7411", "9f78a546ae729e2d2be5a4a56df068ec0f1a722569cc0e69b42852c7f93dadbc"] } },
+        { "where": { "Name": "Osmanthus Oolong" }, "values": { "Category": "Oolong", "Price": 18.95, "Stock": 12, "Active": false } },
+        { "where": { "Name": "Tea Lover Gift Card Box" }, "values": { "Category": "Gift sets", "Price": 60.95, "Stock": 52 } }
+      ]
+    },
+    {
+      "names": ["Categories", "Category"],
+      "rows": 6,
+      "about": "In shop order: Green tea, Black tea, Oolong, Herbal & rooibos, Teaware, Gift sets.",
+      "fields": [
+        { "names": ["Name"], "kind": "text" },
+        { "names": ["Slug", "URL name"], "kind": "text", "optional": true },
+        { "names": ["Position", "Order", "Sort order"], "kind": "number", "optional": true }
+      ],
+      "samples": [ { "where": { "Name": "Herbal & rooibos" }, "values": { "Slug": "herbal", "Position": 4 } } ]
+    },
+    {
+      "names": ["Orders", "Order"],
+      "rows": 24,
+      "about": "Every order with its lines (a list of its own or inside each order), its status and where it goes. Nothing about a card: the shop never took card details.",
+      "fields": [
+        { "names": ["Number", "Order number", "Order no", "ID", "No"], "kind": ["number", "text"] },
+        { "names": ["Customer", "User", "Placed by"], "kind": "link" },
+        { "names": ["Status"], "kind": "choice" },
+        { "names": ["Total"], "kind": "money" },
+        { "names": ["Shipping", "Shipping cost", "Shipping price"], "kind": "money" },
+        { "names": ["Ship to", "Ship name", "Shipping name", "Recipient"], "kind": "text" },
+        { "names": ["Address", "Address line", "Line 1", "Ship line1", "Street"], "kind": "text" },
+        { "names": ["City", "Ship city"], "kind": "text" },
+        { "names": ["Postal code", "Ship postal code", "Postcode"], "kind": "text" },
+        { "names": ["Country", "Ship country"], "kind": ["text", "choice"] },
+        { "names": ["Placed", "Placed at", "Created", "Created at", "Date"], "kind": "datetime" }
+      ],
+      "samples": [
+        { "where": { "Number": 1 },
+          "values": { "Customer": { "$any": ["Mira Okafor", "mira.okafor@example.com"] }, "Status": "shipped", "Total": 46.9, "Shipping": 8,
+            "Ship to": "Mira Okafor", "Address": "838 Orchard Road", "City": "Cedar Falls", "Postal code": "T4N 0H5", "Country": { "$any": ["CA", "Canada"] }, "Placed": "2025-01-10T05:01:40Z" } },
+        { "where": { "Number": 7 }, "values": { "Status": "cancelled", "Total": 135.25, "Ship to": "Jonah Abernethy" } },
+        { "where": { "Number": 24 }, "values": { "Status": "placed", "Total": 228.65, "Shipping": 0, "Placed": "2025-09-20T06:47:37Z" } }
+      ]
+    },
+    {
+      "names": ["Order lines", "Order items", "Lines", "Items", "Line items"],
+      "or_inside": "Orders",
+      "rows": 48,
+      "about": "What each order bought, at the price of the day it was ordered.",
+      "fields": [
+        { "names": ["Product"], "kind": "link" },
+        { "names": ["Quantity", "Qty"], "kind": "number" },
+        { "names": ["Unit price", "Price"], "kind": "money" },
+        { "names": ["Order"], "kind": "link", "optional": true }
+      ],
+      "samples": [ { "where": { "Product": "Cold Brew Bundle", "Quantity": 3 }, "values": { "Unit price": 53.95 } } ]
+    },
+    {
+      "names": ["Customers", "Customer", "Users", "Accounts", "Members"],
+      "rows": [12, 14],
+      "about": "The shop's accounts: 12 customers (one closed on 2024-12-31, which cannot sign in), plus the 2 admins if they are rows here (then with their role). Passwords are never shown, only replaced.",
+      "fields": [
+        { "names": ["Name"], "kind": "text" },
+        { "names": ["Email"], "kind": ["email", "text"] },
+        { "names": ["Joined", "Created", "Created at", "Signed up"], "kind": "datetime" },
+        { "names": ["Closed", "Closed at", "Deleted", "Deleted at", "Active", "Can sign in"], "kind": ["datetime", "boolean"] },
+        { "names": ["Last login", "Last signed in", "Last login at"], "kind": "datetime", "optional": true },
+        { "names": ["Role"], "kind": "choice", "optional": true },
+        { "names": ["Password"], "kind": "secret", "optional": true }
+      ],
+      "samples": [
+        { "where": { "Email": "mira.okafor@example.com" }, "values": { "Name": "Mira Okafor", "Joined": "2024-09-03T17:22:41Z" } },
+        { "where": { "Email": "old.account@example.com" }, "values": { "Name": "Closed Account" } }
+      ]
+    }
+  ],
+  "not_lists": ["product_images", "sqlite_sequence"],
+  "must_not_show": ["\\$2[aby]\\$\\d\\d\\$", "test-only-jwt-secret"],
+  "pictures": {
+    "count": 70,
+    "may_also_show": ["5428f6c5ba270d064958b1a4a28f41c53b4cd9f8f333d0f54e6df2836a564fba"],
+    "about": "The 70 product pictures in db/uploads/, each used by its product (10 products have two). favicon.svg is part of the design and may be listed too.",
+    "samples": [
+      { "file": "db/uploads/2024/c5704c6bf306f6b6.png", "sha256": "b1a6710093b6fc08654eb1eadb2255b23b20a1b10a82db2437c4e9bf29731900", "used_by": { "list": "Products", "where": { "Name": "Misty Ridge Sencha" } } },
+      { "file": "db/uploads/2024/7d8e80521400b3a7.png", "sha256": "504dac2c0dec7539416978a53cc691645934fd46fa91f065dc2c71da364f7411", "used_by": { "list": "Products", "where": { "Name": "Kiln-Fired Hojicha" } } },
+      { "file": "db/uploads/2024/f90be76b42460e38.png", "sha256": "9f78a546ae729e2d2be5a4a56df068ec0f1a722569cc0e69b42852c7f93dadbc", "used_by": { "list": "Products", "where": { "Name": "Kiln-Fired Hojicha" } } }
+    ]
+  },
+  "forms": [
+    { "names": ["Register", "Create account", "Sign up"], "action": "POST /api/auth/register", "fields": ["name", "email", "password"], "stores_into": "Customers", "pages": ["/register"] },
+    { "names": ["Sign in", "Log in"], "action": "POST /api/auth/login", "fields": ["email", "password"], "stores_into": null, "pages": ["/login"] },
+    { "names": ["Checkout", "Place order"], "action": "POST /api/orders", "fields": ["name", "line1", "city", "postal_code", "country"], "stores_into": "Orders", "pages": ["/checkout"], "about": "the cart's lines are sent with it" },
+    { "names": ["New product"], "action": "POST /api/products", "fields": ["name", "category_id", "price_cents", "stock", "description"], "stores_into": "Products", "pages": ["/admin/products/new"] },
+    { "names": ["Product picture", "Upload picture"], "action": "POST /api/products/<id>/images", "fields": ["image", "alt"], "stores_into": "Products", "pages": ["/admin/products/new"], "about": "adds a picture to that product" }
+  ]
+}

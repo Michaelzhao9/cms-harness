@@ -7,6 +7,10 @@
 //       one site: check front.sha256, replay journey.json against a server that is already running at BASE
 //       (on a database freshly loaded from the site's db/ files: the journey expects the seed rows).
 //
+// The export site is generated, not stored (export/generate.mjs): front.sha256 and journey.json are in the
+// generated folder. EXPORT=<out> checks one generated with any size; without EXPORT the small preset is
+// generated into a temporary folder first. A server at BASE must have been handed that same <out>/site.
+//
 // Prints each step with ok or FAIL and why; exits 1 if anything failed. What "strict" means is written at
 // the top of journey.mjs.
 import fs from 'node:fs';
@@ -14,9 +18,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { replay, startOriginal } from './journey.mjs';
+import { exportDir } from './export/generate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const SITES = ['shop', 'clinic', 'notes'];
+const SITES = ['shop', 'clinic', 'notes', 'export'];
 const { BASE, SITE } = process.env;
 if (BASE && !SITE) { console.error('BASE needs SITE (one of: ' + SITES.join(', ') + ')'); process.exit(2); }
 if (SITE && !SITES.includes(SITE)) { console.error(`unknown SITE ${SITE}`); process.exit(2); }
@@ -24,12 +29,13 @@ if (SITE && !SITES.includes(SITE)) { console.error(`unknown SITE ${SITE}`); proc
 const files = (dir) => fs.readdirSync(dir, { withFileTypes: true, recursive: true })
   .filter((e) => e.isFile()).map((e) => path.relative(path.dirname(dir), path.join(e.parentPath, e.name)).split(path.sep).join('/'));
 
-// front.sha256 lists every file of the deployed front end; none may change, go missing or be added.
+// front.sha256 lists every file of the deployed front end (front/, or site/ for the export); none may change,
+// go missing or be added.
 function checkFront(siteDir) {
   const listed = new Map(fs.readFileSync(path.join(siteDir, 'front.sha256'), 'utf8').trim().split('\n')
     .map((l) => { const [hash, ...p] = l.split(/\s+/); return [p.join(' '), hash]; }));
   const errors = [];
-  const present = files(path.join(siteDir, 'front'));
+  const present = files(path.join(siteDir, [...listed.keys()][0].split('/')[0]));
   for (const f of present) {
     if (!listed.has(f)) { errors.push(`${f}: not in front.sha256`); continue; }
     const got = crypto.createHash('sha256').update(fs.readFileSync(path.join(siteDir, f))).digest('hex');
@@ -42,7 +48,7 @@ function checkFront(siteDir) {
 
 let failed = 0;
 for (const site of SITE ? [SITE] : SITES) {
-  const siteDir = path.join(here, site);
+  const siteDir = site === 'export' ? await exportDir() : path.join(here, site);
   console.log(`\n== ${site}${BASE ? ` at ${BASE}` : ' (original back end)'}`);
   failed += checkFront(siteDir);
   const journey = JSON.parse(fs.readFileSync(path.join(siteDir, 'journey.json'), 'utf8'));

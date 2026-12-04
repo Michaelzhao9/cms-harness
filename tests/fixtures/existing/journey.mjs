@@ -298,18 +298,23 @@ export async function freePort() {
   await new Promise((r) => s.close(r));
   return port;
 }
+// original.server, if given, is the back end's path relative to this folder (default: <siteDir>/back/server.mjs);
+// a site without original.database has no database.
 export async function startOriginal(siteDir, original) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `existing-${path.basename(siteDir)}-`));
   const fill = (s) => s.replaceAll('{tmp}', tmp).replaceAll('{site}', siteDir);
-  const { DatabaseSync } = await import('node:sqlite');
-  const db = new DatabaseSync(fill(original.database));
-  db.exec(fs.readFileSync(path.join(siteDir, 'db/schema.sql'), 'utf8'));
-  db.exec(fs.readFileSync(path.join(siteDir, 'db/seed.sql'), 'utf8'));
-  db.close();
+  if (original.database) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(fill(original.database));
+    db.exec(fs.readFileSync(path.join(siteDir, 'db/schema.sql'), 'utf8'));
+    db.exec(fs.readFileSync(path.join(siteDir, 'db/seed.sql'), 'utf8'));
+    db.close();
+  }
   for (const [from, to] of Object.entries(original.copy || {})) fs.cpSync(path.join(siteDir, from), fill(to), { recursive: true });
   const port = await freePort();
   const env = { ...process.env, NODE_NO_WARNINGS: '1', ...Object.fromEntries(Object.entries(original.env).map(([k, v]) => [k, fill(v)])), PORT: String(port) };
-  const child = spawn(process.execPath, [path.join(siteDir, 'back/server.mjs')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const script = original.server ? path.join(import.meta.dirname, original.server) : path.join(siteDir, 'back/server.mjs');
+  const child = spawn(process.execPath, [script], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = '';
   child.stdout.on('data', (d) => (logs += d)); child.stderr.on('data', (d) => (logs += d));
   const base = `http://127.0.0.1:${port}`;
@@ -420,11 +425,12 @@ function templatizeJson(v, def, vars) {
   return v;
 }
 
-export async function record(siteDir, original, defs) {
+// opts.site names the site (default: the folder's name); opts.before are steps written ahead of the recorded ones.
+export async function record(siteDir, original, defs, opts = {}) {
   const server = await startOriginal(siteDir, original);
   const vars = { origin: server.base, host: new URL(server.base).host };
   const streams = {};
-  const steps = [];
+  const steps = [...(opts.before || [])];
   try {
     for (const def of defs) {
       if (def.pause) { await new Promise((r) => setTimeout(r, def.pause)); continue; }
@@ -469,7 +475,7 @@ export async function record(siteDir, original, defs) {
     for (const s of Object.values(streams)) await s.close();
     await server.stop();
   }
-  const journey = { site: path.basename(siteDir), original, steps };
+  const journey = { site: opts.site || path.basename(siteDir), original, steps };
   fs.writeFileSync(path.join(siteDir, 'journey.json'), JSON.stringify(journey, null, 2) + '\n');
   // Prove the recording replays against a second fresh start before calling it done.
   const again = await startOriginal(siteDir, original);
@@ -477,5 +483,5 @@ export async function record(siteDir, original, defs) {
     const failed = await replay(journey, again.base, () => {});
     if (failed) throw new Error(`the new journey.json does not replay: ${failed} steps fail (run check.mjs)`);
   } finally { await again.stop(); }
-  console.log(`${path.basename(siteDir)}: recorded ${steps.length} steps`);
+  if (!opts.quiet) console.log(`${journey.site}: recorded ${steps.length} steps`);
 }

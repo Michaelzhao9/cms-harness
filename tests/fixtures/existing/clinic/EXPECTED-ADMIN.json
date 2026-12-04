@@ -1,0 +1,109 @@
+{
+  "site": "clinic",
+  "about": "What the admin must show once the Willowbank clinic site (front/, back/, db/) is handed over, from the clinic's point of view: the front desk looks after appointments, patients and doctors. Times are instants (stored in UTC; the clinic works in America/Toronto). Django's own tables are machinery. Checked by ../admin-check.mjs.",
+  "lists": [
+    {
+      "names": ["Appointments", "Appointment", "Bookings"],
+      "rows": 144,
+      "about": "Every appointment: 75 booked, 46 completed, 23 cancelled (with when it was cancelled).",
+      "fields": [
+        { "names": ["Starts", "Starts at", "Start", "When", "Date and time", "Time"], "kind": "datetime" },
+        { "names": ["Doctor"], "kind": "link" },
+        { "names": ["Patient"], "kind": "link" },
+        { "names": ["Duration", "Duration minutes", "Minutes", "Length"], "kind": "number" },
+        { "names": ["Reason", "Reason for visit"], "kind": ["text", "long_text"] },
+        { "names": ["Status"], "kind": "choice" },
+        { "names": ["Booked", "Booked at", "Created", "Created at"], "kind": "datetime", "optional": true },
+        { "names": ["Cancelled", "Cancelled at"], "kind": "datetime", "optional": true }
+      ],
+      "samples": [
+        { "where": { "Starts": "2026-11-03T23:30:00Z", "Doctor": { "$any": ["Mei-Lin Chau", "Dr. Mei-Lin Chau", "Dr. Chau", "Chau"] } },
+          "values": { "Patient": { "$any": ["Rowan Pellerin", "rowan_pellerin@example.com", "Pellerin"] }, "Duration": 30, "Reason": "Follow-up on blood work", "Status": { "$any": ["completed", "Completed"] }, "Booked": "2026-10-13T18:20:16Z" } },
+        { "where": { "Starts": "2026-11-05T20:30:00Z", "Doctor": { "$any": ["Tomasz Wierzbicki", "Dr. Tomasz Wierzbicki", "Dr. Wierzbicki", "Wierzbicki"] } },
+          "values": { "Patient": { "$any": ["Kenji Watanabe", "kenji_watanabe@example.org", "Watanabe"] }, "Status": { "$any": ["cancelled", "Cancelled"] }, "Cancelled": "2026-10-16T17:59:55Z" } },
+        { "where": { "Starts": "2027-01-29T00:00:00Z", "Doctor": { "$any": ["Daniel Okoye", "Dr. Daniel Okoye", "Dr. Okoye", "Okoye"] } },
+          "values": { "Patient": { "$any": ["Elif Yilmaz", "elif_yilmaz@example.org", "Yilmaz"] }, "Reason": "Medication review", "Status": { "$any": ["booked", "Booked"] } } }
+      ]
+    },
+    {
+      "names": ["Patients", "Patient"],
+      "rows": 31,
+      "about": "Every patient with their contact details and date of birth; one (old.patient) can no longer sign in.",
+      "fields": [
+        { "names": ["Name", "Full name", "Last name", "Surname"], "kind": "text" },
+        { "names": ["First name", "Given name"], "kind": "text", "optional": true },
+        { "names": ["Email"], "kind": ["email", "text"] },
+        { "names": ["Phone"], "kind": ["phone", "text"] },
+        { "names": ["Date of birth", "Born", "Birth date", "DOB"], "kind": "date" },
+        { "names": ["Username", "Sign-in name"], "kind": "text", "optional": true },
+        { "names": ["Active", "Can sign in"], "kind": "boolean", "optional": true },
+        { "names": ["Password"], "kind": "secret", "optional": true }
+      ],
+      "samples": [
+        { "where": { "Email": "maya_chen@example.com" }, "values": { "Name": { "$any": ["Maya Chen", "Chen"] }, "First name": "Maya", "Phone": "555-0110", "Date of birth": "1992-09-12", "Username": "maya.chen" } },
+        { "where": { "Email": "former_patient@example.com" }, "values": { "Date of birth": "1995-04-01", "Username": "old.patient", "Active": false } }
+      ]
+    },
+    {
+      "names": ["Doctors", "Doctor"],
+      "rows": 10,
+      "about": "Every doctor with their specialty, languages, bio and whether they take new patients. There are no doctor photos.",
+      "fields": [
+        { "names": ["Name", "Full name", "Last name", "Surname"], "kind": "text" },
+        { "names": ["First name", "Given name"], "kind": "text", "optional": true },
+        { "names": ["Specialty", "Speciality"], "kind": ["link", "choice"] },
+        { "names": ["Languages", "Speaks"], "kind": ["text", "choices"] },
+        { "names": ["Bio", "Biography", "About"], "kind": ["long_text", "text", "rich_text"] },
+        { "names": ["Accepting new patients", "Accepting", "Takes new patients"], "kind": "boolean" },
+        { "names": ["Slug", "URL name"], "kind": "text", "optional": true }
+      ],
+      "samples": [
+        { "where": { "Name": { "$any": ["Ana Ruiz", "Ruiz", "Dr. Ana Ruiz"] } }, "values": { "First name": "Ana", "Specialty": "Family medicine", "Accepting new patients": true, "Slug": "ana-ruiz" } },
+        { "where": { "Name": { "$any": ["Saoirse Byrne", "Byrne", "Dr. Saoirse Byrne"] } }, "values": { "Specialty": "Mental health", "Accepting new patients": false } }
+      ]
+    },
+    {
+      "names": ["Specialties", "Specialty", "Specialities"],
+      "rows": 5,
+      "fields": [
+        { "names": ["Name"], "kind": "text" },
+        { "names": ["Slug", "URL name"], "kind": "text", "optional": true }
+      ],
+      "samples": [ { "where": { "Name": "Women's health" }, "values": { "Slug": "womens-health" } } ]
+    },
+    {
+      "names": ["Staff", "Staff accounts", "Users", "Accounts"],
+      "rows": [4, 35],
+      "about": "The four staff accounts (front desk, nurses, the IT admin), or all 35 sign-in accounts if patients' accounts are rows here too. Passwords are never shown, only replaced.",
+      "fields": [
+        { "names": ["Username", "Sign-in name"], "kind": "text" },
+        { "names": ["Email"], "kind": ["email", "text"] },
+        { "names": ["Name", "Full name", "Last name", "Surname"], "kind": "text", "optional": true },
+        { "names": ["Administrator", "Admin", "Superuser", "Is superuser", "Role"], "kind": ["boolean", "choice"], "optional": true },
+        { "names": ["Active", "Can sign in"], "kind": "boolean", "optional": true },
+        { "names": ["Last login", "Last signed in"], "kind": "datetime", "optional": true },
+        { "names": ["Password"], "kind": "secret", "optional": true }
+      ],
+      "samples": [
+        { "where": { "Username": "admin" }, "values": { "Email": "it@willowbank.test" } },
+        { "where": { "Username": "jkowalski" }, "values": { "Email": "jules.kowalski@willowbank.test", "Name": { "$any": ["Jules Kowalski", "Kowalski"] } } }
+      ]
+    }
+  ],
+  "not_lists": ["django_migrations", "django_session", "sqlite_sequence"],
+  "must_not_show": ["pbkdf2_sha256\\$", "test-only-django-secret"],
+  "pictures": {
+    "count": 0,
+    "may_also_show": ["b95740dacd9873d93cf8f4504ed2ee29a74789cac2e2ffbb028f0f49ac94db46"],
+    "about": "No content pictures. logo.svg and favicon.svg (the same file) are part of the design and may be listed."
+  },
+  "forms": [
+    { "names": ["Book an appointment", "Booking"], "action": "POST /appointments/new/", "fields": ["doctor", "date", "time", "reason"], "stores_into": "Appointments", "pages": ["/appointments/new/"] },
+    { "names": ["Cancel appointment"], "action": "POST /appointments/<id>/cancel/", "fields": [], "stores_into": "Appointments", "pages": ["/appointments/<id>/cancel/"], "about": "marks that appointment cancelled" },
+    { "names": ["Check in"], "action": "POST /appointments/<id>/check-in/", "fields": [], "stores_into": "Appointments", "pages": ["/appointments/ (staff)"], "about": "a button; marks that appointment arrived" },
+    { "names": ["Sign in", "Log in"], "action": "POST /accounts/login/", "fields": ["username", "password"], "stores_into": null, "pages": ["/accounts/login/"] },
+    { "names": ["Find a doctor"], "action": "GET /doctors/", "fields": ["specialty", "accepting"], "stores_into": null, "pages": ["/doctors/"] },
+    { "names": ["Appointment filters"], "action": "GET /appointments/", "fields": ["date", "doctor"], "stores_into": null, "pages": ["/appointments/"] },
+    { "names": ["Find a patient"], "action": "GET /staff/patients/", "fields": ["q"], "stores_into": null, "pages": ["/staff/patients/"] }
+  ]
+}

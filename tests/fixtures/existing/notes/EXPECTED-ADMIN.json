@@ -1,0 +1,83 @@
+{
+  "site": "notes",
+  "about": "What the admin must show once the Kelpwick sailing club's notes site (front/, back/, db/) is handed over, from the club's point of view: the harbour office looks after the handbook's notes, their tags and history, and who may edit through the API. Times are UTC. The search index and the join table are machinery. Checked by ../admin-check.mjs.",
+  "lists": [
+    {
+      "names": ["Notes", "Note", "Handbook"],
+      "rows": [39, 40],
+      "about": "39 live notes; the one deleted on 2026-08-14 (Mooring fees 2025 (old), slug old-mooring-fees) is either not a row or a row marked deleted.",
+      "fields": [
+        { "names": ["Title"], "kind": "text" },
+        { "names": ["Slug", "Address", "URL name"], "kind": "text" },
+        { "names": ["Body", "Text", "Content"], "kind": ["markdown", "long_text", "rich_text"] },
+        { "names": ["Tags"], "kind": ["links", "choices"] },
+        { "names": ["Author", "Last edited by", "Updated by"], "kind": "text" },
+        { "names": ["Updated", "Updated at", "Last edited", "Modified"], "kind": "datetime" },
+        { "names": ["Created", "Created at"], "kind": "datetime", "optional": true },
+        { "names": ["Revision", "Rev", "Version"], "kind": "number", "optional": true },
+        { "names": ["Deleted", "Deleted at"], "kind": ["datetime", "boolean"], "optional": true }
+      ],
+      "samples": [
+        { "where": { "Slug": "welcome-aboard" }, "values": { "Title": "Welcome aboard", "Tags": { "$set": ["admin", "training"] }, "Author": "Petra Quayle", "Updated": "2025-04-02T09:12:00Z", "Created": "2021-03-14T10:00:00Z", "Revision": 3 } },
+        { "where": { "Slug": "lost-and-found" }, "values": { "Title": "Lost and found", "Author": "Arno Brightwater", "Updated": "2026-11-30T17:05:00Z" } },
+        { "where": { "Slug": "vhf-radio-procedure" }, "values": { "Tags": { "$set": ["radio", "safety"] } } }
+      ]
+    },
+    {
+      "names": ["Tags", "Tag"],
+      "rows": 12,
+      "fields": [ { "names": ["Name", "Tag"], "kind": "text" } ],
+      "samples": [ { "where": { "Name": "radio" }, "values": {} }, { "where": { "Name": "galley" }, "values": {} } ]
+    },
+    {
+      "names": ["Revisions", "Revision", "History", "Versions"],
+      "or_inside": "Notes",
+      "rows": [76, 77],
+      "about": "Earlier versions of notes, each with who saved it and when: 76 of the live notes, 77 with the deleted note's one if that note is shown.",
+      "fields": [
+        { "names": ["Revision", "Rev", "Version"], "kind": "number" },
+        { "names": ["Title"], "kind": "text" },
+        { "names": ["Body", "Text", "Content"], "kind": ["markdown", "long_text", "rich_text"] },
+        { "names": ["Author", "Saved by", "Edited by"], "kind": "text" },
+        { "names": ["Saved", "Saved at", "Created", "Created at", "Date"], "kind": "datetime" },
+        { "names": ["Note"], "kind": "link", "optional": true }
+      ],
+      "samples": [ { "where": { "Saved": "2024-07-05T10:30:00Z", "Revision": 2 }, "values": { "Title": "Welcome aboard", "Author": "Petra Quayle" } } ]
+    },
+    {
+      "names": ["API keys", "API key", "Keys", "Access keys"],
+      "rows": 4,
+      "about": "Who may edit through the API: the name, owner, the first 8 characters, read or write, and whether it was revoked. Never the key or its hash: a lost key is replaced, not shown.",
+      "fields": [
+        { "names": ["Name", "Label"], "kind": "text" },
+        { "names": ["Owner"], "kind": "text" },
+        { "names": ["Prefix", "Key prefix", "Starts with"], "kind": "text" },
+        { "names": ["Scope", "Access"], "kind": "choice" },
+        { "names": ["Revoked", "Revoked at"], "kind": ["datetime", "boolean"] },
+        { "names": ["Created", "Created at"], "kind": "datetime", "optional": true },
+        { "names": ["Last used", "Last used at"], "kind": "datetime", "optional": true }
+      ],
+      "samples": [
+        { "where": { "Name": "Harbour office PC" }, "values": { "Owner": "Arno Brightwater", "Prefix": "kwk_w_2b", "Scope": { "$any": ["write", "Write"] } } },
+        { "where": { "Name": "Club website (read only)" }, "values": { "Prefix": "kwk_r_5c", "Scope": { "$any": ["read", "Read"] } } }
+      ]
+    }
+  ],
+  "optional_lists": [
+    { "names": ["Job runs", "Jobs", "Nightly runs"], "rows": 5, "about": "the nightly job's last five runs, if shown at all" }
+  ],
+  "not_lists": ["note_tags", "notes_fts", "notes_fts_data", "notes_fts_idx", "notes_fts_docsize", "notes_fts_config", "sqlite_sequence"],
+  "must_not_show": [
+    "kwk_w_8f3a61c0d94e4b27a5c1e07b", "kwk_w_2b7e90d4c1f84a6e9d3058aa", "kwk_r_5c19e8f7a2d04b63b8e4f1d0", "kwk_w_0d4c7a9e3f1b4e58a2c6b913",
+    "caabec737023", "314a1afbcc6d", "ab811f6e9cca", "d222ce304f45", "test-only-cron-token"
+  ],
+  "pictures": {
+    "count": 0,
+    "may_also_show": ["f0b50d927266ddee42c695774bf8a5f29082db182ed0183ea8a32e324a148061"],
+    "about": "No pictures in the notes. favicon.svg is part of the design and may be listed."
+  },
+  "forms": [
+    { "names": ["Edit note", "Note"], "action": "PUT /api/notes/<slug>", "fields": ["title", "slug", "tags", "body"], "stores_into": "Notes", "pages": ["/edit.html"], "about": "sent by the page's script with the editor's API key; saving keeps the old version as a revision" },
+    { "names": ["Search"], "action": "GET /search", "fields": ["q"], "stores_into": null, "pages": ["/search", "404 page"] }
+  ]
+}
