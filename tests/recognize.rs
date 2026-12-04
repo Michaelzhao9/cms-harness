@@ -887,3 +887,128 @@ async fn a_replaced_picture_waits_to_be_published_old_beside_new_and_is_discarde
     let review = get_with(&app, "/admin/publish", Some(&s.0)).await.2;
     assert!(review.contains("Once published") && review.contains("Discard this") && !review.contains("发布以后") && !review.contains("丢弃这处"), "{review}");
 }
+
+/// A page's text as the drafts have it.
+fn draft_of(app: &Shared, path: &str) -> String {
+    cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, path).unwrap().unwrap_or_else(|| panic!("no {path}"))
+}
+
+/// 网页内容: a recognized list's rows, and a row's form; what is saved is written into that page exactly where the
+/// list reads it, through the canvas's functions, its copies with it (a title in the window's title gets the
+/// site's name again), as a draft and nothing else. A value changed meanwhile, or a label that no longer stands
+/// before its value, is refused; a value whose row moved down a place is found by its label. A page in no list has
+/// a form of each text, picture and link of its own, under its headings.
+#[tokio::test]
+async fn a_recognized_page_is_edited_in_a_form_and_written_back_exactly() {
+    let app = app();
+    wrap(&app, &site(), false);
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let l = lens(&app);
+    let products = family(&l, "Products");
+    let id_of = |name: &str| field(products, name)["id"].as_str().unwrap().to_string();
+    let title = products["fields"].as_array().unwrap().iter().find(|f| f["role"] == "title").unwrap()["id"].as_str().unwrap().to_string();
+    let model = id_of("Model");
+    let screen = |at: String| {
+        let (app, cookie) = (app.clone(), s.0.clone());
+        async move {
+            let (status, _, page) = get_with(&app, &at, Some(&cookie)).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{at}: {page}");
+            unescaped(&page)
+        }
+    };
+
+    // The list: its rows, each with its title and a way to its form.
+    let list = screen("/admin/lists".into()).await;
+    for words in ["Products", "Widget 1", "Widget 12", "W-10", "/admin/lists/item?page=item-3.html"] {
+        assert!(list.contains(words), "{words}: {list}");
+    }
+    let form = screen("/admin/lists/item?page=item-3.html".into()).await;
+    for words in ["Widget 3", "Model", "W-30", "Finish", "/_hc/preview/", "换一张", &format!("name=\"v:{title}\""), "也会改"] {
+        assert!(form.contains(words), "{words}: {form}");
+    }
+
+    // Saved: the title where the page shows it (its heading, its window's title before the site's name, its
+    // picture's words) and the model in its cell; not the body, which says the name in a sentence of its own.
+    let before = draft_of(&app, "item-3.html");
+    let others = rows(&app).into_iter().filter(|r| r.0 != "item-3.html").collect::<Vec<_>>();
+    let save = |fields: Vec<(String, String)>| {
+        let (app, s) = (app.clone(), s.clone());
+        async move {
+            let mut all: Vec<(&str, &str)> = vec![("end", ""), ("page", "item-3.html")];
+            all.extend(fields.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            post_form(&app, "/admin/lists/item", Some(&s), &all).await
+        }
+    };
+    let edit = |id: &str, was: &str, new: &str| vec![(format!("v:{id}"), new.to_string()), (format!("was:{id}"), was.to_string())];
+    let (status, headers, page) = save([edit(&title, "Widget 3", "Gadget 3"), edit(&model, "W-30", "G-30")].concat()).await;
+    assert_eq!(status, axum::http::StatusCode::SEE_OTHER, "{page}");
+    assert_eq!(headers.get("location").unwrap(), "/admin/lists/item?page=item-3.html&saved=1");
+    let want = before
+        .replace("<title>Widget 3 - Example Works</title>", "<title>Gadget 3 - Example Works</title>")
+        .replace("<h1>Widget 3</h1>", "<h1>Gadget 3</h1>")
+        // As the canvas writes a picture's words: first among its attributes.
+        .replace("<img class=\"cover\" src=\"img/w3.jpg\" alt=\"Widget 3\">", "<img alt=\"Gadget 3\" class=\"cover\" src=\"img/w3.jpg\">")
+        .replace("<td>W-30</td>", "<td>G-30</td>");
+    assert_eq!(draft_of(&app, "item-3.html"), want);
+    assert!(want.contains("<p>Widget 3 is made by hand.</p>"));
+    assert_eq!(rows(&app).into_iter().filter(|r| r.0 != "item-3.html").collect::<Vec<_>>(), others, "no other file is written");
+    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    assert_eq!(pending, ["file:item-3.html"], "a draft until published");
+
+    // What the form showed is no longer there: refused, nothing written.
+    let now = draft_of(&app, "item-3.html");
+    let (status, headers, _) = save(edit(&model, "W-30", "X-30")).await;
+    assert_eq!(status, axum::http::StatusCode::SEE_OTHER);
+    assert!(headers.get("location").unwrap().to_str().unwrap().contains("&error="), "{headers:?}");
+    assert_eq!(draft_of(&app, "item-3.html"), now);
+    // Template code typed in is text, written so; where the canvas takes no braces (a picture's words, which the
+    // title has a copy in) nothing is written at all.
+    let (_, headers, _) = save(edit(&title, "Gadget 3", "{{ 7*7 }}")).await;
+    assert!(headers.get("location").unwrap().to_str().unwrap().contains("&error="), "{headers:?}");
+    assert_eq!(draft_of(&app, "item-3.html"), now);
+    save(edit(&id_of("Finish"), "Oak", "{{ 7*7 }}")).await;
+    let typed = draft_of(&app, "item-3.html");
+    assert!(typed.contains("<td>&#123;&#123; 7*7 &#125;&#125;</td>") && !typed.contains("{{"), "{typed}");
+
+    // A row put in above the model's: the model is found by its label, one row down, and written there.
+    let shifted = now.replace("<table class=\"spec\">", "<table class=\"spec\"><tr><td>Size:</td><td>L</td></tr>");
+    ok(&app, &builder(), "write_site_file", json!({ "path": "item-3.html", "content": shifted, "note": "加一行" }));
+    let form = screen("/admin/lists/item?page=item-3.html".into()).await;
+    assert!(form.contains(&format!("name=\"was:{model}\" value=\"G-30\"")), "{form}");
+    let (_, headers, _) = save(edit(&model, "G-30", "H-30")).await;
+    assert_eq!(headers.get("location").unwrap(), "/admin/lists/item?page=item-3.html&saved=1");
+    assert_eq!(draft_of(&app, "item-3.html"), shifted.replace("<td>G-30</td>", "<td>H-30</td>"));
+    // Its label gone: refused, nothing written.
+    let renamed = draft_of(&app, "item-3.html").replace("<td>Model:</td>", "<td>Type:</td>");
+    ok(&app, &builder(), "write_site_file", json!({ "path": "item-3.html", "content": renamed, "note": "改标签" }));
+    let (_, headers, _) = save(edit(&model, "H-30", "J-30")).await;
+    let to = headers.get("location").unwrap().to_str().unwrap().to_string();
+    assert!(to.contains("&error="), "{to}");
+    assert!(get_with(&app, &to, Some(&s.0)).await.2.contains("「Model」"), "says which label");
+    assert_eq!(draft_of(&app, "item-3.html"), renamed);
+
+    // A page in no list: its own texts, pictures and links, under its headings; not the menu or the foot.
+    let home = screen("/admin/lists/item?page=index.html".into()).await;
+    assert!(home.contains("Welcome to the works.") && home.contains("img/hero.jpg"), "{home}");
+    assert!(!home.contains("1 Sample Road") && !home.contains(">Contact<"), "{home}");
+    let text = home.split("name=\"v:").map(|x| x.split('"').next().unwrap()).find(|id| home.contains(&format!("name=\"was:{id}\" value=\"Welcome to the works.\""))).unwrap_or_else(|| panic!("{home}")).to_string();
+    let before = draft_of(&app, "index.html");
+    let (v, was) = (format!("v:{text}"), format!("was:{text}"));
+    let (_, headers, _) = post_form(&app, "/admin/lists/item", Some(&s), &[("end", ""), ("page", "index.html"), (&v, "Welcome to the shop."), (&was, "Welcome to the works.")]).await;
+    assert_eq!(headers.get("location").unwrap(), "/admin/lists/item?page=index.html&saved=1");
+    assert_eq!(draft_of(&app, "index.html"), before.replace("<p>Welcome to the works.</p>", "<p>Welcome to the shop.</p>"));
+
+    // Only who may change the site's pages.
+    let editor = admin_session(&app, "editor").await;
+    let (status, _, _) = post_form(&app, "/admin/lists/item", Some(&editor), &[("end", ""), ("page", "index.html")]).await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+
+    // In English, nothing of the screens is left in Chinese but the system's own name.
+    post_form(&app, "/admin/settings/appearance", Some(&s), &[("lang", "en")]).await;
+    for at in ["/admin/lists", "/admin/lists/item?page=item-3.html", "/admin/lists/item?page=index.html"] {
+        let page = screen(at.into()).await;
+        let left: Vec<&str> = page.split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).filter(|p| !p.contains("测试站") && !p.contains("语言") && *p != "中文").collect();
+        assert_eq!(left, Vec::<&str>::new(), "{at} still shows Chinese");
+    }
+}

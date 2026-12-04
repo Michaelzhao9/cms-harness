@@ -168,6 +168,7 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
         "media": has_media || current == "media",
         // Pictures once a site that came in as it was has been recognized.
         "pictures": current == "pictures" || crate::site::exists(conn, crate::site::Mode::Preview, crate::recognize::LENS),
+        "lists": current == "lists" || crate::site::exists(conn, crate::site::Mode::Preview, crate::recognize::LENS),
         "releases": current == "releases",
         // The operations page is an admin's: all of it, or their surfaces' part of it (`ops::may`).
         "ops": builds,

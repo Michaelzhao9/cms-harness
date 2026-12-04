@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}{{ "网页内容"|t }}{% endblock %}
+{% block main %}
+<div class="content">
+<section class="records" aria-label="{{ '网页内容'|t }}">
+<header class="head">
+<h1>{{ "网页内容"|t }}</h1>
+<span class="sum">{{ total }} {{ "个页面"|t }}</span>
+</header>
+{% if tabs|length > 1 -%}
+<nav class="tabs" aria-label="{{ '按哪一组分'|t }}">
+{% for t in tabs %}<a href="{{ t.href }}"{% if t.on %} aria-current="page"{% endif %}>{% if t.name %}{{ t.name }}{% else %}{{ t.word|t }}{% endif %} {{ t.count }}</a>
+{% endfor -%}
+</nav>
+{% endif -%}
+<table class="list">
+{% if not pages_tab %}<thead><tr><th>{{ "这一页"|t }}</th>{% for c in columns %}<th>{{ c }}</th>{% endfor %}<th>{{ "页面地址"|t }}</th></tr></thead>{% endif %}
+<tbody>
+{% for r in rows -%}
+<tr><td><a class="row-link" href="{{ r.href }}">{% if r.src %}<img class="thumb" src="{{ r.src }}" alt="" loading="lazy">{% endif %}<span>{{ r.title }}</span></a></td>
+{% for c in r.cells %}<td>{% if c is string %}{{ c }}{% endif %}</td>{% endfor %}{% if not pages_tab %}<td><code>{{ r.page }}</code></td>{% endif %}</tr>
+{% else -%}
+<tr><td class="empty">{{ "这里还没有认出来的页面。"|t }}</td></tr>
+{% endfor -%}
+</tbody>
+</table>
+{% if pager -%}
+<nav class="pager" aria-label="{{ '分页'|t }}">
+{% if pager.prev %}<a href="{{ pager.prev }}">{{ "上一页"|t }}</a>{% endif %}
+<span>{{ pager.page }} / {{ pager.pages }}</span>
+{% if pager.next %}<a href="{{ pager.next }}">{{ "下一页"|t }}</a>{% endif %}
+</nav>
+{% endif -%}
+</section>
+</div>
+{% endblock %}

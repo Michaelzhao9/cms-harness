@@ -2261,6 +2261,26 @@ AI 助理	AI assistant
 看过了	Seen
 没有这个系统。	There is no such system.
 网站图片	Site pictures
+网页内容	Page content
+其它页面	Other pages
+按哪一组分	By list
+这一页	Page
+页面地址	Address
+这里还没有认出来的页面。	No page has been recognized here yet.
+在页面上看	See it on the page
+也会改：	Also changes: 
+页面标题	Window title
+图片说明	Picture's words
+页面上这一项前面的字改过了，这里不知道该写到哪：请在页面上改。	The words before this on the page changed, so it is not known where to write it: change it on the page.
+这个页面没有可以在这里改的文字。	This page has nothing to change here.
+这个页面不在你管的范围里。	This page is not one you look after.
+网站里没有这个页面了。	The site has no such page any more.
+在「网页内容」里改了 {}	Changed {} in Page content
+这一项已经不在这组页面里了：请刷新再改。	This is no longer in this list's pages: reload and change it again.
+「{}」已经不在这一项前面了，这个页面改过：请在页面上改这一处。	“{}” no longer stands before this: the page was changed. Change it on the page.
+这一项在你打开以后被改过了：请刷新再改。	This was changed after you opened it: reload and change it again.
+这样写回去，页面读出来和你写的不一样：请在页面上改这一处。	Written back so, the page would not read as you wrote it: change it on the page.
+这一处不能在这里改：请在页面上改。	This cannot be changed here: change it on the page.
 每页都有	On every page
 页面上的	On pages
 样式表	Stylesheet

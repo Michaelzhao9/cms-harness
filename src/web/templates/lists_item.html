@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}{{ page }}{% endblock %}
+{% block main %}
+<div class="content">
+<section class="records page-form" aria-label="{{ page }}">
+<header class="head">
+<h1><a class="txt" href="{{ back }}">{% if list %}{{ list }}{% else %}{{ "其它页面"|t }}{% endif %}</a> · <code>{{ page }}</code></h1>
+<a class="btn2" href="{{ canvas|safe }}">{{ "在页面上看"|t }}</a>
+</header>
+{% if saved %}<p class="note good" role="status">{{ "已存为草稿，发布后才会上线。"|t }}</p>{% endif %}
+{% if done %}<p class="note good" role="status">{{ "换好了：是草稿，发布以后网站上才换。"|t }}</p>{% endif %}
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+<form id="page-form" class="fields" data-dirty method="post" action="/admin/lists/item">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="end" value="{{ end }}"><input type="hidden" name="page" value="{{ page }}">
+{% for s in sections -%}
+{% if s.heading %}<h2 class="group">{{ s.heading }}</h2>{% endif %}
+{% for f in s.fields -%}
+<div class="fd">
+{%- if f.kind == "picture" or f.kind == "pictures" %}
+<span class="lb">{{ f.name|t }}</span>
+<div class="thumbs">{% for p in f.pictures %}<figure><img class="thumb" src="{{ p.src }}" alt="" loading="lazy"><figcaption><code>{{ p.path }}</code></figcaption>
+{% if can_edit and p.swap %}<label class="btn2">{{ "换一张"|t }}<input type="file" accept="image/*" form="swap-{{ p.path }}" name="file" required data-swap-file></label>{% endif %}</figure>{% endfor %}</div>
+{%- elif f.kind == "rich_text" %}
+<span class="lb">{{ f.name|t }}</span>
+<iframe class="rt" sandbox srcdoc="{{ f.value }}" title="{{ f.name|t }}"></iframe>
+<a class="btn2 rt-write" href="{{ canvas|safe }}">{{ "在页面上写"|t }}</a>
+{%- else %}
+<label class="lb" for="f-{{ f.id }}">{{ f.name|t }}</label>
+{% if f.lost %}<input class="in" id="f-{{ f.id }}" type="text" value="{{ f.value }}" disabled>
+<span class="hint">{{ "页面上这一项前面的字改过了，这里不知道该写到哪：请在页面上改。"|t }}</span>
+{%- else %}
+<input type="hidden" name="was:{{ f.id }}" value="{{ f.value }}">
+{% if f.kind == "choice" and f.values %}<select class="in" id="f-{{ f.id }}" name="v:{{ f.id }}"{% if not can_edit %} disabled{% endif %}>{% if f.value not in f.values %}<option selected>{{ f.value }}</option>{% endif %}{% for o in f.values %}<option{% if o == f.value %} selected{% endif %}>{{ o }}</option>{% endfor %}</select>
+{%- else %}<input class="in" id="f-{{ f.id }}" type="text" name="v:{{ f.id }}" value="{{ f.value }}"{% if not can_edit %} disabled{% endif %}>{% endif %}
+{% if f.copies %}<span class="hint">{{ "也会改："|t }}{% for c in f.copies %}{{ c|t }}{% if not loop.last %}{{ "、"|t }}{% endif %}{% endfor %}</span>{% endif %}
+{%- endif %}
+{%- endif %}
+</div>
+{% endfor -%}
+{% else -%}
+<p class="empty">{{ "这个页面没有可以在这里改的文字。"|t }}</p>
+{% endfor -%}
+{% if can_edit %}<div class="actions"><button type="submit" class="btn" data-dirty-only>{{ "存为草稿"|t }}</button><button type="reset" class="txt" data-dirty-only>{{ "取消"|t }}</button></div>{% endif %}
+</form>
+{% if can_edit %}{% for s in sections %}{% for f in s.fields %}{% for p in f.pictures %}{% if p.swap -%}
+<form id="swap-{{ p.path }}" method="post" action="/admin/pictures/replace" enctype="multipart/form-data" data-swap hidden>
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ p.path }}"><input type="hidden" name="back" value="{{ here }}">
+<button type="submit" class="btn2 no-js">{{ "换上"|t }}</button></form>
+{% endif %}{% endfor %}{% endfor %}{% endfor %}{% endif %}
+</section>
+</div>
+{% endblock %}

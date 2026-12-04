@@ -4,6 +4,7 @@ pub mod address;
 pub mod members;
 pub mod ops;
 pub mod people;
+pub mod lists;
 pub mod pictures;
 pub mod assistant;
 pub mod admin;
@@ -119,6 +120,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/d/{table}/{key}/undo/{id}", post(rows::undo))
         .route("/admin/r/{id}/discard", post(content::discard))
         .route("/admin/r/{id}/translation/{lang}", post(content::save_translation))
+        .route("/admin/lists", get(lists::page))
+        .route("/admin/lists/item", get(lists::item).post(lists::save))
         .route("/admin/pictures", get(pictures::page))
         .route("/admin/pictures/replace", post(pictures::replace).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/pictures/one", post(pictures::one).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))

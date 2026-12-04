@@ -113,6 +113,8 @@
 <span class="push" aria-hidden="true"></span>
 {% if nav.members %}{{ item("/admin/people", "members", nav.members_title|t, "users") }}
 {% endif -%}
+{% if nav.lists %}{{ item("/admin/lists", "lists", ("网页内容"|t), "rows") }}
+{% endif -%}
 {% if nav.pictures %}{{ item("/admin/pictures", "pictures", ("网站图片"|t), "image") }}
 {% endif -%}
 {% if nav.media %}{{ item("/admin/media", "media", ("素材库"|t), "images") }}

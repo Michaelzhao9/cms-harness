@@ -565,7 +565,7 @@ fn role_of(path: &str, kind: &str) -> &'static str {
 }
 
 /// The word a person sees for a role.
-fn role_word(role: &str) -> &'static str {
+pub fn role_word(role: &str) -> &'static str {
     match role {
         "title" => "标题",
         "picture" => "图片",
@@ -1994,6 +1994,9 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
             name = n.trim().to_string();
             named_by = "person";
         }
+        // The words the page names each field by, as written there, whatever a person calls it: a form checks that
+        // they still stand before the value before it writes it.
+        let labels: Vec<Option<String>> = list.iter().map(|x| x.name.clone()).collect();
         // A person's word on a field: its name, its kind, that it is not one.
         for x in &mut list {
             let said = &fixed["fields"][&x.id];
@@ -2006,8 +2009,12 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
         }
         let fields_json: Vec<Value> = list
             .iter()
-            .map(|x| {
+            .zip(&labels)
+            .map(|(x, label)| {
                 let mut v = json!({ "id": x.id, "name": x.name, "role": x.role, "kind": x.kind, "places": x.places });
+                if let Some(l) = label {
+                    v["label"] = json!(l);
+                }
                 if x.after_colon {
                     v["after_colon"] = json!(true);
                 }
@@ -2073,7 +2080,7 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
 }
 
 /// What the lens says of itself, for a person who opens it.
-const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。langs_cut 写着的端语言太多，只分开了先见到的几种，其余语言的页面当作没写语言。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
+const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 label 是页面上写在它前面、给它起名的字（after_colon 的字段是值开头冒号前的字），改了名字也不变；写回前先看它还在不在。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。langs_cut 写着的端语言太多，只分开了先见到的几种，其余语言的页面当作没写语言。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
 
 /// What a person corrected that no longer meets what was recognized: a family that is not there, a field its
 /// family does not have, a page put into a family that is not there, a list page said to list one that is not
@@ -3053,6 +3060,293 @@ fn fields_at(family: &Value, html: &str, all: &[Place]) -> Vec<(String, String, 
         }
     }
     out
+}
+
+// ---- what a person edits ----
+
+/// What a place of a page is, by its path: a text (`…/#2`), an attribute's value (`…/img[1]@src`), an element.
+fn what_of(place: &str) -> What {
+    match place.rsplit('/').next().unwrap_or_default() {
+        last if last.starts_with('#') => What::Text,
+        last if last.contains('@') => What::Attr,
+        _ => What::El,
+    }
+}
+
+/// A place's value as a form shows and edits it (`raw`, as the page writes it): written out, spaces made one; what
+/// follows a label's colon (`after_colon`); a page title without the site's name it ends with (`title_suffix`); a
+/// rich text's markup as it is.
+fn as_edited(field: &Value, place: &str, raw: &str) -> String {
+    match what_of(place) {
+        What::El => raw.trim().to_string(),
+        What::Attr => decode(raw).trim().to_string(),
+        What::Text => {
+            let text = decode(raw).trim().to_string();
+            let text = if field["after_colon"] == true { after_colon(&text).to_string() } else { text };
+            match field["title_suffix"].as_str() {
+                Some(s) if place.starts_with(HEAD_TITLE) => without_suffix(&text, s).to_string(),
+                _ => text,
+            }
+        }
+    }
+}
+
+/// The words before each place of a page that could name what follows (`label_words`, not a link's): for each
+/// place, the last such text before it, by its number among the places, and those words.
+struct Near {
+    before: Vec<Option<usize>>,
+    words: HashMap<usize, String>,
+}
+
+impl Near {
+    fn of(all: &[Place]) -> Near {
+        let (mut before, mut words, mut last) = (Vec::with_capacity(all.len()), HashMap::new(), None);
+        for (k, p) in all.iter().enumerate() {
+            before.push(last);
+            if p.what == What::Text {
+                if let Some(w) = label_words(&decode(&p.value)).filter(|_| tag_of(element_of(&p.path)) != "a") {
+                    words.insert(k, w);
+                    last = Some(k);
+                }
+            }
+        }
+        Near { before, words }
+    }
+
+    /// Whether `label` still names place `k` as recognizing named it: the last words before it, in its row or its
+    /// box (`named`). A label written into the value itself, up to a colon (`colon`), is the start of the value.
+    fn names(&self, all: &[Place], k: usize, label: &str, colon: bool) -> bool {
+        if colon {
+            let text = decode(&all[k].value);
+            return text.trim_start().strip_prefix(label).is_some_and(|rest| rest.trim_start().starts_with([':', '：']));
+        }
+        let last = self.before[k].map(|j| (all[j].path.clone(), self.words[&j].clone()));
+        named(&last, &all[k].path).is_some_and(|w| w == label)
+    }
+}
+
+/// `path` with its sibling numbers left out (`/table[1]/tr[3]/td[2]/#1` is `/table[]/tr[]/td[]/#`): what places
+/// that moved among their siblings share.
+fn unnumbered(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut skip = false;
+    for c in path.chars() {
+        match c {
+            ']' => {
+                skip = false;
+                out.push(c);
+            }
+            _ if skip => {}
+            '[' => {
+                skip = true;
+                out.push(c);
+            }
+            c if c.is_ascii_digit() && out.ends_with('#') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where field `field` is on a page (its places `all`): its own place while the words it was named by (`label`)
+/// still stand before it, or when it was named by none; else the one place of its shape they stand before. `None`
+/// when they stand before no place of its shape, or before more than one.
+fn located(field: &Value, all: &[Place], near: &Near) -> Option<String> {
+    let id = field["id"].as_str()?;
+    let Some(label) = field["label"].as_str() else { return Some(id.to_string()) };
+    let colon = field["after_colon"] == true;
+    if all.iter().position(|p| p.path == id).is_some_and(|k| near.names(all, k, label, colon)) {
+        return Some(id.to_string());
+    }
+    let shape = unnumbered(id);
+    let moved: Vec<&Place> = all.iter().enumerate().filter(|(k, p)| unnumbered(&p.path) == shape && near.names(all, *k, label, colon)).map(|(_, p)| p).collect();
+    match moved.as_slice() {
+        [one] => Some(one.path.clone()),
+        _ => None,
+    }
+}
+
+/// A family of `field` alone, read where it is now (`own`: see `located`).
+fn moved_to(field: &Value, own: &str) -> Value {
+    let id = field["id"].as_str().unwrap_or_default();
+    let mut f = field.clone();
+    f["places"] = field["places"].as_array().into_iter().flatten().map(|p| if p == id { json!(own) } else { p.clone() }).collect();
+    json!({ "fields": [f] })
+}
+
+/// A field of a page as a person edits it: the lens's field, the value the form shows (its own place's, else its
+/// first's), the places that hold that same value besides (`copies`: a save writes them too), every value its
+/// places hold (a gallery's pictures, in page order; as the page writes them), and whether the words it was named
+/// by stand before no place of the page any more (`lost`: shown, not written).
+pub struct Editable {
+    pub field: Value,
+    pub value: String,
+    pub copies: Vec<String>,
+    pub values: Vec<String>,
+    pub lost: bool,
+}
+
+/// The fields of `family` a person edits on page `html`, hidden ones left out, in the family's order.
+pub fn editable(family: &Value, html: &str) -> Vec<Editable> {
+    let all = places(html, &parse(html));
+    let near = Near::of(&all);
+    let fields = family["fields"].as_array().into_iter().flatten().filter(|f| f["hidden"] != true);
+    fields
+        .filter_map(|f| {
+            let id = f["id"].as_str()?;
+            let own = located(f, &all, &near);
+            let at = own.as_deref().unwrap_or(id);
+            let mine: Vec<(String, String)> = fields_at(&moved_to(f, at), html, &all).into_iter().map(|x| (x.1.clone(), as_edited(f, &x.1, &x.2))).collect();
+            let value = mine.iter().find(|(p, _)| p == at).or(mine.first())?.1.clone();
+            let copies = mine.iter().filter(|(p, v)| p != at && *v == value).map(|(p, _)| p.clone()).collect();
+            Some(Editable { field: f.clone(), value, copies, values: mine.into_iter().map(|(_, v)| v).collect(), lost: own.is_none() })
+        })
+        .collect()
+}
+
+/// The site path a page (`page`, of surface `end`) names with `address` (a picture's `src`, a link's `href`), when it
+/// is one of the site's: as recognizing reads addresses.
+pub fn site_path(end: &str, page: &str, address: &str) -> Option<String> {
+    reach(&Files::of(end, std::iter::empty()), page, address)
+}
+
+/// Page `html` (at `path`) with field `id` of `family` written `new` where it holds `was`, the value the form
+/// showed: its own place and every copy that holds the same, through the canvas's functions (`template`: as
+/// `canvas::put_text` asks). Refused, nothing written: when the page no longer holds `was` there; when the words the
+/// field was named by stand before no one place of its shape (`located`); when the canvas cannot write a place;
+/// when the page would then read otherwise than `new` there, or change any other field. Gives the page written and
+/// how many places were.
+pub fn write_field(family: &Value, path: &str, html: &str, id: &str, was: &str, new: &str, template: bool) -> Result<(String, usize), String> {
+    let field = family["fields"].as_array().into_iter().flatten().find(|f| f["id"] == id).ok_or("这一项已经不在这组页面里了：请刷新再改。")?;
+    // As a page shows text: white space one space.
+    let new = new.split_whitespace().collect::<Vec<_>>().join(" ");
+    let all = places(html, &parse(html));
+    let own = located(field, &all, &Near::of(&all)).ok_or_else(|| format!("「{}」已经不在这一项前面了，这个页面改过：请在页面上改这一处。", field["label"].as_str().unwrap_or_default()))?;
+    let one = moved_to(field, &own);
+    let mine: Vec<(String, String, (usize, usize))> = fields_at(&one, html, &all).into_iter().map(|x| (x.1.clone(), as_edited(field, &x.1, &x.2), x.3)).collect();
+    if mine.iter().find(|x| x.0 == own).or(mine.first()).is_none_or(|x| x.1 != was.trim()) {
+        return Err("这一项在你打开以后被改过了：请刷新再改。".into());
+    }
+    let mut targets: Vec<&(String, String, (usize, usize))> = mine.iter().filter(|x| x.1 == was.trim()).collect();
+    // The last first: what comes before a write stays where it was.
+    targets.sort_by_key(|x| std::cmp::Reverse(x.2 .0));
+    let mut out = html.to_string();
+    for (place, _, range) in &targets {
+        out = write_place(field, path, &out, place, *range, &new, template)?;
+    }
+    // The page reads `new` there, and every other place of it (text, attribute and what each element holds) as
+    // before.
+    let after = places(&out, &parse(&out));
+    let reads = fields_at(&one, &out, &after).into_iter().filter(|x| as_edited(field, &x.1, &x.2) == new).count();
+    let others = |all: Vec<Place>| -> Vec<(String, String)> { all.into_iter().filter(|p| !targets.iter().any(|t| t.0 == p.path)).map(|p| (p.path, p.value)).collect() };
+    if reads < targets.len() || others(all) != others(after) {
+        return Err("这样写回去，页面读出来和你写的不一样：请在页面上改这一处。".into());
+    }
+    Ok((out, targets.len()))
+}
+
+/// One place (`place`, at bytes `a..b` of `html`) written `new`: a text through `canvas::put_text`, at the one text
+/// the canvas finds there (a title's site name and a value's label kept as written); a link's address through
+/// `canvas::set_link`; a picture's words through `canvas::set_alt`. Nothing else is written from a form.
+fn write_place(field: &Value, path: &str, html: &str, place: &str, (a, b): (usize, usize), new: &str, template: bool) -> Result<String, String> {
+    let cannot = || "这一处不能在这里改：请在页面上改。".to_string();
+    match what_of(place) {
+        What::Text => {
+            let raw = &html[a..b];
+            // The text as the page writes it, without the white space around it.
+            let (mut from, mut to) = (a + (raw.len() - raw.trim_start().len()), b - (raw.len() - raw.trim_end().len()));
+            if field["after_colon"] == true {
+                let i = html[from..to].find([':', '：']).ok_or_else(cannot)?;
+                let rest = &html[from + i..to];
+                from += i + rest.len() - rest.trim_start_matches([':', '：']).trim_start().len();
+            }
+            // The site's name a title ends with stays as the page writes it: the title gets it again.
+            if let Some(s) = field["title_suffix"].as_str().filter(|_| place.starts_with(HEAD_TITLE)) {
+                let written = decode(&html[from..to]);
+                if without_suffix(&written, s) != written {
+                    if !html[from..to].ends_with(s) {
+                        return Err(cannot());
+                    }
+                    to -= s.len();
+                    to -= html[from..to].len() - html[from..to].trim_end().len();
+                }
+            }
+            // Only where the canvas finds a text of the page: never in a script, never in a template's code. A
+            // page's `<title>` is no text of its body; it is written as one.
+            let texts = crate::canvas::texts(path, html);
+            let spot = match texts.iter().filter(|(x, y, _)| *x <= from && to <= *y).collect::<Vec<_>>().as_slice() {
+                [(_, _, spot)] => *spot,
+                [] if place.starts_with(HEAD_TITLE) => crate::canvas::Spot::Markup,
+                _ => return Err(cannot()),
+            };
+            crate::canvas::put_text(html, from, to, spot, new, template)
+        }
+        What::Attr => {
+            let tag = crate::canvas::tags(html).into_iter().find(|t| t.start <= a && b <= t.open_end).ok_or_else(cannot)?;
+            match place.rsplit_once('@').map(|(_, n)| n) {
+                Some("href") => crate::canvas::set_link(html, tag.n, new).map(|(out, _)| out),
+                Some("alt") => crate::canvas::set_alt(html, tag.n, new).map(|(out, _)| out),
+                _ => Err(cannot()),
+            }
+        }
+        What::El => Err(cannot()),
+    }
+}
+
+/// The fields a page's form shows at most: a page in no list may hold thousands of texts.
+pub const MAX_FORM: usize = 300;
+
+/// The site's name the titles of page `html`'s language end with on surface `end`, as recognizing found it.
+pub fn title_suffix_of(lens: &Value, end: &str, html: &str) -> Option<String> {
+    let lang = lang_of_page(html, &parse(html));
+    lens["frames"].as_array()?.iter().find(|f| f["end"] == end && f["lang"] == lang.as_str())?["title_suffix"].as_str().map(String::from)
+}
+
+/// What a page in no list shows that a person edits, under the heading each is under, in reading order: each text,
+/// each picture and its words, each link; of its `<head>`, its title. Not what page `other` (another of the
+/// surface's) holds at the same place, the same: the menu, the foot, what every page has. At most `MAX_FORM`.
+/// `suffix`: the site's name its title ends with. Each field is its own place (`id`, `places`), named by what it
+/// is, of a kind the form edits.
+pub fn page_fields(html: &str, other: Option<&str>, suffix: Option<&str>) -> Vec<(String, Vec<Editable>)> {
+    let all = places(html, &parse(html));
+    let shared: HashSet<(String, String)> = other.map(|o| places(o, &parse(o)).into_iter().map(|p| (p.path, p.value)).collect()).unwrap_or_default();
+    let mut groups: Vec<(String, Vec<Editable>)> = vec![(String::new(), vec![])];
+    let mut count = 0;
+    for p in &all {
+        if count >= MAX_FORM {
+            break;
+        }
+        if decode(&p.value).trim().is_empty() || shared.contains(&(p.path.clone(), p.value.clone())) {
+            continue;
+        }
+        let tag = tag_of(element_of(&p.path));
+        let (title, head) = (p.path.starts_with(HEAD_TITLE), p.path.starts_with("/html[1]/head[1]"));
+        let heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+        let (kind, word) = match (p.what, p.path.rsplit_once('@').map(|(_, a)| a)) {
+            (What::Text, _) if title => ("text", "页面标题"),
+            _ if head => continue,
+            (What::Text, _) if heading => ("text", "标题"),
+            (What::Text, _) => ("text", "文字"),
+            (What::Attr, Some("src")) if tag == "img" => ("picture", "图片"),
+            (What::Attr, Some("alt")) if tag == "img" => ("text", "图片说明"),
+            (What::Attr, Some("href")) if tag == "a" => ("link", "链接"),
+            _ => continue,
+        };
+        let mut field = json!({ "id": p.path, "places": [p.path], "kind": kind, "name": word });
+        if let Some(s) = suffix.filter(|_| title) {
+            field["title_suffix"] = json!(s);
+        }
+        let value = as_edited(&field, &p.path, &p.value);
+        if heading && p.what == What::Text {
+            groups.push((value.clone(), vec![]));
+        }
+        if let Some(g) = groups.last_mut() {
+            g.1.push(Editable { field, values: vec![value.clone()], value, copies: vec![], lost: false });
+        }
+        count += 1;
+    }
+    groups.retain(|g| !g.1.is_empty());
+    groups
 }
 
 #[cfg(test)]

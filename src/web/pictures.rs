@@ -25,7 +25,7 @@ const PLACES: usize = 30;
 const HERE: &str = "/admin/pictures";
 
 /// Changing a page's pictures is changing the page: as the canvas asks, and within the person's surfaces.
-fn may(app: &Office, user: &AdminUser, paths: &[&str]) -> Result<(), Out> {
+pub(super) fn may(app: &Office, user: &AdminUser, paths: &[&str]) -> Result<(), Out> {
     if !user.actor().can(crate::auth::Scope::Structure) {
         return Err(Out::Fail(StatusCode::FORBIDDEN, "你的角色不能改网页里的图片。".into()));
     }
@@ -175,10 +175,11 @@ fn show(app: &Office, user: &AdminUser, params: &Params) -> Result<Out, Out> {
     Ok(Out::Page(StatusCode::OK, "pictures.html", shell(app, user, "pictures", ctx)))
 }
 
-/// The address of the screen a form was sent from, to go back to: one of its own, nothing else.
+/// The address of the screen a form was sent from, to go back to: one of its own, or a page's form of 网页内容
+/// (`lists`), nothing else.
 fn back_of(posted: &Posted) -> String {
     let back = posted.one("back");
-    match back.strip_prefix(HERE).is_some_and(|rest| rest.is_empty() || rest.starts_with('?')) {
+    match [HERE, "/admin/lists/item"].iter().any(|at| back.strip_prefix(at).is_some_and(|rest| rest.is_empty() || rest.starts_with('?'))) {
         true => back.to_string(),
         false => HERE.to_string(),
     }
@@ -186,7 +187,7 @@ fn back_of(posted: &Posted) -> String {
 
 /// The format a picture at `path` is replaced with, when this screen can replace it: a binary file whose extension
 /// names an image format. An SVG is text, written as text: not here.
-fn format_of(path: &str) -> Result<image::ImageFormat, String> {
+pub(super) fn format_of(path: &str) -> Result<image::ImageFormat, String> {
     let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     image::ImageFormat::from_extension(&ext).filter(|_| crate::site::is_binary(path)).ok_or_else(|| format!("“{path}”这种图片（.{ext}）现在不能在这里换。"))
 }
