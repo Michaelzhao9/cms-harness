@@ -301,7 +301,7 @@ src/web/mod.rs | put(h, header::HeaderName::from_static("permissions-policy"), H
 src/export/server.mjs | : 500; | server.mjs: TIME_MS defaults to the harness's 500 ms
 src/export/server.mjs | Math.min(Number(SETTINGS.max_body_mb), 512) : 20) | server.mjs: MAX_BODY defaults to the harness's 20 MB, at most 512
 src/export/server.mjs | return staticFile(res, url.pathname, end); | README: server.mjs ignores the query (`?w=` gives the original)
-src/export/server.mjs | [rel, rel + '.html', rel + '/index.html'] | README: /<地址> is <地址>.html, /<地址>/ is <地址>/index.html, as server.mjs does
+src/export/server.mjs | [rel + '.html', rel + '/index.html'] | README: /<地址> is <地址>.html, /<地址>/ is <地址>/index.html, as server.mjs does
 src/export/server.mjs | const file = routed || strange || hidden ? null : fnFile(own); | README: server.mjs also runs /_fn/<名字> and /<端>/_fn/<名字>
 src/pages.rs | return Ok(self.finish((StatusCode::SEE_OTHER, [(header::LOCATION, format!("/account/login?next={next}"))]).into_response(), None)); | INTERFACE doors: pages and files answer 303 to /account/login?next=<address>
 src/pages.rs | return Ok(self.finish((StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(), None)); | INTERFACE doors: a member the condition refuses gets 403
@@ -836,11 +836,11 @@ src/schema.rs | pub const MAX_RICHTEXT: usize = 1_000_000; | server.mjs MAX_RICH
 src/schema.rs | pub(crate) const MAX_ITEMS: usize = 1000; | server.mjs MAX_ITEMS
 src/export/server.mjs | const MAX_TEXT = 100_000, MAX_RICHTEXT = 1_000_000, MAX_ITEMS = 1000; | server.mjs: the harness's limits on a value
 src/shield.rs | let twice = percent_encoding::percent_decode_str(&once) | server.mjs: the address decoded twice, as the shield decodes it
-src/export/server.mjs | if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) return send(res, 403 | server.mjs: refuses ../ like the shield, with its 403
+src/export/server.mjs | if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) { | server.mjs: refuses ../ like the shield, with its 403
 src/export/server.mjs | const MEMORY_MB = 32; | server.mjs: a worker's heap is the harness's 32 MB
 src/export/server.mjs | const SPARES = 4; | README: it keeps 4 processes ready
 src/export/server.mjs | const GRACE_MS = 1000; | README: a run that never lets go is ended a second after its time
 src/export/server.mjs | const KEEP_MB = 16; | README: a process holding more than 16 MB after a run is replaced; a run may get up to 16 MB more than in the harness
 src/export/server.mjs | process.ppid !== workerData && process.kill(process.pid, 'SIGKILL'), 100); | README: a run's process ends itself within a tenth of a second of its server's end
 src/export/server.mjs | MEMORY_MB + Math.ceil((6 * bytes.length) / 1048576) | server.mjs: and six times the request body more, as func.rs gives it
-src/export/server.mjs | const strange = !routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..'); | server.mjs: outside a route, an address part with a slash, backslash, NUL, . or .. is refused
+src/export/server.mjs | const strange = !routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..'); | server.mjs: outside a route, an address part with a slash, backslash, NUL, . or .. is never looked up as a function (the files go by the address as it came)

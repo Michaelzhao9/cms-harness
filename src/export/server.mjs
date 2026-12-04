@@ -3,8 +3,10 @@
 //     node standalone/server.mjs [port]          (port: 8080, or $PORT; it listens on 127.0.0.1, or on $HOST)
 //
 // What it does:
-// - Serves `site/` as a plain static host would: `/a` is `a.html`, `/a/` is `a/index.html`; an address with no file
-//   is answered by the `200.html` of its 端 (or of the site) when there is one, else by `404.html` with 404.
+// - Serves `site/` as the harness served the site: `/a` is `a.html` or `a/index.html`, `/a/` is `a/index.html`,
+//   `/a.css` is that file. With no file there, an address whose last part has no `.` is answered by the `200.html`
+//   of its 端 (or of the site) when there is one; a file that is not there by a few words; anything else by
+//   `404.html` with 404.
 // - Serves the uploads as the harness sent them (`UPLOADS`): a picture, a sound or a video as what it is; a PDF and
 //   any other file only as a download, so a visitor's file never acts as a page of the site.
 // - A front end wrapped into a 端 as it came (`system.json`'s `as_is`) was built for the root of an address: each is
@@ -45,6 +47,8 @@
 // - Members: no sign-in, no `members.*`, every 端 open to anyone (`INTERFACE.md` says who the harness let in): it
 //   listens on this machine alone unless `$HOST` says otherwise. The passwords in `data/people.json` are Argon2id
 //   hashes, which Node 22 cannot check without a package. Members' own files (`data/member-files/`) are not served.
+// - The content API (`/api/v1/…`: lists, records, changes, search, writes, uploads) stayed with the harness:
+//   `CONTENT-API.md` says what to answer. Here its addresses are pages that are not there (a write: 405).
 // - `signal` is dropped (there are no event streams or sockets here: their routes answer 501), `notify` is logged.
 // - `files.*`, `waits.*`, `ai.*`, `secrets.*`, `services.*`, `qr.svg`: the services and secrets stayed with the
 //   harness (`system.json` names them).
@@ -59,10 +63,12 @@
 //   refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as
 //   in the harness.
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
-//   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; `sql(…)` runs
-//   the first statement of its text and ignores what follows a `;`; a run has `setTimeout` and `clearTimeout`
-//   (ended with it), which the harness has not. On the site's port `/<端>/…` is sent to `http://<host>:<its port>/`:
-//   behind a proxy that opens one port, have the proxy send each 端's address to its port.
+//   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; a site with
+//   no `404.html` of its own has the harness's not-found page as one, which its own address (`/404.html`, `/404`)
+//   answers with 200, where the harness answered 404; `sql(…)` runs the first statement of its text and ignores
+//   what follows a `;`; a run has `setTimeout` and `clearTimeout` (ended with it), which the harness has not. On the
+//   site's port `/<端>/…` is sent to `http://<host>:<its port>/`: behind a proxy that opens one port, have the proxy
+//   send each 端's address to its port.
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -996,34 +1002,50 @@ function send(res, status, body, headers = {}) {
   res.end(text ? body : JSON.stringify(body));
 }
 
-const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8',
-  json: 'application/json', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif',
-  ico: 'image/x-icon', woff: 'font/woff', woff2: 'font/woff2', txt: 'text/plain; charset=utf-8', xml: 'application/xml', pdf: 'application/pdf', mp4: 'video/mp4', webmanifest: 'application/manifest+json' };
+// As the harness types a site file (`site::content_type`); a test holds the two together.
+const TYPES = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8',
+  jsx: 'text/javascript; charset=utf-8', ts: 'text/javascript; charset=utf-8', tsx: 'text/javascript; charset=utf-8', json: 'application/json; charset=utf-8',
+  map: 'application/json; charset=utf-8', webmanifest: 'application/manifest+json; charset=utf-8', svg: 'image/svg+xml; charset=utf-8', txt: 'text/plain; charset=utf-8',
+  md: 'text/markdown; charset=utf-8', xml: 'application/xml; charset=utf-8', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  avif: 'image/avif', ico: 'image/x-icon', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf', mp4: 'video/mp4', webm: 'video/webm',
+  mov: 'video/quicktime', pdf: 'application/pdf', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', eot: 'application/vnd.ms-fontobject',
+  wasm: 'application/wasm', csv: 'text/csv; charset=utf-8', zip: 'application/zip', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff' };
+// A file of the site as the harness sends one: to be checked again before it is used (`no-cache`).
 function serveFile(res, file, status = 200) {
-  res.writeHead(status, { 'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream' });
+  res.writeHead(status, { 'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-cache' });
   res.end(fs.readFileSync(file));
 }
-// `site/` (or a wrapped 端's folder, at the root of its own port) as a plain static host serves it.
-// The uploads are answered by `upload` alone: reached any other way (`%2F`, another case or `ſ` for `s` on a disk
-// that ignores them, `..`), they are not files of the site. The disk says where a name lands.
+// `site/` (or a wrapped 端's folder, at the root of its own port) as the harness serves the site (`pages::candidates`),
+// by the address as it came, not decoded (no file of a site has a `%` in its name): `/` and `/a/` are `index.html`
+// and `a/index.html`, `/a.css` is that file, `/a` is `a.html` or `a/index.html`.
+// The uploads are answered by `upload` alone: reached any other way (another case or `ſ` for `s` on a disk that
+// ignores them), they are not files of the site. The disk says where a name lands.
 const real = (p) => { try { return fs.realpathSync.native(p); } catch { return p; } };
 const UPLOADED = path.join(real(SITE), 'uploads').toLowerCase() + path.sep;
 function staticFile(res, address, end) {
   const root = path.join(SITE, end);
   const inside = (p) => (p.startsWith(root + path.sep) || p === root) && !real(p).toLowerCase().startsWith(UPLOADED);
-  const rel = decode(address).replace(/^\/+/, '');
-  const tries = rel === '' || rel.endsWith('/') ? [rel + 'index.html'] : [rel, rel + '.html', rel + '/index.html'];
+  const rel = address.replace(/^\/+/, '');
+  const tries = rel.includes('%') ? [] : rel === '' || rel.endsWith('/') ? [rel + 'index.html'] : rel.split('/').pop().includes('.') ? [rel] : [rel + '.html', rel + '/index.html'];
   for (const t of tries) {
     const p = path.join(root, t);
     if (inside(p) && isFile(p)) return serveFile(res, p);
   }
-  // The 200.html of the folder of a 端 the address is in, or else the site's.
+  // No file there. An address that names none is the 200.html's of the 端 it is in, or the site's.
+  const named = rel.replace(/\/+$/, '').split('/').pop().includes('.');
   const first = rel.split('/')[0];
   const fallback = path.join(root, !end && rel.includes('/') && isDir(path.join(root, first)) ? first : '', '200.html');
-  if (inside(fallback) && isFile(fallback)) return serveFile(res, fallback);
+  if (!named && inside(fallback) && isFile(fallback)) return serveFile(res, fallback);
+  // A file that is not there (a picture a page still names) gets a few bytes; anything else the not-found page.
+  if (named && !/\.html?$/.test(rel)) return words(res, 404, '没有这个文件。', 'no-cache');
   const missing = [path.join(root, '404.html'), path.join(SITE, '404.html')].find(isFile);
   if (missing) return serveFile(res, missing, 404);
-  send(res, 404, 'Not found');
+  words(res, 404, 'Not found', 'no-cache');
+}
+// Plain text as the harness sends it, kept as it says (`no-cache`), or as the browser likes.
+function words(res, status, said, cache) {
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', ...(cache && { 'cache-control': cache }) });
+  res.end(said);
 }
 // An upload as the harness sent it: only a name it gave (`<32 hex>.<extension>`), and never as a page.
 function upload(res, name) {
@@ -1063,15 +1085,20 @@ function body(req, max) {
 const loose = (s) => s.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
 
 async function answer(req, res, end) {
-  // The harness's shield refuses an address that climbs out of its folder before anything looks at it.
-  if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) return send(res, 403, '已拒绝访问。\nAccess refused.');
+  // The harness's shield refuses an address that climbs out of its folder before anything looks at it: a program
+  // (an API, a function, a route) reads why as JSON, a page's visitor as words.
+  if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) {
+    const asked = req.url.split('?')[0];
+    if (!(asked.startsWith('/api/') || asked === '/mcp' || asked.split('/').includes('_fn') || route(req.method, asked))) return words(res, 403, '已拒绝访问。\nAccess refused.');
+    res.writeHead(403, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ ok: false, error: '已拒绝访问。\nAccess refused.' }));
+  }
   const url = new URL(req.url, 'http://localhost');
   const segs = url.pathname.split('/').filter(Boolean);
   // A route takes the parts of its address as data, decoded, as the harness does (`/api/x/a%2Fb` gives `a/b`).
   const routed = route(req.method, url.pathname);
-  // Elsewhere each part is what the files and the function lookup see. One that does not decode, holds a slash, a
-  // backslash or a NUL, or is `.` or `..`, would step out of their rules: refused (the harness refuses a `%` in a
-  // file's name, so none of these reached anything there).
+  // Elsewhere each part is what the function lookup sees. One that does not decode, holds a slash, a backslash or a
+  // NUL, or is `.` or `..`, would step out of its rules: never looked up (the files go by the address as it came).
   const parts = segs.map((s) => { try { return decodeURIComponent(s); } catch { return null; } });
   const strange = !routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..');
   // The back end's folder is reached through its routes only.
@@ -1081,7 +1108,8 @@ async function answer(req, res, end) {
   const found = hidden ? null : routed ?? (file ? { file, params: {} } : null);
   // Only a function's address takes the body, as in the harness: anywhere else it is read to its end and dropped.
   const bytes = await body(req, found ? MAX_BODY : 0);
-  if (strange || hidden) return send(res, 404, '没有这个页面。');
+  // The harness answers its back end's folder so; another way to it is an address with no file.
+  if (segs[0] === '_server') return words(res, 404, '没有这个页面。');
   const reading = req.method === 'GET' || req.method === 'HEAD';
   if (!end && reading && WRAPPED.includes(segs[0]) && segs[1] !== '_fn') {
     const host = String(req.headers.host || 'localhost').replace(/:\d+$/, '');
@@ -1092,7 +1120,7 @@ async function answer(req, res, end) {
   if (!found) {
     if (own.includes('_fn')) return send(res, 404, { error: '没有这个功能。' });
     if (reading) return staticFile(res, url.pathname, end);
-    return send(res, 405, { error: 'Method not allowed' });
+    return words(res, 405, '网站页面只接受 GET 请求。');
   }
   if (found.route?.stream || found.route?.socket) return send(res, 501, { error: 'standalone/server.mjs 不提供事件流和 WebSocket：见这个文件的开头。' });
   if (!bytes) return send(res, 413, { error: `请求体太大：最多 ${MAX_BODY / 1048576} MB。` });

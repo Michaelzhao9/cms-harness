@@ -1809,3 +1809,30 @@ async fn what_a_stopped_take_out_left_beside_a_relative_target_is_swept() {
     done.unwrap();
     assert!(swept, "swept beside a relative target");
 }
+
+
+/// `standalone/server.mjs` types a site file as the harness does (`site::content_type`): every extension the
+/// harness names, as it names it, and no other.
+#[test]
+fn the_standalone_back_end_types_a_file_as_the_harness_does() {
+    let node = source("export/server.mjs");
+    let table = &node[node.find("const TYPES = {").unwrap() + "const TYPES = {".len()..];
+    let mut types: Vec<(String, String)> = table[..table.find("};").unwrap()]
+        .split(',')
+        .map(|pair| pair.trim().split_once(": ").unwrap_or_else(|| panic!("{pair}")))
+        .map(|(ext, kind)| (ext.to_string(), kind.trim_matches('\'').to_string()))
+        .collect();
+    types.sort();
+    let site = source("site.rs");
+    let arms = &site[site.find("pub fn content_type").unwrap()..];
+    let arms = &arms[..arms.find("_ =>").unwrap()];
+    let mut harness: Vec<(String, String)> = arms
+        .lines()
+        .filter_map(|l| l.split_once("=>"))
+        .flat_map(|(exts, _)| exts.split('|').map(|e| e.trim().trim_matches('"').to_string()))
+        .map(|ext| (ext.clone(), cms_harness::site::content_type(&format!("a.{ext}")).to_string()))
+        .collect();
+    harness.sort();
+    assert!(harness.len() > 30, "{harness:?}");
+    assert_eq!(types, harness);
+}
