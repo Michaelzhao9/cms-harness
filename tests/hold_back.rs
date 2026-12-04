@@ -329,3 +329,19 @@ async fn a_hold_moved_in_meets_no_un_hold_the_target_had_of_the_same_path() {
     ok(&app, &builder(), "move_end", json!({ "name": "shop", "to": "store", "confirm": "shop", "note": "拆出去" }));
     assert_held(&app, "/shop", "after the move into a system with a stale un-hold").await;
 }
+
+#[tokio::test]
+async fn x4_an_un_hold_one_person_drafts_is_not_published_by_another_who_cannot_change_the_settings() {
+    let app = common::app();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    publish_all(&app);
+    let who = cms_harness::auth::admin_actor("shop@test", "builder", Some(vec!["shop".into()]));
+    wrap_as(&app, &who, "shop", &project(CONFIG));
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["shop/notes.md", "shop/tool.js"], "note": "页面要用" }));
+    let p = ok(&app, &who, "publish", json!({ "note": "我的" }));
+    assert!(!p["published"].to_string().contains("un_held"), "{p}");
+    assert_eq!(status(&app, "/shop/").await, 200, "their page went live: {p}");
+    assert_held(&app, "/shop", "while the owner's un-hold waits for someone who can publish it").await;
+    publish_all(&app);
+    assert_eq!(status(&app, "/shop/config.json").await, 200, "the owner published it");
+}
