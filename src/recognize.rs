@@ -2337,9 +2337,43 @@ pub fn last_run(sys: &crate::System, end: &str) -> Value {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map_or(Value::Null, |(_, v)| v.clone())
 }
 
+/// Work a wrap left going behind its call: the field of its answer it fills, where its result comes, the run when
+/// it is a recognition (how far it got), and what to say if it broke.
+struct Behind {
+    field: &'static str,
+    rx: std::sync::mpsc::Receiver<Value>,
+    run: Option<std::sync::Arc<Run>>,
+    broke: &'static str,
+}
+
 thread_local! {
-    /// The recognition a wrap on this thread began, for `waited` to wait for once the call has let the writer go.
-    static BEGUN: std::cell::RefCell<Option<(std::sync::mpsc::Receiver<Value>, std::sync::Arc<Run>)>> = const { std::cell::RefCell::new(None) };
+    /// What a wrap on this thread left behind its call, for `waited` to wait for once the call has let the writer go.
+    static BEGUN: std::cell::RefCell<Vec<Behind>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Kept for `waited`; one of the same field left by a call never waited for is dropped.
+fn left_behind(b: Behind) {
+    BEGUN.with(|all| {
+        let mut all = all.borrow_mut();
+        all.retain(|x| x.field != b.field);
+        all.push(b);
+    });
+}
+
+/// `work` done behind a wrap's call on a thread of its own, as recognizing is: field `field` of the wrap's answer is
+/// what it gives, filled in by `waited` once the call has let the system's writer go, or said not finished
+/// (`finished: false`) after `BUDGET`. A panic in it is stopped there and said (`broke`).
+pub fn behind_call(field: &'static str, broke: &'static str, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(1);
+    match std::thread::Builder::new().name(field.into()).spawn(move || {
+        let _ = tx.send(work());
+    }) {
+        Ok(_) => {
+            left_behind(Behind { field, rx, run: None, broke });
+            json!({ "finished": false, "seconds": 0 })
+        }
+        Err(e) => json!({ "error": format!("{broke}（{e}）") }),
+    }
 }
 
 /// Recognizing after a wrap: begun here, done behind the wrap's call on a thread of its own (`behind`), which
@@ -2371,7 +2405,7 @@ pub fn after_wrap(app: &crate::App, sys: &crate::System, conn: &Connection, acto
     });
     match spawned {
         Ok(_) => {
-            BEGUN.with(|b| *b.borrow_mut() = Some((rx, task)));
+            left_behind(Behind { field: "recognized", rx, run: Some(task), broke: BROKE });
             json!({ "finished": false, "pages": 0, "seconds": 0 })
         }
         Err(e) => json!({ "error": format!("没能开始认网站：{e}") }),
@@ -2387,15 +2421,24 @@ pub fn waited(out: &mut Result<Value, String>) {
     waited_within(out, BUDGET);
 }
 
-/// `waited`, `budget` at most.
+/// `waited`, `budget` at most for all that was left behind together (the wrap's check, then recognizing).
 pub fn waited_within(out: &mut Result<Value, String>, budget: std::time::Duration) {
-    let Some((rx, run)) = BEGUN.with(|b| b.borrow_mut().take()) else { return };
+    let begun = BEGUN.with(|b| std::mem::take(&mut *b.borrow_mut()));
     let Ok(out) = out else { return };
-    out["recognized"] = match rx.recv_timeout(budget) {
-        Ok(found) => found,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => json!({ "finished": false, "pages": run.pages.load(std::sync::atomic::Ordering::SeqCst), "seconds": budget.as_secs() }),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => json!({ "error": BROKE }),
-    };
+    let until = std::time::Instant::now() + budget;
+    for b in begun {
+        out[b.field] = match b.rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            Ok(found) => found,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let mut late = json!({ "finished": false, "seconds": budget.as_secs() });
+                if let Some(run) = b.run {
+                    late["pages"] = json!(run.pages.load(std::sync::atomic::Ordering::SeqCst));
+                }
+                late
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => json!({ "error": b.broke }),
+        };
+    }
 }
 
 /// Recognizes surface `end` of `sys` behind a wrap's call: its files read on a reader, the work done holding no

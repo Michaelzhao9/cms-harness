@@ -134,7 +134,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<NewPage>("new_page", Scope::Structure, "新建一个网页（草稿，发布后上线），一开始就是这个端自己的样子：和它旁边的页面用同一个版式（extends 同一个 layout），或者照它首页的样子，头部、导航、页脚、字体颜色都一样，中间是空的，只有标题。title 是标题，address 是网址（/pricing、/teacher/help；系统 site 以外的系统要写在端的文件夹里）。返回文件路径（path）、网址（address）和写好的内容。要在中间放什么，再用 edit_site_file 改。"),
             spec::<EditSiteFile>("edit_site_file", Scope::Structure, "改一个网站文件里的一处，不用把整个文件重写一遍（草稿，发布后上线）：find 是文件里现有的一段文字，要一字不差；replace 是换成什么。find 必须只对上一处，对上多处时多带一点前后的文字，或者传 all: true 全部替换。改完的文件和 write_site_file 一样检查语法。打包过的大脚本、只改一个地址或一个词的时候用它；check_end 的 near 就是可以拿来当 find 的原文。"),
             spec::<DeleteSiteFile>("delete_site_file", Scope::Structure, "删除一个网站文件：从没发布过的立刻消失，已上线的在发布删除后才消失。"),
-            spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），每个文件原样放进来、一个字节都不改，拿出去时还是原来的样子：写在页面里的脚本留在页面里照常运行，页面不当模板读，从 / 开始的地址在端的网址下由服务器发出去时对上（端用自己的域名时什么都不动），脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）由系统的后端在同样的地址接住（_server/routes.json 加路由、_server/_fn/ 写函数；read_front_end 列出前端要的全部地址），自己管网址的项目由它的首页回答它里面的所有地址；没有页面用到的文件也放进来，列在 unreached 里；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，只有系统 site 有网站本身）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?system=...&end=...&title=...&note=...（system 不写是 site）。"),
+            spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），每个文件原样放进来、一个字节都不改，拿出去时还是原来的样子：写在页面里的脚本留在页面里照常运行，页面不当模板读，从 / 开始的地址在端的网址下由服务器发出去时对上（端用自己的域名时什么都不动），脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）由系统的后端在同样的地址接住（_server/routes.json 加路由、_server/_fn/ 写函数；read_front_end 列出前端要的全部地址），自己管网址的项目由它的首页回答它里面的所有地址；没有页面用到的文件也放进来，列在 unreached 里；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，只有系统 site 有网站本身）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过（很大的项目 10 秒内没查完时，check 是 {finished: false}：过一会儿用 check_end 查）。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?system=...&end=...&title=...&note=...（system 不写是 site）。"),
             spec::<ReadRecognized>("read_recognized", Scope::Read, "读一个端（end 留空是网站本身）认出来的内容：包进来以后系统自己认出的每组页面（lists：名字、页面数、字段和类型、前 rows 行的值，值按字段的 id 放；一个页面是一行；文字和选项字段带 values：看到过的值）、列出别的组的列表页（listings）、哪组都不属于的页面（other_pages）、每个图片文件被哪一行哪个字段用着、在多少个页面上、它的 sha256 和 size（pictures）、每个表单提交到哪里、带哪些字段（forms）、人改过却对不上这次认出来的那些（orphaned：那组页面或那个字段已经不在了，改的还留着）。包进来以后在后台接着认的：recognizing 是还在认（多少页、几秒了），认完怎么样在 last_run（lens：规则记下了；not_kept：为什么没记下；error：出的错）。规则在 _server/lens.json，人改过的名字和隐藏照着它；读的是草稿里现在的页面。什么都不写。"),
             spec::<CheckEnd>("read_front_end", Scope::Read, "读一个端（end 留空：这个系统所有的端）草稿里的前端文件，列出它要向后端请求的每个地址：脚本里 fetch、axios、xhr、EventSource 请求的，表单提交到的；每个带上方法（写明的是 sure，猜的是 guess）、怎么请求的（by：fetch、client 是 axios 这类库、helper 是项目自己封装的函数、form、link、stream、socket）、在哪些文件里、附近的代码（看它带什么、读回答里的哪些字段）。joined 是 true 的地址前面还拼了别的（bases 里列出的前缀，比如 /api）：真正请求的是前缀加地址，只有一个前缀时写在 full 里。outside 是前端里写着的别的服务器：是它原来的后端的话，在 _server/server.json 的 hosts 里写上它，由本系统来回答。照着它在 _server/ 里搭后端，前端一个字都不改。asks 是照着代码读的，不运行：打包压缩过的、地址全是拼出来的，会有漏的。seen 才是准的：有人在后台预览里把这个前端真的跑起来时它实际发出的每个请求（方法、地址、是哪个页面发的、发了几次、草稿现在接不接得住）；seen 是空的就请管理员在预览里把每个页面点一遍、能做的操作做一遍，再读一次。forget_seen: true 把记下的清掉重来（前端换过以后）。什么都不写。"),
             spec::<NoArgs>("check_system", Scope::Read, "检查这个系统在草稿里的后端（_server/），什么都不写：routes.json 里每个地址都有函数（stream 的地址除外）、每个地址都写进了 _server/interface.md、迁移按顺序在一个空数据库上做得成、_server/forms.json 里的表都有迁移建过。搭完或改完后端用它看一眼，problems 不是空的就先改好。"),
@@ -230,7 +230,7 @@ pub fn call_in(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: 
         None => dispatch(app, sys, conn, actor, name, args.clone()),
     };
     let mut out = if ON_READER.contains(&name) { run(&sys.read()) } else { run(&sys.conn()) };
-    // A wrap's answer waits for what is recognized in what came in only now, with the writer let go.
+    // A wrap's answer waits for its check and for what is recognized in what came in, with the writer let go.
     if name == "wrap_project" {
         crate::recognize::waited(&mut out);
     }
@@ -307,10 +307,10 @@ pub fn offered(actor: &Actor, name: &str) -> bool {
     actor.ends.is_none() || scoped::has(actor, name)
 }
 
-/// Tools that only read, on a reader's connection. (The checks and trial runs write and undo: those stay at the
-/// writer.)
-const ON_READER: [&str; 21] = [
-    "read_recognized", "list_collections", "get_collection", "get_record", "query_records", "aggregate_records", "list_pending", "list_versions", "list_releases",
+/// Tools that only read, on a reader's connection. (The other checks and the trial runs write and undo: those stay
+/// at the writer.)
+const ON_READER: [&str; 22] = [
+    "read_recognized", "check_end", "list_collections", "get_collection", "get_record", "query_records", "aggregate_records", "list_pending", "list_versions", "list_releases",
     "list_views", "get_site_notes", "get_site_settings", "list_site_files", "get_site_file", "list_members", "list_ends", "list_timers",
     "list_routines", "translation_status", "function_log", "list_services",
 ];

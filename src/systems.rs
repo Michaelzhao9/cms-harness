@@ -407,6 +407,11 @@ impl System {
         (pool.made, pool.idle.len(), pool.max)
     }
 
+    /// Whether its reads go apart from its writer: a database more than one connection can open, readers allowed.
+    pub fn has_readers(&self) -> bool {
+        self.readers.open.lock().unwrap_or_else(|e| e.into_inner()).is_some() && self.readers.lock().max > 0
+    }
+
     /// How many readers there may be (`HC_READERS`). With none, every read uses the writer.
     pub fn set_readers(&self, max: usize) {
         let mut pool = self.readers.lock();

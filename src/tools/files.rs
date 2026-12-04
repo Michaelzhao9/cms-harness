@@ -484,6 +484,8 @@ pub(super) fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| format!("zip_base64 不是有效的 base64：{e}。"))
 }
 
+const CHECK_BROKE: &str = "检查这个端的时候程序出了错（已经拦住了）：包进来的文件都在，用 check_end 再查一次。";
+
 pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, a: WrapProject) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let end = a.end.trim();
@@ -564,7 +566,16 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     out["written"] = json!(written);
     out["unchanged"] = json!(paths.len() - written);
     out["deleted"] = json!(deleted);
-    out["check"] = crate::wrap::check(app, sys, conn, end)?;
+    // Checking reads every page it looks at, and what each names: done behind the call on a reader, so that no
+    // write of the system waits for it (`recognize::behind_call`). A system with no readers (a database in memory,
+    // `HC_READERS=0`) reads on its writer whatever runs it: there it is done here, before recognizing begins.
+    out["check"] = match (app.shared(), app.system(&sys.name)) {
+        (Some(app), Some(sys)) if sys.has_readers() => {
+            let end = end.to_string();
+            crate::recognize::behind_call("check", CHECK_BROKE, move || crate::wrap::check(&app, &sys, &sys.read(), &end).unwrap_or_else(|e| json!({ "error": e })))
+        }
+        _ => crate::wrap::check(app, sys, conn, end)?,
+    };
     out["recognized"] = crate::recognize::after_wrap(app, sys, conn, actor, end, note);
     Ok(out)
 }

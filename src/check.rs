@@ -140,6 +140,8 @@ pub fn inspect(app: &App, sys: &crate::System, conn: &Connection, path: &str, st
         .count();
 
     let (mut links, mut files): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    // A page may name the same address a hundred thousand times (a menu): each is kept once, without a scan.
+    let mut seen: std::collections::HashSet<(bool, String)> = std::collections::HashSet::new();
     for t in &all {
         let (list, raw) = match t.name.as_str() {
             "a" => (&mut links, attr(t, "href")),
@@ -148,7 +150,7 @@ pub fn inspect(app: &App, sys: &crate::System, conn: &Connection, path: &str, st
             _ => continue,
         };
         if let Some(to) = raw.and_then(|r| target(path, &r)) {
-            if !list.contains(&to) {
+            if seen.insert((t.name == "a", to.clone())) {
                 list.push(to);
             }
         }

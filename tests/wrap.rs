@@ -807,3 +807,55 @@ async fn a_project_is_taken_into_another_system() {
         assert!(in_sys("shop", &path) && !in_sys("site", &path), "{end}");
     }
 }
+
+/// What a wrap leaves behind its call is waited for once the writer is let go: given when it is done in time, said
+/// not finished when it is not, said broken when it panicked; a wrap that failed waits for nothing.
+#[test]
+fn what_a_wrap_leaves_behind_its_call_is_waited_for_within_its_time() {
+    use cms_harness::recognize::{behind_call, waited_within};
+    use std::time::Duration;
+    let slow = || {
+        std::thread::sleep(Duration::from_millis(300));
+        json!({ "ok": true })
+    };
+    let waited = |budget: Duration| {
+        let mut out: Result<Value, String> = Ok(json!({}));
+        waited_within(&mut out, budget);
+        out.unwrap()["check"].clone()
+    };
+    behind_call("check", "broke", slow);
+    assert_eq!(waited(Duration::ZERO), json!({ "finished": false, "seconds": 0 }));
+    behind_call("check", "broke", slow);
+    assert_eq!(waited(Duration::from_secs(30)), json!({ "ok": true }));
+    behind_call("check", "broke", || panic!("on purpose, in a test"));
+    assert_eq!(waited(Duration::from_secs(30)), json!({ "error": "broke" }));
+    behind_call("check", "broke", slow);
+    let mut failed: Result<Value, String> = Err("no".into());
+    waited_within(&mut failed, Duration::from_secs(30));
+    assert_eq!(failed, Err("no".into()));
+}
+
+/// With readers, a wrap's check and `check_end` read apart from the writer: `check_end` answers while a write
+/// holds it, on a page that lists a collection too, and the wrap's answer has its whole check.
+#[test]
+fn checking_a_surface_waits_for_no_write() {
+    let app = pooled_app();
+    ok(&app, &builder(), "create_collection", json!({ "name": "news", "title": "新闻", "read": "public", "note": "建", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+    ok(&app, &builder(), "create_record", json!({ "collection": "news", "data": { "title": "开张" }, "note": "写" }));
+    publish_all(&app);
+    let wrapped = wrap(&app, "w", Some("W"), &[("index.html", b"<!doctype html><title>x</title><a href=\"gone.html\">gone</a>"), ("a.html", b"<p>a</p>")]);
+    assert_eq!(wrapped["check"]["ok"], false, "{}", wrapped["check"]);
+    assert!(has(&wrapped["check"], "broken_link", "gone"), "{}", wrapped["check"]);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<!doctype html><title>i</title><a href=\"/news\">news</a>", "note": "写" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "news.html", "content": "<!doctype html><title>n</title>{% for n in collection('news') %}<h2>{{ n.title }}</h2>{% endfor %}<a href=\"/gone\">x</a>", "note": "写" }));
+    let sys = app.site();
+    let held = sys.conn();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let a = app.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(cms_harness::tools::call(&a, &reader(), "check_end", json!({ "end": "" })));
+    });
+    let checked = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("check_end waited for the writer").unwrap();
+    drop(held);
+    assert!(has(&checked, "broken_link", "/gone") && checked["problems"].as_array().unwrap().len() == 1, "{checked}");
+}
