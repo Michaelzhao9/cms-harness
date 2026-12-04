@@ -1008,7 +1008,8 @@ pub struct ElementForm {
 }
 
 /// Removes an element from its template, puts a copy of it right after itself, or trades its place with the
-/// element before or after it. Hand edits of the elements that move go with them.
+/// element before or after it. Hand edits of the elements that move go with them. Answers where the element to
+/// select is now (`src`): the copy, or the one that moved; none for one taken out.
 pub async fn element_action(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<ElementForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
@@ -1019,13 +1020,15 @@ pub async fn element_action(app: Office, Extension(user): Extension<AdminUser>, 
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let mut what = what(&f.action, &path, &source, &tag);
-        let entry = if matches!(f.action.as_str(), "earlier" | "later") {
+        let (entry, now) = if matches!(f.action.as_str(), "earlier" | "later") {
             let (new, traded) = canvas::swap(&source, tag.n, f.action == "earlier").map_err(bad)?;
             // Kept with the entry, so that taking it back moves the style edits back the same way.
             what["traded"] = json!(traded);
             let entry = stage(&app, &conn, &user, &path, &new, &what)?;
             trade_canvas(&conn, &user, &path, traded)?;
-            entry
+            // Moved before its neighbour, it starts where that one did; after it, past all that one held.
+            let [at, _, held] = traded;
+            (entry, Some(if f.action == "earlier" { at } else { at + held }))
         } else {
             let (new, from, by) = canvas::restructure(&source, tag.n, f.action == "duplicate").map_err(bad)?;
             let entry = stage(&app, &conn, &user, &path, &new, &what)?;
@@ -1035,9 +1038,10 @@ pub async fn element_action(app: Office, Extension(user): Extension<AdminUser>, 
                 let doc = canvas::shift(doc, &path, from, by);
                 if copied { canvas::copy_edits(&doc, &path, tag.n, from, by.unsigned_abs(), &new) } else { doc }
             })?;
-            entry
+            // A copy starts right after its original: the first position that moved.
+            (entry, (f.action == "duplicate").then_some(from))
         };
-        done(&conn, json!({ "entry": entry }))
+        done(&conn, json!({ "entry": entry, "src": now.map(|n| format!("{path}#{n}")) }))
     })
     .await
 }

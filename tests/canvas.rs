@@ -154,13 +154,17 @@ async fn elements_are_copied_and_deleted_and_edits_move_with_them() {
 
     let (status, _, body) = post_form(&app, "/admin/canvas/element", Some(&s), &[("src", "index.html#5"), ("action", "duplicate")]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The copy is selected next: it starts after the two start tags of its original.
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["src"], "index.html#7", "{body}");
     let draft = ok(&app, &reader(), "get_site_file", json!({ "path": "index.html" }))["content"].as_str().unwrap().to_string();
     assert!(draft.contains("<section><h2>甲</h2></section><section><h2>甲</h2></section><p>乙</p>"), "{draft}");
     let canvas = cms_harness::changes::setting(&app.conn(), "canvas", true);
     assert!(canvas["els"].get("index.html#9").is_some(), "{canvas}");
 
-    let (status, _, _) = post_form(&app, "/admin/canvas/element", Some(&s), &[("src", "index.html#9"), ("action", "remove")]).await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/element", Some(&s), &[("src", "index.html#9"), ("action", "remove")]).await;
     assert_eq!(status, StatusCode::OK);
+    // What was taken out is not selected again.
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["src"], Value::Null, "{body}");
     let canvas = cms_harness::changes::setting(&app.conn(), "canvas", true);
     assert!(canvas["els"].as_object().is_none_or(|m| m.is_empty()), "{canvas}");
     let (status, _, _) = post_form(&app, "/admin/canvas/element", Some(&s), &[("src", "index.html#1"), ("action", "remove")]).await;

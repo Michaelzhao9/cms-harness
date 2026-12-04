@@ -1051,12 +1051,15 @@ function navTo(path) {
 // Loaded again without the `#…` of its address: set to the address it is already at with one, a browser only
 // scrolls and loads nothing, and the preview would go on showing what was there before the change.
 // The page comes back where it was scrolled to (`keepAt`: the preview is asked once it is ready), and the
-// preview dims a little until then (`reloading`, admin.css) so the swap is not a hard cut.
+// preview dims a little until then (`reloading`, admin.css) so the swap is not a hard cut. Loaded again after a
+// write, the element written to is selected again (`src`, where it is now, as the server said).
 let keepAt = null; // the address being loaded again
+let reselect = null; // what is selected again then
 const lit = () => stage?.classList.remove('reloading');
-function reloadFrames() {
+function reloadFrames(src = null) {
   const path = (page.path || stage?.dataset.path || '/').split('#')[0];
   keepAt = path;
+  reselect = typeof src === 'string' && src ? src : null;
   hellosAsked = 0;
   stage?.classList.add('reloading');
   for (const f of $$('[data-frame]')) {
@@ -1354,8 +1357,12 @@ onFrame((m) => {
     arrived?.();
     arrived = null;
     // Loaded again by this page, the same page goes back where it was scrolled to; any other starts at its top.
-    if (keepAt != null && String(m.path).split('#')[0] === keepAt) post({ type: 'hc:scroll-back' });
+    if (keepAt != null && String(m.path).split('#')[0] === keepAt) {
+      post({ type: 'hc:scroll-back' });
+      if (reselect) post({ type: 'hc:choose', src: reselect });
+    }
     keepAt = null;
+    reselect = null;
     // Opening another page is a step on the line, unless the line itself (or a change being shown) brought it.
     const shown = walking || want != null;
     if (walking) {
@@ -1515,7 +1522,8 @@ if (frame) {
           // Words written in a file other pages use too changed on each of them.
           if (out.pages > 1) toast(tr('改好了', 'Changed'), tr(`这段字写在 ${out.file} 里，${out.pages} 个页面都用它：它们一起改了。`, `These words are written in ${out.file}, which ${out.pages} pages use: they all changed.`));
           // New line breaks move the positions after them: the preview has to catch up.
-          if (out.reload) reloadFrames();
+          // Selected again, unless writing goes on in the paragraph Enter began or another was selected meanwhile.
+          if (out.reload) reloadFrames(goOn || csel?.src !== m.src ? null : m.src);
         })
         .catch((err) => {
           const was = typeof m.was === 'string' ? m.was.trim() : '';
@@ -1673,9 +1681,9 @@ async function canvasElement(action) {
   if (!csel) return;
   if (csel.group?.length && (action === 'remove' || action === 'duplicate')) return canvasElements(action);
   try {
-    await canvasSave('/admin/canvas/element', { src: csel.src, tag: csel.tag, action });
+    const out = await canvasSave('/admin/canvas/element', { src: csel.src, tag: csel.tag, action });
     closeBar();
-    reloadFrames();
+    reloadFrames(out.src);
   } catch (err) {
     toast(ELEMENT_FAILED[action](), err.message, true);
   }
@@ -2054,10 +2062,10 @@ if (cbar && frame) {
       else if (m.key === 'paste' && copied && copied.at === pageAddress()) {
         const kept = copied;
         canvasSave('/admin/canvas/element', { src: kept.src, tag: kept.tag, action: 'duplicate' })
-          .then(() => {
+          .then((out) => {
             closeBar();
             keepCopied = kept;
-            reloadFrames();
+            reloadFrames(out.src);
           })
           .catch((err) => toast(tr('没贴上', 'Not pasted'), err.message, true));
       }
@@ -2129,9 +2137,10 @@ if (cbar && frame) {
   $('[data-c-kind]', cbar).addEventListener('click', () => { if (csel?.drawn) post({ type: 'hc:scope', one: !csel.drawn.one }); });
   $('[data-c-reset]', cbar).addEventListener('click', async () => {
     if (!csel) return;
+    const { src } = csel;
     try {
-      await canvasSave('/admin/canvas/reset', { src: csel.src, tier: width(), page: pageAddress() });
-      reloadFrames();
+      await canvasSave('/admin/canvas/reset', { src, tier: width(), page: pageAddress() });
+      reloadFrames(src);
     } catch (err) {
       toast(tr('没恢复成', 'Not reset'), err.message, true);
     }
@@ -2144,21 +2153,23 @@ if (cbar && frame) {
     const file = cfile.files[0];
     cfile.value = '';
     if (!file || !csel) return;
+    const { src } = csel;
     try {
-      await canvasImage(csel.src, 'replace', file, csel.tag);
+      await canvasImage(src, 'replace', file, csel.tag);
       closeBar();
-      reloadFrames();
+      reloadFrames(src);
     } catch (err) {
       toast(tr('图片没换成', 'Image not replaced'), err.message, true);
     }
   });
   const saveLink = async () => {
     if (!csel) return;
+    const { src } = csel;
     try {
-      await canvasSave('/admin/canvas/link', { src: csel.src, tag: csel.tag, href: $('[data-c-href]', cbar).value });
+      await canvasSave('/admin/canvas/link', { src, tag: csel.tag, href: $('[data-c-href]', cbar).value });
       $('[data-c-linkmenu]', cbar).removeAttribute('open');
       closeBar();
-      reloadFrames();
+      reloadFrames(src);
     } catch (err) {
       toast(tr('链接没改成', 'Link not changed'), err.message, true);
     }
@@ -2659,7 +2670,7 @@ async function replaceFromLibrary() {
   try {
     await canvasImage(sel.src, 'replace', pic, sel.tag);
     closeBar();
-    reloadFrames();
+    reloadFrames(sel.src);
   } catch (err) {
     toast(tr('图片没换成', 'Image not replaced'), err.message, true);
   }
@@ -2880,7 +2891,7 @@ if (imged) {
       await canvasImage(e.src, 'replace', new File([blob], `edited.${e.png ? 'png' : 'jpg'}`, { type }), e.tag);
       imged.close();
       closeBar();
-      reloadFrames();
+      reloadFrames(e.src);
     } catch (err) {
       toast(tr('图片没换成', 'Image not replaced'), err.message, true);
     }

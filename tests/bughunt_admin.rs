@@ -69,15 +69,17 @@ async fn blocks_that_look_alike_keep_their_own_styles_when_they_trade_places() {
     post(&app, &s, "/admin/canvas/style", &[("src", &first), ("tag", "div"), ("prop", "color"), ("value", "#ff0000")]).await;
     let moved = post(&app, &s, "/admin/canvas/element", &[("src", &first), ("tag", "div"), ("action", "later")]).await;
     assert!(ok(&app, &reader(), "get_site_file", json!({ "path": "index.html" }))["content"].as_str().unwrap().contains("<h3>乙</h3></div><div class=\"card\"><h3>甲</h3>"));
-    // The card that was styled is the second one now.
+    // The card that was styled is the second one now, and it is the one selected next.
     let second = src_of(&app, "div", 1);
     assert_eq!(edited(&app), std::slice::from_ref(&second));
+    assert_eq!(moved["src"], second.as_str());
     // Taken back and done again, the style stays with its card.
     post(&app, &s, &format!("/admin/hand/{}/undo", moved["entry"]), &[]).await;
     assert_eq!(edited(&app), std::slice::from_ref(&first));
     post(&app, &s, &format!("/admin/hand/{}/redo", moved["entry"]), &[]).await;
     assert_eq!(edited(&app), std::slice::from_ref(&second));
-    post(&app, &s, "/admin/canvas/element", &[("src", &second), ("tag", "div"), ("action", "earlier")]).await;
+    let back = post(&app, &s, "/admin/canvas/element", &[("src", &second), ("tag", "div"), ("action", "earlier")]).await;
+    assert_eq!(back["src"], first.as_str());
     assert_eq!(edited(&app), [first]);
 }
 
