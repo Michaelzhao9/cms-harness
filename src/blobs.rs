@@ -28,8 +28,11 @@ pub fn on_disk(home: &Path) -> bool {
 /// still go (its upgrade floor); below the first reader, this release's rule (`ROWS`), the setting ignored.
 pub fn kept_why(home: &Path) -> (bool, String) {
     let set = std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk");
-    if by_setting(home, set) {
-        return (true, format!("设了 {SETTING}=disk：这个数据文件夹从此不再退回到 {FIRST_READER} 之前的版本"));
+    match by_setting(home, set) {
+        Ok(true) => return (true, format!("设了 {SETTING}=disk：这个数据文件夹从此不再退回到 {FIRST_READER} 之前的版本")),
+        // Set, and refused for a reason other than this program's version: said as it is, not advised again.
+        Err(e) if !rows_only() => return (false, format!("设了 {SETTING}=disk，但没能记下这个数据文件夹从此不再退回到 {FIRST_READER} 之前的版本：{e}")),
+        _ => {}
     }
     let floor = crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor);
     match floor {
@@ -67,9 +70,10 @@ pub fn start_lines(app: &crate::App) -> Vec<String> {
 
 /// The setting (`set`), taken at its word: the floor rises to `FIRST_READER` before a byte goes beside the database,
 /// so no release that would answer an error for such a file ever runs here. A program below `FIRST_READER` cannot
-/// raise it that far (it would keep itself out too), so there the setting does nothing.
-fn by_setting(home: &Path, set: bool) -> bool {
-    set && crate::upgrade::raise_floor(home, FIRST_READER).is_ok()
+/// raise it that far (it would keep itself out too), so there the setting does nothing. An error says why it did not
+/// take.
+fn by_setting(home: &Path, set: bool) -> Result<bool, String> {
+    if set { crate::upgrade::raise_floor(home, FIRST_READER).map(|()| true) } else { Ok(false) }
 }
 
 /// Why more than today's limits cannot come in while binaries go into rows (`on_disk` false): `what` says how
@@ -679,17 +683,22 @@ mod tests {
         let floor = || crate::upgrade::State::load(&home).unwrap().and_then(|s| s.floor);
         // A program below the first reader: no floor it may write keeps out a release that cannot read the files.
         crate::upgrade::as_version("0.6.1", || {
-            assert!(!by_setting(&home, true));
+            assert!(by_setting(&home, true).is_err());
             assert!(crate::upgrade::raise_floor(&home, FIRST_READER).is_err());
         });
         assert_eq!(floor(), None);
         crate::upgrade::as_version(FIRST_READER, || {
-            assert!(!by_setting(&home, false));
+            assert_eq!(by_setting(&home, false), Ok(false));
             assert_eq!(floor(), None);
-            assert!(by_setting(&home, true));
+            assert_eq!(by_setting(&home, true), Ok(true));
         });
         assert_eq!(floor().as_deref(), Some(FIRST_READER));
         assert!(on_disk(&home));
+        // A state that cannot be read: the setting is refused with why, which `kept_why` says instead of advising it.
+        let bad = home.join("bad");
+        std::fs::create_dir_all(bad.join("versions")).unwrap();
+        std::fs::write(bad.join("versions").join("state.json"), "not json").unwrap();
+        crate::upgrade::as_version(FIRST_READER, || assert!(by_setting(&bad, true).is_err_and(|e| e.contains("state.json"))));
         let _ = std::fs::remove_dir_all(&home);
     }
 }
