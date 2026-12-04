@@ -189,7 +189,7 @@ const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster"
 /// in a page or picture, the address attributes (`FOLLOWED`), each `url(…)` of its styles and every string of its
 /// scripts; in a style, its `url(…)`s; in a script, data or a manifest, its strings. Never an attribute of words
 /// (`alt`, `title`, `content`), a text, nor a comment. And the folder it reads them against itself: a page's own or
-/// its `<base>` (none for one on another host, so it reaches nothing), any other file's own.
+/// its `<base>` (none for one on another host or longer than a path, so it reaches nothing), any other file's own.
 fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts: &Hosts) -> Written {
     let mut out: Vec<String> = vec![];
     let mut modules: Vec<String> = vec![];
@@ -203,7 +203,8 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
             let lower = text.to_ascii_lowercase();
             let tags = tags(text);
             if let Some(a) = tags.iter().filter(|t| t.name == "base").find_map(|t| attrs(text, t).into_iter().find(|a| a.name == "href")) {
-                base = base.and_then(|own| resolve(&own, &crate::attach::unescape(&a.value), end, hosts)).map(|b| folder(&b).to_string());
+                // A base longer than any stored path is none: it would be copied to each file the page reaches.
+                base = base.and_then(|own| resolve(&own, &crate::attach::unescape(&a.value), end, hosts)).map(|b| folder(&b).to_string()).filter(|b| b.len() <= site::MAX_PATH);
             }
             for tag in &tags {
                 for a in attrs(text, tag) {
@@ -2003,5 +2004,21 @@ mod tests {
     fn a_page_under_a_base_reaches_from_that_base() {
         assert_eq!(held(&[("index.html", r#"<base href="/v2/"><script src="main.js"></script>"#), ("v2/main.js", ""), ("main.js", "")]), ["main.js"]);
         assert_eq!(held(&[("index.html", r#"<base href="https://cdn.example.com/"><script src="main.js"></script>"#), ("main.js", "")]), ["main.js"]);
+    }
+
+    #[test]
+    fn a_base_longer_than_any_path_is_no_base_and_its_page_reaches_nothing() {
+        // The review's page: a base of 2.5 MB and 2,000 scripts under it would copy that folder twice per script.
+        let page = format!(r#"<base href="/{}/">{}"#, "a".repeat(2_500_000), (0..2000).map(|n| format!(r#"<script src="/b{n}.js"></script>"#)).collect::<String>());
+        let wanted: HashSet<String> = (0..2000).map(|n| format!("b{n}.js")).collect();
+        assert!(addresses("index.html", &page, &wanted, "", &Hosts::default()).2.is_empty());
+        let mut files = vec![("index.html".to_string(), page)];
+        files.extend((0..2000).map(|n| (format!("b{n}.js"), String::new())));
+        let (out, cut) = unreached(&files, "", &Hosts::default(), MAX_REACH_WORK);
+        assert_eq!((out.len(), cut), (2000, false));
+        // A base as long as a path may be is still one.
+        let v = "v".repeat(site::MAX_PATH - 1);
+        let page = format!(r#"<base href="/{v}/"><script src="main.js"></script>"#);
+        assert_eq!(held(&[("index.html", &page), (&format!("{v}/main.js"), ""), ("main.js", "")]), ["main.js"]);
     }
 }
