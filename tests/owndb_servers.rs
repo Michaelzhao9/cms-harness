@@ -755,11 +755,44 @@ async fn a_commit_that_cannot_be_asked_after_in_time_is_said_unsure_and_found_la
             _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
         })
         .unwrap();
-        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), 2, "{}", kind.name);
+        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), (2, false), "{}", kind.name);
         let log = ok(&app, &builder(), "function_log", json!({})).to_string();
         assert!(log.contains("_fn/both") && log.contains("/api/other") && log.contains("harness 的改动"), "{}: {log}", kind.name);
         let (left, _) = db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap();
         assert_eq!(left[0]["n"], 0, "{}", kind.name);
-        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), 0, "{}", kind.name);
+        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), (0, false), "{}", kind.name);
+    }
+}
+
+/// Rows of commits come as fast as runs write (on MySQL one for each); the look takes them away as fast, a thousand
+/// and more at once, and finds a run whose harness half is missing among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_commits_are_taken_away_as_fast_as_they_come() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        // 1,500 of runs without the harness's data (MySQL writes those), 1,200 with it, all but one of those kept
+        // on the harness's side too.
+        let none: Vec<String> = (0..1500).map(|i| format!("('n{i}', NULL)")).collect();
+        let both: Vec<String> = (0..1200).map(|i| format!("('b{i}', 'GET /api/both')")).collect();
+        db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES {}, {}", none.join(", "), both.join(", "))).unwrap();
+        db.batch(match kind.name {
+            "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
+            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
+        })
+        .unwrap();
+        {
+            let site = app.site();
+            let conn = site.conn();
+            for i in 1..1200 {
+                conn.execute("INSERT INTO own_commits(id) VALUES (?1)", [format!("b{i}")]).unwrap();
+            }
+        }
+        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), (1, false), "{}", kind.name);
+        let (left, _) = db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap();
+        assert_eq!(left[0]["n"], 0, "{}", kind.name);
+        let here: i64 = app.site().conn().query_row("SELECT count(*) FROM own_commits", [], |r| r.get(0)).unwrap();
+        assert_eq!(here, 0, "{}", kind.name);
     }
 }

@@ -1632,44 +1632,52 @@ fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
 /// Finds the runs whose own database kept what they wrote while the harness's half of them was not kept: the
 /// harness stopped between the two commits, its own commit failed after the database's, or the database's answer
 /// was lost and it had kept them after all (`NotKept::Unknown`). Each is said in the function log and the server's
-/// log; then the rows of those commits are forgotten, here and there. How many were found. The server does this
-/// (`System::settle_when_due`). Not for a SQLite file: its commit gets an answer, and the window a stop of the
-/// harness between the two commits leaves on it is not looked for (the README says so).
-// ponytail: a thousand commits a look, the oldest first; the next look goes on with the rest.
-pub fn settle(sys: &crate::System) -> Result<usize, String> {
+/// log; then the rows of those commits are forgotten, here and there. How many were found, and whether rows were
+/// left for the next look (its time ran out). The server does this (`System::settle_when_due`). Not for a SQLite
+/// file: its commit gets an answer, and the window a stop of the harness between the two commits leaves on it is
+/// not looked for (the README says so).
+pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     if outside(&sys.name).is_none_or(|url| url.starts_with("sqlite:")) {
-        return Ok(0);
+        return Ok((0, false));
     }
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
     let mut app = connect_until(&sys.home, &sys.name, Some(until))?;
     app.stop_at(Some(until));
-    let rows = app.unsettled().map_err(|e| e.said)?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
     let mut found = 0;
-    {
-        let conn = sys.conn();
-        for r in rows.iter().filter(|r| r["run"].is_string()) {
-            let here = conn.query_row("SELECT count(*) FROM own_commits WHERE id = ?1", [r["id"].as_str().unwrap_or_default()], |r| r.get::<_, i64>(0));
-            if here.map_or(true, |n| n > 0) {
-                continue;
+    // A thousand at a time, the oldest first, while the time lasts.
+    loop {
+        let rows = app.unsettled().map_err(|e| e.said)?;
+        if rows.is_empty() {
+            return Ok((found, false));
+        }
+        let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+        {
+            let conn = sys.conn();
+            for r in rows.iter().filter(|r| r["run"].is_string()) {
+                let here = conn.query_row("SELECT count(*) FROM own_commits WHERE id = ?1", [r["id"].as_str().unwrap_or_default()], |r| r.get::<_, i64>(0));
+                if here.map_or(true, |n| n > 0) {
+                    continue;
+                }
+                found += 1;
+                let run = r["run"].as_str().unwrap_or_default();
+                let (method, path) = run.split_once(' ').unwrap_or(("", run));
+                let at = r["at"].as_str().unwrap_or_default();
+                eprintln!("system {}: the run {run} of {at} kept what it wrote to its own database, and not what it wrote to the harness's", sys.name);
+                let said = format!("{at} 的这次运行写进系统自己数据库的改动存下了，写进 harness 的改动（记录、会员、通知等）没有存下：harness 在两次提交之间停了，或者提交时和那个数据库断了线、它其实存下了。请对照系统自己的数据看要不要补上。");
+                let _ = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path, method, said.as_str()]);
             }
-            found += 1;
-            let run = r["run"].as_str().unwrap_or_default();
-            let (method, path) = run.split_once(' ').unwrap_or(("", run));
-            let at = r["at"].as_str().unwrap_or_default();
-            eprintln!("system {}: the run {run} of {at} kept what it wrote to its own database, and not what it wrote to the harness's", sys.name);
-            let said = format!("{at} 的这次运行写进系统自己数据库的改动存下了，写进 harness 的改动（记录、会员、通知等）没有存下：harness 在两次提交之间停了，或者提交时和那个数据库断了线、它其实存下了。请对照系统自己的数据看要不要补上。");
-            let _ = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path, method, said.as_str()]);
+        }
+        let marks = vec!["?"; ids.len()].join(", ");
+        app.run(&format!("DELETE FROM _hc_commits WHERE id IN ({marks})"), &ids, Want::Run).map_err(|e| e.said)?;
+        let ids: Vec<String> = ids.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        let _ = sys.conn().execute(&format!("DELETE FROM own_commits WHERE id IN ({marks}) OR at < datetime('now', '-7 days')"), crate::db::params_from_iter(ids));
+        if rows.len() < 1000 {
+            return Ok((found, false));
+        }
+        if std::time::Instant::now() >= until {
+            return Ok((found, true));
         }
     }
-    let marks = vec!["?"; ids.len()].join(", ");
-    app.run(&format!("DELETE FROM _hc_commits WHERE id IN ({marks})"), &ids, Want::Run).map_err(|e| e.said)?;
-    let ids: Vec<String> = ids.iter().filter_map(|v| v.as_str().map(String::from)).collect();
-    let _ = sys.conn().execute(&format!("DELETE FROM own_commits WHERE id IN ({marks}) OR at < datetime('now', '-7 days')"), crate::db::params_from_iter(ids));
-    Ok(found)
 }
 
 impl Drop for Own<'_> {

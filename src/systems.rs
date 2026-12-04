@@ -215,14 +215,15 @@ impl System {
     }
 
     /// Looks for them, when it is time: soon after `settle_soon`, then every hour, and a minute after a look that
-    /// did not get through.
+    /// did not get through or left rows for the next.
     pub fn settle_when_due(&self) {
         let now = std::time::Instant::now();
         if !self.settle_at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at <= now) {
             return;
         }
         let next = match crate::appdata::settle(self) {
-            Ok(_) => std::time::Duration::from_secs(3600),
+            Ok((_, false)) => std::time::Duration::from_secs(3600),
+            Ok((_, true)) => std::time::Duration::from_secs(60),
             Err(e) => {
                 eprintln!("system {}: the look at its own database's commits did not get through: {e}", self.name);
                 std::time::Duration::from_secs(60)

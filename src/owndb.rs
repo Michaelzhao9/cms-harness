@@ -177,7 +177,8 @@ pub trait Driver: Send {
         None
     }
     /// The rows of commits `ticket` wrote over a minute ago, the oldest first, at most a thousand: each with its
-    /// `id`, `run` (null for a run without the harness's data to keep) and `at`, as text.
+    /// `id`, `run` and `at`, as text. Those of runs without the harness's data to keep (`run` null, MySQL's) were only
+    /// to be asked after at once: older than a minute they are removed here instead.
     fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
         Ok(vec![])
     }
