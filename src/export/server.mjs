@@ -41,6 +41,9 @@
 // - An address that climbs out of its folder (`../`, encoded once or twice) is refused (403), as the harness's
 //   shield refuses it.
 // - A failure nobody waits for (a rejected promise no one awaits) is logged; it does not end the run.
+// - A run that never began goes to the next process, whatever ended the one it waited on. Run processes that cannot
+//   start (a database that will not open) are tried `START_TRIES` times, each later than the last; then the function
+//   addresses answer 503 and one line says why, until the next request tries again.
 // - A port it cannot listen on ends it, saying which.
 //
 // What it does not do (each throws, or is said below):
@@ -673,7 +676,14 @@ const spares = [];
 // The process taking runs now: the one writer. Runs are sent to it as they come, and it takes them in order, one at
 // a time, without waiting for this process between them.
 let writer = null;
-const fill = () => { while (spares.length < SPARES) spares.push(runner(SPARE_MB + KEEP_MB)); };
+const fill = () => { while (!down && spares.length < SPARES) spares.push(runner(SPARE_MB + KEEP_MB)); };
+// Run processes that ended before they were ready, in a row (a database that will not open, a Node without
+// `node:sqlite`): each tried again later than the last, and after `START_TRIES` none, until a request comes. The
+// runs waiting meanwhile are answered `DOWN` (503); why is said once.
+// ponytail: 3 tries a request, 200 ms then 400 ms apart; a process that is ready again ends it.
+const START_TRIES = 3;
+const DOWN = Symbol('down');
+let unready = 0, down = null, saidDown = null;
 // The options of Node's a run process is started with, those this Node takes. A later Node refuses one it no longer
 // knows ("bad option"), and no run process would start: the set is tried once at start, in a process that ends at
 // once, and when it is refused each is tried alone and the refused ones left out. Without `--expose-internals`
@@ -708,7 +718,11 @@ function runner(memory) {
   c.on('message', (m) => {
     if (m.ready) {
       me.ready = true;
+      unready = 0;
+      down = saidDown = null;
       tell(m.ready);
+    } else if (m.broken) {
+      me.broken = m.broken;
     } else if (m === 'start') {
       const job = me.sent[0];
       job.started = true;
@@ -732,8 +746,9 @@ function runner(memory) {
     if (job?.started && signal !== 'SIGKILL') console.error(`${path.relative(ROOT, job.file)}：${signal === 'SIGABRT' ? `用掉的内存超过了上限（${memory - KEEP_MB} MB），停下了。` : `运行它的进程意外结束了（${signal ?? code}）。`}`);
   });
   // `close` comes after the last of what it said was read. The run it was on failed, and its transaction went with
-  // it; the runs it never started go to the next process.
-  c.once('close', () => {
+  // it; the runs it never started go to the next process, at no cost to them: what ended it (a run of another's
+  // stopped at its time, a process holding too much, one killed) was not theirs.
+  c.once('close', (code, signal) => {
     if (writer === me) writer = null;
     if (spares.includes(me)) spares.splice(spares.indexOf(me), 1);
     const left = me.sent.splice(0);
@@ -742,8 +757,17 @@ function runner(memory) {
       job.timer = null;
     }
     if (left[0]?.started) left.shift().done(null);
-    fill();
-    for (const job of left) (job.tries++ < SPARES ? dispatch(job) : job.done(null));
+    const onward = () => {
+      if (down) return left.forEach((job) => job.done(DOWN));
+      fill();
+      for (const job of left) dispatch(job, job.alone && runner(job.alone));
+    };
+    if (me.ready) return onward();
+    if (++unready < START_TRIES) return setTimeout(onward, 100 * 2 ** unready);
+    down = me.broken ?? `进程结束了（${signal ?? code}）`;
+    if (saidDown !== down) console.error(`运行函数的进程起不来：${down}。先不再试了，函数的请求回答 503；下一个请求来时再试。`);
+    saidDown = down;
+    onward();
   });
   return me;
 }
@@ -768,6 +792,7 @@ function dispatch(job, to) {
     }
     to = writer;
   }
+  job.to = to;
   to.sent.push(job);
   to.c.send({ file: job.file, req: job.req, bytes: job.bytes, timeMs: job.timeMs });
   arm(to);
@@ -782,7 +807,12 @@ async function call(file, req, bytes, timeMs) {
   // The harness's room for a run: its own, and the request's body six times over (as text, parsed, as bytes).
   const memory = MEMORY_MB + Math.ceil((6 * bytes.length) / 1048576);
   while (alone) await alone;
-  const job = { file, req, bytes, timeMs, tries: 0 };
+  // The run processes would not start: a request tries again.
+  if (down) {
+    down = null;
+    unready = 0;
+  }
+  const job = { file, req, bytes, timeMs };
   const answered = new Promise((done) => (job.done = done));
   if (memory <= SPARE_MB) {
     inflight.add(answered);
@@ -793,10 +823,10 @@ async function call(file, req, bytes, timeMs) {
   let over;
   alone = new Promise((done) => (over = done));
   while (inflight.size) await Promise.all(inflight);
-  const me = runner(memory + KEEP_MB);
-  dispatch(job, me);
+  job.alone = memory + KEEP_MB;
+  dispatch(job, runner(job.alone));
   const out = await answered;
-  me.c.kill('SIGKILL');
+  job.to.c.kill('SIGKILL');
   alone = null;
   over();
   return out;
@@ -819,11 +849,16 @@ async function serve() {
   // gone and ends it, so that it does not go on holding the database.
   process.on('disconnect', () => process.exit(0));
   new Worker("const { workerData } = require('node:worker_threads'); setInterval(() => process.ppid !== workerData && process.kill(process.pid, 'SIGKILL'), 100);", { eval: true, workerData: process.ppid }).unref();
-  const { DatabaseSync } = await import('node:sqlite');
-  const appDb = path.join(ROOT, 'data', 'app.db'), contentDb = path.join(ROOT, 'data', 'collections.db');
-  db = new DatabaseSync(fs.existsSync(appDb) ? appDb : ':memory:');
-  db.exec('PRAGMA busy_timeout = 5000');
-  if (fs.existsSync(contentDb)) db.exec(`ATTACH DATABASE '${contentDb.replaceAll("'", "''")}' AS content`);
+  // What keeps it from ever taking a run is said to the server, once, not as a stack every time it is tried.
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const appDb = path.join(ROOT, 'data', 'app.db'), contentDb = path.join(ROOT, 'data', 'collections.db');
+    db = new DatabaseSync(fs.existsSync(appDb) ? appDb : ':memory:');
+    db.exec('PRAGMA busy_timeout = 5000');
+    if (fs.existsSync(contentDb)) db.exec(`ATTACH DATABASE '${contentDb.replaceAll("'", "''")}' AS content`);
+  } catch (e) {
+    return process.send({ broken: String(e?.message ?? e) }, () => process.exit(1));
+  }
   defs = new Map();
   try {
     for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
@@ -1227,6 +1262,7 @@ async function answer(req, res, end) {
   };
   const target = found.file ?? code(found.route.fn);
   const out = await call(target, JSON.stringify(run), bytes, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS);
+  if (out === DOWN) return send(res, 503, { error: '这个功能现在跑不了，请稍后再试。' });
   if (!out) return send(res, 500, { error: FAILED });
   res.writeHead(out.status, { 'cache-control': 'no-store', ...out.headers });
   res.end(req.method === 'HEAD' ? undefined : out.bytes);

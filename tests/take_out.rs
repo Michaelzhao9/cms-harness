@@ -1311,6 +1311,90 @@ async fn a_run_past_its_memory_ends_no_other_run_in_the_standalone_back_end() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A run pays only for what it did itself: one waiting on a process that another's run ended (stopped at its time,
+/// holding too much after it) goes on to the next process, however many times that happens before its turn.
+#[tokio::test]
+async fn a_run_that_never_began_goes_on_whatever_ended_the_processes_before_it() {
+    if !has_node("a_run_that_never_began_goes_on_whatever_ended_the_processes_before_it") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    let files = [
+        ("index.html", "<h1>店</h1>"),
+        ("_server/server.json", r#"{"run": {"time_ms": 400}}"#),
+        ("_fn/hang.js", "export default () => new Promise(() => {})"),
+        ("_fn/mark.js", "export default () => 'ran'"),
+    ];
+    for (path, content) in files {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("never-began");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    // A function that imports 4 MB of code: its process holds more than it may keep after every run, and is replaced.
+    std::fs::write(dir.join("back-end/_fn/_big.js"), format!("export const blob = '{}';", "x".repeat(4 << 20))).unwrap();
+    std::fs::write(dir.join("back-end/_fn/big.js"), "import { blob } from './_big.js';\nexport default () => blob.length;").unwrap();
+    let server = Standalone::start(&dir);
+    let port = server.port;
+    // Six runs stopped at their time, one after another, and three behind them.
+    let ask = |path: &'static str, after: u64| {
+        std::thread::sleep(std::time::Duration::from_millis(after));
+        std::thread::spawn(move || exchange(port, "GET", path, ""))
+    };
+    let hangs: Vec<_> = (0..6).map(|_| ask("/_fn/hang", 15)).collect();
+    let marks: Vec<_> = (0..3).map(|_| ask("/_fn/mark", 15)).collect();
+    for hang in hangs {
+        assert_eq!(hang.join().unwrap().0, 500);
+    }
+    for mark in marks {
+        assert_eq!(mark.join().unwrap(), (200, "\"ran\"".to_string()), "a run behind six that were stopped:\n{}", server.said());
+    }
+    let bigs: Vec<_> = (0..9).map(|_| ask("/_fn/big", 5)).collect();
+    for big in bigs {
+        assert_eq!(big.join().unwrap(), (200, (4 << 20).to_string()), "a run behind others whose process was replaced after each:\n{}", server.said());
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A run process that cannot start (here a database that will not open) is tried a few times and then no more: the
+/// functions answer 503, one line says why, and a request after the cause is gone runs.
+#[tokio::test]
+async fn a_run_process_that_cannot_start_is_tried_a_few_times_and_said_once() {
+    if !has_node("a_run_process_that_cannot_start_is_tried_a_few_times_and_said_once") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    for (path, content) in [("index.html", "<h1>店</h1>"), ("_fn/ok.js", "export default () => 'ok'")] {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("cannot-start");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let app_db = dir.join("data/app.db");
+    let kept = std::fs::read(&app_db).ok();
+    std::fs::write(&app_db, "这不是数据库").unwrap();
+    let server = Standalone::start(&dir);
+    let (status, body) = exchange(server.port, "GET", "/_fn/ok", "");
+    assert_eq!((status, body.contains("现在跑不了")), (503, true), "{body}\n{}", server.said());
+    assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "the site is still there");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let said = server.said();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    assert_eq!(server.said(), said, "nothing more is started while no request comes");
+    assert_eq!(said.matches("运行函数的进程起不来").count(), 1, "{said}");
+    assert!(!said.contains("    at "), "no stack for each try: {said}");
+    match kept {
+        Some(bytes) => std::fs::write(&app_db, bytes).unwrap(),
+        None => std::fs::remove_file(&app_db).unwrap(),
+    }
+    assert_eq!(exchange(server.port, "GET", "/_fn/ok", ""), (200, "\"ok\"".to_string()), "{}", server.said());
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The harness runs every function in a context of its own: nothing a run leaves behind is there in the next. The
 /// Node back end keeps its processes from one run to the next, and gives the same: each pair is a run that leaves
 /// something and a run that looks for it, asked of both.
