@@ -245,7 +245,14 @@ pub fn sweep(sys: &crate::System) -> Result<usize, String> {
         return Ok(0);
     }
     std::fs::write(files.join(SWEPT), b"").map_err(|e| failed(&files, e))?;
-    sweep_now(&sys.read(), &files, GRACE)
+    sweep_with(sys, GRACE, &mut |_| {})
+}
+
+/// `sweep_now` of system `sys`, its reader held only while what names a blob is read; `between` is called with each
+/// blob it takes, between its first look and its taking aside.
+pub fn sweep_with(sys: &crate::System, grace: Duration, between: &mut dyn FnMut(&Path)) -> Result<usize, String> {
+    let named = named(&sys.read())?;
+    sweep_named(&named, &sys.site_files(), grace, between)
 }
 
 /// Removes from `files` (a system's `site-files`) each blob that no row of `conn`, that system's database, names
@@ -257,6 +264,10 @@ pub fn sweep(sys: &crate::System) -> Result<usize, String> {
 /// a row is about to name: an old one the restore names is written again first, and the sweep looks at the time of
 /// what it takes once more after taking it aside.
 pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usize, String> {
+    sweep_named(&named(conn)?, files, grace, &mut |_| {})
+}
+
+fn sweep_named(named: &HashSet<BlobHash>, files: &Path, grace: Duration, between: &mut dyn FnMut(&Path)) -> Result<usize, String> {
     let older = |p: &Path, limit: Duration| modified(p).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > limit);
     let entries = |dir: &Path| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).filter_map(|e| Some((e.file_name().into_string().ok()?, e.path()))).collect()
@@ -282,7 +293,6 @@ pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usi
             let _ = std::fs::remove_file(&p);
         }
     }
-    let named = named(conn)?;
     let mut gone = 0;
     for (folder, dir) in entries(files) {
         if folder.len() != 2 || !dir.is_dir() {
@@ -293,6 +303,7 @@ pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usi
             if named.contains(&hash) || !older(&p, grace) {
                 continue;
             }
+            between(&p);
             // Taken aside, then its time read again there: a writer that put a new copy in its place before it was
             // taken (another process, a restore) made it new, and it goes back.
             let aside = files.join(TMP).join(format!("swept-{hash}-{:016x}", rand::random::<u64>()));

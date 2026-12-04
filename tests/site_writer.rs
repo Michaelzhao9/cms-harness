@@ -602,6 +602,100 @@ async fn a_zip_coming_in_in_parts_holds_its_room_from_the_start_open_ones_are_fe
     assert_eq!(std::fs::read_dir(app.site().site_files().join(".parts")).unwrap().count(), 2);
 }
 
+/// Whether `done` holds within ten seconds.
+fn soon(done: impl Fn() -> bool) -> bool {
+    let t = std::time::Instant::now();
+    while !done() {
+        if t.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn a_zip_is_read_hashed_and_on_the_disk_before_the_writer_is_taken() {
+    let app = open_app();
+    let sys = app.site();
+    let b64 = |zip: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(zip);
+    let page: &[u8] = b"<h1>w</h1><img src=\"/a.png\">";
+    let calls = [
+        ("wrap_project", wrap_args(&zip_of(&[("index.html", page), ("a.png", &picture(300_000, 21))])), 1),
+        ("upload_site_bundle", json!({ "zip_base64": b64(zip_of(&[("b.png", &picture(200_000, 22))])), "note": "x" }), 2),
+    ];
+    for (tool, args, blobs) in calls {
+        let held = sys.conn();
+        let call = {
+            let app = app.clone();
+            std::thread::spawn(move || cms_harness::tools::call(&app, &builder(), tool, args))
+        };
+        let early = soon(|| blobs_in(&sys.site_files()).0.len() == blobs);
+        drop(held);
+        call.join().unwrap().unwrap();
+        assert!(early, "{tool}: its bytes waited for the writer");
+    }
+}
+
+#[test]
+fn a_move_puts_the_bytes_in_before_it_takes_the_writers() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "b", "title": "乙", "note": "x" }));
+    let png = picture(400_000, 23);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "b/a.png", "content": base64::engine::general_purpose::STANDARD.encode(&png), "note": "x" }));
+    let site = app.site();
+    let held = site.conn();
+    let call = {
+        let app = app.clone();
+        std::thread::spawn(move || cms_harness::tools::call(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x" })))
+    };
+    let there = cms_harness::site::files_dir(&app.data_dir, "staff");
+    let early = soon(|| blobs_in(&there).0.len() == 1);
+    drop(held);
+    call.join().unwrap().unwrap();
+    assert!(early, "the bytes waited for the writers");
+    assert_eq!(std::fs::read(&blobs_in(&there).0[0]).unwrap(), png);
+}
+
+#[test]
+fn a_restore_packs_the_bytes_it_replaces_before_it_takes_the_writers() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let png = picture(2_500_000, 24);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": base64::engine::general_purpose::STANDARD.encode(&png), "note": "x" }));
+    let mut bytes = std::io::Cursor::new(vec![]);
+    cms_harness::backup::export(&app.ledger().conn(), &app.site().conn(), &app.data_dir, &mut bytes).unwrap();
+    let site = app.site();
+    let held = site.conn();
+    let call = {
+        let (app, bytes) = (app.clone(), bytes.into_inner());
+        std::thread::spawn(move || cms_harness::backup::restore_live(&app, &bytes))
+    };
+    let backups = app.data_dir.join("backups");
+    let packed = || std::fs::read_dir(&backups).into_iter().flatten().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("before-restore") && e.metadata().is_ok_and(|m| m.len() >= png.len() as u64));
+    let early = soon(packed);
+    drop(held);
+    call.join().unwrap().unwrap();
+    assert!(early, "the bytes waited for the writers");
+}
+
+#[test]
+fn the_sweep_lets_its_reader_go_once_it_knows_what_is_named_and_puts_back_what_was_written_again() {
+    let app = open_app();
+    let sys = app.site();
+    sys.set_readers(1);
+    let (_, at) = blob(&sys.site_files(), &picture(5000, 25), 40);
+    let mut free = false;
+    // Written again between the sweep's first look and its taking the file aside: it goes back.
+    let gone = cms_harness::blobs::sweep_with(&sys, cms_harness::blobs::GRACE, &mut |p| {
+        free = sys.read_now().is_some();
+        aged(p, Duration::ZERO);
+    })
+    .unwrap();
+    assert_eq!((gone, at.exists(), free), (0, true, true));
+}
+
 /// A body that says whether anything read a byte of it.
 fn watched() -> (axum::body::Body, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

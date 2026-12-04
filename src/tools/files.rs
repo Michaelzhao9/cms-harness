@@ -445,15 +445,63 @@ pub(super) fn delete_site_file(conn: &Connection, actor: &Actor, a: DeleteSiteFi
     Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
 }
 
-pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: &Actor, a: UploadSiteBundle) -> Result<Value, String> {
-    let note = check_note(&a.note)?;
+/// What a zip's own work made, done before the system's writer is taken (`tools::call_in`), which is then held
+/// for the rows only: the zip read, its binaries hashed and on the disk under their names, and (a wrap) the
+/// system held for it (`blobs::taking`).
+pub(super) enum Ready {
+    Wrap(crate::wrap::Wrapped, crate::blobs::Taking),
+    Bundle(Vec<(String, crate::site::Stored)>),
+}
+
+/// The work of tool `name` (`wrap_project`, `upload_site_bundle`) that needs no row of the system.
+pub(super) fn ready(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: &Value) -> Result<Ready, String> {
+    match name {
+        "wrap_project" => take_project(app, sys, actor, &parse(name, args.clone())?).map(|(w, one)| Ready::Wrap(w, one)),
+        _ => read_bundle(sys, &parse(name, args.clone())?).map(Ready::Bundle),
+    }
+}
+
+/// A bundle's files as their rows will hold them: where binaries go beside the database, each already there.
+fn read_bundle(sys: &crate::System, a: &UploadSiteBundle) -> Result<Vec<(String, crate::site::Stored)>, String> {
+    use std::io::Write;
+    check_note(&a.note)?;
     let files = crate::site::read_bundle(&zip_bytes(&a.zip_base64)?)?;
     if files.is_empty() {
         return Err("压缩包里没有文件。".into());
     }
+    let dir = crate::blobs::on_disk(&sys.home).then(|| sys.site_files());
+    let (mut out, mut put) = (vec![], vec![]);
+    for (path, content) in files {
+        let Some(dir) = dir.as_deref().filter(|_| crate::site::is_binary(&path)) else {
+            out.push((path, crate::site::Stored::Text(content)));
+            continue;
+        };
+        let bytes = crate::site::decode_binary(&content).ok_or_else(|| format!("站点文件“{path}”不是有效的 base64。"))?;
+        let mut w = crate::blobs::Writer::new(dir)?;
+        w.write_all(&bytes).map_err(|e| format!("写入“{path}”失败：{e}"))?;
+        let written = w.finish()?;
+        out.push((path, crate::site::Stored::Blob(written.blob.clone())));
+        put.push(written);
+    }
+    if let Some(dir) = dir {
+        crate::blobs::place(&dir, put)?;
+    }
+    Ok(out)
+}
+
+pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: &Actor, a: UploadSiteBundle, ready: Option<Ready>) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    let files = match ready {
+        Some(Ready::Bundle(files)) => files,
+        _ => read_bundle(sys, &a)?,
+    };
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
     crate::ends::check_inside(&sys.name, conn, &paths)?;
-    let canvas = follow_hand_edits(conn, files.iter().map(|(p, c)| Ok((p.as_str(), c.as_str()))), a.replace_hand_edits)?;
+    let texts = files.iter().filter_map(|(p, c)| match c {
+        crate::site::Stored::Text(t) => Some(Ok((p.as_str(), t.as_str()))),
+        crate::site::Stored::Blob(_) => None,
+    });
+    let canvas = follow_hand_edits(conn, texts, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let mut deleted = 0;
@@ -493,14 +541,18 @@ pub(super) fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
 
 const CHECK_BROKE: &str = "检查这个端的时候程序出了错（已经拦住了）：包进来的文件都在，用 check_end 再查一次。";
 
-pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, a: WrapProject) -> Result<Value, String> {
-    let note = check_note(&a.note)?;
+/// A project's zip read (`wrap::take`) for surface `a.end` of system `sys`, the system held for it.
+fn take_project(app: &App, sys: &crate::System, actor: &Actor, a: &WrapProject) -> Result<(crate::wrap::Wrapped, crate::blobs::Taking), String> {
+    check_note(&a.note)?;
     let end = a.end.trim();
+    if end.is_empty() && sys.name != SITE {
+        return Err(crate::ends::no_root(&sys.name));
+    }
     if !end.is_empty() {
         crate::ends::taken_elsewhere(app, &sys.name, end)?;
     }
     // One zip at a time into a system: two large ones would each have the disk's room to themselves.
-    let _one = crate::blobs::taking(sys)?;
+    let one = crate::blobs::taking(sys)?;
     // Binaries go beside the database as they are read, where this environment writes them there.
     let files = crate::blobs::on_disk(&sys.home).then(|| sys.site_files());
     let upload = a.upload.trim();
@@ -516,6 +568,17 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     if wrapped.files.is_empty() {
         return Err(format!("这个项目里没有一个文件能放进来：{}", wrapped.report["skipped"]));
     }
+    Ok((wrapped, one))
+}
+
+pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, a: WrapProject, ready: Option<Ready>) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    let end = a.end.trim();
+    let upload = a.upload.trim();
+    let (wrapped, _one) = match ready {
+        Some(Ready::Wrap(w, one)) => (w, one),
+        _ => take_project(app, sys, actor, &a)?,
+    };
     let paths: Vec<String> = wrapped.files.iter().map(|(p, _)| p.clone()).collect();
     // One page at a time: a text kept aside is read back only when it is its turn.
     let pages = wrapped.files.iter().filter(|(p, _)| p.ends_with(".html")).map(|(p, c)| {

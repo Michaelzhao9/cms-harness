@@ -224,12 +224,29 @@ pub fn call_in(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: 
     let actor = &Actor { ends: crate::systems::narrowed(&actor.ends, sys), ..actor.clone() };
     // What only reads runs on a reader: the assistant looking through a large collection holds up no write of the
     // site's (an order, a login). The rest takes its turn at the writer.
-    let run = |conn: &Connection| match crate::reach::Reach::of(conn, actor) {
+    let run = |conn: &Connection, ready: Option<Ready>| match crate::reach::Reach::of(conn, actor) {
         // An admin with surfaces of their own: only what is within them (`scoped`).
-        Some(reach) => scoped::call(app, sys, conn, actor, &reach, name, args.clone()),
-        None => dispatch(app, sys, conn, actor, name, args.clone()),
+        Some(reach) => scoped::call(app, sys, conn, actor, &reach, name, args.clone(), ready),
+        None => dispatch(app, sys, conn, actor, name, args.clone(), ready),
     };
-    let mut out = if ON_READER.contains(&name) { run(&sys.read()) } else { run(&sys.conn()) };
+    if ON_READER.contains(&name) {
+        return run(&sys.read(), None);
+    }
+    // A zip's own work (unzip, hashes, flushes) is done with the writer free, once the call is known to be
+    // within reach; the writer is then held for the rows only.
+    let ready = match name {
+        "wrap_project" | "upload_site_bundle" => {
+            {
+                let read = sys.read();
+                if let Some(reach) = crate::reach::Reach::of(&read, actor) {
+                    scoped::allowed(&read, &reach, name, &args)?;
+                }
+            }
+            Some(ready(app, sys, actor, name, &args)?)
+        }
+        _ => None,
+    };
+    let mut out = run(&sys.conn(), ready);
     // A wrap's answer waits for its check and for what is recognized in what came in, with the writer let go.
     if name == "wrap_project" {
         crate::recognize::waited(&mut out);
@@ -280,8 +297,8 @@ fn systems_tool(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Val
 pub(crate) fn call_on(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
     checked(actor, name)?;
     match crate::reach::Reach::of(conn, actor) {
-        Some(reach) => scoped::call(app, sys, conn, actor, &reach, name, args),
-        None => dispatch(app, sys, conn, actor, name, args),
+        Some(reach) => scoped::call(app, sys, conn, actor, &reach, name, args, None),
+        None => dispatch(app, sys, conn, actor, name, args, None),
     }
 }
 
@@ -384,7 +401,8 @@ fn parse<T: DeserializeOwned>(tool: &str, args: Value) -> Result<T, String> {
     Err(format!("“{tool}”的参数不正确，请按工具的参数说明修改（{first}）。"))
 }
 
-fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
+/// Runs tool `name` on `conn`, `ready` what was done for it before the writer was taken (`ready`).
+fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, name: &str, args: Value, ready: Option<Ready>) -> Result<Value, String> {
     match name {
         "list_collections" => parse::<NoArgs>(name, args).and_then(|_| list_collections(conn)),
         "get_collection" => get_collection(conn, parse(name, args)?),
@@ -598,13 +616,13 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             edit_site_file(conn, actor, a)
         }
         "delete_site_file" => delete_site_file(conn, actor, parse(name, args)?),
-        "upload_site_bundle" => upload_site_bundle(sys, conn, actor, parse(name, args)?),
+        "upload_site_bundle" => upload_site_bundle(sys, conn, actor, parse(name, args)?, ready),
         "wrap_project" => {
             let a: WrapProject = parse(name, args)?;
             if a.end.trim().is_empty() && sys.name != SITE {
                 return Err(crate::ends::no_root(&sys.name));
             }
-            wrap_project(app, sys, conn, actor, a)
+            wrap_project(app, sys, conn, actor, a, ready)
         }
         "read_recognized" => {
             let a: ReadRecognized = parse(name, args)?;

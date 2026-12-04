@@ -1813,7 +1813,7 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
         if f.is_dir() || is_junk(&name) {
             continue;
         }
-        declared += f.size();
+        declared = declared.saturating_add(f.size());
         entries.push((i, name, f.size()));
     }
     if entries.len() > MAX_ENTRIES {
