@@ -460,9 +460,7 @@ fn save_blocking(app: &Office, user: &AdminUser, table: &str, key: Option<&str>,
             Err(e) => retry(StatusCode::BAD_REQUEST, e),
         };
     };
-    // A row that cannot be read is no page, but for the Data pages' refusal through `odbc:`, said as it is.
-    let current = rows(app, user, json!({ "table": table, "action": "get", "key": key }))
-        .map_err(|e| if e == crate::appforms::NOT_THROUGH_ODBC { internal(e) } else { missing() })?;
+    let current = rows(app, user, json!({ "table": table, "action": "get", "key": key })).map_err(|_| missing())?;
     if posted.one("seen") != seen(&current) {
         return retry(StatusCode::CONFLICT, STALE.into());
     }

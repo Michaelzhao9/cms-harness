@@ -664,9 +664,11 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             if !crate::systems::reaches(actor, sys) {
                 return Err(crate::reach::NOT_THEIRS.into());
             }
-            // Told from the address alone, before anything is asked of the database.
-            if crate::appdata::outside(&sys.name).is_some_and(|u| u.split_once(':').is_some_and(|(scheme, _)| scheme == "odbc")) {
-                return Err(crate::appforms::NOT_THROUGH_ODBC.into());
+            // The Data pages and the assistant's `app_rows` alike, the one place they get their connection: not done
+            // through ODBC yet (yes/no and times are read and bound as other kinds), so refused, never half done. Told
+            // from the address alone, before anything is asked of the database.
+            if crate::appdata::outside(&sys.name).is_some_and(|u| u.starts_with("odbc:")) {
+                return Err("这个系统自己的数据库经 odbc: 连接，后台的数据页（和 app_rows）在上面还不能用；这些表可以在函数里读写。".into());
             }
             // The system's own database, whatever its kind: a connection of its own, not waited for past half a
             // minute.

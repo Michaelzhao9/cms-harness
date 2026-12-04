@@ -683,10 +683,6 @@ pub fn delete(app: &mut dyn Driver, unanswered: &After, actor: &Actor, t: &Table
 /// The most rows one change or deletion of many takes at once.
 pub const MAX_MANY: usize = 1000;
 
-/// Said of every read and write of the Data pages (`app_rows`) on a system whose own database is reached through
-/// `odbc:`: not done there yet (yes/no and times are read and bound as other kinds), so refused, never half done.
-pub const NOT_THROUGH_ODBC: &str = "这个系统自己的数据库经 odbc: 连接，后台的数据页（和 app_rows）在上面还不能用；这些表可以在函数里读写。";
-
 /// What a change of many rows does to each.
 pub enum Many<'a> {
     /// The same values in the columns named, and columns worked out from the row itself: each a SQL expression over

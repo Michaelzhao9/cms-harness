@@ -617,7 +617,8 @@ async fn a_system_reached_through_odbc_has_its_data_pages_refused_and_nothing_sa
     for path in ["/admin/d/products", "/admin/d/products/1", "/admin/d/products/1/delete", undo.as_str()] {
         let (status, _, page) = post_form(&app, path, Some(&s), &[("v.name", "不该存下"), ("changed", r#"["v.name"]"#)]).await;
         assert!(status.is_client_error() || status.is_server_error(), "{path}: {status}");
-        assert!(plain(&page), "{path}: {status} {page}");
+        // A save of a row the page could not show is no page (no form to send it from); the others say why.
+        assert!(path == "/admin/d/products/1" || plain(&page), "{path}: {status} {page}");
     }
     std::env::remove_var("HC_SYSTEM_DB_SITE");
     assert_eq!(rows(&app, json!({ "table": "products", "action": "list" })), before);
