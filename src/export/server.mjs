@@ -895,7 +895,12 @@ function scriptOf(acorn, walk, file, text) {
       Identifier(id, _, up) {
         const from = imports.get(id.name), parent = up[up.length - 2];
         if (!from || parent.type === 'UpdateExpression' || up.some((scope) => declares(walk, scope).has(id.name))) return;
-        edits.push([id.start, id.end, parent.type === 'Property' && parent.shorthand ? `${id.name}: ${from}` : from]);
+        // In brackets only after `new` (`new X()`, `new X.Y()`): `new __hc.get(…)()` would make `get` the constructor.
+        // Not everywhere: a line that began with one would be read as a call on the line before.
+        let k = up.length - 1;
+        while (up[k - 1].type === 'MemberExpression' && up[k - 1].object === up[k]) k--;
+        const called = up[k - 1].type === 'NewExpression' && up[k - 1].callee === up[k];
+        edits.push([id.start, id.end, parent.type === 'Property' && parent.shorthand ? `${id.name}: ${from}` : called ? `(${from})` : from]);
       },
     });
   }
