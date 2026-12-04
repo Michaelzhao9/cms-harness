@@ -223,7 +223,7 @@ pub enum Mode {
 /// fields spends a few tens of thousands; this stops a runaway loop after well under a second.
 pub const FUEL: u64 = 2_000_000;
 /// Content and file lookups one render may make.
-const MAX_ASKS: usize = 1_000;
+pub(crate) const MAX_ASKS: usize = 1_000;
 
 /// Built-in templates for routes no site file serves. `_hc/` paths are reserved, so a site file cannot shadow them.
 const FALLBACKS: [(&str, &str); 5] = [

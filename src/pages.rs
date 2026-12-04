@@ -681,7 +681,7 @@ impl Visit<'_> {
 
 /// Transpiled scripts by content hash: a file is transpiled once per version, not per request.
 // ponytail: an unbounded-ish map cleared at 256 entries; an LRU if sites churn through many script versions.
-fn transpiled(name: &str, source: &str) -> Result<Arc<str>, String> {
+pub(crate) fn transpiled(name: &str, source: &str) -> Result<Arc<str>, String> {
     static CACHE: LazyLock<Mutex<HashMap<String, Arc<str>>>> = LazyLock::new(Default::default);
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     let key = hex::encode(Sha256::digest(format!("{ext}\0{source}")));

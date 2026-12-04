@@ -107,12 +107,12 @@ pub enum Submitter {
 }
 
 /// A visitor is anyone: a few writes an hour, by address.
-const PUBLIC_PER_HOUR: i64 = 20;
+pub(crate) const PUBLIC_PER_HOUR: i64 = 20;
 /// A member signed up and can be shut out, so their writes are limited for real use, bursts and all (a teacher
 /// grading a class at a sitting, a chat): this many a minute, and an hour. (The shield's per-member request count,
 /// 240 a minute, sits above the minute's.)
-const MEMBER_PER_MINUTE: i64 = 120;
-const MEMBER_PER_HOUR: i64 = 2000;
+pub(crate) const MEMBER_PER_MINUTE: i64 = 120;
+pub(crate) const MEMBER_PER_HOUR: i64 = 2000;
 pub const MAX_SUBMIT_BYTES: usize = 64 * 1024;
 
 fn db(e: crate::db::Error) -> String {

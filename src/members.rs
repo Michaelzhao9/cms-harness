@@ -14,8 +14,8 @@ pub const MIN_PASSWORD: usize = 10;
 /// `members.setPassword`: a staff screen handing out accounts). Shorter than what a stranger signing up must
 /// pick: who gets such an account is decided by the function, and guesses at a login are still counted.
 pub const MIN_SET_PASSWORD: usize = 6;
-const MAX_SIGNUPS_PER_HOUR: i64 = 10;
-const MAX_SIGNUPS_ALL_PER_HOUR: i64 = 600;
+pub(crate) const MAX_SIGNUPS_PER_HOUR: i64 = 10;
+pub(crate) const MAX_SIGNUPS_ALL_PER_HOUR: i64 = 600;
 pub const BAD_LOGIN: &str = "邮箱或密码不正确。";
 pub const LOCKED: &str = "这个账号密码错了好几次，请过 5 分钟再试。";
 /// A right password for an account that is turned off.
@@ -50,7 +50,7 @@ impl Member {
 
 /// Attribute names a member cannot carry: what the member already is, and what must never be readable.
 const NOT_ATTRIBUTES: [&str; 8] = ["id", "email", "name", "password", "password_hash", "status", "end", "tags"];
-const MAX_ATTRIBUTES: usize = 30;
+pub(crate) const MAX_ATTRIBUTES: usize = 30;
 
 /// Whether `key` may name an attribute.
 pub fn attribute_name(key: &str) -> bool {

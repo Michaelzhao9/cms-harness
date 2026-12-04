@@ -510,17 +510,17 @@ fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], vie
 
 /// Live streams open at once, on this server.
 static STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const MAX_STREAMS: usize = 1000;
+pub(crate) const MAX_STREAMS: usize = 1000;
 /// And how many of them one client may hold (an address, as the shield counts it): as many as the connections an
 /// address may have open, so one client cannot take every slot and a classroom behind one address still fits.
-const MAX_STREAMS_EACH: usize = 64;
+pub(crate) const MAX_STREAMS_EACH: usize = 64;
 static STREAMS_OF: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// How often a stream looks for changes, and how long one stays open before the browser is made to come again.
-const STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const STREAM_LIFE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// How long a stream that has used up its client's budget of records waits before it hands out more: the shield's
 /// minute.
-const STREAM_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const STREAM_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One of `STREAMS`, given back when the stream ends. A system's stream routes take theirs here too (`web::func`).
 pub(crate) struct Slot(String);

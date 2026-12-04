@@ -531,8 +531,8 @@ pub struct Totals {
 
 /// Groups one answer lists unless asked for more, and the most it may be asked for. An answer always says how
 /// many groups there are (`group_total`), so a list cut short is never taken for the whole.
-const GROUPS: usize = 100;
-const MAX_GROUPS: usize = 1000;
+pub(crate) const GROUPS: usize = 100;
+pub(crate) const MAX_GROUPS: usize = 1000;
 
 /// How many records `q` matches and the sums, averages, smallest and largest of the number fields asked for,
 /// in all or by group: `{count, sum: {field: n}, …}` or `{count, group_total, groups: [{value, count, sum: {…}}, …]}`.

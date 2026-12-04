@@ -203,7 +203,7 @@ fn match_expr(q: &str) -> Option<String> {
 }
 
 /// How many of a word's newest matches are ranked when it has more (`search_in`).
-const NEWEST: i64 = 5000;
+pub(crate) const NEWEST: i64 = 5000;
 
 /// A hit: the record, its collection, and a short piece of text around the first match.
 #[derive(Debug, Clone)]

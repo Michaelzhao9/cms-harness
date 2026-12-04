@@ -30,9 +30,9 @@ pub const MAX_LEN: usize = 500;
 
 const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.end、member.属性、'标签' in member.tags、now、today、exists(集合, 条件)";
 /// How many times one rule may look elsewhere: each `exists` and each step along a relation is a query of its own.
-const MAX_REACH: usize = 4;
+pub(crate) const MAX_REACH: usize = 4;
 /// Values an `in [...]` may list.
-const MAX_LIST: usize = 20;
+pub(crate) const MAX_LIST: usize = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {

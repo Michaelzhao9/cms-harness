@@ -113,8 +113,8 @@ pub async fn routed(app: Shared, req: Request, func_path: String, params: serde_
 }
 
 /// The largest message a socket takes, and the most it takes from one connection in a second: more ends it.
-const MAX_MESSAGE: usize = 64 * 1024;
-const MESSAGES_A_SECOND: u32 = 20;
+pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
+pub(crate) const MESSAGES_A_SECOND: u32 = 20;
 
 /// The request's headers and cookies as a script sees them (`func::hidden_header`, `func::cookie_header`): a header
 /// sent twice as one value.

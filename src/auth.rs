@@ -114,7 +114,7 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
 /// for this address alone. A whole office shares one address, so one person getting their password wrong a few
 /// times must not keep everyone else out (it used to: five wrong passwords from anyone locked the address).
 pub const MAX_FAILURES: i64 = 5;
-const PAIR_MINUTES: i64 = 5;
+pub(crate) const PAIR_MINUTES: i64 = 5;
 /// Failed logins one client address may make in 15 minutes over all accounts together: past this it is locked
 /// out whatever it tries (someone working through a list of accounts).
 pub const ADDRESS_FAILURES: i64 = 30;
@@ -123,8 +123,8 @@ pub const ADDRESS_FAILURES: i64 = 30;
 pub const EMAIL_CEILING: i64 = 50;
 /// Past the ceiling one attempt on the email is checked every `SLOW_STEP` seconds, each waiting its turn; one
 /// that would wait longer than `MAX_WAIT` is turned away with `BUSY`, uncounted.
-const SLOW_STEP: i64 = 2;
-const MAX_WAIT: i64 = 30;
+pub(crate) const SLOW_STEP: i64 = 2;
+pub(crate) const MAX_WAIT: i64 = 30;
 /// Said to an attempt that would wait too long for its turn.
 pub const BUSY: &str = "这个邮箱正被很多地址尝试登录，请过半分钟再试。";
 
@@ -222,7 +222,7 @@ pub async fn begin<T: Send + 'static>(first: impl Fn() -> Result<T, String> + Se
 pub static HASHING_KNOWN: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
 
 /// How many browsers an account is known by: the newest.
-const DEVICES: i64 = 10;
+pub(crate) const DEVICES: i64 = 10;
 /// How long a browser stays known after it was left its token.
 pub const DEVICE_DAYS: i64 = 180;
 

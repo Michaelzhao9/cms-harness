@@ -40,7 +40,7 @@ pub const ROUTES: &str = "_server/routes.json";
 /// Where the migrations are.
 pub const MIGRATIONS: &str = "_server/migrations/";
 /// Most routes one system may have.
-const MAX_ROUTES: usize = 500;
+pub(crate) const MAX_ROUTES: usize = 500;
 /// Most rows `sql(…)` hands back at once.
 pub const MAX_ROWS: usize = 1000;
 /// Most rows `sql.many(…)` takes in one call.

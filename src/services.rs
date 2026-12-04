@@ -25,8 +25,8 @@ CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, base TEXT NOT NULL, a
 const MAX_SERVICES: i64 = 20;
 /// How long one call may take, and how much it may send and get back.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_SENT: usize = 256 * 1024;
-const MAX_ANSWER: usize = 1024 * 1024;
+pub(crate) const MAX_SENT: usize = 256 * 1024;
+pub(crate) const MAX_ANSWER: usize = 1024 * 1024;
 
 /// How the key goes on a request: (kind, what the settings page calls it).
 pub const AUTH: [(&str, &str); 5] = [

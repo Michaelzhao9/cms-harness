@@ -36,11 +36,11 @@ pub fn upgrade(conn: &Connection) -> crate::db::Result<()> {
 /// The drafted option holding the list.
 pub const KEY: &str = "timers";
 /// How often the loop looks for timers that are due.
-const ROUND: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const ROUND: std::time::Duration = std::time::Duration::from_secs(30);
 /// A job that answers `again: true` is run again at once, this many times a round at most.
-const MAX_AGAIN: usize = 20;
+pub(crate) const MAX_AGAIN: usize = 20;
 /// Each run holds the database for up to half a second.
-const MAX_TIMERS: usize = 20;
+pub(crate) const MAX_TIMERS: usize = 20;
 const DAY: i64 = 24 * 60;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]

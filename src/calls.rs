@@ -251,7 +251,7 @@ pub(crate) const BUSY: &str = "这个系统现在太忙，请稍后再试。";
 /// busy too, where it used to wait.
 // ponytail: tokio's default pool written in, and four systems stuck at once still take every thread; read the
 // pool's size from the runtime and take a share of what is free if systems get stuck together.
-const SHARE: usize = 512 / 4;
+pub(crate) const SHARE: usize = 512 / 4;
 
 /// One of the server's threads, held by one of a system's function runs (`SHARE`), or by one of its requests
 /// waiting for a reader (`web::reading`); given back when dropped.

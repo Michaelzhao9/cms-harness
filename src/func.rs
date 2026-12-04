@@ -47,14 +47,14 @@ CREATE TABLE IF NOT EXISTS fn_log(id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAU
 pub const DIR: &str = "_fn";
 /// One run may take this long, the data calls it makes included.
 pub const TIME: Duration = Duration::from_millis(500);
-const MEMORY: usize = 32 * 1024 * 1024;
-const STACK: usize = 512 * 1024;
+pub(crate) const MEMORY: usize = 32 * 1024 * 1024;
+pub(crate) const STACK: usize = 512 * 1024;
 /// Data calls one run may make.
 pub const MAX_CALLS: u32 = 200;
 /// How many messages one run may send to the builder's Notifications destinations.
-const MAX_NOTIFY: u32 = 5;
+pub(crate) const MAX_NOTIFY: u32 = 5;
 /// How many requests one run may send to the services a builder registered (Outside services).
-const MAX_SERVICE_CALLS: u32 = 5;
+pub(crate) const MAX_SERVICE_CALLS: u32 = 5;
 /// The body a member's assistant may send a function (`assistant`): what a model writes is small.
 pub const MAX_BODY: usize = 64 * 1024;
 /// The request body a function takes unless its system says otherwise (`appdata::max_body`), and the most a system
@@ -62,21 +62,21 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const BODY: usize = 20 * 1024 * 1024;
 pub const MAX_SET_BODY: usize = 512 * 1024 * 1024;
 /// The most of an uploaded file `files.text` reads as text.
-const MAX_FILE_TEXT: usize = 4 * 1024 * 1024;
-const MAX_REPLY: usize = 16 * 1024 * 1024;
-const MAX_LOG_LINES: usize = 50;
+pub(crate) const MAX_FILE_TEXT: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_REPLY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_LOG_LINES: usize = 50;
 /// Runs kept in the log.
-const LOG_ROWS: i64 = 500;
+pub(crate) const LOG_ROWS: i64 = 500;
 
 /// What the visitor sees when a function fails: the script's own words are for the log.
 pub const FAILED: &str = "这个功能出错了，请稍后再试。";
 
 /// What one function may import, all told: this many files and this much source.
-const MAX_MODULES: usize = 30;
-const MAX_MODULE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_MODULES: usize = 30;
+pub(crate) const MAX_MODULE_BYTES: usize = 1024 * 1024;
 
 /// How far above an address a function is looked for.
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 
 /// Whether a site path (no leading slash) is inside a functions folder.
 pub fn is_fn_path(rel: &str) -> bool {
@@ -579,8 +579,8 @@ type Signals = std::collections::HashMap<std::path::PathBuf, tokio::sync::broadc
 static SIGNALS: std::sync::LazyLock<std::sync::Mutex<Signals>> = std::sync::LazyLock::new(Default::default);
 
 /// Signals a run may send, and how large each may be.
-const MAX_SIGNALS: usize = 20;
-const MAX_SIGNAL_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_SIGNALS: usize = 20;
+pub(crate) const MAX_SIGNAL_BYTES: usize = 16 * 1024;
 
 /// Where the signals of `sys` are sent and heard: those of kept runs, or (`preview`) those of the trial runs an
 /// admin's preview frame asks for, which are a place of their own that no visitor's connection listens at.
@@ -2079,7 +2079,7 @@ pub(crate) struct TryRequests {
 }
 
 /// The most requests one `try_requests` runs.
-const MAX_CHAIN: usize = 12;
+pub(crate) const MAX_CHAIN: usize = 12;
 
 /// What a trial request is run by: the function file and its source, what the route took from the address, how
 /// long the route lets it run, and the route as written when it came by one.

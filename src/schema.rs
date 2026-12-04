@@ -404,7 +404,7 @@ fn pos_int(v: &Value) -> bool {
     v.as_u64().is_some_and(|n| n > 0)
 }
 
-const MAX_ITEMS: usize = 1000;
+pub(crate) const MAX_ITEMS: usize = 1000;
 
 /// The value for error messages: at most 50 characters.
 fn show(v: &Value) -> String {

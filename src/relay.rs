@@ -34,18 +34,18 @@ CREATE TABLE IF NOT EXISTS fn_secrets(name TEXT PRIMARY KEY, sealed TEXT NOT NUL
 ";
 
 /// Waits one system may keep.
-const MAX_WAITS: i64 = 50;
+pub(crate) const MAX_WAITS: i64 = 50;
 /// What may be waiting to be carried out for the assistants of one system.
-const MAX_ASKS: i64 = 100;
+pub(crate) const MAX_ASKS: i64 = 100;
 /// A wait's spec, a secret's value, an ask: at most this much, as JSON.
-const MAX_SPEC: usize = 32 * 1024;
+pub(crate) const MAX_SPEC: usize = 32 * 1024;
 /// A file handed to an assistant (`say`'s `files`): at most this large, fetched within `services::LONGEST`.
 const MAX_FILE: usize = crate::media::MAX_BYTES;
 /// After an answer, the next request goes out this much later; after a failure to reach the service, `AFTER_FAULT`;
 /// after the function itself failed, `AFTER_FAILED`.
-const AFTER_ANSWER: Duration = Duration::from_millis(300);
-const AFTER_FAULT: Duration = Duration::from_secs(5);
-const AFTER_FAILED: Duration = Duration::from_secs(30);
+pub(crate) const AFTER_ANSWER: Duration = Duration::from_millis(300);
+pub(crate) const AFTER_FAULT: Duration = Duration::from_secs(5);
+pub(crate) const AFTER_FAILED: Duration = Duration::from_secs(30);
 
 fn db(e: crate::db::Error) -> String {
     format!("读写数据库失败：{e}")

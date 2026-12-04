@@ -27,9 +27,9 @@ pub const EVENTS: [(&str, &str); 8] = [("submit", "有人提交了内容"), ("pu
 const MAX_HOOKS: i64 = 10;
 /// How many messages may wait for one destination; more are not written down.
 // ponytail: a flood of forms loses its tail instead of queueing without end; count what was dropped if anyone asks.
-const MAX_WAITING: i64 = 100;
-const TRIES: i64 = 3;
-const MAX_TEXT: usize = 2000;
+pub(crate) const MAX_WAITING: i64 = 100;
+pub(crate) const TRIES: i64 = 3;
+pub(crate) const MAX_TEXT: usize = 2000;
 /// How often the server sends what waits. One message a round for each destination: 20 a minute, WeCom's limit.
 pub const ROUND: Duration = Duration::from_secs(3);
 
