@@ -46,7 +46,8 @@ fn publish(app: &Shared, targets: &[&str]) -> Value {
     ok(app, &builder(), "publish", json!({ "targets": targets, "note": "发布" }))
 }
 
-const FILES: [&str; 4] = ["file:index.html", "file:config.json", "file:notes.md", "file:tool.js"];
+/// The wrap's files, with what its page needs to go live with it (`setting:as_is`), and never the list.
+const FILES: [&str; 5] = ["file:index.html", "file:config.json", "file:notes.md", "file:tool.js", "setting:as_is"];
 
 async fn status(app: &Shared, path: &str) -> u16 {
     get_with(app, path, None).await.0.as_u16()
@@ -66,7 +67,12 @@ fn undo(app: &Shared, release: i64) -> Value {
 async fn w1_a_release_of_the_files_without_the_list_keeps_them_held_back() {
     let app = common::app();
     wrap(&app, CONFIG);
-    let p = publish(&app, &FILES);
+    // A file of a front end that came in as it was goes live with `setting:as_is` or after it: that first, alone, then
+    // the held files alone, without the page and without the list.
+    publish(&app, &["setting:as_is"]);
+    publish(&app, &["file:config.json", "file:notes.md", "file:tool.js"]);
+    assert_held(&app, "", "published alone, the list still waiting").await;
+    let p = publish(&app, &["file:index.html"]);
     assert_eq!(status(&app, "/").await, 200, "the page went live: {p}");
     assert_held(&app, "", "though the list that names them still waits").await;
     // A file the pages used, held back by a later wrap that no longer reaches it, is held back once its new bytes go
@@ -405,7 +411,7 @@ async fn a_hold_moved_in_meets_no_un_hold_the_target_had_of_the_same_path() {
     publish_all(&app);
     wrap_as(&app, &builder(), "shop", &project(CONFIG));
     // The files alone: their holds keep them, not the list.
-    publish(&app, &["file:shop/index.html", "file:shop/config.json", "file:shop/notes.md", "file:shop/tool.js"]);
+    publish(&app, &["file:shop/index.html", "file:shop/config.json", "file:shop/notes.md", "file:shop/tool.js", "setting:as_is"]);
     assert_held(&app, "/shop", "before the move").await;
     ok(&app, &builder(), "create_system", json!({ "name": "store", "title": "商店系统", "note": "建" }));
     // The target once un-held a file at that path, of a wrap whose drafts were then discarded unpublished: the
