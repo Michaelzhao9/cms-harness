@@ -263,6 +263,8 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
     ok(&app, &b, "write_site_file", json!({ "path": "office/index.html", "content": "<h1>办公室</h1>", "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/_jobs/tick.js", "content": "export default () => ({ ticked: 'tick-code' })", "note": "t" }));
     ok(&app, &b, "set_timer", json!({ "name": "tick", "path": "/_fn/_jobs/tick", "every_minutes": 10, "note": "t" }));
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &b, "set_routine", json!({ "name": "summary", "instruction": "汇总订单", "every_minutes": 1440, "at": "08:00", "note": "t" }));
     let routes = r#"[{"method":"GET","path":"/api/products","fn":"products"}]"#;
     ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "- GET /api/products：全部产品\n", "note": "t" }));
@@ -280,6 +282,8 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
     let dir = out("shape");
     cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
     let system: Value = serde_json::from_str(&read(&dir, "system.json")).unwrap();
+    assert_eq!(system["routines"][0]["instruction"], "汇总订单", "{system}");
+    assert!(!system.to_string().contains("builder@test"), "no admin's account goes out, not even as whom a routine works for");
     let office = system["ends"].as_array().unwrap().iter().find(|e| e["name"] == "office").unwrap_or_else(|| panic!("{system}"));
     assert_eq!(office["enter"], "members");
     assert_eq!(system["member_login"], true);
@@ -588,6 +592,40 @@ async fn a_typescript_front_end_goes_out_with_its_source_and_loads_from_a_plain_
     }
     assert_eq!(seen, 2, "the page's script and what it imports");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What the take-out's documents say as plain text that no constant gives them (`export::fill` gives the rest), each
+/// with the line of code that makes it so: `<file> | <part of a line as it is in the file> | <what the documents
+/// say>`. A change to that line fails here: read what the documents say about it again, then change the pin.
+const PINS: &str = include_str!("take_out_pins.txt");
+
+/// The libraries whose own behaviour the documents describe (escaping, password hashes, SSE, request limits, JSON
+/// depth, SQLite's ordering), as `Cargo.lock` has them: another version, and the documents are read again.
+const LIBRARIES: [(&str, &str); 10] = [
+    ("argon2", "0.5.3"), ("password-hash", "0.5.0"), ("axum", "0.8.9"), ("axum-core", "0.5.6"), ("libsqlite3-sys", "0.35.0"),
+    ("minijinja", "2.24.0"), ("serde_json", "1.0.154"), ("rquickjs-core", "0.14.0"), ("rquickjs-sys", "0.14.0"), ("tungstenite", "0.29.0"),
+];
+
+#[test]
+fn what_the_documents_say_is_still_what_the_code_does() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut stale = vec![];
+    for pin in PINS.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = pin.splitn(3, " | ");
+        let (file, line, claim) = (parts.next().unwrap(), parts.next().unwrap_or_else(|| panic!("{pin}")), parts.next().unwrap_or_else(|| panic!("{pin}")));
+        let text = std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        if !text.contains(line) {
+            stale.push(format!("{file} no longer has `{line}`: the documents say {claim}"));
+        }
+    }
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    for (name, version) in LIBRARIES {
+        if !lock.contains(&format!("name = \"{name}\"\nversion = \"{version}\"")) {
+            stale.push(format!("{name} is no longer {version}: the documents say what that version does"));
+        }
+    }
+    assert!(PINS.lines().count() > 800);
+    assert!(stale.is_empty(), "{}", stale.join("\n"));
 }
 
 /// One exchange with a server on this machine: its status and its body. HTTP/1.0, so the answer ends with the

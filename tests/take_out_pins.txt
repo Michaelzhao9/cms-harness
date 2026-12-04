@@ -1,0 +1,813 @@
+src/schema.rs | pub enum Read { | read keywords public/members/owner/private
+src/schema.rs | let mut access = Access { read: if r.public_read { Read::Public } else { Read::Private }, update: kept_rule(r.update), delete: kept_rule(r.delete), ..Access::default() }; | read not written = private; update/delete go through kept_rule
+src/schema.rs | pub enum Create { | create keywords none/members/public, default none
+src/schema.rs | pub fn kept_rule(rule: Option<String>) -> Option<String> { | update/delete written as "" or none = not written
+src/rules.rs | "public" => return word(truth_word(true), vec![]), | keyword list public/members/owner/none in compile_for
+src/rules.rs | "owner" if def.is_some() && row => return word("(owner = ?1)", vec![id]), | keyword owner only where a record exists
+src/rules.rs | const SYMS: [&str; 16] = [ | operator and bracket list
+src/rules.rs | let Some(op) = self.eat_sym(&["==", "!=", "<=", ">=", "<", ">", "="]) else { return Ok(left) }; | comparison operators
+src/rules.rs | while self.eat_word("or") | special word or
+src/rules.rs | while self.eat_word("and") | special word and
+src/rules.rs | if self.eat_word("not") | special word not
+src/rules.rs | if self.eat_word("in") { | special word in / in member.tags
+src/rules.rs | ("null", []) => return Ok(Expr::Null), | special word null
+src/rules.rs | ("it", _) if self.inner.is_none() => return Err( | it only inside exists
+src/rules.rs | if w == "exists" && matches!(self.peek(), Some(Tok::Sym("("))) { | exists is the only function
+src/rules.rs | const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.end、member.属性、'标签' in member.tags、now、today、exists(集合, 条件)"; | the references table
+src/rules.rs | ("true", []) => return Ok(number("1")), | true is 1
+src/rules.rs | ("false", []) => return Ok(number("0")), | false is 0
+src/rules.rs | ("now", []) => return Ok(self.clock("%Y-%m-%dT%H:%M:%SZ")), | now is YYYY-MM-DDTHH:MM:SSZ UTC
+src/rules.rs | ("today", []) => return Ok(self.clock("%Y-%m-%d")), | today is YYYY-MM-DD UTC
+src/rules.rs | Expr::Value(s, _) => format!("({s} IS NOT NULL AND {s} IS NOT 0 AND {s} IS NOT '')"), | a value alone is true unless null, 0 or ''
+src/members.rs | const NOT_ATTRIBUTES: [&str; 8] = ["id", "email", "name", "password", "password_hash", "status", "end", "tags"]; | names that cannot be attributes
+src/members.rs | pub const TAGS: &str = "tag"; | tags kept in attribute tag
+src/members.rs | pub const TAG_BREAKS: [char; 9] = ['、', ',', '，', ';', '；', '+', '/', | tag separators
+src/members.rs | out["end"] = json!(m.surface); | member.end is the account's end, '' for the site
+src/export.rs | "id": r.get::<_, i64>(0)?, "account": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "tags": tags, "attributes": data, | people.json id/account/name/tags/attributes
+src/export.rs | "end": r.get::<_, String>(7)?, "password_hash": r.get::<_, String>(8)?, | people.json end
+src/export.rs | doc["_owner"] = json!(r.get::<_, Option<i64>>(2)?); | record owner is _owner in the export
+src/auth.rs | let key = format!("hc_{}", hex::encode(bytes)); | API keys look like Bearer hc_…
+src/api.rs | return Err((StatusCode::FORBIDDEN, format!("你的账号没有权限读集合“{name}”：它不对会员开放。"))); | read refused for a member gives 403
+src/api.rs | return Err((StatusCode::UNAUTHORIZED, format!("集合“{name}”{why}：请登录，或在 Authorization 头里带上有效的 Bearer 密钥。"))); | read refused for a visitor gives 401
+src/api.rs | 里没有已发布的记录 {}。 | a single record you cannot see gives 404 like a missing one
+src/api.rs | Refusal::Login => StatusCode::UNAUTHORIZED, | update/delete refused for a visitor gives 401
+src/api.rs | Refusal::Forbidden => StatusCode::FORBIDDEN, | update/delete refused for a member gives 403
+src/api.rs | Refusal::Conflict => StatusCode::CONFLICT, | delete blocked by a relation or link gives 409
+src/api.rs | e.starts_with("没有可以提交") { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST }; | create not accepted gives 403
+src/access.rs | (None, Create::Members, Submitter::Public(_)) => return Err("请先登录再提交。".into()), | create members, visitor: 401
+src/access.rs | return Err(if member.is_some() { format!("“{}”不接受提交。", def.title) } else { "请先登录再提交。".into() }); | create condition fails: visitor 401, member 403
+src/access.rs | (None, Create::None, _) => false, | create none gives 403 to everyone
+src/access.rs | (Refusal::Forbidden, format!("“{title}”不接受{verb}。")) | no update/delete rule gives 403 to everyone
+src/access.rs | return Err((Refusal::Forbidden, "没有权限修改这条内容，或者它不存在。".into())); | second update check refused gives 403 to everyone
+src/access.rs | return Err((Refusal::Conflict, "还有别的内容用到这一条，不能删除。".into())); | delete blocked while a live relation points at it
+src/access.rs | return Err((Refusal::Conflict, "网站上还有链接指向这一条，不能删除：先去掉那个链接。".into())); | delete blocked while a /_r/ link points at it
+src/routes.rs | pub const LINKING: &str = "instr(published, '/_r/') > 0"; | links to records are /_r/<编号>
+src/pages.rs | self.drawn(if custom { "404.html" } else { "_hc/404.html" }, json!({}), StatusCode::NOT_FOUND, keep) | /_r/<编号> you cannot see gives 404
+src/api.rs | crate::access::Scope::Rule(_) => (None, false), | condition-read collections: removed is null
+src/api.rs | Ok(json!({ "items": items, "removed": if tells { json!(removed) } else { Value::Null }, "cursor": cursor, "more": more })) | removed null only in answers with after
+src/api.rs | return Ok(json!({ "items": [], "removed": [], "cursor": feed::cursor(conn).map_err(db)?, "more": false })); | without after, removed is []
+src/schema.rs | self.read == Read::Public | CORS only for keyword public
+src/schema.rs | return Err(format!("字段“{n}”不能设置 multiple：只有 select、media、relation 类型支持多值。")); | multiple only on select/media/relation
+src/schema.rs | Date => Err(bad("必须是真实存在的 YYYY-MM-DD 或 YYYY-MM-DDTHH:MM:SSZ 日期。")), | date fields hold text in these formats
+src/schema.rs | Boolean if v.is_boolean() => Ok(v.clone()), | boolean fields hold JSON true/false
+src/store.rs | CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, published TEXT, draft TEXT, | record.id == '5' is true (INTEGER column)
+src/store.rs | conn.execute_batch("ALTER TABLE records ADD COLUMN owner INTEGER; ALTER TABLE records ADD COLUMN submitted_at TEXT;")?; | record.owner compares numeric text as a number
+src/ends.rs | #[serde(default = "open_door")] | enter not written is public
+src/ends.rs | let Some(member) = member else { return Door::Login }; | a visitor must log in first
+src/members.rs | if !(2..=40).contains(&n.chars().count()) | account names (not emails) are 2 to 40 characters
+src/auth.rs | email.trim().to_lowercase() | account is trimmed and lowercased before lookup
+src/members.rs | SELECT id, password_hash, status FROM members WHERE email = ?1 AND surface = ?2 | lookup by (account, end)
+src/members.rs | Some((id, _, status)) if ok && status == "active" => { | only status active may log in
+src/web/members.rs | if new.chars().count() < members::MIN_PASSWORD { | password length counted in Unicode characters
+src/members.rs | if password.chars().count() < MIN_PASSWORD { | sign-up password length counted in characters
+src/auth.rs | assert!(ours.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{ours}"); | hash is $argon2id$v=19$m=19456,t=2,p=1$
+src/auth.rs | format!("$argon2id$v=19$m={},t={},p={}${}${output}", params.m_cost(), params.t_cost(), params.p_cost(), salt.as_str()) | PHC string format written by the harness
+src/auth.rs | None => Version::V0x13, | a hash with no version is taken as 0x13
+src/auth.rs | let (Ok(algorithm), Ok(params)) = (Algorithm::try_from(h.algorithm), Params::try_from(&h)) else { return false }; | verifies with the algorithm and params the string names (argon2i/argon2d accepted)
+src/members.rs | static DUMMY: LazyLock<String> = LazyLock::new( | unknown account is verified against a dummy hash
+src/web/members.rs | (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "这个网站没有开放会员登录。" }))).into_response() | 404 body {"ok": false, "error": "这个网站没有开放会员登录。"}
+src/web/members.rs | _ => StatusCode::NOT_FOUND.into_response(), | unknown /api/v1/members/<x> is a bare 404
+src/web/members.rs | let v: Value = serde_json::from_slice(&body).unwrap_or_default(); | a body that is not JSON is taken as empty
+src/members.rs | let name: String = name.trim().chars().take(80).collect(); | name trimmed, at most 80 characters
+src/web/members.rs | "网站") => format!("/{end}/"), | end other than ""/"site"/"网站" means /<end>/
+src/web/members.rs | Some(_) => "/".to_string(), | end ""/"site"/"网站" means the site's own accounts
+src/web/members.rs | let device = v["device"].as_str().map(String::from).or_else( | device from the body, else the hc_member_device cookie
+src/web/members.rs | Some((m, token)) if v["session"] == "token" => { | "session": "token" gives the token, no cookie
+src/web/members.rs | ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response() | token answer carries Cache-Control: no-store
+src/members.rs | out["tags"] = json!(tags_of(&m.data)); | member JSON adds tags list (with id, email, name, end)
+src/members.rs | let value = if tags.is_empty() { Value::Null } else { json!(tags.join("、")) }; | tag text joined by 、, removed when no tags
+src/export.rs | o.remove(crate::members::TAGS); | people.json attributes have no tag item
+src/web/members.rs | members::WRONG_PASSWORD => StatusCode::UNAUTHORIZED, | 401 for BAD_LOGIN / NOT_LOGGED_IN / WRONG_PASSWORD
+src/web/members.rs | crate::auth::CROWDED => StatusCode::TOO_MANY_REQUESTS, | 429 for LOCKED / BUSY / CROWDED
+src/web/members.rs | _ if e.contains("太频繁") => StatusCode::TOO_MANY_REQUESTS, | 429 for 注册太频繁
+src/web/members.rs | _ if e.contains("停用") => StatusCode::FORBIDDEN, | 403 for disabled account
+src/web/members.rs | _ if e.contains("已经注册") => StatusCode::CONFLICT, | 409 for already registered
+src/web/members.rs | _ if e.starts_with("读取数据库") => StatusCode::INTERNAL_SERVER_ERROR, | 500 for database errors
+src/web/members.rs | _ => StatusCode::BAD_REQUEST, | 400 for everything else (email format, short password, signups crowded)
+src/members.rs | pub const BAD_LOGIN: &str = "邮箱或密码不正确。"; | error text 邮箱或密码不正确。
+src/members.rs | pub const DISABLED: &str = "这个账号已被停用。"; | error text 这个账号已被停用。
+src/members.rs | pub const LOCKED: &str = "这个账号密码错了好几次，请过 5 分钟再试。"; | error text with hardcoded 5 分钟
+src/auth.rs | pub const BUSY: &str = "这个邮箱正被很多地址尝试登录，请过半分钟再试。"; | error text 这个邮箱正被很多地址尝试登录，请过半分钟再试。
+src/auth.rs | pub const CROWDED: &str = "这个地址正同时登录好几次，请稍后再试。"; | error text 这个地址正同时登录好几次，请稍后再试。 (functions)
+src/members.rs | return Err("注册太频繁，请过一会儿再试。".into()); | error text 注册太频繁，请过一会儿再试。
+src/members.rs | return Err("现在注册的人太多了，请过一会儿再试。".into()); | error text 现在注册的人太多了，请过一会儿再试。 (400)
+src/members.rs | return Err("这个邮箱已经注册过了，请直接登录。".into()); | error text 这个邮箱已经注册过了，请直接登录。
+src/members.rs | let (local, domain) = e.split_once('@').ok_or("邮箱格式不对。")?; | error text 邮箱格式不对。
+src/members.rs | return Err(format!("密码至少 {MIN_PASSWORD} 个字符。")); | error text 密码至少 N 个字符。
+src/members.rs | format!("读取数据库失败：{e}") | error text 读取数据库失败：…
+src/members.rs | pub const NOT_LOGGED_IN: &str = "请先登录。"; | error text 请先登录。
+src/members.rs | pub const WRONG_PASSWORD: &str = "原密码不正确。"; | error text 原密码不正确。
+src/web/members.rs | return Err(format!("新密码至少 {} 个字符。", members::MIN_PASSWORD)); | short new password refused (400) before anything is counted
+src/web/members.rs | session::cookie_value(headers, COOKIE).or_else( | session from the hc_member cookie, else Bearer
+src/web/members.rs | !t.starts_with("hc_"))) | Bearer tokens starting hc_ are not sessions
+src/web/members.rs | Some(m) => ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "ok": true, "member": m }))).into_response(), | me answers 200 {ok, member} with Cache-Control: no-store
+src/web/members.rs | Ok(Some(ended)) => ([(header::SET_COOKIE, clear_cookie(&addr))], Json(json!({ "ok": true, "ended": ended }))).into_response(), | logout everywhere answers {ok, ended} and clears the cookie
+src/web/members.rs | Ok(None) => (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": members::NOT_LOGGED_IN }))).into_response(), | logout everywhere without a session: 401 请先登录。
+src/web/members.rs | format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}{}", addr.domain(), if addr.secure() { "; Secure" } else { "" }) | cleared cookie hc_member= with Max-Age=0 and the same attributes
+src/members.rs | conn.execute("DELETE FROM member_sessions WHERE member_id = ?1 AND token_hash != ?2", params![id, sha256_hex(token)]).map_err(db)?; | password change keeps this session, ends the others
+src/api.rs | if field.name() != Some("file") { | upload field name file
+src/web/members.rs | let status = if e.starts_with(crate::media::QUOTA) { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_REQUEST }; | upload over quota is 429
+src/web/members.rs | Some(None) => return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": members::NOT_LOGGED_IN }))).into_response(), | upload not logged in is 401
+src/web/members.rs | Ok(kept) => Json(json!({ "ok": true, "result": kept })).into_response(), | upload answers {ok, result}
+src/pages.rs | if site::exists(self.conn, self.mode, &own) { own } else { "_hc/account.html".into() } | site's own account/<which>.html replaces the built-in page
+src/pages.rs | (which == "signup" && !signup) { | GET /account/signup 404 when sign-up closed for next (login off too)
+src/web/members.rs | Redirect::to(if next.is_empty() { "/" } else { &next }) | form success goes to next, else /
+src/web/members.rs | ([(header::SET_COOKIE, clear_cookie(&addr))], Redirect::to("/")).into_response() | POST /account/logout clears hc_member and goes to /
+src/pages.rs | if n.starts_with('/') && !n.starts_with("//") && !n.contains('\\') && !n.chars().any(char::is_control) { n.to_string() } else { String::new() } | next: starts with /, not //, no \ or control characters
+src/pages.rs | let n = next.trim(); | next trimmed first
+src/web/members.rs | u.path().starts_with("/account/") | Referer on /account/… with next
+src/web/members.rs | pub const NAMED_END: &str = "x-hc-end"; | header X-HC-End
+src/web/members.rs | Some(surface) => format!("/{surface}{}", page.as_deref().unwrap_or("/")), | on an 端's subdomain the path gets its folder
+src/ends.rs | let in_language = crate::langs::load(conn, preview).is_some_and( | language prefix is looked through
+src/ends.rs | e.accounts.clone()).unwrap_or_else( | an end takes its accounts, else its own name
+src/export.rs | "member_login": crate::members::login_enabled(conn, false), "member_signup": crate::members::signup_enabled(conn, false), | system.json member_signup already includes member_login
+src/ends.rs | crate::members::login_enabled(conn, preview) && load(conn, preview).iter().any( | an end's sign-up needs member_login and its signup true
+src/ends.rs | pub signup: bool, | end signup defaults to false
+src/members.rs | SELECT count(*) FROM member_attempts WHERE key LIKE 'signup:%' AND at > datetime('now', '-1 hour') | sign-ups from all addresses counted per hour
+src/members.rs | if attempts(conn, &client_key, "-1 hour")? >= MAX_SIGNUPS_PER_HOUR { | sign-ups per address per hour
+src/members.rs | e.len() > 254 | email at most 254 bytes
+src/members.rs | note_attempt(conn, &[&client_key])?; | sign-up counted only after the checks pass
+src/members.rs | crate::hooks::fire(conn, "member", &format!("新会员注册：{email}"), json!({ "id": id, "email": email, "name": name, "end": surface })); | sign-up fires the member webhook
+src/web/people.rs | "set_member_password" | admin People page resets passwords
+src/members.rs | if password.chars().count() < MIN_SET_PASSWORD { | passwords set by others: MIN_SET_PASSWORD
+src/members.rs | conn.execute("DELETE FROM member_sessions WHERE member_id = ?1", [id]).map_err(db)?; | reset/disable/move/delete end every session
+src/auth.rs | rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes); | session token: 32 random bytes in hex (random_hex)
+src/auth.rs | hex::encode(Sha256::digest(secret.as_bytes())) | server keeps SHA-256 hex of the token
+src/members.rs | conn.execute("INSERT INTO member_sessions(token_hash, member_id, expires_at) VALUES (?1, ?2, datetime('now', '+30 days'))", params![sha256_hex(&token), member_id]) | session lasts 30 days from login, not extended
+src/web/members.rs | format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}{}", addr.domain(), if addr.secure() { "; Secure" } else { "" }) | session cookie string and Max-Age=2592000
+src/members.rs | pub const COOKIE: &str = "hc_member"; | cookie name hc_member
+src/web/address.rs | self.here.starts_with("https://") | Secure when the address is https
+src/web/address.rs | format!("; Domain={h}") | Domain=<site host> when ends are on subdomains of a real domain
+src/web/address.rs | let shared = (real && subdomains).then( | Domain only with real domain and subdomains on
+src/auth.rs | /// The value of the cookie `name`, from any `Cookie` header: the first one sent. | first hc_member cookie is used
+src/func.rs | bare.starts_with("hc_") | functions never see hc_ cookies
+src/web/members.rs | const DEVICE_COOKIE: &str = "hc_member_device"; | cookie name hc_member_device
+src/web/members.rs | format!("{DEVICE_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}{}", crate::auth::DEVICE_DAYS * 24 * 3600, addr.domain(), if addr.secure() { "; Secure" } else { "" }) | device cookie string, Max-Age = DEVICE_DAYS in seconds
+src/auth.rs | OsRng.fill_bytes(&mut bytes); | device token 32 random bytes (with [0u8; 32])
+src/auth.rs | let mut bytes = [0u8; 32]; | 32 random bytes
+src/auth.rs | ORDER BY id DESC LIMIT {DEVICES})"), | newest DEVICES kept per member
+src/auth.rs | if conn.prepare("SELECT 1 FROM known_devices WHERE token_hash = ?1 AND who = ?2")?.exists(params![hash, who])? { | a still-valid presented device token gets no new one
+src/auth.rs | AND failures < {MAX_FAILURES}"), params![hash, who])? > 0 { | device token gone after MAX_FAILURES wrong tries in all
+src/auth.rs | conn.execute("UPDATE known_devices SET failures = 0 WHERE token_hash = ?1", [hash]).map(drop) | right password clears the device count
+src/members.rs | Some(_) => ([0, 0], std::time::Duration::ZERO), | known device: no queue, no address count
+src/members.rs | auth::forget_devices(conn, &format!("member:{id}")).map_err(db)?; | device tokens forgotten on reset/disable/move/delete/change
+src/members.rs | auth::forget_devices(conn, &format!("member:{}", m.id)).map_err(db)?; | logout everywhere forgets device tokens
+src/auth.rs | const DECIDED_AFTER: &str = "-30 seconds"; | attempt undecided after 30 seconds counts as wrong
+src/members.rs | auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?; | right password on a disabled account still counts as a failure
+src/web/mod.rs | std::env::var("HC_TRUST_PROXY") | HC_TRUST_PROXY
+src/web/mod.rs | v == "1")); | HC_TRUST_PROXY=1
+src/web/mod.rs | p.ip().to_canonical().is_loopback() | a loopback peer counts as a proxy
+src/shield.rs | std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).to_string() | IPv6 counted by /64
+src/members.rs | let (email_key, client_key) = (format!("login:email:{email}"), format!("login:ip:{client}")); | account counted without its end
+src/auth.rs | WHERE {address} AND at > datetime('now', '-15 minutes') | address window 15 minutes (rule 2)
+src/auth.rs | let recent = format!("FROM {table} WHERE key = ?1 AND at > datetime('now', '-15 minutes')"); | email window 15 minutes (rule 3)
+src/auth.rs | if wait > MAX_WAIT { | wait over MAX_WAIT refused, uncounted
+src/auth.rs | for _ in 0..50 { | rule 4: asked again at most 50 times
+src/auth.rs | Err(e) if e == CROWDED => tokio::time::sleep(std::time::Duration::from_millis(100)).await, | rule 4: every 100 ms
+src/members.rs | conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?; | failed-login rows cleared after an hour
+src/web/mod.rs | matches!(*req.method(), Method::GET | Origin check on everything but GET, HEAD, OPTIONS
+src/web/mod.rs | if origin.as_bytes() == b"null" && !same_site_fetch { | Origin: null is 403 unless Sec-Fetch-Site: same-origin
+src/web/mod.rs | v == "same-origin"); | Sec-Fetch-Site: same-origin
+src/web/mod.rs | if origin.as_bytes() != b"null" && origin.as_bytes() != here.as_bytes() { | Origin must equal the address reached, else 403
+src/web/mod.rs | (StatusCode::FORBIDDEN, format!("请求来源与这个网址（{here}）不一致，已拒绝。请在这个网址的页面上提交。")).into_response() | 403 plain text
+src/func.rs | login: (account, password) => __call('member_login', [account, password]), | members.login(account, password)
+src/func.rs | logout: (token) => __call('member_logout', [token ?? null]), | members.logout(token)
+src/func.rs | session: (token) => __call('member_session', [token ?? null]), | members.session(token)
+src/func.rs | return Ok(json!({ "token": token, "member": crate::members::member_json(&m) })); | members.login returns {token, member}
+src/func.rs | globalThis.__call = (op, args) => { const r = JSON.parse(__host(op, JSON.stringify(args))); if (r.error) throw new Error(r.error); return r.ok; }; | errors are thrown with e.message the text
+src/appdata.rs | pub const SERVER: &str = "_server"; | functions under _server/ use the caller's end
+src/members.rs | let attempt = login_begin_known(conn, account, client, None, surface)?; | function login: no device token
+src/members.rs | if !attempt.wait.is_zero() { | function login: a wait is refused at once, uncounted
+src/func.rs | e == crate::members::DISABLED { | wrong password or disabled is recounted if the run is undone
+src/func.rs | let _ = crate::members::count_failed_login(at, &account, &call.ip, &accounts); | failure counted even when the run is undone
+src/func.rs | let keep = !trial && out.error.is_none() && out.status < 400; | a run answering 400 or more is undone
+src/func.rs | let a = if op == "member_login" { json!([a[0], a[1], call.ip]) } else { a }; | address is the calling request's
+src/web/mod.rs | headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok(); | last address of the last X-Forwarded-For line
+src/export.rs | hooks.push(json!({ "kind": h["kind"], "host": h["host"], "events": serde_json::from_str::<Value>(&events).unwrap_or(Value::Null) })); | system.json hooks carry kind, host, events only
+src/hooks.rs | pub const EVENTS: [(&str, &str); 8] = [("submit", "有人提交了内容"), ("publish", "发布了修改"), ("member", "有新会员注册"), ("notify", "函数里的 notify()"), ("timer", "定时任务出错了"), ("publish_request", "助手申请发布，等你同意"), ("routine", "例行任务没做成"), ("upgrade", "有新版本")]; | the subscribable events (test is not one)
+src/access.rs | crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc })); | submit data keys, fired in the submit transaction
+src/web/mod.rs | .route("/{collection}/new", get(site::serve).post(members::submit_form) | form POST /<collection>/new
+src/api.rs | crate::access::submit(&conn, &c, &data, &who) | content API submit fires submit too
+src/func.rs | crate::hooks::fire(at, "notify", &text, json!({ "function": call.path })); | notify data.function is the function's path
+src/timers.rs | crate::hooks::fire(&conn, "timer", &format!("定时任务“{}”出错了：{why}", t.name), json!({ "timer": t.name, "path": t.path, "error": why })); | timer text and data keys
+src/timers.rs | !failed_before) { | timer: only the first of consecutive failures
+src/changes.rs | let text = format!("{} 发布了 {} 处修改：{note}", actor.name, published.len()); | publish text
+src/changes.rs | crate::hooks::fire(&tx, "publish", &text, serde_json::json!({ "release_id": release, "published": published, "note": note, "by": actor.name })); | publish data keys, fired in the release transaction
+src/changes.rs | Target::Record(id) => write!(f, "record:{id}"), | published item record:<id>
+src/changes.rs | Target::Collection(n) => write!(f, "collection:{n}"), | published item collection:<name>
+src/changes.rs | Target::View(n) => write!(f, "view:{n}"), | published item view:<name>
+src/changes.rs | Target::File(p) => write!(f, "file:{p}"), | published item file:<path>
+src/changes.rs | Target::Setting(k) => write!(f, "setting:{k}"), | published item setting:<name>
+src/changes.rs | Target::Notes => write!(f, "notes"), | published item notes
+src/requests.rs | crate::hooks::fire(conn, "publish_request", &format!("助手申请发布 {} 处修改：{note}", list.len()), json!({ "request_id": id, "targets": targets, "note": note, "by": actor.name })); | publish_request text and data keys
+src/routines.rs | crate::hooks::fire(&conn, "routine", &format!("例行任务“{name}”没做成：{}", error.clone().unwrap_or_default()), json!({ "routine": name, "status": status, "error": error })); | routine text and data keys
+src/routines.rs | if failed && !failed_before { | routine: only the first of consecutive failures
+src/routines.rs | let failed = matches!(status, "failed" | routine status failed
+src/routines.rs | Err(e) => ("no_model", 0, Some(e), None, None, Value::Null), | routine status no_model
+src/routines.rs | None => ("no_admin", 0, | routine status no_admin
+src/release.rs | crate::hooks::fire_everywhere(app, "upgrade", &announcement(n), json!({ "version": n.version, "date": n.date, "security": n.security, "notes": n.notes })); | upgrade data keys
+src/hooks.rs | "test", "这是一条测试消息：通知已经接通。", &json!({}) | test text and empty data, sent at once
+src/web/templates/settings.html | <button type="submit" class="txt">{{ "发送测试" | settings button 发送测试
+src/hooks.rs | let mut out = format!("「{}」有一条新提交", def.title); | submit text head
+src/hooks.rs | for (f, v) in said.take(8) { | submit: at most 8 lines
+src/hooks.rs | out.push_str(&format!("\n{}：{}", f.title, short(v.trim(), 120))); | submit line <字段标题>：<值>, value cut at 120
+src/hooks.rs | !v.trim().is_empty() | empty fields skipped
+src/hooks.rs | crate::websearch::page_text(s).1 | rich text as plain text
+src/hooks.rs | format!("{}…", s.chars().take(max).collect::<String>()) | cut text ends with …
+src/hooks.rs | let text = short(&text.replace('<', "＜"), MAX_TEXT); | < becomes ＜, then cut at MAX_TEXT
+src/hooks.rs | format!("/admin/c/{c}") | submit link /admin/c/<collection>
+src/hooks.rs | "member" => Some("/admin/people".into()), | member link
+src/hooks.rs | "publish" => Some("/admin/releases".into()), | publish link
+src/hooks.rs | "timer" => Some("/admin/timers".into()), | timer link
+src/hooks.rs | Some(path) => format!("{}\n{admin}{path}", d.text), | link appended after a newline at send time
+src/hooks.rs | let mut req = http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(m.body); | POST with Content-Type: application/json
+src/hooks.rs | .user_agent("cms-harness") | User-Agent: cms-harness
+src/hooks.rs | .timeout(Duration::from_secs(10)) | timeout 10 seconds
+src/hooks.rs | .redirect(reqwest::redirect::Policy::none()) | no redirects
+src/hooks.rs | .no_proxy() | no proxy
+src/hooks.rs | !crate::websearch::public(a.ip()) | any non-public resolved IP: not sent
+src/hooks.rs | if reply.len() > 4096 { | reply read up to about 4 KB
+src/hooks.rs | let body = json!({ "event": event, "text": text, "data": data, "site": site, "at": now }).to_string(); | custom body keys
+src/hooks.rs | let mut headers = vec![("X-Harness-Event", event.to_string()), ("X-Harness-Timestamp", now.to_string())]; | custom headers X-Harness-Event, X-Harness-Timestamp
+src/hooks.rs | headers.push(("X-Harness-Signature", format!("sha256={}", hex::encode(hmac(secret.as_bytes(), format!("{now}.{body}").as_bytes()))))); | signature sha256=<hex HMAC of <ts>.<body>>
+src/hooks.rs | std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, | at is Unix seconds
+src/hooks.rs | let headed = format!("【{site}】{text}"); | heading text 【<网站名>】<text>
+src/hooks.rs | u.host_str().map(str::to_ascii_lowercase) | host compared case-insensitively
+src/hooks.rs | host.ends_with(&format!(".{domain}")) | "and its subdomains"
+src/hooks.rs | under("larksuite.com") => "feishu", | feishu hosts (with under("feishu.cn"))
+src/hooks.rs | under("feishu.cn") | feishu host feishu.cn
+src/hooks.rs | _ if host == "qyapi.weixin.qq.com" => "wecom", | wecom host
+src/hooks.rs | _ if host == "oapi.dingtalk.com" => "dingtalk", | dingtalk host
+src/hooks.rs | _ if host == "hooks.slack.com" => "slack", | slack host
+src/hooks.rs | path.starts_with("/api/webhooks/") => "discord", | discord path
+src/hooks.rs | (under("discord.com") | discord host discord.com
+src/hooks.rs | under("discordapp.com")) | discord host discordapp.com
+src/hooks.rs | _ if host == "api.telegram.org" => "telegram", | telegram host
+src/hooks.rs | _ if under("api.powerplatform.com") => "teams", | teams host
+src/hooks.rs | _ if host == "chat.googleapis.com" => "gchat", | gchat host
+src/hooks.rs | _ if host == "api.day.app" => "bark", | bark host
+src/hooks.rs | _ if host == "ntfy.sh" => "ntfy", | ntfy host
+src/hooks.rs | _ if host == "sctapi.ftqq.com" | serverchan host sctapi.ftqq.com
+src/hooks.rs | under("push.ft07.com") => "serverchan", | serverchan host push.ft07.com
+src/hooks.rs | _ if under("pushplus.plus") => "pushplus", | pushplus host
+src/hooks.rs | _ => "custom", | everything else custom
+src/hooks.rs | let mut body = json!({ "msg_type": "text", "content": { "text": headed } }); | feishu body
+src/hooks.rs | body["timestamp"] = json!(now.to_string()); | feishu timestamp: seconds as text
+src/hooks.rs | body["sign"] = json!(b64(hmac(format!("{now}\n{secret}").as_bytes(), b""))); | feishu sign: key <secs>\n<secret>, empty message
+src/hooks.rs | base64::engine::general_purpose::STANDARD.encode(bytes) | Base64 (standard)
+src/hooks.rs | "wecom" => plain(json!({ "msgtype": "text", "text": { "content": cut_bytes(&headed, 2048) } })), | wecom body, 2048 bytes
+src/hooks.rs | while !text.is_char_boundary(end) { | cut on a whole character
+src/hooks.rs | let mut m = plain(json!({ "msgtype": "text", "text": { "content": headed } })); | dingtalk body
+src/hooks.rs | let ms = now * 1000; | dingtalk ms = seconds x 1000
+src/hooks.rs | to.query_pairs_mut().append_pair("timestamp", &ms.to_string()).append_pair("sign", &b64(hmac(secret.as_bytes(), format!("{ms}\n{secret}").as_bytes()))); | dingtalk timestamp and sign in the query
+src/hooks.rs | plain(json!({ "text": headed })), | slack and gchat body
+src/hooks.rs | "discord" => plain(json!({ "content": cut(&headed, 2000), "allowed_mentions": { "parse": [] } })), | discord body, 2000 chars
+src/hooks.rs | let chat = query("chat_id"); | telegram chat_id from the query
+src/hooks.rs | let chat = chat.parse::<i64>().map_or_else( | telegram chat_id number if integer, else text
+src/hooks.rs | let mut m = plain(json!({ "chat_id": chat, "text": cut(&headed, 4096) })); | telegram body, 4096 chars
+src/hooks.rs | u.set_query(None); | query removed (telegram, bark, ntfy)
+src/hooks.rs | "teams" => plain(json!({ "type": "message", "attachments": [{ "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": null, "content": { | teams body
+src/hooks.rs | "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard", "version": "1.2", | teams card schema and version
+src/hooks.rs | "body": [{ "type": "TextBlock", "text": headed, "wrap": true }] } }] })), | teams TextBlock
+src/hooks.rs | let mut m = plain(json!({ "device_key": key, "title": site, "body": text })); | bark body
+src/hooks.rs | u.set_path("/push"); | bark path /push
+src/hooks.rs | let mut m = plain(json!({ "topic": topic, "title": site, "message": text })); | ntfy body
+src/hooks.rs | u.set_path("/"); | ntfy path /
+src/hooks.rs | "serverchan" => plain(json!({ "title": cut(site, 32), "desp": text })), | serverchan body, 32 chars of title
+src/hooks.rs | "pushplus" => plain(json!({ "token": query("token"), "title": site, "content": text, "template": "txt" })), | pushplus body
+src/hooks.rs | if !(200..300).contains(&status) { | 2xx required
+src/hooks.rs | v.get("StatusCode")).and_then(Value::as_i64) == Some(0), | feishu code (else StatusCode) 0
+src/hooks.rs | v["errcode"].as_i64() == Some(0) | wecom/dingtalk errcode 0
+src/hooks.rs | v["errcode"] == "0", | wecom/dingtalk errcode "0"
+src/hooks.rs | "serverchan" => v["code"].as_i64() == Some(0), | serverchan code 0
+src/hooks.rs | v["code"].as_i64() == Some(200), | bark/pushplus code 200
+src/hooks.rs | "telegram" => v["ok"] == true, | telegram ok true
+src/hooks.rs | WHERE (SELECT COUNT(*) FROM hook_outbox o WHERE o.hook_id = ?1) < ?5", | queue full: new message dropped
+src/hooks.rs | WHERE o.id IN (SELECT MIN(id) FROM hook_outbox GROUP BY hook_id) AND o.next_at <= datetime('now') | oldest per destination, first in first out
+src/hooks.rs | "UPDATE hook_outbox SET next_at = datetime('now', '+1 minutes') WHERE id = ?1 AND next_at <= datetime('now')" | taken: next send pushed 1 minute
+src/hooks.rs | let sent = futures_util::future::join_all(sending).await; | destinations sent at the same time
+src/hooks.rs | params![d.id, if d.attempts == 0 { "+1 minutes" } else { "+5 minutes" }], | retry after 1 minute, then 5
+src/hooks.rs | Err(_) if d.attempts + 1 < TRIES => conn.execute( | dropped after TRIES tries
+src/hooks.rs | _ => conn.execute("DELETE FROM hook_outbox WHERE id = ?1", [d.id]), | taken or out of tries: removed
+src/hooks.rs | let mut tick = tokio::time::interval(ROUND); | queue looked at every ROUND
+src/export/server.mjs | // A reference back end for a system taken out of CMS Harness. Needs Node 22.13 or later and nothing else (no npm): | README: standalone/server.mjs needs Node 22.13 or later
+src/export/server.mjs | import { DatabaseSync } from 'node:sqlite'; | README: no npm packages, Node 22.13+ (node:sqlite)
+src/export/server.mjs | (port: 8080, or $PORT) | README: open http://localhost:8080
+src/export/server.mjs | return staticFile(res, url.pathname); | README: server.mjs ignores the query (`?w=` gives the original)
+src/export/server.mjs | [rel, rel + '.html', rel + '/index.html'] | README: /<地址> is <地址>.html, /<地址>/ is <地址>/index.html, as server.mjs does
+src/export/server.mjs | const fn = asked.indexOf('_fn'); | README: server.mjs also runs /_fn/<名字> and /<端>/_fn/<名字>
+src/pages.rs | return Ok(self.finish((StatusCode::SEE_OTHER, [(header::LOCATION, format!("/account/login?next={next}"))]).into_response(), None)); | INTERFACE doors: pages and files answer 303 to /account/login?next=<address>
+src/pages.rs | return Ok(self.finish((StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(), None)); | INTERFACE doors: a member the condition refuses gets 403
+src/calls.rs | crate::ends::Door::Login => return Err(said(401, "请先登录。")), | INTERFACE doors: functions behind a closed 端 answer 401 when not logged in
+src/calls.rs | crate::ends::Door::Refused => return Err(said(403, "你的账号不能用这个功能。")), | INTERFACE doors: functions answer 403 when the condition refuses
+src/members.rs | let mut out = if m.data.is_object() { m.data.clone() } else { json!({}) }; | INTERFACE: member.<名字> reads the attributes
+src/rules.rs | "members" => return word("(?1 IS NOT NULL)" | INTERFACE/system.json: enter `members` lets in any logged-in member
+src/ends.rs | // system's accounts, the list with the empty name. | people end / ends accounts: empty is the system's shared list when it keeps one
+src/store.rs | // Each account is one surface's (`""`: the site's). | people end / doors: empty end is the site's own accounts
+src/api.rs | crate::access::Viewer::Member(id) if id == owner => true, | INTERFACE/member-files about: the uploading member may open a member file
+src/api.rs | _ if crate::web::session::from_cookie(&app.ledger().read(), &h).is_some() => true, | INTERFACE/member-files about: back-office admins may open a member file
+src/api.rs | open.then_some((bytes, content_type)) | INTERFACE: anyone else gets 404, as for a missing file
+src/media.rs | pub const MEMBER_DIR: &str = "m"; | INTERFACE/README: member files are at <upload_url>m/<文件名>
+src/systems.rs | SITE => "/uploads/".into(), | README upload address /uploads/
+src/systems.rs | name => format!("/uploads/~{name}/"), | README upload address /uploads/~<system>/ for other systems
+src/api.rs | Some(w) => media::thumb(&sys, &name, w), | README: `?w=` gave a copy no wider than that width
+src/web/members.rs | v["everywhere"] == true | INTERFACE: logout with {everywhere: true} ends every session
+src/web/members.rs | Json(json!({ "ok": true, "result": kept })) | INTERFACE: member upload answers {ok: true, result}
+src/api.rs | Ok(Ok(kept)) => Json(json!({ "ok": true, "result": kept })).into_response(), | INTERFACE: /api/v1/media answers {ok: true, result}
+src/media.rs | Some((width, height, bytes)) => serde_json::json!({ "path": path, "width": width, "height": height, "bytes": bytes }), | INTERFACE: result.path is the file's address
+src/api.rs | return error_response(StatusCode::UNAUTHORIZED, "上传需要密钥：请在 Authorization 头里带上有效的 Bearer 密钥。".into()); | INTERFACE: /api/v1/media needs an Authorization: Bearer key
+src/api.rs | format!("“{}”没有权限上传：需要 write 权限。", actor.name) | INTERFACE: the /api/v1/media key needs write permission
+src/api.rs | Ok(Ok(id)) => (StatusCode::CREATED, Json(json!({ "ok": true, "id": id }))).into_response(), | INTERFACE: content POST answers 201 {ok: true, id}
+src/api.rs | Ok(json!({ "items": items, "more": more, "cursor": cursor })) | INTERFACE: content GET answers {items, more, cursor}
+src/query.rs | "offset" => q.offset = int(name, v)?, | INTERFACE: content list takes offset
+src/query.rs | "sort" => q.sort = Some( | INTERFACE: content list takes sort
+src/api.rs | let Some(after) = get("after") else { | INTERFACE: changes is read with ?after=<cursor>
+src/api.rs | let (q, only) = (get("q").unwrap_or_default(), get("collection")); | INTERFACE: search takes q and collection
+src/web/members.rs | let resp = ([(header::SET_COOKIE, cookie(&token, &addr))], Redirect::to(if next.is_empty() { "/" } else { &next })).into_response(); | INTERFACE: /account POST goes to the form's next, else home, and sets the cookie
+src/web/members.rs | Redirect::to(&format!("{back}{sep}sent=1")).into_response() | INTERFACE: /<collection>/new goes back to next (or /) with sent=1
+src/web/members.rs | crate::api::bearer(headers).filter( | INTERFACE: me also takes a session as Authorization: Bearer
+src/timers.rs | Some(_) if timer.every_minutes % DAY != 0 => return Err( | system.json timers: with at, every_minutes is a multiple of 1440
+src/timers.rs | const DAY: i64 = 24 * 60; | system.json timers: 1440 minutes a day
+src/func.rs | rel.split('/').skip_while( | README: a module is a name, or a folder under _fn, starting with _
+src/timers.rs | let found = func::find(&conn, Mode::Live, &call.path, true); | README: timers (and waits/ai then via run_env) may call modules
+src/relay.rs | crate::timers::run_env(&s, &call, | README: waits' then runs like a timer, so it may be a module
+src/export.rs | if out.contains(&rel) { | README: back-end/_fn/ holds both route functions and the site's own _fn
+src/export.rs | write(&root.join(format!("{path}.js")), body.as_bytes())?; | README: the built script is beside its source as <name>.js
+src/export.rs | next.push_str(".js"); | README: only quoted addresses ending in the file name are pointed at the built script
+src/export.rs | html.insert_str(crate::canvas::sheet_at(&html), &format!("<style data-hc-canvas>{css}</style>")); | README: as-is pages carry a <style data-hc-canvas> for hand edits
+src/pages.rs | html = crate::wrap::point_home_page(&html, &hosts); | README hosts: removed from scripts written in pages
+src/pages.rs | false => crate::wrap::point_home(name, &text, &hosts), | README hosts: removed from script files
+src/pages.rs | text.replace(&format!("\"{h}"), "\"") | README hosts: removed from JSON files
+src/pages.rs | base: format!("/{end}"), routes_itself: said["routes_itself"] == true | README/as_is: the harness moved an as-is front end's own addresses under /<端>/
+src/pages.rs | inject.push_str(&format!("<script type=\"importmap\">{map}</script>")); | system.json import_map: written into drawn pages
+src/export.rs | let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), rel)? } else { None }; | README/import_map: as-is files go out as stored, not drawn
+src/pages.rs | return Ok(self.page(&own, json!({}), StatusCode::OK)); | README/as_is: 200.html answers with status 200
+src/pages.rs | if !names_file { | README/as_is: the 200.html fallback is only for addresses whose last segment has no .
+src/export.rs | write(&root.join("404.html"), page.as_bytes())?; | README: 404.html exists only when written (system site)
+src/export.rs | false => stored(&sys.conn(), &format!("{surface}index.html"))?, | as_is about: a front end that routes itself without 200.html gets its home page as one
+src/schema.rs | (Relation, Some(t)) if valid_name(t) => {} | README/people id: no field type points at people (only _owner)
+src/members.rs | pub const MEMBERS: &str = "_members"; | README views: collection _members is the people
+src/appdata.rs | v["max_body_mb"].as_f64() | README server.json: max_body_mb in MB
+src/appdata.rs | (n("time_ms").map(std::time::Duration::from_millis), n("calls") | README server.json: run.time_ms and run.calls
+src/appdata.rs | v["hosts"].as_array().cloned() | README server.json/hosts: hosts key
+src/appdata.rs | .prepare(&format!("SELECT path FROM site_files WHERE {there} AND path LIKE '_server/migrations/%' ORDER BY path")) | README: migrations run in file-name order
+src/appdata.rs | let func = r["fn"].as_str() | README routes.json: fn key
+src/appdata.rs | let stream = r["stream"].as_str() | README routes.json: stream key
+src/appdata.rs | let socket = r["socket"].as_str() | README routes.json: socket key
+src/store.rs | status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')), | README/people status: active or disabled
+src/store.rs | UPDATE records SET version = old.version + 1 WHERE id = new.id; | record_keys _version: plus one per live change
+src/relay.rs | let sealed = services::seal_own(&format!("fn-wait:{key}"), &sized(spec, "waits.set 的内容")?)?; | README/waits about: the wait spec is stored encrypted
+src/relay.rs | "INSERT INTO fn_secrets(name, sealed) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET sealed = excluded.sealed, updated_at = datetime('now')", | system.json secrets: names of what functions stored with secrets.set
+src/changes.rs | owner = coalesce(draft_owner, owner), draft_owner = NULL | record_keys _owner: may be a member the back office handed it to
+src/langs.rs | prefix: if on_own_domain { String::new() } else { langs.prefix(code) }, | system.json languages: no prefix on its own domain
+src/services.rs | "note": r.get::<_, Option<String>>(4)?, "has_key": r.get::<_, bool>(5)?, | system.json services: note and has_key
+src/pages.rs | name == "_item.html" | README templates: record pages are _item.html
+src/site.rs | pub const FALLBACK: &str = "200.html"; | README/as_is: the fallback page is 200.html
+src/export/accounts.md | ## 会员账号：注册、登录和会话 | README and harness_service name the section 会员账号
+src/export.rs | [".jsx", ".ts", ".tsx"].iter().any( | README: .ts, .tsx, .jsx are transpiled
+src/export.rs | Value::String(s) if s.contains("\"/_r/") => | record_keys 富文本: /_r/<id> links rewritten to record pages
+src/assistant.rs | pub fn saved(conn: &Connection, surface: &str) -> Option<llm::Settings> { | README ai.*: the assistant needs the harness's model settings
+src/pages.rs | ctx["_strings"] = crate::changes::setting(self.conn, "strings", | system.json strings: page text translations
+src/api.rs | scheme.eq_ignore_ascii_case("bearer") | 1.1 Authorization: Bearer
+src/api.rs | let who = match crate::access::viewer(&conn, false, token.as_deref(), &at) { | 1.1 写入接口不认密钥，只带密钥的写请求当作访客
+src/web/members.rs | !t.starts_with("hc_") | 1.1 不以 hc_ 开头的 Bearer 是会话令牌
+src/web/members.rs | let page = back.or(named).or_else( | 1.1 X-HC-End 优先于 Referer 的路径
+src/members.rs | member.on(&crate::ends::accounts_at(conn, at.trim_start_matches('/'), false)) | 1.1 账号要属于请求所在的端（两样都没有时不查）
+src/access.rs | Some(t) if crate::members::login_enabled(conn, false) => crate::members::at(conn, t, at).map_or(Viewer::Anon,  | 1.1 只在网站开了会员登录时认会员
+src/api.rs | (status, Json(json!({ "ok": false, "error": msg }))).into_response() | 1.2 出错时是 {"ok": false, "error": …}
+src/api.rs | resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")); | 1.2 Access-Control-Allow-Origin: *
+src/api.rs | let public = def.access.is_public(); | 1.2 read 是关键字 public 时带跨域头，出错的回答也带
+src/api.rs | Err(_) => error_response(StatusCode::NOT_FOUND, format!("记录“{id}”不存在：记录编号是整数。")), | 1.2 / 4.4 编号不是整数 404（不带跨域头）
+src/api.rs | Err((s, m)) => return error_response(s, m), | 1.2 实时流没开成时、搜索出错时的回答不带跨域头
+src/api.rs | if viewer == crate::access::Viewer::Anon { | 1.2 搜索：调用方是访客时带跨域头
+src/api.rs | false => Err((StatusCode::TOO_MANY_REQUESTS, format!("读取太多了：每分钟最多 {} 条，请过一会儿再试。", crate::shield::RECORDS_PER_MINUTE))), | 1.3 超过读取额度回答 429
+src/api.rs | v["items"].as_array().map_or(1, | 1.3 按回答里的条数算，至少 1 条
+src/api.rs | .route("/api/v1/content/{collection}", get(list).post(submit).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024))) | 2 / 9.1 列表和新增的地址；请求体上限 MAX_SUBMIT_BYTES 再加 1024 字节
+src/api.rs | .route("/api/v1/content/{collection}/{id}", get(one).patch(change).delete(remove).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024))) | 2 单条、修改、删除的地址
+src/api.rs | .route("/api/v1/content/{collection}/changes", get(changes)) | 2 变化的地址
+src/api.rs | .route("/api/v1/content/{collection}/changes/stream", get(stream)) | 2 实时流的地址
+src/api.rs | .route("/api/v1/search", get(search)) | 2 搜索的地址
+src/api.rs | .route("/api/v1/media", post(upload).layer(DefaultBodyLimit::max(media::UPLOAD_BODY_LIMIT))) | 2 上传的地址
+src/api.rs | .route("/uploads/{*path}", get(serve)) | 2 / 13 上传的文件
+src/api.rs | if !actor.can(Scope::Write) { | 2 上传要 write 权限的密钥
+src/web/mod.rs | .route("/api/v1/members/upload", post(members::upload) | 2 会员上传在 /api/v1/members/…
+src/api.rs | (StatusCode::NOT_FOUND, e))?; | 2 集合不存在或没上线：读的地址 404
+src/api.rs | e.starts_with("没有可以提交") | 2 集合不存在或没上线：POST 403
+src/query.rs | item["id"] = serde_json::json!(self.id); | 3 id
+src/query.rs | item["_version"] = serde_json::json!(self.version); | 3 _version
+src/query.rs | item["_updated_at"] = serde_json::json!(iso(&self.updated_at)); | 3 _updated_at
+src/query.rs | format!("{}Z", at.replacen(' ', "T", 1)) | 3 YYYY-MM-DDTHH:MM:SSZ，UTC
+src/schema.rs | /// `^[a-z][a-z0-9_]{0,39}$`, minus reserved words. | 3 字段名不会以 _ 开头
+src/schema.rs | (None, Some(d)) => check_value(f, d).unwrap_or(Value::Null), | 3 没存的取 default
+src/schema.rs | (None, None) => Value::Null, | 3 也没有默认值就是 null
+src/api.rs | data["id"] = json!(row.id); | 3 搜索结果的 data 只有字段和 id
+src/api.rs | out["id"] = json!(r.id); | 3 / 5 展开的关联记录只有字段和 id
+src/changes.rs | owner = coalesce(draft_owner, owner), draft_owner = NULL, {clear}, updated_at = datetime('now') WHERE id IN ({ids})" | 3 管理员也能改主人
+src/export.rs | doc["_slug"] = json!(r.get::<_, Option<String>>(3)?); | 3 导出文件里的 _slug
+src/export.rs | doc["_old_slugs"] = json!(old.get(&id).cloned().unwrap_or_default()); | 3 导出文件里的 _old_slugs
+src/export.rs | doc["_submitted_at"] = json!( | 3 导出文件里的 _submitted_at
+src/access.rs | let at = if submitted { "datetime('now')" } else { "NULL" }; | 3 _submitted_at 只有从网站提交的才有
+src/langs.rs | pub const KEY: &str = "_i18n"; | 3 译文的键 _i18n
+src/canvas.rs | pub const PAGE: &str = "_page"; | 3 / 11.2 记录自己的版面 _page
+src/query.rs | let mut q = Query { limit: 20, ..Default::default() }; | 4.1 limit 默认 20
+src/query.rs | if !(1..=100).contains(&q.limit) { | 4.1 limit 1 到 100，超出 400
+src/query.rs | if q.offset < 0 { | 4.1 offset 不小于 0
+src/query.rs | None => "id DESC".to_string(), | 4.1 sort 默认 -id
+src/query.rs | "sort" => q.sort = Some(match v.strip_prefix('-') { Some(f) => (f.to_string(), true), None => (v.clone(), false) }), | 4.1 -字段 从大到小
+src/query.rs | for f in v.split(',') | 4.1 expand 逗号分隔
+src/api.rs | let uncounted = def.field("total").is_none_or( | 4.1 total=false：叫 total 的 number/date/relation/media 字段不挡它
+src/api.rs | k == "total" && v == "false" | 4.1 total=false 不数总数
+src/api.rs | let (mut q, expand) = query::parse_params(&def, &params).map_err( | 4.1 参数错回答 400
+src/query.rs | def.field(name).ok_or_else( | 4.1 不是字段名就 400
+src/query.rs | format!("{} {d}, id {d}", expr(f, col)?) | 4.1 值相同的按 id 同方向排
+src/query.rs | // Records without the field come first going up and last going down, as SQLite has it unasked. | 4.1 没有值的从小到大在前、从大到小在后
+src/query.rs | Err(format!("字段“{name}”没有设置 index 或 unique，也不在集合的 indexes 里，不能用于筛选或排序：请先在集合定义里给它加上 index。")) | 4.2 只有 id、index、unique、indexes 里的字段能筛选和排序
+src/query.rs | "ne" => Op::Ne, "gt" => Op::Gt, "gte" => Op::Gte, "lt" => Op::Lt, "lte" => Op::Lte, "contains" => Op::Contains, | 4.2 运算符 ne gt gte lt lte contains，别的 400
+src/query.rs | if op == Op::Contains && f.map( | 4.2 contains 只能用于 text 字段
+src/query.rs | Some((f, o)) if def.field(name).is_none() => { | 4.2 参数名整个是字段名时按等于算
+src/query.rs | Some(FieldType::Relation) => Value::from(int(name, v)?), | 4.2 relation 要整数
+src/query.rs | "true" => Value::Bool(true), | 4.2 boolean 只能是 true 或 false
+src/query.rs | Op::Eq => "=", Op::Ne => "!=", Op::Gt => ">", Op::Gte => ">=", Op::Lt => "<", Op::Lte => "<=", | 4.2 比较的写法；__ne 不含没有值的
+src/query.rs | p = Sql::Text(format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))); | 4.2 contains 是子串匹配，% 和 _ 是它们本身
+src/schema.rs | return Err(format!("字段“{n}”不能设置 index：只有单值的 text、number、boolean、date、select、relation 字段可以建索引。")); | 4.2 多值字段不能设 index
+src/schema.rs | return Err(format!("字段“{n}”不能设置 unique：只有单值的 text、number、date 字段可以要求唯一。")); | 4.2 / 10 多值字段不能 unique；unique 只有单值 text、number、date
+src/schema.rs | return Err(format!("indexes 里的 [{shown}]：字段“{n}”不能放进索引，只有单值的 text、number、boolean、date、select、relation 字段可以。")) | 4.2 多值字段不能放进 indexes
+src/api.rs | Ok(json!({ "items": items, "total": total, "more": more, "cursor": cursor })) | 4.3 列表回答的形状
+src/api.rs | let cursor = crate::feed::cursor(conn).map_err(db)?; | 4.3 cursor 是读这一页之前的位置
+src/api.rs | format!("单例集合“{name}”还没有已发布的记录。") | 4.3 单例集合还没有记录时 404
+src/api.rs | format!("集合“{name}”里没有已发布的记录 {}。", id.unwrap_or_default()) | 4.4 记录不存在、看不到、不满足筛选：404
+src/query.rs | return Err(format!("expand 的字段“{f}”不是集合“{}”的 relation 字段：只能展开关系字段。", def.name)); | 5 不是 relation 字段回答 400
+src/query.rs | // Once, however often it is named: each name is a query for every record of the page. | 5 名字写了几次只展开一次
+src/api.rs | None => 50, | 6 changes 的 limit 默认 50
+src/api.rs | format!("limit 必须在 1 到 {} 之间，收到 {l}。", feed::MAX_PAGE) | 6 limit 超出 400
+src/api.rs | !["after", "limit"].contains(&k.as_str()) | 6 total=false 在 changes 里当筛选处理
+src/api.rs | (q.limit, q.offset, q.sort, q.ids) = (ids.len() as i64, 0, None, Some(ids)); | 6 sort、offset 不起作用
+src/api.rs | format!("after 是上一次回答（或列表）里的 cursor，一个整数，收到 {after}。") | 6 after 要是不小于 0 的整数，否则 400
+src/api.rs | return Err((StatusCode::GONE, format!( | 6 after 比丢掉的位置还早回答 410
+src/feed.rs | /// Each record once, at its latest change, in the order of those changes, and whether it is gone. | 6 同一条记录只算最后那次，按最后一次变化排
+src/feed.rs | } else { now.max(after) }; | 6 more 为 false 时 cursor 是现在的位置
+src/api.rs | "removed": if tells { json!(removed) } else { Value::Null } | 6 removed 为 null
+src/access.rs | if let (Some(rule), false) = (&def.access.read_rule, viewer == Viewer::Key) { | 6 密钥不走读条件（看全部）
+src/api.rs | crate::access::Scope::Owner(id) => (Some(*id), true), | 6 owner 时只看自己的记录的变化
+src/api.rs | Event::default().id(v["cursor"].to_string()).data(v.to_string()); | 7 SSE 事件 id 是 cursor，data 是 changes 的回答
+src/api.rs | let news = ["items", "removed"].iter().any( | 7 之后只有 items 或 removed 不为空才发
+src/api.rs | if let Some(at) = h.get("last-event-id") | 7 Last-Event-ID 代替 after
+src/api.rs | KeepAlive::new().interval(std::time::Duration::from_secs(15)) | 7 15 秒保持连接
+src/api.rs | let said = json!({ "ok": false, "status": s.as_u16(), "error": m }); | 7 event: error 的 data 形状
+src/api.rs | return Some((Ok(Event::default().event("error").data(said.to_string())), f)); | 7 发 event: error 然后关流
+src/api.rs | let mut resp = error_response(StatusCode::TOO_MANY_REQUESTS, "现在开着的实时连接太多了：过一会儿再连，或者用 changes 定时来取。".into()); | 7 流满了回答 429
+src/api.rs | resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30")); | 7 Retry-After: 30
+src/api.rs | resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no")); | 7 X-Accel-Buffering: no
+src/api.rs | .unwrap_or(20).clamp(1, 50); | 8 search limit 默认 20，1 到 50
+src/schema.rs | self.search != Some(false) | 8 search: false 的集合不参与
+src/routes.rs | return vec![None; records.len()]; | 8 没有记录页时 url 是 null
+src/api.rs | "collection": hit.collection, "id": hit.id, "url": url, "snippet": hit.snippet, "data": data | 8 搜索结果每项的形状
+src/api.rs | Ok(json!({ "items": items })) | 8 搜索回答没有 total
+src/search.rs | Value::String(s) if !s.starts_with("/uploads/") => { | 8.1 /uploads/ 开头的文字不算
+src/search.rs | if !s.contains('<') { | 8.1 不含 < 的文字原样用
+src/search.rs | [("&nbsp;", ' '), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&#39;", '\''), ("&amp;", '&')] | 8.1 还原的六个实体
+src/search.rs | for c in text.chars().flat_map(char::to_lowercase) { | 8.1 Unicode 小写
+src/search.rs | '\u{3040}'..='\u{30ff}' | 8.1 U+3040–30FF
+src/search.rs | '\u{3400}'..='\u{4dbf}' | 8.1 U+3400–4DBF
+src/search.rs | '\u{4e00}'..='\u{9fff}' | 8.1 U+4E00–9FFF
+src/search.rs | '\u{f900}'..='\u{faff}' | 8.1 U+F900–FAFF
+src/search.rs | '\u{ac00}'..='\u{d7af}' | 8.1 U+AC00–D7AF
+src/search.rs | assert_eq!(terms("陶瓷杯 Big-Cup", false), "陶 瓷 杯 陶瓷 瓷杯 big cup"); | 8.1 存进索引时每个字和每两个字；Big-Cup 切成 big、cup
+src/search.rs | assert_eq!(terms("陶瓷杯", true), "陶瓷 瓷杯"); | 8.1 搜索时两个字以上只取每两个相邻的字
+src/db.rs | USING fts5({column}, tokenize = 'unicode61'); | 8.1 / 8.2 SQLite FTS5，没有词干还原
+src/search.rs | .take(32).collect(); | 8.2 只用前 32 个词
+src/search.rs | let ends_in_word = q.trim_end().chars().last() | 8.2 最后一个字符（不算结尾空白）决定前缀匹配
+src/search.rs | None => crate::schema::project(def, &doc), | 8.2 判断“出现”看现在声明的字段
+src/search.rs | ORDER BY bm25(search) LIMIT 500 | 8.2 按 bm25 排，取前 500 条
+src/search.rs | .take(2).collect::<Vec<_>>()) | 8.2 snippet 取每个词的前两个字符
+src/search.rs | let start = at.saturating_sub(30); | 8.2 snippet 从前面 30 个字符开始
+src/search.rs | let end = (start + 100).min(chars.len()); | 8.2 snippet 取 100 个字符
+src/search.rs | s.insert(0, '…'); | 8.2 截掉开头加 …
+src/api.rs | "请提交一个 JSON 对象，例如 {\"name\": \"小王\"}。" | 9.1 不是 JSON 对象回答 400
+src/api.rs | let status = if e.contains("太频繁") { StatusCode::TOO_MANY_REQUESTS } else if e.contains("登录") { StatusCode::UNAUTHORIZED } else if e.contains("不接受") | 9.1 状态码 429/401/403/400
+src/access.rs | return Err(format!("“{}”不接受提交。", def.title)); | 9.1 不接受、单例集合 403
+src/access.rs | return Err("提交的内容太长了。".into()); | 9.1 序列化后超过 MAX_SUBMIT_BYTES 回答 400
+src/access.rs | let doc = clean(&def, fill_defaults(&def, normalize(&def, &json!({}), data)?)?); | 9.1 第 5 步：校验、补默认值、清洗
+src/access.rs | crate::media::own_files(conn, &doc.to_string(), None, owner)?; | 9.1 第 6 步：会员文件
+src/access.rs | unique(conn, &def, None, &doc)?; | 9.1 第 8 步：唯一和关联
+src/api.rs | Ok(Ok(())) => Json(json!({ "ok": true, "id": id })).into_response(), | 9.2 / 9.3 成功 200
+src/api.rs | "_version 是读出来的记录里的 _version，一个整数。" | 9.2 _version 不是整数回答 400
+src/api.rs | .trim_start_matches("W/").trim_matches('"').parse().ok()), | 9.2 If-Match 接受 "5"、W/"5"
+src/access.rs | format!("记录 {id} 在你读出来以后被改过了（现在是第 {now} 版）：请重新读一遍再改，免得盖掉别人改的。") | 9.2 409 说明里有现在的版本号
+src/api.rs | Refusal::Invalid => StatusCode::BAD_REQUEST, | 9.2 内容不合格 400
+src/api.rs | Refusal::Busy => StatusCode::TOO_MANY_REQUESTS, | 9.2 太频繁 429
+src/access.rs | Some(_) => (Refusal::Forbidden, format!("没有权限{verb}这条内容，或者它不存在。")), | 9.2 规则不放行、记录不存在：会员 403
+src/access.rs | None => (Refusal::Login, format!("请先登录再{verb}。")), | 9.2 规则不放行、记录不存在：访客 401
+src/schema.rs | /// Keys in `base` that the definition no longer declares are carried through untouched. | 9.2 _i18n、_page、已删字段原样保留
+src/store.rs | ALTER TABLE records ADD COLUMN version INTEGER NOT NULL DEFAULT 0 | 9.4 新增的记录从 0 开始
+src/access.rs | Submitter::Public(client) => (format!("submit:ip:{client}"), PUBLIC_PER_HOUR, PUBLIC_PER_HOUR, "访客".to_string()), | 9.5 访客按地址每小时
+src/access.rs | Submitter::Member(id) => (format!("submit:m:{id}"), MEMBER_PER_MINUTE, MEMBER_PER_HOUR, format!("member:{id}")), | 9.5 会员每分钟、每小时
+src/media.rs | !p.is_empty() && !p.starts_with("/uploads/") | 9.6 media 字段只能是 /uploads/ 开头
+src/media.rs | format!("字段“{}”里的 {path} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。", f.name) | 9.6 文件要真的存在
+src/media.rs | pub const MEMBER_PREFIX: &str = "/uploads/m/"; | 9.6 / 13 会员文件在 /uploads/m/
+src/media.rs | format!("{MEMBER_PREFIX}{name} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。") | 9.6 会员文件只能是自己的
+src/schema.rs | return Err(bad("文字里不能有空字符（U+0000），请去掉它。")); | 10 字符串里不能有 U+0000
+src/schema.rs | Number if v.as_f64().is_some_and(f64::is_finite) => Ok(v.clone()), | 10 number 是有限的数
+src/schema.rs | let leap = y % 4 == 0 && (y % 100 != 0 | 10 date 含闰年
+src/schema.rs | matches!(digits(&s[11..13]), Some(h) if h < 24) | 10 时 0–23
+src/schema.rs | matches!(digits(&s[14..16]), Some(n) if n < 60) | 10 分 0–59
+src/schema.rs | matches!(digits(&s[17..19]), Some(n) if n < 60) | 10 秒 0–59
+src/schema.rs | Select => Err(bad(&format!("必须是这些选项之一：{}。", f.options.join("、")))), | 10 select 必须是选项之一
+src/schema.rs | Media => Err(bad("必须是 /uploads/ 开头的上传路径（不含 ..）或 http(s) 地址。")), | 10 media 的要求
+src/schema.rs | Relation if pos_int(v) => Ok(v.clone()), | 10 relation 是正整数
+src/schema.rs | if f.kind != FieldType::Media && out.contains(&c) { | 10 除 media 外不能有重复元素
+src/schema.rs | if complete && f.required && out.get(&f.name).map_or(f.default.is_none(), is_empty) { | 10 必填：null、""、[] 都不行；没送时要有 default
+src/schema.rs | if let (Some(d), false) = (&f.default, map.contains_key(&f.name)) { | 10 没送的取默认值，送了 null 的保持 null
+src/access.rs | changes::check_unique(conn, def, id, doc, true) | 10 唯一：和别的线上记录比
+src/access.rs | format!("“{field}”这个值已经有人用过了。") | 10 从网站写入时重复的报错不说是哪条记录
+src/schema.rs | return Err(format!("集合“{}”没有字段“{k}”：请检查字段名，或先修改集合定义。", def.name)); | 10 未声明的键回答 400
+src/schema.rs | const RESERVED: [&str; 5] = ["id", "sort", "limit", "offset", "expand"]; | 10 id 不是字段名
+src/api.rs | let said = data.remove("_version"); | 10 PATCH 的 _version 不算未声明的键
+src/schema.rs | ammonia::Builder::default() | 10 ammonia 的默认白名单
+src/schema.rs | .url_schemes(HashSet::from(["http", "https", "mailto", "tel"])) | 10 链接只允许 http、https、mailto、tel
+src/schema.rs | .clean_content_tags(HashSet::from(["script", "style"])) | 10 script、style 连内容删掉
+src/schema.rs | (a != "style" && !a.starts_with("on")) | 10 style 和 on… 属性删掉
+src/access.rs | b.rm_tags(["img"]); | 10 从网站写入的再删掉 img
+src/routes.rs | format!("/_r/{}", f.id) | 11.1 存成 /_r/<编号>
+src/routes.rs | let path = href.strip_prefix(origin) | 11.1 本站域名开头或 / 开头的链接
+src/tools/records.rs | *html = crate::routes::link_refs(conn, origin, html); | 11.1 后台写入时转换
+src/export.rs | Value::String(s) if s.contains("\"/_r/") => *s = crate::routes::expand_refs_in(conn, crate::site::Mode::Live, s, crate::access::Viewer::Key, None), | 11.1 导出的数据里链接已经换成记录页的地址
+src/routes.rs | tail[digits..].starts_with('"') | 11.1 引号里正好是 /_r/<编号> 才换
+src/pages.rs | Some(f) => return Ok(self.redirect(&f.canonical)), | 11.1 GET /_r/<编号> 跳到现在的地址
+src/pages.rs | self.finish((StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, to)]).into_response(), None) | 11.1 / 12.1 / 12.4 301
+src/changes.rs | problems.push(format!("{from} 链接到 record:{id}，它不在线上：请把它一起发布，或先去掉这个链接。")); | 11.1 发布时不允许留下指向不在线记录的链接
+src/canvas.rs | /// (no field's name begins with `_`): it is a draft, published, versioned and restored with the record, kept | 11.2 不是字段，跟着记录一起存、改、留版本
+src/canvas.rs | /// 1-based position among the file's start tags. | 11.2 第几个开始标签（从 1 数）
+src/canvas.rs | format!("_hc/r/{id}/{field}.html") | 11.2 富文本字段里的元素的路径
+src/canvas.rs | match key.split_once(' ') { | 11.2 后面跟一个空格和一段选择器
+src/canvas.rs | text.chars().take(32).collect::<String>()) | 11.2 fp 含紧跟文字的前 32 个字符
+src/canvas.rs | /// What identifies an element besides its position: its tag, its id and classes, and the first literal text | 11.2 fp 是标签名、id 和 class、紧跟的文字
+src/canvas.rs | ("all", ""), | 11.2 all
+src/canvas.rs | ("desktop", "(min-width: 1024px)"), | 11.2 desktop
+src/canvas.rs | ("tablet", "(min-width: 600px) and (max-width: 1023.98px)"), | 11.2 tablet
+src/canvas.rs | ("mobile", "(max-width: 599.98px)"), | 11.2 mobile
+src/canvas.rs | Some(p) => &el["pages"][page_key(p)], | 11.2 元素下按页面分的 pages
+src/routes.rs | format!("/{}/{{slug}}", def.name) | 12.1 url 不写就是 /<集合名>/{slug}
+src/routes.rs | !d.multiple && d.kind != FieldType::Richtext | 12.1 单值字段，富文本不行
+src/routes.rs | d.kind == FieldType::Relation && !d.multiple | 12.1 单值关联字段的 .slug、.id
+src/routes.rs | if names != 1 { | 12.1 {slug} 和 {id} 有且只有一个
+src/routes.rs | Value::String(s) => Some(slugify(s)) | 12.1 文字变成网址名一样的形式
+src/routes.rs | Value::Number(n) => Some(n.to_string()), | 12.1 数字照写
+src/routes.rs | Value::Bool(b) => Some(b.to_string()), | 12.1 布尔照写
+src/routes.rs | [format!("{collection}/_item.html"), "_item.html".to_string()] | 12.1 详情模板
+src/pages.rs | return Ok(self.redirect(&f.canonical)); | 12.1 地址不一样时 301 跳到现在的地址
+src/routes.rs | /// The text a record's slug is made from: its first single text field. | 12.2 第一个单值 text 字段
+src/routes.rs | let out: String = out.trim_end_matches('-').chars().take(60).collect(); | 12.2 最多 60 个字符
+src/routes.rs | assert_eq!(slugify("鼓手大赛 2026！"), "鼓手大赛-2026"); | 12.2 例子
+src/routes.rs | assert_eq!(slugify("  Hello, World -- Again "), "hello-world-again"); | 12.2 例子
+src/routes.rs | Some(slugify(&title_of(def, doc))) | 12.2 结果为空时用编号
+src/routes.rs | OR EXISTS(SELECT 1 FROM url_history WHERE collection = ?1 AND slug = ?3 AND record_id != ?2)" | 12.3 以前用过的也算被占用
+src/routes.rs | if n == 1 { base.to_string() } else { format!("{base}-{n}") } | 12.3 名字-2、名字-3
+src/routes.rs | /// are all in use. Found by doubling and then halving, so the thousandth record of one title costs twenty probes, | 12.3 先倍增再二分
+src/routes.rs | let Some((Some(slug), false)) = row else { return Ok(None) }; | 12.4 上线以后网址名不跟标题变
+src/routes.rs | && s.chars().count() <= 80 | 12.4 1 到 80 个字符
+src/routes.rs | && !s.starts_with('.') | 12.4 不能以 . 开头
+src/routes.rs | && !s.starts_with('_'); | 12.4 不能以 _ 开头
+src/routes.rs | let sql = if live { "UPDATE records SET draft_slug = ?2 WHERE id = ?1" } | 12.4 已上线的改名先是草稿
+src/routes.rs | INSERT INTO url_history(collection, slug, record_id) VALUES (old.collection, old.slug, old.id) | 12.4 旧的记进 url_history
+src/routes.rs | doc[crate::langs::KEY][&l.code]["_slug"] | 12.4 译文里自己的网址名
+src/api.rs | h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable")); | 13 Cache-Control: public, max-age=31536000, immutable
+src/api.rs | h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment")); | 13 PDF 等以下载方式发送
+src/media.rs | pub const DOWNLOAD: &str = "application/octet-stream"; | 13 以下载方式发送的类型
+src/api.rs | h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")); | 13 Cache-Control: private, no-store
+src/api.rs | return error_response(StatusCode::NOT_FOUND, "文件不存在：请检查 /uploads/ 后面的文件名。".into()); | 13 其他人回答 404，和文件不存在一样
+src/export.rs | write(&data.join("collections").join(format!("{name}.json")), | 3 导出的 data/collections/<集合>.json
+src/schema.rs | Some(Err(_)) => drop(t.remove(&f.name)), | 9.2 _i18n 里不合格的译文去掉
+src/web/canvas.rs | let path = match crate::routes::follow_title(&conn, def, id, was, &now).map_err(internal)? { | 12.4 只有在预览上直接改标题时网址名跟着变
+src/routes.rs | if slug != old && !slug.strip_prefix(old.as_str()).is_some_and(numbered) { | 12.4 网址名还是从原来的标题来的（或加 -数字）
+src/web/members.rs | let uri = headers.get(header::REFERER).and_then( | 1.1 没带 X-HC-End 时按 Referer 的路径判断端
+src/api.rs | None => h.get(header::IF_MATCH) | 9.4 请求头 If-Match
+src/shield.rs | const WINDOW: Duration = Duration::from_secs(60); | 1.3 每分钟读取额度按 60 秒的窗口计
+src/access.rs | count(CASE WHEN at > datetime('now', '-1 minute') THEN 1 END) | 9.5 会员每分钟的提交次数
+src/access.rs | DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour') | 9.5 会员、访客每小时的提交次数
+src/pages.rs | crate::canvas::page_css(&site::record_layout(self.conn, self.mode, id)) | 11.2 记录版面的效果画进记录页
+src/export.rs | gets; or, for a take-out, a copy of the system (`live_copy`) drawn as the live site draws a page for someone | 11.2 导出的 site/ 按线上的样子画
+src/schema.rs | def.field(k).is_none()).map( | 3 / 9.2 已删字段的值原样保留
+src/web/members.rs | let page = back.or(named).or_else(|| uri.map(|u| u.path().to_string())); | 1.1 next of the login page, then X-HC-End, then Referer
+Cargo.toml | minijinja = { version = "2", features = ["fuel", "urlencode"] } | minijinja 2 with fuel and urlencode only: no tojson, no break/continue, default syntax
+src/site.rs | const FALLBACKS: [(&str, &str); 5] = [ | five built-in _hc/ templates
+src/site.rs | env.set_undefined_behavior(UndefinedBehavior::Chainable); | chainable undefined
+src/site.rs | if value.is_none() { Ok(()) } else { minijinja::escape_formatter(out, state, value) } | none prints as empty, not None
+src/site.rs | if pulled_in.contains(&path) | publish does not draw templates that other templates pull in
+src/site.rs | SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1 | a record template is drawn at publish with the first record of each public collection
+src/changes.rs | return Err(format!("发布被拦下，什么都没有上线。{}{more}", problems.join("；"))); | a page that cannot be drawn stops the publish
+src/site.rs | b"._/-".contains(&b) | template names use only ASCII letters, digits and . _ / -
+src/pages.rs | <title>页面出错了</title></head><body><h1>页面出错了</h1> | a page that fails answers 500 with 页面出错了
+src/i18n.rs | Lang::Zh => "zh-CN", | html_lang is zh-CN for Chinese on a single-language site
+src/i18n.rs | pub const COOKIE: &str = "hc_lang"; | the language cookie is hc_lang
+src/i18n.rs | kv.strip_prefix("lang=") | the language is picked by ?lang=
+src/i18n.rs | if first.trim().to_ascii_lowercase().starts_with("zh") | browser language starting zh (or none) is zh, else en
+src/langs.rs | "dv" => "rtl", | ar he fa ur yi ps sd ug dv are rtl
+src/langs.rs | match code.split('-').next().unwrap_or_default() { | rtl goes by the part of the code before -
+src/pages.rs | .take(3).collect::<Vec<_>>().join(",") | suggested_lang looks at the browser's first three languages
+src/site.rs | let limit = kwargs.get::<Option<i64>>("limit")?.or(limit).unwrap_or(20); | collection() limit defaults to 20
+src/site.rs | let offset = kwargs.get::<Option<i64>>("offset")?.unwrap_or(0); | collection() offset defaults to 0
+tests/engines.rs | assert_eq!(column(&app, json!({ "sort": "name" }), "name"), [json!(null), json!("B"), json!("a"), json!("b"), json!("é"), json!("中")]); | records without the sort field come first going up
+tests/engines.rs | assert_eq!(column(&app, json!({ "sort": "-name" }), "name"), [json!("中"), json!("é"), json!("b"), json!("a"), json!("B"), json!(null)]); | records without the sort field come last going down
+src/query.rs | (Op::In, Value::Array(list)) if (1..=100).contains(&list.len()) => { | in takes 1 to 100 values
+src/query.rs | (Op::In, Value::Array(l)) if (1..=100).contains(&l.len()) => l.clone(), | in on a multiple field takes 1 to 100 values
+src/query.rs | " AND ({e} IS NULL OR trim({e}) = '')" | null true also finds a text-kind value of only spaces
+tests/engines.rs | count(json!({ "name": { "contains": "B" } })) | contains does not tell upper and lower case English letters apart
+src/site.rs | let limit = kwargs.get::<Option<i64>>("limit")?.unwrap_or(20).clamp(1, 50) as usize; | search() limit defaults to 20, held to 1 to 50
+src/search.rs | .flat_map(char::to_lowercase).take(2) | _snippet looks for the first two characters of each word
+src/site.rs | "100vw".into() | img() sizes defaults to 100vw
+src/media.rs | pub const WIDTHS: [u32; 5] = [384, 640, 828, 1200, 1920]; | widths 384 640 828 1200 1920 for img(), thumb and ?w=
+src/site.rs | *x >= 828) | img() src is the 828 copy when one that wide is below the picture's width
+src/site.rs | let resizable = [".jpg", ".png", ".webp"].iter().any( | img() writes srcset only for .jpg .png .webp, case-sensitive
+src/site.rs | fetchpriority= | img() writes fetchpriority when eager is true (value high: src/site.rs:1075)
+src/site.rs | loading= | img() writes loading when eager is false (value lazy: src/site.rs:1075)
+src/media.rs | (stem.len() == 32 && stem.bytes().all( | an upload name is 32 lowercase hex and an extension
+src/site.rs | [".jpg", ".jpeg", ".png", ".webp"] | thumb handles .jpg .jpeg .png .webp, any case
+src/media.rs | .unwrap_or(WIDTHS[WIDTHS.len() - 1]) | thumb above 1920 gives 1920
+src/site.rs | currency.as_deref().unwrap_or("CNY") | money defaults to CNY
+src/langs.rs | format!("{y}年{m}月{d}日") | date in zh and ja is 2026年3月5日
+src/langs.rs | format!("{y}년 {m}월 {d}일") | date in ko is 2026년 3월 5일
+src/langs.rs | const MONTHS_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]; | English month names
+src/langs.rs | const MONTHS_FR: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]; | French month names
+src/langs.rs | const MONTHS_ES: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"]; | Spanish and Portuguese month names
+src/langs.rs | format!("{} {d}, {y}", MONTHS_EN[m - 1]) | date in en is Mar 5, 2026
+src/langs.rs | assert_eq!(format_date("2026-11-24", "de"), "24.11.2026"); | date in de is day.month.year with two-digit day and month (05.03.2026)
+src/langs.rs | _ => format!("{y}-{m:02}-{d:02}"), | date in other languages is 2026-03-05
+src/langs.rs | if !(1..=12).contains(&m) { | a month outside 1 to 12 prints as it is
+src/langs.rs | assert_eq!(format_number(1234567.5, "de", 1), "1.234.567,5"); | number in de groups with . and decimal ,
+src/langs.rs | _ => (',', '.'), | number in other languages groups with , and decimal .
+src/langs.rs | let decimals = if ["JPY", "KRW", "VND", "IDR"].contains(&cur.as_str()) { 0 } else { 2 }; | JPY KRW VND IDR have 0 decimals, others 2
+src/langs.rs | assert_eq!(format_money(1299.0, "CNY", "zh"), "¥1,299.00"); | money CNY in zh is ¥1,299.00
+src/langs.rs | assert_eq!(format_money(5000.0, "JPY", "ja"), "¥5,000"); | money JPY is ¥ with no decimals
+src/langs.rs | "HKD" => "HK$", | HKD symbol HK$
+src/langs.rs | "TWD" => "NT$", | TWD symbol NT$
+src/langs.rs | ("", _) => format!("{num} {cur}"), | a currency with no symbol is number space code
+src/pages.rs | return Ok((StatusCode::NOT_FOUND, headers, "没有这个文件。").into_response()); | a missing file answers 404 with one line
+src/pages.rs | let custom = site::exists(self.conn, self.mode, "404.html"); | the 404 page is the root 404.html
+src/pages.rs | ["admin", "api", "uploads", "_hc"].iter().any( | links whose first segment is admin api uploads _hc or mcp are not given a language prefix
+src/pages.rs | Some(saved_map(conn, false)?.to_string().replace('<', | the import map writes < escaped
+src/pages.rs | a["code"].as_str().unwrap_or_default(), a["url"] | each language gets a hreflang link right after <head>
+src/pages.rs | d["url"].as_str().unwrap_or_default().replace('"', "%22"))); | the default language also gets hreflang x-default
+src/media.rs | let (out_ct, out_ext) = if png { ("image/png", "png") } else { ("image/jpeg", "jpg") }; | a PNG stays PNG, JPEG and WebP become JPEG
+src/web/mod.rs | .route("/account/{which}", get(site::serve).post(members::form)) | forms post to /account/login and /account/signup
+src/web/members.rs | if which == "logout" { | logout is /account/logout
+src/schema.rs | 必须是 /uploads/ 开头的上传路径（不含 ..）或 http(s) 地址。 | a media value is /uploads/ or http(s)
+src/export.rs | "id": r.get::<_, i64>(0)?, "account": r.get::<_, String>(1)?, | member email is the account field of people.json
+src/site.rs | let eager = kwargs.get::<Option<bool>>("eager")?.unwrap_or(false); | img() eager defaults to false
+src/site.rs | let alt = kwargs.get::<Option<String>>("alt")?.unwrap_or_default(); | img() alt defaults to an empty string
+src/site.rs | if let Some(class) = class.filter( | img() class empty counts as no class
+src/schema.rs | Some(rule) => m.serialize_entry("read", rule)?, | a read rule is written in definition.access.read
+src/langs.rs | s.get(8..10) | date looks at the first 10 characters only
+src/langs.rs | => format!("{num} {s}"), | in some languages money is number space symbol
+src/langs.rs | (s, _) => format!("{s}{num}"), | in other languages money is symbol then number
+src/canvas.rs | html.rfind(EDITS_CLOSE).map( | the canvas sheet goes after the last hc:edits close marker
+src/changes.rs | crate::site::check_live(&tx, &mut problems)?; | publish draws the pages first
+src/site.rs | let record_pages = crate::routes::routable_public(conn); | record templates are drawn for public collections
+src/site.rs | "_hc/layout.html" | _hc/layout.html is one of the built-in names
+src/site.rs | decimals.unwrap_or(0) | number decimals defaults to 0
+src/langs.rs | "fr" => format!("{d} {} {y}", MONTHS_FR[m - 1]), | date in fr is day month year
+src/langs.rs | assert_eq!(format_date("2026-11-24", "fr"), "24 nov. 2026"); | date in fr looks like 24 nov. 2026
+src/langs.rs | let cur = currency.to_ascii_uppercase(); | currency code is not case-sensitive
+src/langs.rs | "USD" => "$", | USD symbol $
+src/langs.rs | "EUR" => "€", | EUR symbol €
+src/langs.rs | "GBP" => "£", | GBP symbol £
+src/langs.rs | "KRW" => "₩", | KRW symbol ₩
+src/site.rs | "不能包含 ..".into() | template names may not contain ..
+src/site.rs | "必须是相对路径，不能以 / 开头".into() | template names may not start with /
+src/site.rs | "不能有空的路径段或只有 . 的路径段，也不能以 / 结尾".into() | template names have no empty or . segments and do not end with /
+src/site.rs | "admin/、api/、uploads/、_hc/ 开头的路径和 mcp 留给系统自己的页面和接口".into() | template names may not start with admin/ api/ uploads/
+src/func.rs | 里用了 import(…)：函数只支持写在文件开头的 | 运行时的 import(…) 不行
+src/func.rs | "函数返回了一个不会完成的 Promise。".into() | 返回永远不会完成的 Promise，运行失败
+src/func.rs | if self.trail.len() + self.out.len() > MAX_MODULES | import 的文件数不算函数自己
+src/func.rs | let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0, new }; | import 的字节数不算函数自己
+src/appdata.rs | ["admin", "_hc", "mcp", SERVER].contains(&first) | 第一段是 admin、_hc、mcp、_server 的地址不匹配路由
+src/appdata.rs | let method = r["method"].as_str().unwrap_or("GET").trim().to_ascii_uppercase(); | 路由 method 不写是 GET，不分大小写
+src/appdata.rs | if !["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "*"].contains(&method.as_str()) { | 路由的 method 可以是 GET、POST、PUT、PATCH、DELETE、OPTIONS、HEAD 或 *
+src/appdata.rs | let func = r["fn"].as_str().unwrap_or_default().trim().trim_end_matches(".js").to_string(); | 路由 fn 写了 .js 也会去掉
+src/web/site.rs | return (StatusCode::NOT_FOUND, "没有这个页面。").into_response(); | _server/ 下的文件用自己的网址访问回答 404
+src/calls.rs | said(404, "没有这个功能。") | _fn 下找不到函数 404 没有这个功能。
+src/web/func.rs | } else if kind.contains("json") | 类型含 json 或没有 Content-Type 时 req.body 是解析后的 JSON
+src/web/func.rs | "application/octet-stream".to_string(), ToString::to_string); | req.files 的 type 没有时是 application/octet-stream
+src/web/mod.rs | .rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok(); | req.ip 用 X-Forwarded-For 的最后一个地址
+src/func.rs | (true, Some(id)) => format!("（会员 #{id} 的助理代办，本人同意）"), | 助理调用写下的历史注明助理代办
+src/func.rs | let actor = format!("fn:{}", name.rsplit_once('.') | 历史署名 fn:<函数文件路径，不带扩展名>
+src/access.rs | if !def.keeps_history() { | 集合关了历史（history: false）时不记历史
+src/schema.rs | && s.len() <= 40 | 属性名最长 40 个字符
+src/func.rs | : { value: r ?? null }); | 返回 undefined 当 null
+src/web/func.rs | let headers = [(header::CONTENT_TYPE, "application/json; charset=utf-8"), (header::CACHE_CONTROL, "no-store")]; | 普通的值回答 application/json; charset=utf-8，带 Cache-Control: no-store
+src/func.rs | pub const FAILED: &str = "这个功能出错了，请稍后再试。"; | 运行失败回答 500 这个功能出错了，请稍后再试。
+src/func.rs | Ok(text) => match serde_json::from_str::<Value>(&text) { | 返回的东西由 serde_json 读，连同外面包着的一两层最多 127 层（serde_json 1.0.154 的 remaining_depth 从 128 减到 0 即报错）
+src/web/func.rs | return refuse(StatusCode::PAYLOAD_TOO_LARGE, &format!("请求的内容太大了：最多 {} MB。", limit >> 20)); | 请求体太大 413 请求的内容太大了：最多 … MB。
+src/web/func.rs | Err(why) => return refuse(StatusCode::BAD_REQUEST, &why), | multipart 读不出来 400
+src/calls.rs | pub(crate) const BUSY: &str = "这个系统现在太忙，请稍后再试。"; | 503 这个系统现在太忙，请稍后再试。
+src/calls.rs | else { return said(503, BUSY) }; | 同时在跑或在等连接的请求到 SHARE 个时回答 503
+src/func.rs | calls += u32::from(op != "crypto" && op != "service"); | crypto、qr、services.call 不算数据调用
+src/query.rs | format!(" AND ({e} IS NULL OR trim({e}) = '')") | null 筛选：只有空白也算没有值
+src/query.rs | let text = fd.is_some_and( | 只有空白算没有值只用于 Text 类的字段
+src/query.rs | FieldType::Relation => Kind::Number, | 数字、关联字段不按空白算没有值
+src/query.rs | FieldType::Boolean => Kind::Truth, | 布尔字段不按空白算没有值
+src/func.rs | limit: o["limit"].as_i64().unwrap_or(20), | db.query 的 limit 默认 20
+src/func.rs | offset: o["offset"].as_i64().unwrap_or(0), | db.query 的 offset 默认 0
+src/query.rs | GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset} | 组按 count 从多到少，一样多的按 value 排
+src/query.rs | t.group_offset.unwrap_or(0)); | group_offset 默认 0
+src/func.rs | return Err(if many.is_some() { format!("第 {} 条：{e}", i + 1) } else { e }); | db.create 数组出错信息以 第 N 条： 开头
+src/appdata.rs | const STATEMENTS: [&str; 6] = ["select", "with", "insert", "update", "delete", "replace"]; | sql 的第一个词是 select、with、insert、update、delete、replace 之一
+src/appdata.rs | if ["attach ", "detach ", "pragma ", "_hc_migrations", "load_extension"].iter().any( | sql 里出现 attach 、detach 、pragma 、_hc_migrations、load_extension 都拒绝
+src/appdata.rs | return Err(Fail { said: format!("第 {} 行：{}", i + 1, e.said), ..e }); | sql.many 出错信息以 第 N 行： 开头
+src/appdata.rs | Value::Bool(b) => Sql::Integer(i64::from(*b)), | SQLite 上 true／false 变成 1／0
+src/owndb/mysql.rs | Value::Bool(b) => mysql::Value::Int(i64::from(*b)), | MySQL 上 true／false 变成 1／0
+src/owndb/postgres.rs | Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }), | Postgres 上 true／false 不变
+src/owndb/postgres.rs | Type::BOOL => json!(*raw.first()? != 0), | Postgres 的布尔列给成 true／false
+src/appdata.rs | Sql::Blob(b) => json!(format!("<{} 字节>", b.len())), | SQLite 上二进制的列给成 "<N 字节>"
+src/owndb/mysql.rs | _ if column.character_set() == BINARY => return None, | MySQL 上二进制的列读不了，抛错
+src/owndb/postgres.rs | 是 Postgres 的 {} 类型，这里读不出来 | Postgres 上读不了的类型抛错
+src/owndb/postgres.rs | assert_eq!(numbered("SELECT ?, ?, ?"), "SELECT $1, $2, $3"); | Postgres 上 ? 换成 $1、$2……
+src/owndb/postgres.rs | "last_id": rows.first().and_then( | Postgres 上 last_id 是返回的第一行的第一列
+src/owndb/postgres.rs | Fail::run(format!("sql 没有运行成功：{}{more}。在 Postgres 上一条 sql 出错 | Postgres 上数据库报了错的语句让运行以失败结束
+src/appdata.rs | let ended = "这次运行的数据改动被一条语句整个撤回了（比如 OR ROLLBACK），这次运行不再写任何东西。".to_string(); | 语句自己撤回整个事务时运行以失败结束
+src/func.rs | format!("会员的编号要是整数，收到的是 {}。", args[0]) | members.get 等编号不是整数抛错
+src/func.rs | _ => Err(format!("没有编号为 {id} 的用户。")), | 不存在或不是这个端的账号抛错 没有编号为 N 的用户。
+src/members.rs | let (limit, offset) = (limit.clamp(1, 200) as usize, offset.max(0) as usize); | members.list 的 limit 是 1 到 200
+src/func.rs | o["limit"].as_i64().unwrap_or(50), o["offset"].as_i64().unwrap_or(0)); | members.list 的 limit 默认 50
+src/members.rs | OR name LIKE ?3 ESCAPE '\\') ORDER BY id") | members.list 按编号从小到大
+src/members.rs | return Err("这个账号已经有人用了。".into()); | members.create 账号重复抛错 这个账号已经有人用了。
+src/members.rs | Value::String(s) if s.chars().count() > 200 => | 属性的文字值最多 200 个字符
+src/members.rs | Some((_, _, status)) if ok && status != "active" => { | 只有密码对时才说账号已停用
+src/relay.rs | "SELECT password_hash FROM members WHERE id = ?1 AND status = 'active'" | members.stamp 不存在或已停用是 null，不看端
+src/relay.rs | json!(hex::encode(&Sha256::digest(h.as_bytes())[..12])) | members.stamp 是密码哈希 SHA-256 的前 12 个字节，24 个十六进制字符
+src/appdata.rs | !name.is_empty() && name.len() <= 64 && name.bytes().all( | signal 的名字 1 到 64 个字符
+src/func.rs | !s.is_empty() && s.len() <= 200 && !s.contains(['\r', '\n']) | signal 的 event、id 最多 200 字节、不含换行
+src/func.rs | Value::Array(ids) => Some(ids.iter().filter_map(Value::as_i64).collect()), | to 数组里不是整数的被丢掉
+src/func.rs | one => Some(one.as_i64().into_iter().collect()), | to 是一个不是整数的值时谁也不发
+src/func.rs | (200..600).contains(s)).unwrap_or(200) as u16; | reply 的 status 是 200 到 599，不是的话当 200
+src/func.rs | headers.push(("content-type".into(), "application/octet-stream".into())); | reply 发字节时默认 application/octet-stream
+src/func.rs | const FRAMING: [&str; 8] = ["content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "proxy-connection"]; | reply 不能设的头
+src/func.rs | (c.is_control() && c != '\t') | 头的值不能有控制字符，制表符可以
+src/func.rs | bare.starts_with("hc-") | harness 自己的 cookie 是 hc_、hc- 开头
+src/func.rs | let bare = name.strip_prefix("__host-").or_else( | harness 的 cookie 带 __Host-、__Secure- 前缀也算
+src/func.rs | name == "authorization" && value.trim().split_once(' ').is_some_and( | 带 Bearer hc_ 的 Authorization 不给脚本
+src/web/func.rs | Some(Value::String(had)) => *had = format!("{had}, {value}"), | req.headers 同名的几个用 ", " 连起来
+src/media.rs | if b.starts_with(&[0xFF, 0xD8, 0xFF]) { | JPEG 按内容判断
+src/media.rs | } else if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) { | PNG 按内容判断
+src/media.rs | b.starts_with(b"GIF89a") | GIF 按内容判断
+src/media.rs | } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" { | WebP 按内容判断
+src/media.rs | } else if b.starts_with(b"%PDF-") { | PDF 按内容判断
+src/func.rs | Ok(json!({ "path": null })) | 试运行的 files.save 返回 { path: null }
+src/func.rs | Some(n @ 1..=64) => hex::encode(random(n as usize)), | crypto.random 的 n 是 1 到 64
+src/func.rs | (b[6], b[8]) = (b[6] & 0x0f | crypto.randomUUID 是第 4 版 UUID
+src/func.rs | rand::rngs::OsRng.fill_bytes(&mut bytes); | 随机数来自操作系统
+src/channels/mod.rs | qrcodegen::QrCodeEcc::Medium | qr.svg 中等纠错
+src/channels/mod.rs | let (size, margin) = (code.size(), 4); | qr.svg 四格白边
+src/services.rs | "ok": (200..300).contains(&status) | services.call 的 ok 是状态在 200 到 299 之间
+src/services.rs | Some(Value::String(had)) => *had = format!("{had}, {v}"), | services.call 回答的 headers 同名的用 ", " 连起来
+src/services.rs | text.trim_start().starts_with('{')).unwrap_or(Value::Null); | 回答文字以 { 开头时当 JSON 读
+src/services.rs | const FORBIDDEN_HEADERS: [&str; 10] = ["host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "keep-alive", "expect", "cookie"]; | services.call 不能写的请求头
+src/services.rs | k.to_ascii_lowercase().starts_with("proxy-") | services.call 不能写 proxy- 开头的请求头
+src/services.rs | Some(m) if ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(&m.as_str()) => m, | services.call 的 method
+src/services.rs | None if given("json").or(given("form")).or(given("body")).is_some() => "POST".into(), | 有 json、form 或 body 时默认 POST，否则 GET
+src/services.rs | opts.get(k).filter( | json 是 null 时当没给
+src/services.rs | (Some(j), None, None) => Some(("application/json", j.to_string().into_bytes())), | json 发 application/json
+src/services.rs | Some(("application/x-www-form-urlencoded", text.query().unwrap_or_default().as_bytes().to_vec())) | form 发 application/x-www-form-urlencoded
+src/services.rs | (None, None, Some(b)) => Some(("text/plain; charset=utf-8", | body 发 text/plain; charset=utf-8
+src/services.rs | return Ok(json!({ "status": 0, "ok": false, "trial": true, "headers": {}, "text": "", "body": null })); | 试运行的 services.call 结果
+src/services.rs | pub const TRIAL: &str = "trial-run-not-signed"; | 试运行时 services.hmac、services.sign 返回 trial-run-not-signed
+src/services.rs | let alg = match opts.get("hash").and_then(Value::as_str).unwrap_or("sha256") { | services.hmac 的 hash 默认 sha256
+src/services.rs | let signed = encode(tag.as_ref(), opts, "hex")?; | services.hmac 的 encoding 默认 hex
+src/services.rs | let pad = match opts.get("padding").and_then(Value::as_str).unwrap_or("pkcs1") { | RSA 的 padding 默认 pkcs1
+src/services.rs | let hash = match opts.get("hash").and_then(Value::as_str).unwrap_or("sha256") { | RSA 的 hash 默认 sha256
+src/services.rs | let signed = encode(&out, opts, "base64")?; | services.sign 的 encoding 默认 base64
+src/services.rs | base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(signature.trim().trim_end_matches('=')).ok() | services.verify 也认 URL 安全的 base64
+src/relay.rs | name.chars().count() > 100 | waits 的 key、secrets 的 name 是 1 到 100 个字符
+src/relay.rs | r.send(1024 * 1024).await | 等待的回答最多 1 MB
+src/relay.rs | json!({ "status": 0, "ok": false, "headers": {}, "text": "", "body": null }) | 等待的请求失败时 status 0
+src/relay.rs | conversation.len() > 32 | 对话的名字 1 到 32 个
+src/relay.rs | o["timeout"] = json!(services::LONGEST); | ai.say 的文件取的时候 timeout 是 LONGEST 秒
+src/relay.rs | Some(key) if f["decrypt"]["alg"].as_str().unwrap_or("aes-128-ecb") == "aes-128-ecb" => decrypt(key, &bytes)?, | decrypt 的 alg 是 aes-128-ecb
+src/relay.rs | .ok_or("钥匙不对：要 32 个十六进制字符，或者 16 个字节的 base64。")?; | 解密的 key 是 32 个十六进制字符或 16 个字节的 base64
+src/func.rs | logs.push(line.chars().take(500).collect()); | 日志每行前 500 个字符
+src/func.rs | let memory = MEMORY + 6 * (call.bytes.len() | 内存再加上请求体和上传文件字节数的 6 倍
+src/appdata.rs | v["run"][key].as_u64()).filter( | server.json 的 run.time_ms、run.calls 是正整数，没有上限
+src/appdata.rs | v["max_body_mb"].as_f64()).filter( | max_body_mb 单位 MB，可以是小数
+src/func.rs | // A call made past the limit, or stopped at it: the run is over, as when the script's own clock | 数据调用做完时已过时限，运行结束，脚本拿不到结果
+src/func.rs | Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string()) | 写过以后 services.call 抛的错
+src/func.rs | None => Err(format!("外部服务这会儿太忙：同时在等回答的已经有 {} 个，请稍后再试。", on.most)), | 等外部服务的太多时抛 外部服务这会儿太忙：…
+src/calls.rs | let mut ran = at_writer(Call { rerun: true, ..call.clone() }); | 在写入的连接上第二次读旧了运行失败
+src/func.rs | if own.stale() && asked == 0 && reading.map_or(call.rerun, | 调过 services.call 以后、环境自己调用的运行不重跑
+src/appdata.rs | { Begin::Write } else { Begin::Read }; | SQLite 上在写入的连接上先拿写锁
+src/owndb/sqlite.rs | if how == Begin::Write { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" } | 拿写锁是 BEGIN IMMEDIATE
+src/timers.rs | strftime('%Y-%m-%dT%H:%M:%SZ' | req.timer.due 是 UTC 的 YYYY-MM-DDTHH:MM:SSZ
+src/timers.rs | (m - tz_offset_minutes) * 60); | 定时任务的时间点从 1970-01-01 的 at 换成 UTC 算起
+src/timers.rs | Some(_) if timer.every_minutes % DAY != 0 => | 有 at 的 every_minutes 是 1440 的整数倍
+src/timers.rs | out.status >= 400 { | 定时任务运行失败或回答 400 以上算失败
+src/func.rs | tokio::sync::broadcast::channel(256).0).subscribe() | 一条连接落后超过 256 个 signal 时落下的跳过
+src/web/func.rs | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {} | 落后的 signal 跳过
+src/web/func.rs | let mut resp = Sse::new(events).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))).into_response(); | 没有事件时每 15 秒发一行 SSE 注释
+src/web/func.rs | resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no")); | 事件流带 X-Accel-Buffering: no
+src/web/func.rs | String::from).replace('\r', ""); | 事件流的 data 去掉 \r
+src/web/func.rs | return refuse(StatusCode::FORBIDDEN, "请求来源与这个网址不一致，已拒绝。"); | Origin 不是这个网站时回答 403
+src/web/func.rs | return refuse(StatusCode::UPGRADE_REQUIRED, "这个地址是一条 WebSocket：页面里用 new WebSocket(…) 连它。"); | 不是 WebSocket 升级请求回答 426
+src/web/func.rs | let mut resp = refuse(StatusCode::TOO_MANY_REQUESTS, "现在开着的实时连接太多了，过一会儿再连。"); | 连接太多回答 429
+src/web/func.rs | resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30")); | 429 带 Retry-After: 30
+src/web/func.rs | (16..=200).contains(&t.len()) | 连接的 token 长度 16 到 200 字节
+src/web/func.rs | tokens.extend(["token", "access_token"] | 网址参数 token 和 access_token
+src/members.rs | WHERE s.token_hash = ?1 AND s.expires_at > datetime('now') AND m.status = 'active'", | 有效会话、账号没停用
