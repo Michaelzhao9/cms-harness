@@ -3519,7 +3519,8 @@ const i = list.lastIndexOf("末项");
     /// Openers that never close, or close once at the very end, and raw elements again and again: every reader of a
     /// file reads each byte a bounded number of times. Each reader is timed against itself, on 256 KB and on eight
     /// times that: reading each byte a bounded number of times takes about eight times as long, going back to the
-    /// end for each opener sixty-four times. A slow or busy machine moves both figures, so the bound holds there too.
+    /// end for each opener sixty-four times. A slow machine moves both figures; a busy one can move one and not the
+    /// other, so a pair that is out is timed again.
     #[test]
     fn hostile_shapes_are_read_in_time_that_grows_with_their_length() {
         type Make = fn(usize) -> String;
@@ -3537,30 +3538,42 @@ const i = list.lastIndexOf("末项");
             ("tags of {{ again", |n| "<a {{>".repeat(n)),
             ("<!-- again", |n| "<!--".repeat(n)),
         ];
+        use std::time::{Duration, Instant};
+        const SIZES: [usize; 2] = [256 << 10, 2 << 20];
+        const READERS: [&str; 6] = ["tags", "mark_hidden", "texts", "shows", "attrs", "element_range"];
         for (what, make) in shapes {
-            let mut short: Vec<std::time::Duration> = vec![];
-            for bytes in [256 << 10, 2 << 20] {
-                let src = make(bytes / make(1).len());
-                let first = tags(&src).into_iter().next();
-                let readers: [(&str, &dyn Fn()); 6] = [
-                    ("tags", &|| { std::hint::black_box(tags(&src)); }),
-                    ("mark_hidden", &|| { std::hint::black_box(mark_hidden(&src)); }),
-                    ("texts", &|| { std::hint::black_box(texts("index.html", &src)); }),
-                    ("shows", &|| { std::hint::black_box(shows(&src, "x")); }),
-                    ("attrs", &|| { std::hint::black_box(first.as_ref().map(|t| attrs(&src, t))); }),
-                    ("element_range", &|| { std::hint::black_box(first.as_ref().map(|t| element_range(&src, t))); }),
-                ];
-                for (i, (reader, read)) in readers.into_iter().enumerate() {
-                    // The best of three: a machine busy with other builds slows one run, not what the reader does.
-                    let took = (0..3).map(|_| { let t = std::time::Instant::now(); read(); t.elapsed() }).min().unwrap_or_default();
-                    // Whatever the machine, the old readers took minutes on the first of these.
-                    assert!(took.as_secs() < 30, "{reader} on {what}: {} KB in {took:?}", bytes >> 10);
-                    match short.get(i) {
-                        None => short.push(took),
-                        // Four times what eight times the bytes should take; a first run too short to compare counts as 25 ms.
-                        Some(first) => assert!(took < (*first).max(std::time::Duration::from_millis(25)) * 32, "{reader} on {what}: 256 KB in {first:?}, {} KB in {took:?}", bytes >> 10),
+            let srcs = SIZES.map(|bytes| make(bytes / make(1).len()));
+            let firsts = [tags(&srcs[0]).into_iter().next(), tags(&srcs[1]).into_iter().next()];
+            // The best of three: a machine busy with other builds slows one run, not what the reader does.
+            let took = |reader: usize, size: usize| {
+                let (src, first) = (&srcs[size], firsts[size].as_ref());
+                let once = || {
+                    let t = Instant::now();
+                    match reader {
+                        0 => drop(std::hint::black_box(tags(src))),
+                        1 => drop(std::hint::black_box(mark_hidden(src))),
+                        2 => drop(std::hint::black_box(texts("index.html", src))),
+                        3 => drop(std::hint::black_box(shows(src, "x"))),
+                        4 => drop(std::hint::black_box(first.map(|t| attrs(src, t)))),
+                        _ => drop(std::hint::black_box(first.map(|t| element_range(src, t)))),
                     }
-                }
+                    t.elapsed()
+                };
+                (0..3).map(|_| once()).min().unwrap_or_default()
+            };
+            for (reader, name) in READERS.into_iter().enumerate() {
+                // The two sizes are timed one after the other, and again while they are out, keeping the best of
+                // each: other work on the machine only ever adds time, so the best figures come to what the reader
+                // itself takes. One that goes back over what it read stays out however often it is asked.
+                let (mut short, mut long) = (Duration::MAX, Duration::MAX);
+                let within = (0..5).any(|_| {
+                    (short, long) = (short.min(took(reader, 0)), long.min(took(reader, 1)));
+                    // Whatever the machine, the old readers took minutes on the first of these.
+                    assert!(long.as_secs() < 30, "{name} on {what}: {} KB in {long:?}", SIZES[1] >> 10);
+                    // Four times what eight times the bytes should take; a first run too short to compare counts as 25 ms.
+                    long < short.max(Duration::from_millis(25)) * 32
+                });
+                assert!(within, "{name} on {what}: 256 KB in {short:?}, {} KB in {long:?}, the best of five looks", SIZES[1] >> 10);
             }
         }
     }
