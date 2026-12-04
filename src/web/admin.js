@@ -1642,14 +1642,28 @@ async function canvasStep(src, edits, opts = {}) {
  * line. `moves`: [{src, tag, x, y}], the selected one among them when it moved. */
 async function canvasMoves(moves) {
   const sel = [csel, lastSel].find((s) => s && moves.some((m) => m.src === s.src || s.group?.some((g) => g.src === m.src))) || null;
-  const into = moves.length > 1 ? [] : null;
+  // The place given to a copy an Alt-drag made joins the copy's step on the line.
+  const join = joining && moves.length === 1 && moves[0].src === joining.src ? joining : null;
+  if (join) joining = null;
+  const into = join || moves.length > 1 ? [] : null;
   for (const m of moves) {
     // One the admin did not see selected (the group changed meanwhile) is still saved: its tag goes with it.
     const seen = m.src === sel?.src ? sel : sel?.group?.find((g) => g.src === m.src);
     const who = seen || (m.tag ? { src: m.src, tag: m.tag, text: '', drawn: null } : null);
     if (who) await canvasStep(m.src, [{ tier: width(), prop: 'translate', value: `${Number(m.x) || 0}px ${Number(m.y) || 0}px` }], { who, into });
   }
-  if (into) noteChanges(into, moves[0].src);
+  if (join) joinStep(join.entry, into[0]);
+  else if (into) noteChanges(into, moves[0].src);
+}
+
+let joining = null; // a copy an Alt-drag made, waiting for its place: {src, entry}
+/** Adds the change `more` to the step of the line that holds `first`, so they are taken back together. */
+function joinStep(first, more) {
+  const s = line.steps.find((x) => x.id === first);
+  if (!s || !more) return noteChange(more);
+  s.ids = [first, more];
+  delete s.id;
+  keepLine();
 }
 
 async function canvasSet(prop, value) {
@@ -2048,6 +2062,21 @@ if (cbar && frame) {
       // Where things sit is an edit of the width being looked at; several moved together are one step.
       const also = (Array.isArray(m.also) ? m.also : []).filter((a) => a && typeof a.src === 'string').slice(0, 200);
       canvasMoves([{ src: m.src, tag: typeof m.tag === 'string' ? m.tag : '', x: m.x, y: m.y }, ...also.map((a) => ({ src: a.src, tag: String(a.tag || ''), x: a.x, y: a.y }))]);
+    } else if (m.type === 'hc:dup' && typeof m.src === 'string') {
+      // Alt-dragged: a copy where it was let go, the original where it was; the copy is placed once the page is
+      // back, and that place is one step with the copy.
+      canvasSave('/admin/canvas/element', { src: m.src, tag: String(m.tag || ''), action: 'duplicate' })
+        .then((out) => {
+          closeBar();
+          if (typeof out.src === 'string') {
+            placing = { src: out.src, x: Number(m.x) || 0, y: Number(m.y) || 0, sx: Number(m.sx) || 0, sy: Number(m.sy) || 0 };
+            joining = { src: out.src, entry: out.entry };
+          }
+          reloadFrames();
+        })
+        .catch((err) => toast(tr('没复制成', 'Not copied'), err.message, true));
+    } else if (m.type === 'hc:key' && m.key === 'tier' && WIDTHS[m.n]) {
+      $(`a[data-w="${WIDTHS[m.n]}"]`)?.click();
     } else if (m.type === 'hc:resize' && typeof m.src === 'string') {
       const edits = [];
       if (m.w != null) edits.push({ tier: width(), prop: 'width', value: `${Number(m.w)}px` });
@@ -2210,8 +2239,8 @@ if (cbar && frame) {
   });
   // The canvas's keys, pressed with the keyboard in the admin (a press on the bar leaves it there): they act on the
   // canvas, as pressed in it. Enter, Space and Tab stay the admin's, for its buttons.
-  const CANVAS_KEY = /^(Arrow(Up|Down|Left|Right)|Delete|Backspace)$/;
-  const CANVAS_MOD = /^[dDcC[\]]$/;
+  const CANVAS_KEY = /^(Arrow(Up|Down|Left|Right)|Delete|Backspace|Escape)$/;
+  const CANVAS_MOD = /^[dDcCaA[\]]$/;
   document.addEventListener('keydown', (e) => {
     const typing = e.target.closest?.('input, textarea, select, [contenteditable], dialog');
     const mod = e.metaKey || e.ctrlKey;
@@ -2219,9 +2248,8 @@ if (cbar && frame) {
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       walk(e.shiftKey ? 1 : -1, true);
-    } else if (e.key === 'Escape' && csel) {
-      post({ type: 'hc:deselect' });
-      closeBar();
+    } else if (!mod && !e.altKey && /^[123]$/.test(e.key) && stage) {
+      $(`a[data-w="${WIDTHS[Number(e.key) - 1]}"]`)?.click();
     } else if (csel && (mod ? CANVAS_MOD.test(e.key) && !String(getSelection()).trim() : CANVAS_KEY.test(e.key))) {
       e.preventDefault();
       post({ type: 'hc:keydown', key: e.key, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey, ctrl: e.ctrlKey });

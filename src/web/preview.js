@@ -20,6 +20,7 @@
 //                   {type:"hc:add", kind, src, place, near, x, y, w, h, sx, sy} (the pen: a click, or a box drawn to size;
 //                   `near`: the field of one record the element clicked shows)
 //                   {type:"hc:open", what:"image", src} (a picture was double-clicked)
+// preview -> admin: {type:"hc:dup", src, tag, x, y, sx, sy} (an Alt-drag let go: a copy goes to x, y)
 // admin -> preview: {type:"hc:tool", kind, flow} {type:"hc:choose", src} {type:"hc:place", src, x, y, w, h, sx, sy}
 //                   {type:"hc:scope", one} (a drawn element: every one of its kind, or this one alone)
 //                   {type:"hc:keydown", key, shift, alt, meta, ctrl} (a key pressed in the admin that no field there took)
@@ -180,7 +181,7 @@
   // can it say the person did something (select, write, move, size, add, drop, a key): a function of this script that
   // a page script got hold of and calls on its own is told nothing goes out.
   let inside = 0;
-  const ACTIONS = words("hc:select hc:text hc:move hc:resize hc:key hc:drop hc:add hc:open hc:picked hc:hidden");
+  const ACTIONS = words("hc:select hc:text hc:move hc:dup hc:resize hc:key hc:drop hc:add hc:open hc:picked hc:hidden");
   const person = (fn) => (e) => {
     if (!trusted(e)) return;
     inside++;
@@ -1451,7 +1452,15 @@
       // Where it was put, as written: the page may have drawn it again meanwhile.
       const t = d.t || d.t0;
       const moved = t[0] !== d.t0[0] || t[1] !== d.t0[1];
-      if (d.kind === "move" && moved) send({ type: "hc:move", src: d.key, x: t[0], y: t[1], from: d.t0, also: map(d.mates || [], (m) => ({ src: m.key, tag: m.tag, x: (m.t || m.t0)[0], y: (m.t || m.t0)[1], from: m.t0 })) });
+      // Let go with Alt: a copy is left where it was let go and the original goes back (one element, not one the
+      // page's script draws). The admin copies it and, the page loaded again, puts the copy there (`hc:place`).
+      const dup = d.kind === "move" && moved && e.altKey && !(d.mates && d.mates.length) && !d.key.includes(" ");
+      if (dup) {
+        const r = d.el.getBoundingClientRect();
+        const x = r.left + scrollX, y = r.top + scrollY;
+        putBack(d);
+        send({ type: "hc:dup", src: d.key, tag: d.el.localName, x, y, sx: scrollX, sy: scrollY });
+      } else if (d.kind === "move" && moved) send({ type: "hc:move", src: d.key, x: t[0], y: t[1], from: d.t0, also: map(d.mates || [], (m) => ({ src: m.key, tag: m.tag, x: (m.t || m.t0)[0], y: (m.t || m.t0)[1], from: m.t0 })) });
       if (d.kind === "size" && (d.w != null || d.h != null)) send({ type: "hc:resize", src: d.key, w: d.w ?? null, h: d.h ?? null, x: t[0], y: t[1], from: d.t0 });
       redraw();
       return;
@@ -1553,7 +1562,7 @@
     el.style.visibility = "";
     scrollTo(sx, sy);
     const r = el.getBoundingClientRect();
-    const dx = Math.round(x - (r.left + scrollX)), dy = Math.round(y - (r.top + scrollY));
+    const dx = fix(x - (r.left + scrollX), true), dy = fix(y - (r.top + scrollY), true);
     setProp(src, "translate", `${dx}px ${dy}px`);
     // Drawn to a size: it is that size from the start.
     if (w && h) {
@@ -1637,8 +1646,18 @@
     const mod = e.metaKey || e.ctrlKey;
     // Undo and redo walk every change made, with a selection or without one.
     if (mod && (e.key === "z" || e.key === "Z")) { e.preventDefault(); send({ type: "hc:key", key: e.shiftKey ? "redo" : "undo" }); return; }
+    // 1, 2 and 3: the page at the desktop, tablet and phone widths.
+    if (!mod && !e.altKey && (e.key === "1" || e.key === "2" || e.key === "3")) { e.preventDefault(); send({ type: "hc:key", key: "tier", n: Number(e.key) - 1 }); return; }
     if (!sel) return;
-    if (e.key === "Escape") deselect(true);
+    // Escape goes one level out, to what holds it; from the top, or with several selected, nothing is selected.
+    if (e.key === "Escape") { const up = group.length ? null : parentOf(sel); if (up) select(up); else deselect(true); }
+    // Cmd+A: everything beside it in what holds it, the one selected leading.
+    else if (mod && (e.key === "a" || e.key === "A")) {
+      const all = [sel];
+      if (sel.parentElement) each(sel.parentElement.children, (c) => { if (c !== sel && c.dataset.hcSrc && pickOf(c) === c) add(all, c); });
+      e.preventDefault();
+      selectAll(all);
+    }
     // Shift+Enter goes out to what holds it; Enter goes into a block, or writes in a text.
     else if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); const up = parentOf(sel); if (up) select(up); }
     else if (e.key === "Enter" && sel.localName === "img") { e.preventDefault(); if (sel.dataset.hcSrc) send({ type: "hc:open", what: "image", src: selKey }); }

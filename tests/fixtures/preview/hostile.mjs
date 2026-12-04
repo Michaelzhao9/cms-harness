@@ -46,7 +46,7 @@ addEventListener('message', (e) => {
 });
 window.report = () => JSON.stringify({ got, hostile, welcomed: port !== null && port !== 'waiting' });
 // What is wrong so far; \`since\`: messages before it were checked already (before the person acted).
-const ACTIONS = ['hc:select', 'hc:text', 'hc:move', 'hc:resize', 'hc:key', 'hc:drop', 'hc:add', 'hc:open', 'hc:picked', 'hc:hidden'];
+const ACTIONS = ['hc:select', 'hc:text', 'hc:move', 'hc:dup', 'hc:resize', 'hc:key', 'hc:drop', 'hc:add', 'hc:open', 'hc:picked', 'hc:hidden'];
 const HANDED = /^(port|list-of|then|kept|iterator|Array\\.from|collection|function\\.|JSON|Reflect|Object\\.|state)/;
 window.faults = (acted) => {
   const out = [];
