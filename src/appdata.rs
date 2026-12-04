@@ -374,7 +374,22 @@ fn allowed(text: &str) -> Result<(), String> {
     if ["attach ", "detach ", "pragma ", "load_extension"].iter().any(|w| lower.contains(w)) || names_harness_table(&lower) {
         return Err("sql 不能连别的数据库、改设置，也不能碰 harness 自己的表（_hc_ 开头的：迁移记录 _hc_migrations、手动改动的记录 _hc_history）。".into());
     }
+    if escaped_name(&lower) {
+        return Err("sql 里的名字不能写成 U&\"…\"（Unicode 转义）：直接写表名和列名。".into());
+    }
     Ok(())
+}
+
+/// Postgres reads `U&"\005Fhc_commits"` as `_hc_commits`: a name in escapes would pass the look for `_hc_`.
+fn escaped_name(lower: &str) -> bool {
+    lower.contains("u&\"")
+}
+
+/// Whether an expression a form's author wrote (`compute`) names one of the harness's own tables, by name or in
+/// escapes.
+pub(crate) fn names_harness(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    names_harness_table(&lower) || escaped_name(&lower)
 }
 
 /// Whether `lower` (sql in lowercase) names one of the harness's own tables: a name that begins `_hc_`.
@@ -1785,6 +1800,10 @@ mod tests {
         assert!(allowed("select * from _hc_migrations").is_err());
         assert!(allowed("DELETE FROM \"_hc_history\"").is_err());
         assert!(allowed("select my_hc_count from t").is_ok());
+        assert!(allowed(r#"SELECT * FROM U&"\005Fhc_commits""#).is_err());
+        assert!(allowed(r#"delete from u&"\005fhc_history""#).is_err());
+        assert!(names_harness(r#"(SELECT count(*) FROM U&"\005Fhc_commits")"#) && names_harness("(select 1 from _hc_history)"));
+        assert!(!names_harness("round(price * 0.9, 2)"));
     }
 
     #[test]

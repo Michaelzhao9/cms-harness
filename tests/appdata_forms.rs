@@ -222,7 +222,8 @@ fn many_rows_are_changed_or_deleted_at_once_each_kept_and_taken_back() {
     assert!(e.contains("没有改成"), "{e}");
     assert_eq!(prices(&app)[0].0, "卡洪鼓", "the first rows were put back");
     // An expression is one expression: nothing that ends it and starts a statement, no other column that is not there.
-    for bad in [json!({ "price": "0; DROP TABLE products" }), json!({ "price": "0 -- x" }), json!({ "nothing": "1" })] {
+    // Nor one that reads the harness's own tables.
+    for bad in [json!({ "price": "0; DROP TABLE products" }), json!({ "price": "0 -- x" }), json!({ "nothing": "1" }), json!({ "price": "(SELECT count(*) FROM _hc_history)" })] {
         assert!(cms_harness::tools::call(&app, &b, "app_rows", json!({ "table": "products", "action": "change_many", "all": true, "compute": bad })).is_err());
     }
     assert_eq!(prices(&app).len(), 4);

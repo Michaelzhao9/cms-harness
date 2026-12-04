@@ -667,6 +667,9 @@ pub fn many(app: &mut dyn Driver, actor: &Actor, form: Option<&Form>, t: &Table,
             if let Some((c, e)) = compute.iter().find(|(_, e)| e.trim().is_empty() || e.len() > 500 || e.contains(';') || e.contains("--") || e.contains("/*")) {
                 return Err(format!("compute 里“{c}”的写法“{e}”不行：写一个 SQL 表达式（比如 round(price * 0.9, 2)），不带分号和注释，最长 500 个字符。"));
             }
+            if let Some(c) = compute.iter().find(|(_, e)| crate::appdata::names_harness(e)).map(|(c, _)| c) {
+                return Err(format!("compute 里“{c}”不能碰 harness 自己的表（_hc_ 开头的），名字也不能写成 U&\"…\"（Unicode 转义）。"));
+            }
             values
         }
         Many::Delete => t.written(&Map::new())?,
