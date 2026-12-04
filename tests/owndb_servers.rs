@@ -43,7 +43,7 @@ fn kinds() -> Vec<Kind> {
         out.push(Kind {
             name: "MySQL",
             url,
-            reset: "DROP TABLE IF EXISTS stock, notes, kinds, odd, half, drafted, _hc_migrations",
+            reset: "DROP TABLE IF EXISTS stock, notes, kinds, odd, half, drafted, _hc_migrations, _hc_commits",
             tables: "CREATE TABLE stock(id INT PRIMARY KEY, qty INT NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id INT AUTO_INCREMENT PRIMARY KEY, text VARCHAR(100) NOT NULL UNIQUE) DEFAULT CHARSET=utf8mb4;",
             sleep: "SELECT SLEEP(0.3) AS done",
             types: "CREATE TABLE kinds(i INT, b BIGINT, f DOUBLE, t VARCHAR(50), ok BOOLEAN, d DECIMAL(10,2), day DATE, at DATETIME(1), j JSON, n VARCHAR(5)) DEFAULT CHARSET=utf8mb4; CREATE TABLE odd(span POINT); INSERT INTO odd VALUES (POINT(1, 2));",
@@ -84,6 +84,7 @@ fn on(kind: &Kind) -> cms_harness::Shared {
         // `place` (made by the test that calls these) writes a note from inside a query.
         ("order", "export default function (req) { services.call('out', '/fast'); sql.one('SELECT place(?) AS id', [req.query.t]); db.create('posts', { title: req.query.t }); return { ok: true } }".to_string()),
         ("order2", "export default function (req) { sql.one('SELECT place(?) AS id', [req.query.t]); try { services.call('out', '/fast'); return { called: true } } catch (e) { return { refused: e.message } } }".to_string()),
+        ("lock", "export default function () { sql.one('SELECT qty FROM stock WHERE id = 1 FOR UPDATE'); try { services.call('out', '/fast'); return { called: true } } catch (e) { return { refused: e.message } } }".to_string()),
         ("svc", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); services.call('out', '/slow'); return { qty: r.qty } }".to_string()),
         ("login", "export default function () { try { members.login('m@example.com', 'wrong-one') } catch (e) { return { refused: e.message } } return {} }".to_string()),
         ("member", "export default function () { members.create({ email: 'm@example.com', password: 'secret-12', name: 'M' }); return {} }".to_string()),
@@ -120,12 +121,18 @@ async fn service(app: &cms_harness::Shared) {
 #[derive(Clone, Copy, PartialEq)]
 enum Cut {
     Nothing,
-    /// The first answer of the server's that holds these bytes is not passed on: both ends are closed instead.
-    Answer(&'static [u8]),
+    /// The first message to the server that holds these bytes is passed on, then both ends are closed: the
+    /// server does what it asks, and its answer is lost.
+    Through(&'static [u8]),
+    /// As `Through`, and from then on nothing passes on any connection: the server went away after the commit.
+    Gone(&'static [u8]),
     /// The first message to the server that holds these bytes is not passed on: both ends are closed instead.
     Ask(&'static [u8]),
     /// Nothing passes either way, and nothing is closed: a server that stopped answering.
     Silence,
+    /// The first message to the server that holds these bytes, and all after it on that connection, are not
+    /// passed on, and nothing is closed: the server holds the connection open, its transaction with it.
+    Hold(&'static [u8]),
 }
 
 /// A TCP proxy in front of a test database, that does to the connections through it what it is told (`Cut`).
@@ -149,6 +156,7 @@ impl Proxy {
                     let cut = given.clone();
                     std::thread::spawn(move || {
                         let mut buf = vec![0u8; 1 << 16];
+                        let mut held = false;
                         loop {
                             let n = match from.read(&mut buf) {
                                 Ok(0) | Err(_) => break,
@@ -159,8 +167,19 @@ impl Proxy {
                             let mut now = cut.lock().unwrap();
                             match *now {
                                 Cut::Silence => continue,
-                                Cut::Answer(w) if answers && holds(w) => {
+                                _ if held => continue,
+                                Cut::Hold(w) if !answers && holds(w) => {
+                                    held = true;
+                                    continue;
+                                }
+                                Cut::Gone(w) if !answers && holds(w) => {
+                                    *now = Cut::Silence;
+                                    let _ = to.write_all(chunk);
+                                    break;
+                                }
+                                Cut::Through(w) if !answers && holds(w) => {
                                     *now = Cut::Nothing;
+                                    let _ = to.write_all(chunk);
                                     break;
                                 }
                                 Cut::Ask(w) if !answers && holds(w) => {
@@ -409,7 +428,7 @@ async fn a_commit_the_database_does_not_answer_is_not_waited_for_without_end() {
         let app = on(&kind);
         // A check the database makes as it commits, ten seconds long: as a commit waiting for a standby that is gone.
         let mut db = owndb::connect(&kind.url, "site").unwrap();
-        db.batch("CREATE FUNCTION slow_check() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$; CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_check();").unwrap();
+        db.batch("CREATE FUNCTION slow_check() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$; CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE PROCEDURE slow_check();").unwrap();
         drop(db);
         let started = Instant::now();
         let (status, _, _) = get(&app, "/api/add?t=late", None).await;
@@ -510,6 +529,11 @@ async fn a_write_made_from_inside_a_query_is_never_undone_by_a_wait() {
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
         assert!(body["refused"].as_str().is_some_and(|e| e.contains("写过数据")), "{}: {body}", kind.name);
         assert_eq!(rows(&app, "SELECT text FROM notes ORDER BY text"), json!([{ "text": "asked" }, { "text": "moved" }]), "{}", kind.name);
+        // A row locked to be written counts as a write, as the database counts it: the lock is held, the service
+        // refused.
+        let (status, _, body) = get(&app, "/api/lock", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        assert!(body["refused"].as_str().is_some_and(|e| e.contains("写过数据")), "{}: {body}", kind.name);
         // One that only read lets go of what it read while it waits: a write of the same row does not wait for it.
         let a = app.clone();
         let waiting = tokio::spawn(async move { get(&a, "/api/svc", None).await });
@@ -523,34 +547,53 @@ async fn a_write_made_from_inside_a_query_is_never_undone_by_a_wait() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_whose_answer_is_lost_is_kept_or_undone_as_the_database_says_or_said_unknown() {
+async fn a_commit_whose_answer_is_lost_is_kept_or_undone_as_the_database_says() {
     for kind in kinds() {
         let _one = ONE.lock().await;
         let app = on(&kind);
         let proxy = Proxy::before(&kind.url);
         std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
         assert_eq!(get(&app, "/api/count", None).await.0.as_u16(), 200, "{}", kind.name);
-        match kind.name {
-            // The server commits; its answer never comes. Asked on a new connection, it says it kept it: the
-            // harness's part is kept too.
-            "Postgres" => {
-                proxy.set(Cut::Answer(b"COMMIT\0"));
-                let (status, _, body) = get(&app, "/api/both", None).await;
-                assert_eq!(status.as_u16(), 200, "{body} {}", ok(&app, &builder(), "function_log", json!({})));
-                assert_eq!(rows(&app, "SELECT text FROM notes"), json!([{ "text": "kept" }]));
-                assert_eq!(posts(&app), 1);
-            }
-            // The commit never reaches the server, and MySQL cannot be asked afterwards: said unknown, and logged.
-            _ => {
-                proxy.set(Cut::Ask(b"COMMIT"));
-                let (status, _, _) = get(&app, "/api/both", None).await;
-                assert_eq!(status.as_u16(), 500);
-                let log = ok(&app, &builder(), "function_log", json!({})).to_string();
-                assert!(log.contains("不知道"), "{log}");
-                assert_eq!(posts(&app), 0);
-            }
-        }
+        // The server gets the commit; its answer never comes. Asked on a new connection, it says it kept it: the
+        // harness's part is kept too.
+        proxy.set(Cut::Through(b"COMMIT"));
+        let (status, _, body) = get(&app, "/api/both", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
+        assert_eq!(rows(&app, "SELECT text FROM notes"), json!([{ "text": "kept" }]), "{}", kind.name);
+        assert_eq!(posts(&app), 1, "{}", kind.name);
+        // The commit never gets to the server: it says it kept nothing, and nothing of the run is kept.
+        owndb::connect(&kind.url, "site").unwrap().batch("DELETE FROM notes").unwrap();
+        proxy.set(Cut::Ask(b"COMMIT"));
+        let (status, _, _) = get(&app, "/api/both", None).await;
+        assert_eq!(status.as_u16(), 500, "{}", kind.name);
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert!(log.contains("没有确认提交") && !log.contains("不知道"), "{}: {log}", kind.name);
+        assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes")[0]["n"], 0, "{}", kind.name);
+        assert_eq!(posts(&app), 1, "{}", kind.name);
         std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_lost_on_a_connection_the_server_keeps_open_is_ended_there_and_undone() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        assert_eq!(get(&app, "/api/count", None).await.0.as_u16(), 200, "{}", kind.name);
+        // The commit never reaches the server, which keeps the run's transaction open, its locks and (MySQL) its
+        // mark with it: the harness ends that connection on the server, and finds nothing kept.
+        proxy.set(Cut::Hold(b"COMMIT"));
+        let started = Instant::now();
+        let (status, _, _) = get(&app, "/api/both", None).await;
+        assert_eq!(status.as_u16(), 500, "{}", kind.name);
+        assert!(started.elapsed() < Duration::from_secs(15), "{}: {:?}", kind.name, started.elapsed());
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert!(log.contains("没有确认提交") && !log.contains("不知道"), "{}: {log}", kind.name);
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+        assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes")[0]["n"], 0, "{}", kind.name);
+        assert_eq!(posts(&app), 0, "{}", kind.name);
     }
 }
 
@@ -613,5 +656,108 @@ async fn a_wrong_password_in_a_run_done_again_is_counted_once() {
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
         assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 3, "{}", kind.name);
         assert_eq!(attempts(), once, "{}", kind.name);
+    }
+}
+
+#[test]
+fn a_commit_after_a_failed_statement_keeps_nothing_and_says_so() {
+    for kind in kinds() {
+        let _one = ONE.blocking_lock();
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        db.batch(kind.reset).unwrap();
+        db.batch("CREATE TABLE half(id INTEGER PRIMARY KEY)").unwrap();
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO half VALUES (1)", &[], Want::Run).unwrap();
+        match kind.name {
+            // Postgres ends a transaction's use at its first failed statement, and answers its COMMIT with ROLLBACK.
+            "Postgres" => assert!(db.run("SELECT no_such_column FROM half", &[], Want::All).is_err()),
+            // MySQL ends one itself (a deadlock), and then keeps nothing of it: the driver was not told.
+            _ => db.batch("ROLLBACK").unwrap(),
+        }
+        assert!(db.written() != Some(true) || kind.name == "Postgres", "{}", kind.name);
+        assert!(db.commit().is_err(), "{}: a commit that kept nothing is not said to have kept it", kind.name);
+        assert!(!db.in_transaction(), "{}", kind.name);
+        let (n, _) = db.run("SELECT count(*) AS n FROM half", &[], Want::One).unwrap();
+        assert_eq!(n[0]["n"], 0, "{}", kind.name);
+        // The connection is fit for the next transaction.
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO half VALUES (2)", &[], Want::Run).unwrap();
+        db.commit().unwrap();
+    }
+}
+
+/// The oldest Postgres the harness takes (`HC_TEST_PG_OLDEST_URL`, Postgres 10) keeps what a run wrote and says
+/// whether it wrote; one older (`HC_TEST_PG_TOO_OLD_URL`, 9.6) is refused as it is connected, in a plain sentence.
+#[test]
+fn the_oldest_postgres_taken_keeps_a_run_s_writes_and_an_older_one_is_refused() {
+    if let Ok(url) = std::env::var("HC_TEST_PG_OLDEST_URL") {
+        let mut db = owndb::connect(&url, "site").unwrap();
+        db.batch("DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE half(id INTEGER PRIMARY KEY)").unwrap();
+        db.record_table().unwrap();
+        db.begin(Begin::Write).unwrap();
+        assert_eq!(db.written(), Some(false));
+        db.run("INSERT INTO half VALUES (1)", &[], Want::Run).unwrap();
+        assert_eq!(db.written(), Some(true));
+        assert!(db.ticket("t1", Some("GET /x")).is_some());
+        db.commit().unwrap();
+        let (n, _) = db.run("SELECT count(*) AS n FROM half", &[], Want::One).unwrap();
+        assert_eq!(n[0]["n"], 1);
+    }
+    if let Ok(url) = std::env::var("HC_TEST_PG_TOO_OLD_URL") {
+        let e = owndb::connect(&url, "site").err().expect("refused");
+        assert!(e.contains("9.6") && e.contains("Postgres 10"), "{e}");
+    }
+}
+
+#[test]
+fn a_server_silent_after_the_handshake_is_not_waited_for_past_the_time_given() {
+    for kind in kinds() {
+        let _one = ONE.blocking_lock();
+        let home = std::env::temp_dir().join(format!("cms-harness-silent-{}", std::process::id()));
+        let proxy = Proxy::before(&kind.url);
+        proxy.set(Cut::Hold(b"_hc_migrations"));
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        let (said, heard) = std::sync::mpsc::channel();
+        let dir = home.clone();
+        std::thread::spawn(move || drop(said.send(cms_harness::appdata::connect_until(&dir, "site", Some(Instant::now() + Duration::from_millis(500))).err())));
+        let e = heard.recv_timeout(Duration::from_secs(5)).expect("given up in time");
+        assert!(e.is_some(), "{}", kind.name);
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_that_cannot_be_asked_after_in_time_is_said_unsure_and_found_later() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        // A run kept on both sides, as most are: nothing to find later.
+        assert_eq!(get(&app, "/api/both", None).await.0.as_u16(), 200, "{}", kind.name);
+        owndb::connect(&kind.url, "site").unwrap().batch("DELETE FROM notes").unwrap();
+        // The server gets the commit and keeps it, then cannot be reached: the visitor is told the truth.
+        proxy.set(Cut::Gone(b"COMMIT"));
+        let (status, _, body) = get(&app, "/api/both", None).await;
+        assert_eq!(status.as_u16(), 500, "{}", kind.name);
+        assert_eq!(body["error"], cms_harness::func::UNSURE, "{}: {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
+        assert_eq!(posts(&app), 1, "{}: the harness's half is not kept meanwhile", kind.name);
+        proxy.set(Cut::Nothing);
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+        // A run of another server's whose harness stopped between the two commits leaves the same.
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        db.batch("INSERT INTO _hc_commits(id, run) VALUES ('stopped-between', 'POST /api/other')").unwrap();
+        // A minute later (time moved on here), the server's look finds both, says them, and forgets them.
+        db.batch(match kind.name {
+            "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
+            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
+        })
+        .unwrap();
+        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), 2, "{}", kind.name);
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert!(log.contains("_fn/both") && log.contains("/api/other") && log.contains("harness 的改动"), "{}: {log}", kind.name);
+        let (left, _) = db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap();
+        assert_eq!(left[0]["n"], 0, "{}", kind.name);
+        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), 0, "{}", kind.name);
     }
 }

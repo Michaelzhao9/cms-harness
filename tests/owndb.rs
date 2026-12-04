@@ -28,7 +28,8 @@ fn back_end_and(app: &cms_harness::Shared, more: &[(&str, &str)]) {
         ok(app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
     }
     ok(app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
-    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name })).collect();
+    // `sell` reads at length on purpose: a busy machine is not to stop it at the usual half second.
+    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": if *name == "sell" { 5000 } else { 500 } })).collect();
     write_routes(app, "site", &serde_json::to_string(&routes).unwrap());
     publish_all(app);
 }
@@ -307,7 +308,7 @@ async fn copies_made_before_migrations_keep_to_the_newest_and_leave_everything_e
 }
 
 #[tokio::test]
-async fn what_a_stop_left_of_a_system_s_copies_is_removed_as_it_opens_again() {
+async fn what_a_stop_left_of_a_system_s_copies_is_removed_by_the_server_as_it_starts_and_by_nothing_else() {
     let app = pooled_app();
     back_end(&app);
     let home = app.data_dir.clone();
@@ -322,8 +323,16 @@ async fn what_a_stop_left_of_a_system_s_copies_is_removed_as_it_opens_again() {
     std::fs::write(backups.join("before-migration-site-app-20200101-000001.db.part"), b"x").unwrap();
     std::fs::write(backups.join("before-migration-site-app-20200101-000001.db.part-journal"), b"x").unwrap();
     std::fs::write(backups.join("notes.part"), b"x").unwrap();
-    // The server starts again on the same folder.
+    // A second harness on the same folder (a command beside the server) removes nothing: what it would remove may
+    // be in use there.
     let again = cms_harness::App::new(another_ledger(&app).unwrap(), cms_harness::store::setup(another_server(&app).unwrap()).unwrap(), home.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    let names = names_in(&folder);
+    for f in left {
+        assert!(names.contains(&f.to_string()), "{f}: {names:?}");
+    }
+    assert_eq!(names_in(&backups).len(), 3);
+    // The server that holds the folder, as it starts, does.
+    cms_harness::systems::starting(&again);
     drop(again);
     let names = names_in(&folder);
     for f in left {
@@ -359,6 +368,9 @@ async fn a_publish_s_copy_of_the_data_holds_up_no_write() {
     publishing.await.unwrap();
     // A write takes a few milliseconds here; one that waited for the copy took some hundreds when this was measured.
     assert!(slowest < Duration::from_millis(150), "{slowest:?}");
+    // Kept after the publish, while the copy may still be made: it is not in the copy.
+    let (status, _, body) = get(&app, "/api/note?t=after", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
     let backups = app.data_dir.join("backups");
     let started = Instant::now();
     let copy = loop {
@@ -371,6 +383,7 @@ async fn a_publish_s_copy_of_the_data_holds_up_no_write() {
     let copy = cms_harness::db::Connection::open(&copy).unwrap();
     assert_eq!(copy.columns("notes").unwrap(), vec!["id", "text"], "the data as the migration found it");
     assert_eq!(copy.query_row("SELECT count(*) FROM big", [], |r| r.get::<_, i64>(0)).unwrap(), 20000);
+    assert_eq!(copy.query_row("SELECT count(*) FROM notes WHERE text = 'after'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let _ = std::fs::remove_dir_all(&app.data_dir);
 }
 
@@ -408,4 +421,51 @@ async fn the_log_of_a_system_s_own_data_stays_short_under_readers_that_never_all
     readers.into_iter().for_each(|r| r.join().unwrap());
     let log = std::fs::metadata(format!("{}-wal", file.display())).map_or(0, |m| m.len());
     assert!(log < 40 << 20, "the log is {} MB", log >> 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_that_called_a_service_reads_with_the_write_lock_so_no_other_write_fails_it() {
+    let app = pooled_app();
+    service(&app).await;
+    // A query that takes a while on SQLite.
+    let slow = "SELECT count(*) AS n FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 1500000) SELECT x FROM c)";
+    let sell = format!("export default function (req) {{ if (!req.query.w) return sql.one('SELECT qty FROM stock WHERE id = 1'); services.call('out', '/fast'); const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{slow}'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 10]); return {{ qty: r.qty }} }}");
+    back_end_and(&app, &[("sell", &sell)]);
+    // Learnt as a function that only reads.
+    assert_eq!(get(&app, "/api/sell", None).await.0.as_u16(), 200);
+    // This time it calls a service, then reads and writes: it cannot be run again, the service would be asked
+    // twice. Another run writes the same table while it reads.
+    let a = app.clone();
+    let selling = tokio::spawn(async move { get(&a, "/api/sell?w=1", None).await });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let (status, _, body) = selling.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{body} {}", ok(&app, &builder(), "function_log", json!({})));
+    assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 11, "neither write is lost");
+}
+
+/// A server that takes connections and never answers: each connection's thread is left waiting on it, and a run
+/// that comes once there are too many is told so instead of leaving one more.
+#[test]
+fn threads_toward_a_server_that_never_answers_stop_at_a_bound() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("postgres://u:p@{}/d", listener.local_addr().unwrap());
+    let held = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let keep = held.clone();
+    std::thread::spawn(move || listener.incoming().flatten().for_each(|s| keep.lock().unwrap().push(s)));
+    let mut said = String::new();
+    for _ in 0..300 {
+        match cms_harness::owndb::connect_until(&url, "silent-many", Some(Instant::now() + Duration::from_millis(5))) {
+            Err(e) if e.contains("先不开了") => {
+                said = e;
+                break;
+            }
+            Err(_) => {}
+            Ok(_) => panic!("a server that says nothing was taken as connected"),
+        }
+    }
+    assert!(said.contains("256 个"), "{said}");
+    // Their sockets closed, the threads end.
+    held.lock().unwrap().clear();
 }

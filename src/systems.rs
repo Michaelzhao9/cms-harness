@@ -64,6 +64,9 @@ pub struct System {
     // ponytail: in memory, so a restart forgets it; it is rebuilt by opening the preview again. Keep it in the
     // system's database if what was seen must outlast the server.
     pub asked: Mutex<Vec<crate::wrap::Seen>>,
+    /// When the server next looks for runs whose own database kept what the harness did not (`appdata::settle`):
+    /// never until it starts, or a commit gets no answer.
+    settle_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl System {
@@ -182,8 +185,6 @@ impl System {
         let max = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(4, 8);
         // The writer knows whose it is: a publish finds the system's own data by it.
         conn.belongs_to(&home, name);
-        // What a stop left of its own data's copies.
-        crate::appdata::sweep(&home, name);
         System {
             name: name.to_string(),
             dir,
@@ -204,7 +205,30 @@ impl System {
             live_routes: Default::default(),
             seen_routes: Mutex::new(None),
             asked: Mutex::default(),
+            settle_at: Mutex::new(None),
         }
+    }
+
+    /// The server looks soon for runs whose own database kept what the harness did not (`appdata::settle`).
+    pub fn settle_soon(&self) {
+        *self.settle_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    }
+
+    /// Looks for them, when it is time: soon after `settle_soon`, then every hour, and a minute after a look that
+    /// did not get through.
+    pub fn settle_when_due(&self) {
+        let now = std::time::Instant::now();
+        if !self.settle_at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at <= now) {
+            return;
+        }
+        let next = match crate::appdata::settle(self) {
+            Ok(_) => std::time::Duration::from_secs(3600),
+            Err(e) => {
+                eprintln!("system {}: the look at its own database's commits did not get through: {e}", self.name);
+                std::time::Duration::from_secs(60)
+            }
+        };
+        *self.settle_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + next);
     }
 
     /// `routes`, taking a reader only when they are read again: a request whose routes are fresh asks no
@@ -654,6 +678,17 @@ pub fn open_all(app: &App) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What a stop left, put right by the server that holds the data folder (`server.lock`) as it starts, before it
+/// serves anything: each system's throwaway copies of its own data removed (`appdata::sweep`), and a look soon at
+/// runs whose own database kept what the harness did not (`appdata::settle`). Never by a command, nor by a second
+/// harness on the same folder: a copy it would remove may be in use there.
+pub fn starting(app: &App) {
+    for sys in app.systems() {
+        crate::appdata::sweep(&sys.home, &sys.name);
+        sys.settle_soon();
+    }
 }
 
 /// Makes a new system: its own database (`systems/<name>/data.db`) with a system's tables, its folder for uploads,

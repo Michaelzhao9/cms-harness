@@ -36,6 +36,36 @@ pub enum Begin {
 /// How long connecting to a server may take, its first answer included, when the caller has no sooner limit.
 pub const CONNECTING: Duration = Duration::from_secs(10);
 
+/// The most threads one system keeps toward its database server, each with its socket, those given up on included.
+/// A server that takes connections and never answers leaves each one waiting for as long as the network lets it.
+/// Far above what a system's runs use: as many as its readers (at most 64) and its writer, with `IDLE` kept.
+const THREADS: usize = 256;
+
+static LIVE: Mutex<std::collections::BTreeMap<String, usize>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// One of system `.0`'s threads toward its server, counted while it lives (`THREADS`).
+pub(crate) struct Live(String);
+
+impl Live {
+    pub(crate) fn new(name: &str) -> Result<Live, String> {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = live.entry(name.to_string()).or_default();
+        if *n >= THREADS {
+            return Err(format!("已经有 {THREADS} 个连到它的连接在等它回应，新的先不开了：服务器可能卡住了，没有在回答"));
+        }
+        *n += 1;
+        Ok(Live(name.to_string()))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(n) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.0) {
+            *n -= 1;
+        }
+    }
+}
+
 /// How long ending a run's transaction may take on a server (a commit, a rollback): the run's own time is over by
 /// then, and the writer of the harness's database may be held meanwhile.
 pub const SETTLE: Duration = Duration::from_secs(5);
@@ -51,6 +81,9 @@ pub enum Ends {
     /// SQLite: the run read, and another run wrote before it came to write. Nothing is lost by running it again
     /// from the start with the write lock taken first.
     Stale,
+    /// A commit was sent and its answer never came: whether the database kept the transaction is not known
+    /// (`Driver::committed` may say).
+    Unknown,
 }
 
 /// A failure, as the script and the builder are told it, and what it means for the run.
@@ -98,15 +131,22 @@ pub trait Driver: Send {
     /// a read may write (`SELECT place_order(?)`). `None` when it cannot say for certain. A transaction is given
     /// back unkept only when this says it wrote nothing (`appdata::Own::pause`).
     fn written(&mut self) -> Option<bool>;
-    /// Just before a commit: what names the transaction to another connection (`committed`), when the database can
-    /// say afterwards whether it was kept. `None` when it cannot, or when the transaction wrote nothing.
-    fn ticket(&mut self) -> Option<String> {
+    /// Just before the commit of a transaction that wrote: what names it to another connection (`committed`), when
+    /// the database can say afterwards whether it was kept; `None` when it cannot. `id`: the commit's own, new each
+    /// time; `run`: which run, when it has the harness's data to keep too, for `appdata::settle` to find it by. One
+    /// it could not write ends the transaction: its commit keeps nothing.
+    fn ticket(&mut self, _id: &str, _run: Option<&str>) -> Option<String> {
         None
     }
     /// On a connection of its own, after a commit that got no answer: whether the transaction `ticket` named was
     /// kept (`Some(true)`) or undone (`Some(false)`); `None` while the database cannot say.
     fn committed(&mut self, _ticket: &str) -> Option<bool> {
         None
+    }
+    /// The rows of commits `ticket` wrote over a minute ago, the oldest first, at most a thousand: each with its
+    /// `id`, `run` (null for a run without the harness's data to keep) and `at`, as text.
+    fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
+        Ok(vec![])
     }
     /// Several statements without parameters: a migration, or the harness's own bookkeeping.
     fn batch(&mut self, text: &str) -> Result<(), Fail>;

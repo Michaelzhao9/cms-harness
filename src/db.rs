@@ -431,6 +431,8 @@ pub struct Connection {
     write_first: Cell<bool>,
     /// How long it waits for a lock another connection holds: rusqlite's five seconds until `wait_for_writers` says.
     patience: Cell<std::time::Duration>,
+    /// Not before then does `trim_log` try again: its last try found a reader in the way.
+    trim_after: Cell<Option<std::time::Instant>>,
     /// One of `readers`: it only reads.
     reader: bool,
     /// After its deadline no statement begins (`stop_at`), until the transaction ends.
@@ -451,7 +453,7 @@ impl Connection {
 
     fn new(inner: rusqlite::Connection) -> Connection {
         inner.set_prepared_statement_cache_capacity(256);
-        Connection { inner, write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), reader: false, clock: Clock::default(), system: Default::default() }
+        Connection { inner, write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), trim_after: Cell::new(None), reader: false, clock: Clock::default(), system: Default::default() }
     }
 
     /// Says whose database this is: system `name`'s, in the environment whose data folder is `home`. What works on
@@ -651,9 +653,10 @@ impl Connection {
         Ok(())
     }
 
-    /// Readers and the writer stop blocking each other. In-memory databases cannot use WAL; that is not an error.
-    pub fn use_wal(&self) {
-        let _ = self.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
+    /// Readers and the writer stop blocking each other. Whether the file is in WAL now: in-memory databases cannot
+    /// be, and a file another connection holds cannot be switched.
+    pub fn use_wal(&self) -> bool {
+        self.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)).is_ok_and(|m| m.eq_ignore_ascii_case("wal"))
     }
 
     /// Folds the write-ahead log into the database file, so the file alone is the whole database.
@@ -669,16 +672,20 @@ impl Connection {
     pub fn trim_log(&self, limit: u64) {
         let c = &self.inner;
         let long = c.path().is_some_and(|path| std::fs::metadata(format!("{path}-wal")).is_ok_and(|log| log.len() > limit));
-        if long && c.is_autocommit() {
+        let now = std::time::Instant::now();
+        if long && c.is_autocommit() && self.trim_after.get().is_none_or(|after| now >= after) {
             // Readers are in the way for as long as a request takes. One that takes longer is not waited for:
             // what can be folded in is, and the writer that lets go next tries again.
             let _ = c.busy_timeout(std::time::Duration::from_millis(100));
             // SQLite's own call, not the pragma: a connection kept to its file (`confine`) is refused the pragma.
             // SAFETY: the handle is this connection's, open for as long as `c` is, and the name a C string.
-            unsafe {
-                rusqlite::ffi::sqlite3_wal_checkpoint_v2(c.handle(), c"main".as_ptr(), rusqlite::ffi::SQLITE_CHECKPOINT_TRUNCATE, std::ptr::null_mut(), std::ptr::null_mut());
-            }
+            let done = unsafe {
+                rusqlite::ffi::sqlite3_wal_checkpoint_v2(c.handle(), c"main".as_ptr(), rusqlite::ffi::SQLITE_CHECKPOINT_TRUNCATE, std::ptr::null_mut(), std::ptr::null_mut())
+            };
             let _ = c.busy_timeout(self.patience.get());
+            // A reader that stays (a long request, the copy before migrations) costs one wait a second, not one
+            // every commit, the writer held.
+            self.trim_after.set((done != rusqlite::ffi::SQLITE_OK).then(|| now + std::time::Duration::from_secs(1)));
         }
     }
 
@@ -959,5 +966,26 @@ mod tests {
         let truth = |path: &str| conn.query_row("SELECT json_extract(?1, ?2)", [doc, path], |r| r.get::<_, Option<bool>>(0)).unwrap();
         assert_eq!((truth("$.single"), truth("$.off"), truth("$.missing")), (Some(true), Some(false), None));
         assert_eq!(conn.query_row("SELECT json_extract(?1, '$.n')", [doc], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_reader_in_the_way_of_trimming_the_log_is_waited_for_once_a_second_not_every_commit() {
+        let file = std::env::temp_dir().join(format!("hc-db-trim-{}.db", std::process::id()));
+        let w = Connection::open(&file).unwrap();
+        assert!(w.use_wal());
+        w.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
+        let r = Connection::open(&file).unwrap();
+        r.execute_batch("BEGIN").unwrap();
+        r.query_row("SELECT count(*) FROM t", [], |x| x.get::<_, i64>(0)).unwrap();
+        w.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+        w.trim_log(0);
+        w.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+        let next = std::time::Instant::now();
+        w.trim_log(0);
+        assert!(next.elapsed() < std::time::Duration::from_millis(50), "{:?}", next.elapsed());
+        drop((r, w));
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
     }
 }

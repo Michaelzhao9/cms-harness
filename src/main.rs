@@ -168,7 +168,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            serve(ledger, conn, data, port)
+            serve(ledger, conn, data, port, _alone.is_some())
         }
         Some("admin") => {
             let (Some(email), role) = (args.get(1), args.get(2).map(String::as_str).unwrap_or("admin")) else {
@@ -383,7 +383,8 @@ fn harness(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connectio
     app
 }
 
-fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection, data: PathBuf, port: String) -> ExitCode {
+/// `alone`: it holds the data folder (`server.lock`).
+fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection, data: PathBuf, port: String, alone: bool) -> ExitCode {
     if let Err(e) = changes::sync_all_indexes(&conn) {
         eprintln!("重建字段索引失败：{e}");
         return ExitCode::FAILURE;
@@ -408,6 +409,9 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
     if let Err(e) = cms_harness::systems::open_all(&app) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
+    }
+    if alone {
+        cms_harness::systems::starting(&app);
     }
     match std::env::var("HC_END_SUBDOMAINS").ok().as_deref().map(str::trim) {
         None | Some("") => {}
@@ -476,6 +480,7 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
                         if let Err(e) = cms_harness::feed::prune(&sys.conn()) {
                             eprintln!("系统“{}”清理变化记录出错：{e}", sys.name);
                         }
+                        sys.settle_when_due();
                         // The system's writer first, then the ledger (`App::ledger`).
                         let conn = sys.conn();
                         if let Err(e) = cms_harness::schedule::run_due(&a.ledger().read(), &conn) {

@@ -30,6 +30,8 @@ pub struct Postgres {
     jobs: Option<mpsc::Sender<Job>>,
     cancel: postgres::CancelToken,
     tls: Option<Tls>,
+    /// The system's, for counting its threads (`Live`).
+    name: String,
     deadline: Option<Instant>,
     /// A transaction is open, as far as what was sent says.
     open: bool,
@@ -37,6 +39,9 @@ pub struct Postgres {
     broken: bool,
     /// The transaction's id as `written` found it, until the next statement: what `ticket` gives.
     named: Option<String>,
+    /// Why the open transaction cannot be kept: the server failed one of the driver's own questions in it, which
+    /// ends it there. Its commit keeps nothing and says so (`commit`).
+    dead: Option<String>,
 }
 
 /// How long a cancelled statement is given to say so before its connection is given up.
@@ -66,9 +71,11 @@ impl Postgres {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
         let tls_kept = tls.clone();
+        let live = super::Live::new(name).map_err(|e| failed(&e))?;
         std::thread::Builder::new()
             .name("postgres".into())
             .spawn(move || {
+                let _live = live;
                 let opened = match tls {
                     Some(tls) => config.connect(tls),
                     None => config.connect(postgres::NoTls),
@@ -77,7 +84,15 @@ impl Postgres {
                     Ok(pg) => pg,
                     Err(e) => return drop(said.send(Err(e))),
                 };
-                let _ = said.send(Ok(pg.cancel_token()));
+                // The oldest server taken is the first with `txid_current_if_assigned` and `txid_status` (`xid`,
+                // `committed`), asked as the connection is made, within its time.
+                let version = pg.simple_query("SELECT current_setting('server_version_num'), current_setting('server_version')").map(|said| {
+                    said.into_iter().find_map(|m| match m {
+                        postgres::SimpleQueryMessage::Row(r) => Some((r.get(0).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0), r.get(1).unwrap_or_default().to_string())),
+                        _ => None,
+                    })
+                });
+                let _ = said.send(version.map(|v| (pg.cancel_token(), v.unwrap_or_default())));
                 for job in inbox {
                     job(&mut pg);
                 }
@@ -86,7 +101,8 @@ impl Postgres {
         // The driver's own limit is on reaching the server; one that takes the connection and says nothing is not
         // waited for either, and the thread left with it ends when the server or the network lets it.
         let cancel = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Ok(cancel)) => cancel,
+            Ok(Ok((_, (number, version)))) if number < 100_000 => return Err(failed(&format!("服务器是 Postgres {version}，harness 要 Postgres 10 或更新的版本"))),
+            Ok(Ok((cancel, _))) => cancel,
             Ok(Err(e)) => {
                 eprintln!("system {name}: connecting to its Postgres database: {e}{}", e.source().map(|s| format!(": {s}")).unwrap_or_default());
                 let why = tls::said(&e).unwrap_or_else(|| match e.code().map(|c| c.code()) {
@@ -101,7 +117,7 @@ impl Postgres {
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(failed("服务器没有回应")),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failed("连接的线程意外结束了")),
         };
-        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, deadline: None, open: false, broken: false, named: None })
+        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, name: name.to_string(), deadline: None, open: false, broken: false, named: None, dead: None })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is cancelled.
@@ -120,11 +136,17 @@ impl Postgres {
         }
         // The server is asked to stop the statement, on a thread of its own: the driver's cancel blocks on a
         // runtime too. The statement's answer is then its failure (`57014`).
+        // Counted with the connections (`Live`); past the most, not asked: the connection is given up all the same.
         let (cancel, tls) = (self.cancel.clone(), self.tls.clone());
-        std::thread::spawn(move || match tls {
-            Some(tls) => drop(cancel.cancel_query(tls)),
-            None => drop(cancel.cancel_query(postgres::NoTls)),
-        });
+        if let Ok(live) = super::Live::new(&self.name) {
+            std::thread::spawn(move || {
+                let _live = live;
+                match tls {
+                    Some(tls) => drop(cancel.cancel_query(tls)),
+                    None => drop(cancel.cancel_query(postgres::NoTls)),
+                }
+            });
+        }
         let answer = heard.recv_timeout(GRACE);
         // A cancel that reaches the server after the statement ended stops whatever the connection runs next:
         // it runs nothing more.
@@ -139,21 +161,23 @@ impl Postgres {
         gone()
     }
 
-    /// The open transaction's id (`Some(None)`: it has none yet, having written nothing: Postgres gives one at its
-    /// first write); `None` when the server did not say.
+    /// The open transaction's id and the server process the connection is (`xid:pid`; `Some(None)`: it has no id
+    /// yet, having written nothing: Postgres gives one at its first write); `None` when the server did not say.
+    /// One the server failed has ended the transaction there: it cannot be kept (`dead`).
     fn xid(&mut self) -> Option<Option<String>> {
         self.named = None;
         if !self.open {
             return Some(None);
         }
-        let got = self.call(|pg| pg.simple_query("SELECT pg_current_xact_id_if_assigned()::text"));
+        let got = self.call(|pg| pg.simple_query("SELECT txid_current_if_assigned()::text || ':' || pg_backend_pid()"));
         match got {
             Ok(Ok(said)) => said.into_iter().find_map(|m| match m {
                 postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).map(String::from)),
                 _ => None,
             }),
             Ok(Err(e)) => {
-                let _ = self.fail(e);
+                let e = self.fail(e);
+                self.dead = Some(e.said);
                 None
             }
             Err(_) => None,
@@ -521,16 +545,41 @@ impl Driver for Postgres {
     fn begin(&mut self, how: Begin) -> Result<(), Fail> {
         self.rollback();
         self.named = None;
+        self.dead = None;
         self.simple(if how == Begin::ReadOnly { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL REPEATABLE READ" })?;
         self.open = true;
         Ok(())
     }
 
     fn commit(&mut self) -> Result<(), Fail> {
-        let done = self.simple("COMMIT");
-        // A commit that failed leaves the transaction ended all the same.
-        self.open = false;
-        done
+        if let Some(why) = self.dead.take() {
+            self.rollback();
+            return Err(Fail::run(format!("Postgres 上这次运行的事务已经失败了，改动全部撤回了：{why}")));
+        }
+        // Never sent: the server ends what was left open, keeping nothing.
+        if self.broken {
+            self.open = false;
+            return Err(gone());
+        }
+        // Postgres answers the COMMIT of a failed transaction with ROLLBACK, and the driver does not show which
+        // it said: a statement before it in the same message fails instead, and the COMMIT is not run.
+        let sent = self.call(|pg| pg.batch_execute("SELECT 1; COMMIT"));
+        let said = match sent {
+            Ok(Ok(())) => {
+                self.open = false;
+                return Ok(());
+            }
+            Ok(Err(e)) => self.fail(e),
+            Err(e) => e,
+        };
+        // Sent, and the connection went (or would not stop) before the answer: kept or not, it cannot say.
+        if self.broken {
+            self.open = false;
+            return Err(Fail { said: "提交发出去以后没有等到 Postgres 的回答".into(), ends: Ends::Unknown });
+        }
+        // The server answered no: the transaction is ended, and the connection fit for the next one.
+        self.rollback();
+        Err(Fail::run(said.said))
     }
 
     fn rollback(&mut self) {
@@ -549,22 +598,52 @@ impl Driver for Postgres {
         id.map(|id| id.is_some())
     }
 
-    fn ticket(&mut self) -> Option<String> {
-        match self.named.take() {
-            Some(id) => Some(id),
+    fn ticket(&mut self, id: &str, run: Option<&str>) -> Option<String> {
+        let named = match self.named.take() {
+            Some(named) => Some(named),
             None => self.xid().flatten(),
+        };
+        // Postgres says itself whether a transaction was kept (`committed`). The row is for a run with the
+        // harness's data to keep too, found by `appdata::settle` should the harness's half be lost.
+        if let (Some(run), true) = (run, named.is_some()) {
+            let (id, run) = (id.to_string(), run.to_string());
+            match self.call(move |pg| pg.execute("INSERT INTO _hc_commits(id, run) VALUES ($1, $2)", &[&id, &run])) {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    let e = self.fail(e);
+                    self.dead = Some(format!("提交之前要写的那一行没有写成（{}）", e.said));
+                }
+                Err(_) => self.dead = Some("提交之前要写的那一行没有写成".into()),
+            }
         }
+        named
     }
 
     fn committed(&mut self, ticket: &str) -> Option<bool> {
-        let id = ticket.to_string();
-        let said = self.call(move |pg| pg.query_one("SELECT pg_xact_status($1::text::xid8)", &[&id]).map(|r| r.get::<_, Option<String>>(0))).ok()?.ok()?;
-        match said.as_deref() {
+        let (id, pid) = ticket.split_once(':')?;
+        let (id, pid) = (id.to_string(), pid.parse::<i32>().ok()?);
+        let said = self.call(move |pg| {
+            let said = pg.query_one("SELECT txid_status($1::text::bigint)", &[&id]).map(|r| r.get::<_, Option<String>>(0));
+            // Not finished: the commit may not have reached the server, and the connection that sent it be open
+            // there still, its transaction and its locks with it (a network that lost what was sent, not the
+            // connection). That process is the one the ticket names: it holds the transaction, so it has not ended
+            // and its number is not another's. Ended, the transaction ends one way or the other, and is asked after
+            // again.
+            if matches!(&said, Ok(Some(s)) if s == "in progress") {
+                let _ = pg.execute("SELECT pg_terminate_backend($1)", &[&pid]);
+            }
+            said
+        });
+        match said.ok()?.ok()?.as_deref() {
             Some("committed") => Some(true),
             Some("aborted") => Some(false),
-            // `in progress`: the server has not finished with it yet.
             _ => None,
         }
+    }
+
+    fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
+        let (rows, _) = self.run("SELECT id, run, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC' AS at FROM _hc_commits WHERE at < now() - interval '1 minute' ORDER BY at LIMIT 1000", &[], Want::All)?;
+        Ok(rows.as_array().cloned().unwrap_or_default())
     }
 
     fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail> {
@@ -648,7 +727,18 @@ impl Driver for Postgres {
     }
 
     fn record_table(&mut self) -> Result<(), Fail> {
-        self.simple("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL, sha TEXT)")
+        self.simple("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL, sha TEXT)")?;
+        // A row for each commit of a run that had the harness's data to keep too (`ticket`, `appdata::settle`).
+        // Made once; a connection opened beside another that makes it at the same moment finds it made.
+        self.simple(
+            "DO $$ BEGIN
+               IF to_regclass('_hc_commits') IS NULL THEN
+                 CREATE TABLE _hc_commits(id TEXT PRIMARY KEY, run TEXT, at TIMESTAMPTZ NOT NULL DEFAULT now());
+                 CREATE INDEX _hc_commits_at ON _hc_commits(at);
+               END IF;
+             EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL;
+             END $$",
+        )
     }
 }
 

@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS fn_log(id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), path TEXT NOT NULL,
   method TEXT NOT NULL, status INTEGER NOT NULL, ms INTEGER NOT NULL, error TEXT, logs TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS own_commits(id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')));
 ";
 
 /// The folder functions live in, at the site's root or inside any folder.
@@ -70,6 +71,8 @@ pub(crate) const LOG_ROWS: i64 = 500;
 
 /// What the visitor sees when a function fails: the script's own words are for the log.
 pub const FAILED: &str = "这个功能出错了，请稍后再试。";
+/// What a visitor is told when what the run wrote may have been kept or not (`appdata::NotKept::Unknown`).
+pub const UNSURE: &str = "这次提交有没有存下来，现在还不确定：请先看一下结果，不要马上再提交一次。";
 
 /// What one function may import, all told: this many files and this much source.
 pub(crate) const MAX_MODULES: usize = 30;
@@ -633,6 +636,8 @@ pub struct Outcome {
     pub wrote: bool,
     /// It is to be run again on the other connection, having done nothing yet.
     pub again: Again,
+    /// Its own database got the commit and did not say whether it kept it: the visitor is told so (`UNSURE`).
+    pub unsure: bool,
 }
 
 /// Why a run stopped at once, to be run again elsewhere.
@@ -1538,7 +1543,8 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // version of it (`appdata::draft`); in a chain of trials, the one the run before this one wrote to.
     // At the writer the write lock is taken first unless the run may be run again (`Call::rerun`) should what it read
     // change under it.
-    let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()), reading.is_none() && !call.rerun);
+    // On a reader the run is not run again once it may move to the writer itself (`at_once`).
+    let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()), reading.map_or(!call.rerun, |on| on.at_once));
     // Room for what the request brought, several times over (as text, parsed, as bytes), besides the run's own.
     let memory = MEMORY + 6 * (call.bytes.len() + call.files.iter().map(|f| f.bytes.len()).sum::<usize>());
     // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
@@ -1695,6 +1701,8 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             Err(format!("一次运行最多调 {MAX_SERVICE_CALLS} 次外部服务。"))
                         } else {
                             asked += 1;
+                            // Not run again from here on: what it reads next it reads with the write lock taken.
+                            own.lock_first();
                             let waited = Instant::now();
                             let a: Value = serde_json::from_str(&args).unwrap_or_default();
                             // Reading the service is SQL on the run's clock, which a wait before may have moved on.
@@ -1861,21 +1869,30 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     if let Some(c) = chain {
         c.apart.set(c.apart.get() || own.tried_on_server());
     }
-    let (ended, draft) = own.finish(if dry { chained } else { keep && again == Again::No });
+    // A run with the harness's data to keep as well says which it is in its own database's commit, and its half
+    // here says the commit's name: one without the other is found later (`appdata::settle`).
+    let both = (wrote && !trial).then(|| format!("{} {}", call.method, call.path));
+    let own_id = own.commit_id().to_string();
+    let (ended, draft) = own.finish(if dry { chained } else { keep && again == Again::No }, both.as_deref());
     let own_kept = match ended {
         Ok(kept) => kept,
         Err(e) if keep => {
             whole.rollback();
             drop(moved.take());
+            let mut unsure = false;
             let said = match e {
                 crate::appdata::NotKept::Refused(e) => format!("系统自己的数据库没有确认提交，这次运行的其余改动都撤回了：{e}"),
                 crate::appdata::NotKept::Unknown(e) => {
-                    // For whoever looks into it later: which run, and when.
+                    // For whoever looks into it later: which run, and when. The harness asks again soon.
                     eprintln!("{} system {} function {name} ({} {}): its own database got the commit and did not say whether it kept it: {e}", crate::appdata::utc_now(), sys.name, call.method, call.path);
-                    format!("提交时和系统自己的数据库断了线，它有没有存下这次运行写进去的改动，现在不知道；其余的改动都撤回了。再做一次之前先看一下系统自己的数据，免得同一件事做两次：{e}")
+                    sys.settle_soon();
+                    unsure = true;
+                    let later = if both.is_some() { "harness 连得上它以后会查清楚：要是存下了，会在函数日志里另记一条。" } else { "" };
+                    format!("提交时和系统自己的数据库断了线，它有没有存下这次运行写进去的改动，现在不知道；其余的改动都撤回了。{later}再做一次之前先看一下系统自己的数据，免得同一件事做两次：{e}")
                 }
             };
             out = failed(said, std::mem::take(&mut out.logs));
+            out.unsure = unsure;
             out.ms = started.elapsed().as_millis() as u64;
             return out;
         }
@@ -1904,14 +1921,19 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             }
         }
     } else {
-        let done = match moved.take() {
+        let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
+        let noted = match (&both, own_kept) {
+            (Some(_), true) => at.execute("INSERT INTO own_commits(id) VALUES (?1)", [&own_id]).map(drop),
+            _ => Ok(()),
+        };
+        let done = noted.and_then(|()| match moved.take() {
             // The reader wrote nothing: ending its view is all there is to do there.
             Some(there) => {
                 whole.rollback();
                 there.release()
             }
             None => whole.release(),
-        };
+        });
         match done {
             Err(e) if own_kept => out = failed(format!("{}。这次运行写进系统自己数据库的改动已经存下了，没有撤回；其余的改动没有存下", db(e)), std::mem::take(&mut out.logs)),
             Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),

@@ -103,7 +103,11 @@ pub fn open_file(file: &Path, name: &str) -> Result<Connection, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了系统 {name} 的数据文件夹：{e}"))?;
     }
     let conn = Connection::open(file).map_err(|e| format!("打不开系统 {name} 自己的数据（{}）：{e}", file.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()))?;
-    conn.use_wal();
+    if !conn.use_wal() {
+        // It works all the same, readers and writers waiting for each other; a publish copies it before its
+        // migrations instead of after (`Before::take`).
+        eprintln!("system {name}: its own data file could not be switched to WAL: readers and the writer wait for each other");
+    }
     // A savepoint's journal (`sql.many`, a trial) stays in memory, not in a temporary file a page at a time.
     let _ = conn.execute_batch("PRAGMA temp_store = MEMORY");
     sqlite_record_table(&conn).map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
@@ -117,14 +121,18 @@ pub fn connect(home: &Path, name: &str) -> Result<Box<dyn Driver>, String> {
     connect_until(home, name, None)
 }
 
-/// `connect`, given up at `until` when a server does not answer (`owndb::connect_until`).
+/// `connect`, given up at `until` (and after `owndb::CONNECTING` in any case) when a server does not answer: its
+/// first statement included.
 pub fn connect_until(home: &Path, name: &str, until: Option<std::time::Instant>) -> Result<Box<dyn Driver>, String> {
+    let until = until.unwrap_or_else(|| std::time::Instant::now() + crate::owndb::CONNECTING).min(std::time::Instant::now() + crate::owndb::CONNECTING);
     let mut conn = match outside(name) {
         None => Box::new(crate::owndb::Sqlite::new(open(home, name)?)) as Box<dyn Driver>,
         Some(url) if url.starts_with("sqlite:") => Box::new(crate::owndb::Sqlite::new(open_file(&home.join(crate::owndb::sqlite_path(&url)), name)?)),
-        Some(url) => crate::owndb::connect_until(&url, name, until)?,
+        Some(url) => crate::owndb::connect_until(&url, name, Some(until))?,
     };
+    conn.stop_at(Some(until));
     conn.record_table().map_err(|e| format!("系统 {name} 的数据没法准备好：{}", e.said))?;
+    conn.stop_at(None);
     Ok(conn)
 }
 
@@ -165,10 +173,18 @@ pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let c = Connection::open(&from).map_err(|e| format!("打不开系统 {name} 自己的数据：{e}"))?;
-    let _ = std::fs::remove_file(to);
+    // Under a name of its own until it is whole: one cut off by a stop is never taken for a copy.
+    let part = PathBuf::from(format!("{}.part", to.display()));
+    let _ = std::fs::remove_file(&part);
     // The owner's alone, as every copy of a database the harness makes.
-    crate::store::private_file(to).map_err(|e| format!("复制系统 {name} 自己的数据失败：{e}"))?;
-    c.execute("VACUUM INTO ?1", [to.to_string_lossy().as_ref()]).map_err(|e| format!("复制系统 {name} 自己的数据失败：{e}"))?;
+    let made = crate::store::private_file(&part)
+        .map_err(|e| e.to_string())
+        .and_then(|_| c.execute("VACUUM INTO ?1", [part.to_string_lossy().as_ref()]).map_err(|e| e.to_string()))
+        .and_then(|_| std::fs::rename(&part, to).map_err(|e| e.to_string()));
+    if let Err(e) = made {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("复制系统 {name} 自己的数据失败：{e}"));
+    }
     Ok(true)
 }
 
@@ -826,7 +842,7 @@ pub fn backup(home: &Path, name: &str) -> Result<(), String> {
     }
     let to = copy_to(home, name, &from)?;
     copy(home, name, &to).map_err(|e| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{e}"))?;
-    sweep_copies(home, name, false);
+    sweep_copies(home, name, Some(&to));
     Ok(())
 }
 
@@ -841,7 +857,10 @@ fn copy_to(home: &Path, name: &str, from: &Path) -> Result<PathBuf, String> {
     if let Some(free) = crate::rehearse::free_bytes(&dir).filter(|free| *free < needed) {
         return Err(format!("磁盘不够放改表之前的那份数据副本：要 {} MB，只剩 {} MB。腾出空间（{} 里旧的副本也可以删）再发布，迁移没有做。", needed >> 20, free >> 20, dir.display()));
     }
-    Ok(dir.join(format!("before-migration-{name}-app-{}.db", now("%Y%m%d-%H%M%S"))))
+    // A second copy within the same second gets a number after the time, not the first one's name.
+    let at = now("%Y%m%d-%H%M%S");
+    let named = |n: u32| dir.join(if n == 1 { format!("before-migration-{name}-app-{at}.db") } else { format!("before-migration-{name}-app-{at}-{n}.db") });
+    Ok((1..).map(named).find(|f| !f.exists() && !PathBuf::from(format!("{}.part", f.display())).exists()).expect("a free name"))
 }
 
 /// How many copies made before a migration are kept for each system, the newest: `HC_MIGRATION_COPIES` in the
@@ -851,30 +870,40 @@ fn copies_kept() -> usize {
 }
 
 /// When `file` is named as this program names a copy of system `name`'s data made before a migration
-/// (`before-migration-<name>-app-YYYYMMDD-HHMMSS.db`), exactly: when it was made.
-fn copy_made_at<'a>(file: &'a str, name: &str) -> Option<&'a str> {
+/// (`before-migration-<name>-app-YYYYMMDD-HHMMSS.db`, or with `-<n>` after the time for another in the same
+/// second), exactly: when it was made, and which of that second.
+fn copy_made_at<'a>(file: &'a str, name: &str) -> Option<(&'a str, u32)> {
     let at = file.strip_prefix("before-migration-")?.strip_prefix(name)?.strip_prefix("-app-")?.strip_suffix(".db")?;
-    let ours = at.len() == 15 && at.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() });
-    ours.then_some(at)
+    let (at, n) = match at.split_at_checked(15) {
+        Some((at, "")) => (at, 1),
+        Some((at, more)) => (at, more.strip_prefix('-').filter(|n| !n.starts_with('0')).and_then(|n| n.parse().ok()).filter(|n| *n > 1)?),
+        None => return None,
+    };
+    let ours = at.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() });
+    ours.then_some((at, n))
 }
 
-/// Removes the copies of system `name`'s data made before migrations past the newest `copies_kept`, and at
-/// `start` what a copy cut off by a stop left (`….db.part`). Only files named exactly as this program names them:
-/// whatever else is in the folder (an operator's own snapshots) is never touched.
-fn sweep_copies(home: &Path, name: &str, start: bool) {
+/// Removes the copies of system `name`'s data made before migrations past the newest `copies_kept`, the one just
+/// `made` kept whatever its name says (the clock may have gone back since the others); or, with none just made
+/// (at the server's start), what a copy cut off by a stop left (`….db.part`). Only files named exactly as this
+/// program names them: whatever else is in the folder (an operator's own snapshots) is never touched.
+fn sweep_copies(home: &Path, name: &str, made_now: Option<&Path>) {
+    let start = made_now.is_none();
     let Ok(dir) = std::fs::read_dir(home.join("backups")) else { return };
     let mut made = vec![];
     for f in dir.flatten() {
         let file = f.file_name().to_string_lossy().into_owned();
-        if let Some(at) = copy_made_at(&file, name) {
-            made.push((at.to_string(), f.path()));
+        if let Some((at, n)) = copy_made_at(&file, name) {
+            if Some(f.path().as_path()) != made_now {
+                made.push(((at.to_string(), n), f.path()));
+            }
         } else if start && [".part", ".part-journal"].iter().find_map(|end| file.strip_suffix(end)).is_some_and(|whole| copy_made_at(whole, name).is_some()) {
             eprintln!("system {name}: the copy of its own data made before a migration was cut off by a stop, and is removed: {file}");
             let _ = std::fs::remove_file(f.path());
         }
     }
     made.sort();
-    for (_, old) in made.iter().rev().skip(copies_kept()) {
+    for (_, old) in made.iter().rev().skip(copies_kept() - usize::from(made_now.is_some())) {
         let _ = std::fs::remove_file(old);
     }
 }
@@ -883,12 +912,12 @@ fn sweep_copies(home: &Path, name: &str, start: bool) {
 /// (`draft`: `app.preview-<16 hex digits>.db`, with their logs) and a copy made before a migration that was cut
 /// off. Nothing is going on with either then. Only files named exactly as this program names them.
 pub fn sweep(home: &Path, name: &str) {
-    sweep_copies(home, name, true);
+    sweep_copies(home, name, None);
     let Some(dir) = file(home, name).and_then(|f| f.parent().map(Path::to_path_buf)) else { return };
     let Ok(dir) = std::fs::read_dir(dir) else { return };
     for f in dir.flatten() {
         let file = f.file_name().to_string_lossy().into_owned();
-        let whole = ["-wal", "-shm", "-journal"].iter().find_map(|end| file.strip_suffix(end)).unwrap_or(&file);
+        let whole = ["-wal", "-shm", "-journal", ".part"].iter().find_map(|end| file.strip_suffix(end)).unwrap_or(&file);
         let hex = whole.strip_prefix("app.preview-").and_then(|r| r.strip_suffix(".db"));
         if hex.is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
             let _ = std::fs::remove_file(f.path());
@@ -919,12 +948,29 @@ impl Before {
         let read = rusqlite::Connection::open(from).map_err(failed)?;
         read.execute_batch("BEGIN").map_err(failed)?;
         read.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map_err(failed)?;
-        Ok(Some(Before { read, to, home: home.to_path_buf(), name: name.to_string() }))
+        let before = Before { read, to, home: home.to_path_buf(), name: name.to_string() };
+        // A file not in WAL (`Connection::use_wal` could not switch it): there the read held would stop the
+        // migrations' own commit, so the copy is made now, before they change anything, the write lock held.
+        let wal = before.read.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).is_ok_and(|m| m.eq_ignore_ascii_case("wal"));
+        if !wal {
+            before.make().map_err(|e| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{e}"))?;
+            sweep_copies(home, name, Some(&before.to));
+            return Ok(None);
+        }
+        // Its name taken now, before the tables change: a stop before the copy is whole leaves this behind, and
+        // the next start says so (`sweep_copies`).
+        crate::store::private_file(&before.part()).map_err(|e| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{e}"))?;
+        Ok(Some(before))
     }
 
-    /// The copy, under a name of its own until it is whole; then the oldest copies past those kept are removed.
-    fn save(self) {
-        let part = PathBuf::from(format!("{}.part", self.to.display()));
+    /// Where the copy is made, until it is whole.
+    fn part(&self) -> PathBuf {
+        PathBuf::from(format!("{}.part", self.to.display()))
+    }
+
+    /// The copy, under a name of its own until it is whole.
+    fn make(&self) -> Result<(), String> {
+        let part = self.part();
         let made = (|| -> Result<(), String> {
             crate::store::private_file(&part).map_err(|e| e.to_string())?;
             let mut copy = rusqlite::Connection::open(&part).map_err(|e| e.to_string())?;
@@ -936,14 +982,26 @@ impl Before {
             drop(copy);
             std::fs::rename(&part, &self.to).map_err(|e| e.to_string())
         })();
-        match made {
-            Ok(()) => sweep_copies(&self.home, &self.name, false),
-            Err(e) => {
-                eprintln!("system {}: the copy of its own data from before the migrations just published was not made: {e}", self.name);
-                let _ = std::fs::remove_file(&part);
-                let _ = std::fs::remove_file(format!("{}-journal", part.display()));
-            }
+        if made.is_err() {
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(format!("{}-journal", part.display()));
         }
+        made
+    }
+
+    /// `make`, once the release is kept; then the oldest copies past those kept are removed.
+    fn save(self) {
+        match self.make() {
+            Ok(()) => sweep_copies(&self.home, &self.name, Some(&self.to)),
+            Err(e) => eprintln!("system {}: the copy of its own data from before the migrations just published was not made: {e}", self.name),
+        }
+    }
+}
+
+impl Drop for Before {
+    /// One never made (the publish was not kept) leaves nothing behind.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.part());
     }
 }
 
@@ -1292,6 +1350,8 @@ pub struct Own<'a> {
     /// whatever the function was last seen to do. So does the run done again after `stale`, which then never finds
     /// it changed again.
     lock_first: bool,
+    /// Its commit's own name, in the database and in the harness's data (`Driver::ticket`, `settle`).
+    id: String,
 }
 
 /// Why what a run wrote to its own database was not kept, when it was to be.
@@ -1299,6 +1359,7 @@ pub enum NotKept {
     /// The database said no (a constraint checked at the end), or said afterwards that it undid it.
     Refused(String),
     /// The connection went before the database said, and it cannot say now: what was written may have been kept.
+    /// `settle` finds out later.
     Unknown(String),
 }
 
@@ -1306,7 +1367,18 @@ impl<'a> Own<'a> {
     /// `draft`: a chain of trials' copy, the one the run before this one wrote to. `lock_first`: the run is not run
     /// again if what it read is changed under it.
     pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, lock_first: bool) -> Own<'a> {
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false, lock_first }
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false, lock_first, id: format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()) }
+    }
+
+    /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
+    /// the write lock taken first. On SQLite then no other run can write between its reading and its writing.
+    pub fn lock_first(&mut self) {
+        self.lock_first = true;
+    }
+
+    /// Its commit's own name (`settle`): what the harness's half of the run writes down beside the rest.
+    pub fn commit_id(&self) -> &str {
+        &self.id
     }
 
     /// Before a wait the run's clock does not count (a service, the harness's writer): a transaction that has
@@ -1366,6 +1438,7 @@ impl<'a> Own<'a> {
             }
             let app = self.draft.as_mut().expect("just made").conn();
             if !self.began {
+                app.stop_at(Some(deadline));
                 app.batch("SAVEPOINT hc_run").map_err(|e| Fail::run(e.said))?;
                 self.began = true;
             }
@@ -1436,7 +1509,8 @@ impl<'a> Own<'a> {
 
     /// Ends the run's hold: what it wrote kept (`keep`, unless it cannot be: `ended`) or undone, the connection
     /// given back. Whether something was kept; and a trial's version of the data, for the next run of a chain.
-    pub fn finish(mut self, keep: bool) -> (Result<bool, NotKept>, Option<Draft>) {
+    /// `run`: which run, when it has the harness's data to keep too (`settle`).
+    pub fn finish(mut self, keep: bool, run: Option<&str>) -> (Result<bool, NotKept>, Option<Draft>) {
         let keep = keep && self.ended.is_none();
         if let Some(mut d) = self.draft.take() {
             let mut done = Ok(false);
@@ -1451,26 +1525,26 @@ impl<'a> Own<'a> {
         let Some((pool, mut app)) = self.lent.take() else { return (Ok(false), None) };
         // Not waited for past `SETTLE`.
         app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
-        // Whether it wrote, as the database says: a statement may write where it seems only to read (a function
-        // called in a query). One that wrote nothing has nothing to keep, and no commit to get no answer to.
-        let wrote = if keep { app.written() } else { Some(false) };
-        self.wrote |= wrote == Some(true);
-        let done = match wrote {
-            Some(false) => Ok(false),
-            _ => {
-                // What to ask after it by, should the commit get no answer.
-                let ticket = app.ticket();
-                match app.commit() {
-                    Ok(()) => Ok(true),
-                    // The database answered: nothing was kept.
-                    Err(e) if !app.in_transaction() => Err(NotKept::Refused(e.said)),
-                    // The connection went before it did.
-                    Err(e) => match ticket.as_deref().and_then(|t| asked(&pool, t)) {
-                        Some(true) => Ok(true),
-                        Some(false) => Err(NotKept::Refused(e.said)),
-                        None => Err(NotKept::Unknown(e.said)),
-                    },
-                }
+        let done = if !keep {
+            Ok(false)
+        } else {
+            // Whether it wrote, as the database says: a statement may write where it seems only to read (a function
+            // called in a query). One that wrote has a ticket, to ask after its commit by should it get no answer.
+            // A kept run commits whatever it says: a commit does more than keep writes (Postgres sends `NOTIFY`).
+            let wrote = app.written();
+            self.wrote |= wrote == Some(true);
+            let ticket = if wrote == Some(false) { None } else { app.ticket(&self.id, run) };
+            match app.commit() {
+                Ok(()) => Ok(wrote != Some(false)),
+                // The database answered, or the commit was never sent: nothing was kept.
+                Err(e) if e.ends != Ends::Unknown => Err(NotKept::Refused(e.said)),
+                // Sent, its answer lost: one that wrote nothing has nothing to lose either way.
+                Err(_) if wrote == Some(false) => Ok(false),
+                Err(e) => match ticket.as_deref().and_then(|t| asked(&pool, t)) {
+                    Some(true) => Ok(true),
+                    Some(false) => Err(NotKept::Refused(e.said)),
+                    None => Err(NotKept::Unknown(e.said)),
+                },
             }
         };
         self.sys.own_learn(self.func, self.wrote || self.stale);
@@ -1493,6 +1567,49 @@ fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
     }
     pool.give(c);
     said
+}
+
+/// Finds the runs whose own database kept what they wrote while the harness's half of them was not kept: the
+/// harness stopped between the two commits, its own commit failed after the database's, or the database's answer
+/// was lost and it had kept them after all (`NotKept::Unknown`). Each is said in the function log and the server's
+/// log; then the rows of those commits are forgotten, here and there. How many were found. The server does this
+/// (`System::settle_when_due`). Not for a SQLite file: its commit gets an answer, and the window a stop of the
+/// harness between the two commits leaves on it is not looked for (the README says so).
+// ponytail: a thousand commits a look, the oldest first; the next look goes on with the rest.
+pub fn settle(sys: &crate::System) -> Result<usize, String> {
+    if outside(&sys.name).is_none_or(|url| url.starts_with("sqlite:")) {
+        return Ok(0);
+    }
+    let until = std::time::Instant::now() + crate::owndb::SETTLE;
+    let mut app = connect_until(&sys.home, &sys.name, Some(until))?;
+    app.stop_at(Some(until));
+    let rows = app.unsettled().map_err(|e| e.said)?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+    let mut found = 0;
+    {
+        let conn = sys.conn();
+        for r in rows.iter().filter(|r| r["run"].is_string()) {
+            let here = conn.query_row("SELECT count(*) FROM own_commits WHERE id = ?1", [r["id"].as_str().unwrap_or_default()], |r| r.get::<_, i64>(0));
+            if here.map_or(true, |n| n > 0) {
+                continue;
+            }
+            found += 1;
+            let run = r["run"].as_str().unwrap_or_default();
+            let (method, path) = run.split_once(' ').unwrap_or(("", run));
+            let at = r["at"].as_str().unwrap_or_default();
+            eprintln!("system {}: the run {run} of {at} kept what it wrote to its own database, and not what it wrote to the harness's", sys.name);
+            let said = format!("{at} 的这次运行写进系统自己数据库的改动存下了，写进 harness 的改动（记录、会员、通知等）没有存下：harness 在两次提交之间停了，或者提交时和那个数据库断了线、它其实存下了。请对照系统自己的数据看要不要补上。");
+            let _ = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path, method, said.as_str()]);
+        }
+    }
+    let marks = vec!["?"; ids.len()].join(", ");
+    app.run(&format!("DELETE FROM _hc_commits WHERE id IN ({marks})"), &ids, Want::Run).map_err(|e| e.said)?;
+    let ids: Vec<String> = ids.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let _ = sys.conn().execute(&format!("DELETE FROM own_commits WHERE id IN ({marks}) OR at < datetime('now', '-7 days')"), crate::db::params_from_iter(ids));
+    Ok(found)
 }
 
 impl Drop for Own<'_> {
@@ -1642,5 +1759,43 @@ mod tests {
         a.commit().unwrap();
         assert_eq!(setup.query_row("SELECT n FROM c", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_copy_before_migrations_on_a_file_not_in_wal_does_not_stop_their_commit() {
+        let home = std::env::temp_dir().join(format!("hc-appdata-nowal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let file = path(&home, "nowal");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let w = rusqlite::Connection::open(&file).unwrap();
+        w.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
+        let to = home.join("before.db");
+        let held = Before::take(&home, "nowal", &file, to.clone()).unwrap();
+        // The migrations' commit, while the copy's read would be held.
+        w.execute_batch("PRAGMA busy_timeout = 200; BEGIN IMMEDIATE; INSERT INTO t VALUES (2); COMMIT;").unwrap();
+        drop(held);
+        let copy = rusqlite::Connection::open(&to).unwrap();
+        assert_eq!(copy.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn the_copy_before_migrations_has_its_name_before_the_tables_change() {
+        let home = std::env::temp_dir().join(format!("hc-appdata-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let file = path(&home, "parted");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let w = rusqlite::Connection::open(&file).unwrap();
+        w.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(a);").unwrap();
+        let to = home.join("before.db");
+        let part = home.join("before.db.part");
+        // A stop from here until the copy is whole leaves this for the next start to find.
+        let held = Before::take(&home, "parted", &file, to.clone()).unwrap().expect("held");
+        assert!(part.exists());
+        drop(held);
+        assert!(!part.exists() && !to.exists(), "a publish not kept leaves nothing");
+        Before::take(&home, "parted", &file, to.clone()).unwrap().expect("held").save();
+        assert!(!part.exists() && to.exists());
+        let _ = std::fs::remove_dir_all(home);
     }
 }

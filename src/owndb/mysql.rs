@@ -14,6 +14,9 @@
 //!   on, the connection is given up, and its thread ends whenever the server or the network lets it.
 //! - Asked, the server says whether the transaction has written (`session_track_transaction_info`): a run gives
 //!   back a transaction before a wait only when it has not (`Driver::written`).
+//! - MySQL cannot be asked afterwards whether a transaction was kept, so one that is about to be committed writes
+//!   a row of its own in `_hc_commits` (`Driver::ticket`): after a commit that got no answer, a new connection
+//!   looks for the row (`Driver::committed`).
 
 use super::{Begin, Driver, Ends, Fail, Want};
 use mysql::consts::{CapabilityFlags, ColumnType as T};
@@ -31,12 +34,20 @@ pub struct Mysql {
     /// How to reach the server on a connection of its own, and this connection's id there: to stop its statement.
     opts: mysql::Opts,
     id: u32,
+    /// The system's, for counting its threads (`Live`).
+    name: String,
+    /// In a comment at the head of each statement sent: a statement is stopped only where the server shows it
+    /// running, never another session that has the same id (a server restarted, another one behind the address).
+    mark: String,
     deadline: Option<Instant>,
     open: bool,
     /// What the server said last of the open transaction (`written`).
     state: Option<String>,
     /// A statement of its was stopped, or the server went: it is not lent again.
     spent: bool,
+    /// Why the open transaction cannot be kept: the server ended it itself, or the row a commit is asked after by
+    /// was not written. Its commit keeps nothing and says so.
+    dead: Option<String>,
 }
 
 /// How long a stopped statement is given to say so before its connection is given up.
@@ -75,9 +86,11 @@ impl Mysql {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
         let given = opts.clone();
+        let live = super::Live::new(name).map_err(|e| failed(&e))?;
         std::thread::Builder::new()
             .name("mysql".into())
             .spawn(move || {
+                let _live = live;
                 let mut c = match mysql::Conn::new(given) {
                     Ok(c) => c,
                     Err(e) => return drop(said.send(Err(e))),
@@ -85,7 +98,9 @@ impl Mysql {
                 // Told when asked (`written`); a server without it says nothing, and nothing is given back before
                 // a wait.
                 let _ = c.query_drop("SET SESSION session_track_transaction_info = 'STATE'");
-                let _ = said.send(Ok(c.connection_id()));
+                // The server's own number for it, which one in between may not pass on as it is.
+                let id = c.query_first::<u32, _>("SELECT CONNECTION_ID()").ok().flatten().unwrap_or(c.connection_id());
+                let _ = said.send(Ok(id));
                 for job in inbox {
                     job(&mut c);
                 }
@@ -107,7 +122,7 @@ impl Mysql {
             }
             Err(_) => return Err(failed("服务器没有回应")),
         };
-        Ok(Mysql { jobs: Some(jobs), opts, id, deadline: None, open: false, state: None, spent: false })
+        Ok(Mysql { jobs: Some(jobs), opts, id, name: name.to_string(), mark: format!("/* hc {:016x} */ ", rand::random::<u64>()), deadline: None, open: false, state: None, spent: false, dead: None })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is stopped.
@@ -129,13 +144,20 @@ impl Mysql {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // Asked on a connection and a thread of their own, given a few seconds: a server that does not
                     // answer this one may not answer that one either.
-                    let (opts, id) = (self.opts.clone(), self.id);
-                    std::thread::spawn(move || {
-                        let short = Some(Duration::from_secs(5));
-                        if let Ok(mut c) = mysql::Conn::new(mysql::OptsBuilder::from_opts(opts).read_timeout(short).write_timeout(short)) {
-                            let _ = c.query_drop(format!("KILL QUERY {id}"));
-                        }
-                    });
+                    // Counted with the connections (`Live`); past the most, not asked: the connection is given up
+                    // all the same.
+                    let (opts, id, mark) = (self.opts.clone(), self.id, format!("%{}%", self.mark.trim()));
+                    if let Ok(live) = super::Live::new(&self.name) {
+                        std::thread::spawn(move || {
+                            let _live = live;
+                            let short = Some(Duration::from_secs(5));
+                            if let Ok(mut c) = mysql::Conn::new(mysql::OptsBuilder::from_opts(opts).read_timeout(short).write_timeout(short)) {
+                                if let Ok(Some(1u8)) = c.exec_first("SELECT 1 FROM information_schema.processlist WHERE id = ? AND info LIKE ?", (id, mark)) {
+                                    let _ = c.query_drop(format!("KILL QUERY {id}"));
+                                }
+                            }
+                        });
+                    }
                     // A stop that reaches the server after the statement ended stops whatever runs next here:
                     // nothing more does.
                     self.spent = true;
@@ -177,7 +199,7 @@ impl Mysql {
 
     /// Statements without values: the transaction's own, migrations, bookkeeping.
     fn simple(&mut self, text: &str) -> Result<(), Fail> {
-        let text = text.to_string();
+        let text = format!("{}{text}", self.mark);
         let done = self.call(move |c| each(c, &text))?;
         done.map_err(|e| self.fail(e))
     }
@@ -278,6 +300,7 @@ impl Driver for Mysql {
 
     fn begin(&mut self, how: Begin) -> Result<(), Fail> {
         self.rollback();
+        self.dead = None;
         let start = if how == Begin::ReadOnly { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" };
         // A live run reads with shared locks, so that one that writes what it read loses no other run's update (a
         // deadlock instead, run again); a trial keeps nothing, and its reads lock nothing live runs would wait for.
@@ -288,10 +311,32 @@ impl Driver for Mysql {
     }
 
     fn commit(&mut self) -> Result<(), Fail> {
+        if let Some(why) = self.dead.take() {
+            self.rollback();
+            return Err(Fail::run(format!("{why}，这次运行的改动全部撤回了。")));
+        }
+        // Never sent: the server ends what was left open, keeping nothing.
+        if self.spent {
+            self.open = false;
+            return Err(gone());
+        }
         let done = self.simple("COMMIT");
-        self.open = false;
         self.state = None;
-        done
+        match done {
+            Ok(()) => {
+                self.open = false;
+                Ok(())
+            }
+            // Sent, and the connection went (or would not stop) before the answer: kept or not, it cannot say.
+            Err(_) if self.spent => {
+                self.open = false;
+                Err(Fail { said: "提交发出去以后没有等到 MySQL 的回答".into(), ends: Ends::Unknown })
+            }
+            Err(e) => {
+                self.rollback();
+                Err(Fail::run(e.said))
+            }
+        }
     }
 
     fn rollback(&mut self) {
@@ -311,12 +356,79 @@ impl Driver for Mysql {
         }
         // Set again, the server says the whole state as it is now (the end of a query's rows says nothing): `W`
         // in it once a table that keeps transactions was written, or locked to be (`SELECT … FOR UPDATE`),
-        // whatever the statement looked like. A server that says nothing cannot say.
-        self.state = None;
-        match self.call(|c| c.query_drop("SET SESSION session_track_transaction_info = 'STATE'")) {
-            Ok(Ok(())) => self.state.as_deref().map(|s| s.contains('W')),
+        // whatever the statement looked like. A server that says nothing cannot say. It says nothing new either
+        // when no transaction is open, and said so before.
+        let before = self.state.take();
+        let said = self.call(|c| c.query_drop("SET SESSION session_track_transaction_info = 'STATE'"));
+        match (said, self.state.as_deref().or(before.as_deref())) {
+            // No transaction open any more: the server ended it (a deadlock, a lock waited for too long) and kept
+            // nothing of it, while the run went on. A commit now would keep nothing and say it kept it.
+            (Ok(Ok(())), Some(s)) if s.starts_with('_') => {
+                self.dead = Some("MySQL 已经自己结束了这次运行的事务（比如死锁），里面的改动都没有存下".into());
+                None
+            }
+            (Ok(Ok(())), _) => self.state.as_deref().map(|s| s.contains('W')),
             _ => None,
         }
+    }
+
+    fn ticket(&mut self, id: &str, run: Option<&str>) -> Option<String> {
+        if !self.open {
+            return None;
+        }
+        // Kept with the transaction or undone with it. With it, this connection's number on the server as the
+        // transaction runs: the one to end should its commit get no answer (`committed`).
+        let (key, run) = (id.to_string(), run.map(String::from));
+        let set = self.call(move |c| {
+            c.exec_drop("INSERT INTO _hc_commits(id, run) VALUES (?, ?)", (key, run))?;
+            c.query_first::<u32, _>("SELECT CONNECTION_ID()")
+        });
+        match set {
+            Ok(Ok(Some(conn))) => Some(format!("{conn}:{id}")),
+            // Not written: the transaction may have been ended with it (a deadlock), and nothing could say
+            // afterwards whether it was kept. It is not.
+            Ok(Err(e)) => {
+                let e = self.fail(e);
+                self.dead = Some(format!("提交之前要写的那一行没有写成（{}）", e.said));
+                None
+            }
+            _ => {
+                self.dead = Some("提交之前要写的那一行没有写成".into());
+                None
+            }
+        }
+    }
+
+    fn committed(&mut self, ticket: &str) -> Option<bool> {
+        let (conn, id) = ticket.split_once(':')?;
+        let (conn, id) = (conn.parse::<u32>().ok()?, id.to_string());
+        let said = self.call(move |c| {
+            c.query_drop("SET SESSION innodb_lock_wait_timeout = 1")?;
+            let look = |c: &mut mysql::Conn| c.exec_first::<u8, _, _>("SELECT 1 FROM _hc_commits WHERE id = ? LOCK IN SHARE MODE", (id.as_str(),));
+            let mut said = look(c);
+            // The row is held: the transaction that wrote it is open on the server still, the commit not reached
+            // (a network that lost what was sent, not the connection). It is held on the connection the ticket
+            // names: the server has not started again since, or nothing would hold it, so that number is not
+            // another's. Ended there, the transaction is kept or undone, and asked after again.
+            if matches!(&said, Err(mysql::Error::MySqlError(e)) if e.code == 1205) {
+                let _ = c.query_drop(format!("KILL {conn}"));
+                said = look(c);
+            }
+            let _ = c.query_drop("SET SESSION innodb_lock_wait_timeout = DEFAULT");
+            said
+        });
+        match said {
+            Ok(Ok(found)) => Some(found.is_some()),
+            _ => None,
+        }
+    }
+
+    fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
+        // A row in a transaction still open is not waited for: it is younger than a minute, or the next look
+        // finds it.
+        self.batch("SET SESSION innodb_lock_wait_timeout = 1")?;
+        let (rows, _) = self.run("SELECT id, run, CONCAT(DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s'), ' UTC') AS at FROM _hc_commits WHERE at < CURRENT_TIMESTAMP - INTERVAL 1 MINUTE ORDER BY at LIMIT 1000", &[], Want::All)?;
+        Ok(rows.as_array().cloned().unwrap_or_default())
     }
 
     fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail> {
@@ -327,7 +439,7 @@ impl Driver for Mysql {
         }
         let values: Vec<mysql::Value> = params.iter().map(param).collect();
         let most = crate::appdata::MAX_ROWS + 1;
-        let text = text.to_string();
+        let text = format!("{}{text}", self.mark);
         let got = self.call(move |c| -> Result<Result<Ran, String>, mysql::Error> {
             let values = if values.is_empty() { mysql::Params::Empty } else { mysql::Params::Positional(values) };
             let mut result = c.exec_iter(text.as_str(), values)?;
@@ -410,7 +522,10 @@ impl Driver for Mysql {
     }
 
     fn record_table(&mut self) -> Result<(), Fail> {
-        self.batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, sha VARCHAR(64))")
+        self.batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, sha VARCHAR(64))")?;
+        // A row for each commit that wrote, to ask after it by (`ticket`); `run` says which run, when it had the
+        // harness's data to keep too (`appdata::settle`).
+        self.batch("CREATE TABLE IF NOT EXISTS _hc_commits(id VARCHAR(32) PRIMARY KEY, run TEXT, at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY _hc_commits_at(at)) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4")
     }
 
     fn transactional_ddl(&self) -> bool {
