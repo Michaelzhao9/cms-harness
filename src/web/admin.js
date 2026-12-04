@@ -1330,6 +1330,9 @@ if (frame) {
     else if (m.type === 'hc:ready' && goOn) {
       post({ type: 'hc:edit', src: goOn });
       goOn = null;
+    } else if (m.type === 'hc:text' && m.refused === 'pieces') {
+      const was = String(m.was || '');
+      canvasWhy(tr('这段字分成了几段：里面夹着别的元素，是脚本拼出来的。请在对话里说要怎么改。', 'Words in pieces: other elements sit inside them, put together by the script. Say in the chat what to change.'), tr(`把“${was}”改成`, `Change “${was}” to `));
     } else if (m.type === 'hc:text' && m.refused) {
       toast(tr('只能改文字', 'Only the words change'), tr('这段文字里夹着加粗、链接之类的格式：可以改里面的字，格式要在对话里说。', 'This text has bold, links or the like inside: its words change here, its formatting in the chat.'), true);
     } else if (m.type === 'hc:text' && typeof m.src === 'string' && typeof m.text === 'string') {
@@ -1348,9 +1351,12 @@ if (frame) {
           if (out.reload) reloadFrames();
         })
         .catch((err) => {
+          const was = typeof m.was === 'string' ? m.was.trim() : '';
+          // Words the page's script draws that its files do not hold once: why, in the bar, and the same edit
+          // written for the assistant there. The page shows its own words still, so it is not loaded again.
+          if (m.src.includes(' ') && err.status === 400) return canvasWhy(err.message, tr(`把“${was}”改成“${m.text.trim()}”`, `Change “${was}” to “${m.text.trim()}”`));
           reloadFrames();
           // Refused here (template code, data it cannot place): the same edit, written for the chat, one press away.
-          const was = typeof m.was === 'string' ? m.was.trim() : '';
           if (err.status === 400 && was && !field && !m.src.startsWith('_hc/r/') && ask && !ask.value.trim()) {
             ask.value = tr(`在 ${pageAddress()} 这一页，把“${was}”改成“${m.text.trim()}”`, `On ${pageAddress()}, change “${was}” to “${m.text.trim()}”`);
             fitAsk();
@@ -1408,7 +1414,8 @@ async function canvasPut(src, tag, tier, prop, value, scope) {
   // The stylesheet gives a border width its solid style; the preview needs it too until it reloads.
   if (prop === 'border-width') post({ type: 'hc:style', src, prop: 'border-style', value: value ? 'solid' : '' });
   // The tag name lets the server refuse when another element now sits at this position.
-  const out = await canvasSave('/admin/canvas/style', { src, tag, tier, prop, value, page: scope || '' });
+  // A drawn element is called by its words on the list of hand edits.
+  const out = await canvasSave('/admin/canvas/style', { src, tag, tier, prop, value, page: scope || '', text: csel?.src === src ? csel.text.slice(0, 60) : '' });
   // A look a publish wrote into the page's file was taken out of the file: the preview shows the file again.
   if (out.reload) reloadFrames();
   return out.old ?? '';
@@ -1663,7 +1670,19 @@ function fillBar() {
   scope.title = own
     ? tr('这个元素来自这类内容共用的模板。现在改的只是这一条的页面；点一下改成每一条都改。', 'This element is in the template every record of this kind shares. Edits now change this one record’s page only; click to change every one.')
     : tr('这个元素在共用的模板里，改了会影响所有用它的页面。点一下改成只改这一页。', 'This element is in a shared template: edits change every page using it. Click to edit this page only.');
-  $('[data-c-imagemenu]', cbar).hidden = csel.tag !== 'img';
+  // What the page's script draws, it draws again as it wrote it: only how it looks is changed here.
+  const drawn = csel.drawn;
+  $('[data-c-imagemenu]', cbar).hidden = csel.tag !== 'img' || !!drawn;
+  for (const b of $$('[data-c-copy], [data-c-remove]', cbar)) b.hidden = !!drawn;
+  const kind = $('[data-c-kind]', cbar);
+  kind.hidden = !drawn || (drawn.kinds < 2 && !drawn.one);
+  if (drawn) {
+    kind.textContent = drawn.one ? tr('只改这一个', 'This one only') : tr(`同类 · ${drawn.kinds} 个`, `All like it · ${drawn.kinds}`);
+    kind.setAttribute('aria-pressed', String(drawn.one));
+    kind.title = drawn.one
+      ? tr('现在只改这一个（按它在页面里的位置找）。点一下改成同类的都改。', 'Edits now change this one only (found by where it sits). Click to change every one like it.')
+      : tr(`页面的脚本画了 ${drawn.kinds} 个这样的元素，改了会一起变。点一下改成只改这一个。`, `The page’s script draws ${drawn.kinds} elements like this one: edits change them all. Click to change this one only.`);
+  }
   $('[data-c-up]', cbar).hidden = !csel.path.length;
   $('[data-c-panel]', cbar).setAttribute('aria-pressed', String(inspOn));
   fillInsp();
@@ -1711,6 +1730,8 @@ if (cbar && frame) {
         path: Array.isArray(m.path) ? m.path.filter((p) => p && typeof p.src === 'string').slice(0, 8) : [], child: !!m.child,
         img: m.img && typeof m.img === 'object' ? { w: Number(m.img.w) || 0, h: Number(m.img.h) || 0, src: String(m.img.src || '') } : null,
         href: same ? csel.href : undefined, alt: same ? csel.alt : undefined, image: same ? csel.image : undefined,
+        // Drawn by the page's script: how many of its kind it shows, this one alone or all of them, one piece of words.
+        drawn: m.drawn && typeof m.drawn === 'object' ? { kinds: Number(m.drawn.kinds) || 0, one: !!m.drawn.one, write: !!m.drawn.write } : null,
       };
       // A record's own page is that record's to lay out: an edit there is of this one record unless said otherwise.
       // Known as the element is selected, before the drag that may come with the same press is saved.
@@ -1831,6 +1852,7 @@ if (cbar && frame) {
     if (csel) post({ type: 'hc:shared', on: csel.pages > 1 && !(csel.record != null && onlyThisPage) });
     fillBar();
   });
+  $('[data-c-kind]', cbar).addEventListener('click', () => { if (csel?.drawn) post({ type: 'hc:scope', one: !csel.drawn.one }); });
   $('[data-c-reset]', cbar).addEventListener('click', async () => {
     if (!csel) return;
     try {
@@ -2076,7 +2098,10 @@ function canvasHide() {
 
 /** Hands the selected element to the chat: what is asked next is asked about it. */
 function canvasAttach() {
-  picked = [{ path: page.path || '/', selector: `[data-hc-src="${csel.src}"]`, text: csel.text, change: null }];
+  // A drawn element: its template element, and the selector from there.
+  const at = csel.src.indexOf(' ');
+  const selector = at < 0 ? `[data-hc-src="${csel.src}"]` : `[data-hc-src="${csel.src.slice(0, at)}"] ${csel.src.slice(at + 1)}`;
+  picked = [{ path: page.path || '/', selector, text: csel.text, change: null }];
   renderChips();
 }
 
@@ -2086,6 +2111,7 @@ function canvasAsking(on) {
   if (!row || row.hidden === !on) return;
   cbar.classList.toggle('asking', on);
   row.hidden = !on;
+  $('[data-c-askwhy]', row).hidden = true;
   // The bar is another size now: it is measured again where it is put.
   barSize = null;
   placeBar();
@@ -2094,6 +2120,22 @@ function canvasAsking(on) {
     input.value = '';
     input.focus({ preventScroll: true });
   }
+}
+
+/** Says in the bar why the words of a drawn element cannot change here (`why`: its head, up to the colon, is shown;
+ * all of it on hover), with the edit written for the assistant, sent from the bar. */
+function canvasWhy(why, text) {
+  if (!csel || !cbar || !ask || ask.disabled) return toast(tr('文字没改成', 'Text not changed'), why, true);
+  canvasAsking(true);
+  const head = $('[data-c-askwhy]', cbar), at = why.search(/[：:]/);
+  head.textContent = at > 0 ? why.slice(0, at) : why;
+  head.title = why;
+  head.hidden = false;
+  const input = $('[data-c-askinput]', cbar);
+  input.value = text;
+  input.setSelectionRange(text.length, text.length);
+  barSize = null;
+  placeBar();
 }
 
 /** Asks the assistant about the selected element. Where it can answer now, the question is written right at the
@@ -2216,6 +2258,8 @@ function openCtx(x, y) {
   if (!ctx || !csel || !frame) return;
   const text = !csel.child && csel.tag !== 'img';
   const shows = { write: text, crop: csel.tag === 'img', library: csel.tag === 'img', up: csel.path.length > 0, ai: !!ask };
+  // Drawn by the page's script: its words when they are one piece, its look; nothing that rewrites where it is.
+  if (csel.drawn) Object.assign(shows, { write: csel.drawn.write, crop: false, library: false, duplicate: false, earlier: false, later: false, remove: false });
   for (const b of $$('[data-ctx-do]', ctx)) b.hidden = b.dataset.ctxDo in shows && !shows[b.dataset.ctxDo];
   ctx.hidden = false;
   const fr = frame.getBoundingClientRect(), st = stage.getBoundingClientRect();
@@ -2855,7 +2899,10 @@ if (pen && frame) {
     if (e.source !== frame.contentWindow || typeof e.data !== 'object' || !e.data) return;
     const m = e.data;
     // Only the tool chosen here adds anything: a page script cannot add elements on its own.
-    if (m.type === 'hc:add' && typeof m.src === 'string' && armed && m.kind === armed.kind) {
+    if (m.type === 'hc:add' && m.refused === 'drawn' && armed) {
+      arm(null);
+      toast(tr('这里加不进去', 'Nothing can be added here'), tr('这一块是页面的脚本画出来的，它重画时不会留下加进去的东西：请在对话里说要加什么。', 'The page’s script draws this part, and draws it again without what was added: say in the chat what to add.'), true);
+    } else if (m.type === 'hc:add' && typeof m.src === 'string' && armed && m.kind === armed.kind) {
       const tool = armed;
       arm(null);
       // On a record's own page the preview names that record's rich text: what is added goes into it.
@@ -2883,6 +2930,8 @@ if (pen && frame) {
           reloadFrames();
         })
         .catch((err) => toast(tr('图片没放上', 'Picture not placed'), err.message, true));
+    } else if (m.type === 'hc:drop' && m.refused === 'drawn') {
+      toast(tr('这里放不了图片', 'No picture here'), tr('这一块是页面的脚本画出来的，它重画时不会留下放进去的图片：请在对话里说。', 'The page’s script draws this part, and draws it again without the picture: say in the chat.'), true);
     } else if (m.type === 'hc:drop' && m.refused) {
       toast(tr('只能放图片', 'Pictures only'), tr('拖进来的不是图片：JPG、PNG、WebP、GIF 都可以。', 'What was dropped is not a picture: JPG, PNG, WebP or GIF.'), true);
     } else if (m.type === 'hc:ready' && placing) {

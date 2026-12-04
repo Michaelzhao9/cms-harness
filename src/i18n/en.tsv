@@ -2194,3 +2194,15 @@ AI 助理	AI assistant
 让 AI 改这个元素	Ask the AI to change this element
 未登录	Signed out
 看登录页	the sign-in page
+“{}”不是画板认得的元素写法：请刷新预览再选。	“{}” is not a selector the canvas takes: reload the preview and select it again.
+这个元素已经变了：请刷新预览再选。	This element has changed: reload the preview and select it again.
+这个元素是页面的脚本画出来的：在画板上只能改它的样子（也可以在某个宽度隐藏它）和写死在网页文件里的字；删掉、复制、挪位置、加东西进去，请在对话里说。	The page’s script draws this element: on the canvas only its look changes (it can also be hidden at a width), and words written out in the site’s files. To delete, copy, move it or add to it, say it in the chat.
+这段字分成了几段：里面夹着别的元素，是脚本拼出来的。请在对话里说要怎么改。	Words in pieces: other elements sit inside them, put together by the script. Say in the chat what to change.
+这段字来自数据：内容里有它，它不是网页的设计。请到那条内容里改，或者在对话里说。	These words come from data: a record holds them, they are not the page’s design. Change them in that record, or say it in the chat.
+网页文件里没有这段字：它来自数据，或是脚本拼出来的。请在对话里说要怎么改。	Not in the site’s files: these words come from data, or the script puts them together. Say in the chat what to change.
+这段字在文件里有 {} 处：也许还是程序要比对的值，不知道该改哪一处。请在对话里说。	Written in {} places: maybe also a value the code compares against, so which one to change is unclear. Say it in the chat.
+这段字是程序用的值：它写在服务器的程序里（{}），不是网页上的字。请在对话里说。	A value the server uses: it is written in the server’s code ({}), not words of the page. Say it in the chat.
+文字不能是空的：要它不出现，就在这个宽度隐藏它。	The words cannot be empty: to make it disappear, hide it at this width.
+文字太长了（最多 500 字）。	The words are too long (500 characters at most).
+这里只能写一行字。	Only one line of words goes here.
+写在脚本里的字不能有 < > & 这几个符号：请在对话里说。	Words written in a script cannot hold < > or &: say it in the chat.

@@ -363,3 +363,91 @@ async fn hand_edits_on_a_file_with_other_changes_wait_for_them() {
     let live = get_text(&app, "/").await;
     assert!(live.contains("color:#123456") && live.contains("<p>新</p>"), "{live}");
 }
+
+/// A page whose list is drawn by its own script, again every second: only `<div id="app">` is in the template.
+const APP_PAGE: &str = "<!doctype html><html><head><title>面板</title></head><body><header><h1>面板</h1></header><div id=\"app\"></div><script src=\"/app.js\"></script></body></html>";
+const APP_JS: &str = "const rows = [{ name: '甲', state: '进行中' }, { name: '乙', state: '进行中' }];\nfunction draw() {\n  document.getElementById('app').innerHTML = `<ul class=\"list\">${rows.map((r) => `<li class=\"row\"><span class=\"name\">${r.name}</span> <b>${r.state}</b></li>`).join('')}</ul><button class=\"add\">新建一项</button>`;\n}\ndraw();\nsetInterval(draw, 1000);\n";
+
+#[tokio::test]
+async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": APP_PAGE, "note": "面板" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "app.js", "content": APP_JS, "note": "面板" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    // html head title body header h1 div: the app's element is the 7th; the body anchors what is drawn straight into it.
+    assert!(preview.contains("<body data-hc-body=\"index.html#4\">") && preview.contains("<div data-hc-src=\"index.html#7\" id=\"app\">"), "{preview}");
+
+    let style = |src: &'static str, tag: &'static str, prop: &'static str, value: &'static str| [("src", src), ("tag", tag), ("prop", prop), ("value", value), ("text", "甲 进行中")];
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style("index.html#7 li.row", "li", "color", "#ff0000")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let one = "index.html#7 > ul.list > li.row:nth-of-type(2)";
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style(one, "li", "color", "#00ff00")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#7 li.row"), ("tag", "li"), ("prop", "font-size"), ("value", "20px"), ("tier", "mobile")]).await;
+
+    // The preview: the template element carries the mark, the sheet the rules under it.
+    let id = cms_harness::canvas::id("index.html#7");
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert!(preview.contains(&format!("<div data-hc-src=\"index.html#7\" data-hc=\"{id}\" data-hc-change=\"1\" id=\"app\">")), "{preview}");
+    assert!(preview.contains(&format!("[data-hc=\"{id}\"] li.row{{color:#ff0000 !important}}")), "{preview}");
+    assert!(preview.contains(&format!("[data-hc=\"{id}\"] > ul.list > li.row:nth-of-type(2){{color:#00ff00 !important}}")), "{preview}");
+    let (_, _, body) = get_with(&app, "/admin/canvas/info?src=index.html%237%20li.row&page=%2F", Some(&s.0)).await;
+    let info: Value = serde_json::from_str(&body).unwrap();
+    assert!(info["tiers"].as_array().unwrap().contains(&json!("mobile")) && info["href"].is_null(), "{info}");
+    // The AI sees them, and that the page's script draws them.
+    let file = ok(&app, &builder(), "get_site_file", json!({ "path": "index.html" }));
+    assert!(file["hand_edits"].as_array().unwrap().iter().any(|e| e["element"] == "index.html#7 li.row" && e["drawn_by_script"] == "li.row"), "{file}");
+
+    // Refused: a selector the canvas does not write, a tag that is not there, anything but its look.
+    for (src, tag) in [("index.html#7 li{}", "li"), ("index.html#7 li.row,body", "li"), ("index.html#7 li.row", "span"), ("index.html#7  li", "li")] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", src), ("tag", tag), ("prop", "color"), ("value", "#fff")]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{src}: {body}");
+    }
+    for action in ["remove", "duplicate", "earlier"] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/element", Some(&s), &[("src", "index.html#7 li.row"), ("tag", "li"), ("action", action)]).await;
+        assert!(status == StatusCode::BAD_REQUEST && body.contains("脚本画出来的"), "{action}: {body}");
+    }
+
+    // Its words, written once in the page's files: changed there, as a hand edit that can be taken back.
+    let text = |src: &'static str, tag: &'static str, was: &'static str, text: &'static str| [("src", src), ("tag", tag), ("was", was), ("text", text)];
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &text("index.html#7 button.add", "button", "新建一项", "添加一项")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let out: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((&out["reload"], &out["file"]), (&json!(true), &json!("app.js")), "{out}");
+    assert!(draft(&app, "app.js").contains(">添加一项</button>"));
+    let (status, _, body) = post_form(&app, &format!("/admin/hand/{}/undo", out["entry"]), Some(&s), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(draft(&app, "app.js"), APP_JS);
+    post_form(&app, "/admin/canvas/text", Some(&s), &text("index.html#7 button.add", "button", "新建一项", "添加一项")).await;
+    // Words written in two places, or nowhere: refused, with why.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &text("index.html#7 li.row > b", "b", "进行中", "已完成")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.contains("有 2 处"), "{body}");
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &text("index.html#7 li.row > span.name", "span", "丙", "丁")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("网页文件里没有这段字"), "{body}");
+    // Words a record holds are content, not the page's design.
+    ok(&app, &builder(), "create_collection", json!({ "name": "people", "title": "人", "read": "public", "note": "n", "fields": [{ "name": "name", "title": "名字", "type": "text" }] }));
+    ok(&app, &editor(), "create_record", json!({ "collection": "people", "note": "n", "data": { "name": "张三" } }));
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &text("index.html#7 li.row > span.name", "span", "张三", "李四")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字来自数据"), "{body}");
+
+    // A width's own edits go back to what the wider width shows.
+    let (status, _, body) = post_form(&app, "/admin/canvas/reset", Some(&s), &[("src", "index.html#7 li.row"), ("tier", "mobile"), ("page", "/")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(cms_harness::changes::setting(&app.conn(), "canvas", true)["els"]["index.html#7 li.row"]["style"].get("mobile").is_none_or(|m| m.as_object().is_none_or(|m| m.is_empty())));
+
+    // Live: the rules are in the page's own file, the one element's after its kind's.
+    publish_all(&app);
+    let live = get_text(&app, "/").await;
+    assert!(live.contains(&format!("<div data-hc-style=\"{id}\" id=\"app\">")), "{live}");
+    let kind = live.find(&format!(":where([data-hc-style=\"{id}\"] li.row){{color:#ff0000 !important}}")).expect(&live);
+    let alone = live.find(&format!(":where([data-hc-style=\"{id}\"] > ul.list > li.row:nth-of-type(2)){{color:#00ff00 !important}}")).expect(&live);
+    assert!(kind < alone, "{live}");
+    assert!(get_text(&app, "/app.js").await.contains(">添加一项</button>"));
+    // Clearing one takes it out of the file again. The file holds its edits' stylesheet now: the app's element is the 8th.
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#8 li.row"), ("tag", "li"), ("prop", "color"), ("value", "")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["old"], "#ff0000");
+}

@@ -605,7 +605,7 @@ fn from_record(app: &Office, user: &AdminUser, was: &str, text: &str) -> Result<
 fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
     allowed(user, &f.csrf)?;
     if !f.pieces.is_empty() {
-        return Err(bad("这段字里夹着别的元素，是脚本拼出来的：请在对话里说要怎么改。"));
+        return Err(bad("这段字分成了几段：里面夹着别的元素，是脚本拼出来的。请在对话里说要怎么改。"));
     }
     let conn = app.sys.conn();
     let (path, _, tag, sub) = anchor(&conn, &f.src, &f.tag)?;
@@ -616,10 +616,10 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     let files = draft_texts(&conn)?;
     let (i, a, b, spot) = canvas::find_text(&files, &was).map_err(|why| {
         bad(match why {
-            canvas::NotFound::Nowhere if in_records(&conn, &was) => "这段字来自数据（内容里有它），不是网页的设计：请到那条内容里改，或者在对话里说。".to_string(),
-            canvas::NotFound::Nowhere => "网页文件里没有写着这段字：它来自数据，或是脚本拼出来的。请在对话里说要怎么改。".to_string(),
-            canvas::NotFound::Many(n) => format!("这段字在网页文件里写了 {n} 处（也许还是程序要比对的值），不知道该改哪一处：请在对话里说。"),
-            canvas::NotFound::Server(file) => format!("这段字写在服务器的程序里（{file}），是程序用的值，不是网页上的字：请在对话里说。"),
+            canvas::NotFound::Nowhere if in_records(&conn, &was) => "这段字来自数据：内容里有它，它不是网页的设计。请到那条内容里改，或者在对话里说。".to_string(),
+            canvas::NotFound::Nowhere => "网页文件里没有这段字：它来自数据，或是脚本拼出来的。请在对话里说要怎么改。".to_string(),
+            canvas::NotFound::Many(n) => format!("这段字在文件里有 {n} 处：也许还是程序要比对的值，不知道该改哪一处。请在对话里说。"),
+            canvas::NotFound::Server(file) => format!("这段字是程序用的值：它写在服务器的程序里（{file}），不是网页上的字。请在对话里说。"),
         })
     })?;
     let (file, old) = &files[i];
