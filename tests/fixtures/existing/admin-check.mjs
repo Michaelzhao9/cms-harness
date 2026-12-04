@@ -28,11 +28,12 @@
 //              rows: an array of row objects
 //              (in EXPECTED-ADMIN.json a value may also be {"$any": [...]}: any one of them, or {"$set": [...]}:
 //              these, in any order)
-//   row        in used_by, the index of the row in that list's rows
+//   used_by    list: the list's name exactly as this snapshot gives it; row: the index of the row in its rows
 //
 // How expectations are matched:
 //   names      a list, field or form is found by any of its names, ignoring case, spaces, "_" and "-" and a
-//              final "s". A list marked or_inside may instead be a field of kind rows in that other list.
+//              final "s". A list marked or_inside may instead be a field of kind rows in that other list. A list
+//              found by none of its names fails; if another list has all its fields, the rest is checked on that.
 //   rows       the exact count, or one of the counts given.
 //   fields     each must be there (unless optional) with one of the kinds given.
 //   samples    "where" finds one row; every value in "values" must match it. Text is compared with markup
@@ -58,7 +59,7 @@ function same(exp, act) {
   if (exp?.$set) return Array.isArray(act) && act.length === exp.$set.length && exp.$set.every((e) => act.some((a) => same(e, a)));   // in any order
   if (exp === null) return act === null || act === undefined || act === '';
   if (act === undefined || act === null) return false;
-  if (Array.isArray(exp)) return Array.isArray(act) && exp.length === act.length && exp.every((e, i) => same(e, act[i]));
+  if (Array.isArray(exp)) return Array.isArray(act) ? exp.length === act.length && exp.every((e, i) => same(e, act[i])) : exp.length === 1 && same(exp[0], act);   // one picture may be a picture field
   if (typeof exp === 'object') return typeof act === 'object' ? Object.keys(exp).every((k) => same(exp[k], act[Object.keys(act).find((a) => norm(a) === norm(k))])) : Object.values(exp).some((v) => same(v, act));   // a link may show one language
   if (typeof exp === 'number') { const n = typeof act === 'number' ? act : Number(String(act).replace(/[^\d.\-]/g, '')); return Math.abs(n - exp) < 0.005; }
   if (typeof exp === 'boolean') return act === exp || ['true', 'yes', '1'].includes(String(act).toLowerCase()) === exp;
@@ -72,6 +73,7 @@ export function check(expected, snap) {
   const errors = [], lists = snap.lists || [];
   const findList = (names) => lists.find((l) => named(names, l.name));
   const fieldOf = (list, f) => (list.fields || []).find((x) => named(f.names, x.name));
+  const taken = new Set(expected.lists.map((e) => findList(e.names)).filter(Boolean));
   function checkList(e, required) {
     const at = `list ${e.names[0]}`;
     let list = findList(e.names), rows, fields;
@@ -80,6 +82,10 @@ export function check(expected, snap) {
       const parent = findList(expected.lists.find((l) => l.names[0] === e.or_inside).names);
       const inner = parent && (parent.fields || []).find((f) => named(e.names, f.name) && f.kind === 'rows');
       if (inner) { rows = parent.rows.flatMap((r) => r[inner.name] || []); fields = inner.fields || []; list = { name: inner.name, fields, rows }; }
+    }
+    if (!list && required) {                                    // under another name: say so, and check the rest on it
+      list = lists.find((l) => !taken.has(l) && (e.fields || []).some((f) => !f.optional) && e.fields.every((f) => f.optional || fieldOf(l, f)));
+      if (list) { errors.push(`${at}: not in the admin by any of its names; checked as list ${list.name}, which has all its fields`); rows = list.rows || []; fields = list.fields || []; }
     }
     if (!list) { if (required) errors.push(`${at}: not in the admin`); return; }
     for (const n of e.not_rows || []) if (rows.some((r) => Object.values(r).some((v) => same(n, v)))) errors.push(`${at}: shows ${show(n)}, which is not a row of it`);
@@ -119,7 +125,7 @@ export function check(expected, snap) {
     if (!pic) { errors.push(`picture ${s.file}: not in the admin`); continue; }
     if (!s.used_by) continue;
     const e = expected.lists.find((l) => l.names[0] === s.used_by.list), f = found[s.used_by.list];
-    const ok = f && (pic.used_by || []).some((u) => named(e.names, u.list) && f.list.rows[u.row] && Object.entries(s.used_by.where).every(([k, v]) => f.key[k] && same(v, f.list.rows[u.row][f.key[k]])));
+    const ok = f && (pic.used_by || []).some((u) => norm(u.list) === norm(f.list.name) && f.list.rows[u.row] && Object.entries(s.used_by.where).every(([k, v]) => f.key[k] && same(v, f.list.rows[u.row][f.key[k]])));
     if (!ok) errors.push(`picture ${s.file}: not shown as used by ${s.used_by.list} where ${show(s.used_by.where)}`);
   }
 
