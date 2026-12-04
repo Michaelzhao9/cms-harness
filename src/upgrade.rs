@@ -325,14 +325,24 @@ pub fn installed() -> Installed {
 fn run(program: &Path, installed: &Installed) -> String {
     use std::os::unix::process::CommandExt;
     let mut command = command(program, installed);
-    command.args(std::env::args_os().skip(1));
+    command.args(std::env::args_os().skip(1)).env(HANDED_OVER, "1");
     format!("没能换成 {} 运行：{}", program.display(), command.exec())
+}
+
+/// Set for a program run in another's place (`run`), the installed one included.
+const HANDED_OVER: &str = "HC_HANDED_OVER";
+
+/// Whether this process was handed the data folder by the version before it, in its place (`run`).
+pub fn handed_over() -> bool {
+    std::env::var_os(HANDED_OVER).is_some()
 }
 
 /// `program` (a kept version's, or the installed one) with this process's environment, told who the installed
 /// program is: how one version starts another, in its place (`run`) or beside it (a rehearsal).
 pub fn command(program: &Path, installed: &Installed) -> std::process::Command {
     let mut command = std::process::Command::new(program);
+    // Only `run` hands the folder over; a rehearsal started by a version that was itself handed it is not.
+    command.env_remove(HANDED_OVER);
     if program == installed.path {
         command.env_remove("HC_INSTALLED_PATH").env_remove("HC_INSTALLED_VERSION");
     } else {

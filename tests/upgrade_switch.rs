@@ -48,7 +48,15 @@ impl Site {
         let data = scratch::root().join(format!("cms-harness-switch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(data.join("versions")).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A free port below the ones the system hands out to outgoing connections (49152 and up on macOS, 32768 and
+        // up on Linux): any connection on the machine can take one of those while it is free, here between this
+        // check and the program's start, or while the program is between two versions, and it then cannot listen.
+        let port = loop {
+            let port = 20_000 + rand::random::<u16>() % 12_000;
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
         // No connection is kept for the next request: the program under test is stopped and started again, and a
         // request sent down a connection the old process just closed fails without ever reaching the new one.
         let client = reqwest::Client::builder().user_agent(AGENT).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).pool_max_idle_per_host(0).build().unwrap();

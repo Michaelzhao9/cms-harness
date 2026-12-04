@@ -110,7 +110,16 @@ fn main() -> ExitCode {
     // Held until the process ends. The commands work beside a server.
     let _alone = if args.is_empty() {
         use std::fs::TryLockError;
-        match std::fs::File::create(data.join("server.lock")).map_err(TryLockError::Error).and_then(|lock| lock.try_lock().map(|()| lock)) {
+        // A version handed the folder in another's place (`upgrade::run`) can find the lock still held for a moment
+        // by the one before it: it waits for it a while, where a second server is refused at once.
+        let (waits, started) = (upgrade::handed_over(), std::time::Instant::now());
+        let held = loop {
+            match std::fs::File::create(data.join("server.lock")).map_err(TryLockError::Error).and_then(|lock| lock.try_lock().map(|()| lock)) {
+                Err(TryLockError::WouldBlock) if waits && started.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                held => break held,
+            }
+        };
+        match held {
             Ok(lock) => Some(lock),
             Err(TryLockError::WouldBlock) => {
                 eprintln!("数据目录 {} 已经有另一个 cms-harness 服务在用：同一个 SQLite 数据目录只能开一个服务。先停掉那个服务，或者给这个服务换一个 HC_DATA。", data.display());
