@@ -556,7 +556,7 @@ impl Drop for Copy {
 }
 
 /// The room left on the disk `dir` is on, where `df` says.
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok().filter(|o| o.status.success())?;
     // "Filesystem 1024-blocks Used Available Capacity Mounted on", then the one line asked for.
     String::from_utf8_lossy(&out.stdout).lines().nth(1)?.split_whitespace().filter_map(|x| x.parse::<u64>().ok()).nth(2).map(|k| k * 1024)

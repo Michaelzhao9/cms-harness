@@ -33,6 +33,9 @@ pub enum Begin {
     Trial,
 }
 
+/// How long connecting to a server may take, its first answer included, when the caller has no sooner limit.
+pub const CONNECTING: Duration = Duration::from_secs(10);
+
 /// How long ending a run's transaction may take on a server (a commit, a rollback): the run's own time is over by
 /// then, and the writer of the harness's database may be held meanwhile.
 pub const SETTLE: Duration = Duration::from_secs(5);
@@ -91,6 +94,20 @@ pub trait Driver: Send {
     /// One statement, `params` in place of its `?` in order: rows (`All`, `One`) or what it changed (`Run`); and
     /// whether it wrote.
     fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail>;
+    /// Whether the open transaction has written anything, as the database itself says: a statement that looks like
+    /// a read may write (`SELECT place_order(?)`). `None` when it cannot say for certain. A transaction is given
+    /// back unkept only when this says it wrote nothing (`appdata::Own::pause`).
+    fn written(&mut self) -> Option<bool>;
+    /// Just before a commit: what names the transaction to another connection (`committed`), when the database can
+    /// say afterwards whether it was kept. `None` when it cannot, or when the transaction wrote nothing.
+    fn ticket(&mut self) -> Option<String> {
+        None
+    }
+    /// On a connection of its own, after a commit that got no answer: whether the transaction `ticket` named was
+    /// kept (`Some(true)`) or undone (`Some(false)`); `None` while the database cannot say.
+    fn committed(&mut self, _ticket: &str) -> Option<bool> {
+        None
+    }
     /// Several statements without parameters: a migration, or the harness's own bookkeeping.
     fn batch(&mut self, text: &str) -> Result<(), Fail>;
     /// A migration's text, inside the transaction that is open: nothing in it may end that transaction. Where
@@ -110,9 +127,12 @@ pub trait Driver: Send {
     }
 }
 
+/// Opens a new connection, given up at the time given, if any.
+type Open = Box<dyn Fn(Option<Instant>) -> Result<Box<dyn Driver>, String> + Send + Sync>;
+
 /// Connections to one system's own database, each lent to one run at a time.
 pub struct Pool {
-    open: Box<dyn Fn() -> Result<Box<dyn Driver>, String> + Send + Sync>,
+    open: Open,
     /// Each with when it came back.
     idle: Mutex<Vec<(Instant, Box<dyn Driver>)>>,
     /// How many are lent out now; told when one comes back.
@@ -127,19 +147,19 @@ const IDLE: usize = 16;
 const IDLE_FOR: std::time::Duration = std::time::Duration::from_secs(240);
 
 impl Pool {
-    pub fn new(open: impl Fn() -> Result<Box<dyn Driver>, String> + Send + Sync + 'static) -> Pool {
+    pub fn new(open: impl Fn(Option<Instant>) -> Result<Box<dyn Driver>, String> + Send + Sync + 'static) -> Pool {
         Pool { open: Box::new(open), idle: Mutex::default(), out: Mutex::new(0), back: Condvar::new() }
     }
 
-    /// A connection for one run: an idle one, or a new one.
+    /// A connection for one run: an idle one, or a new one, not waited for past `until`.
     // ponytail: no most at once; a system's runs are as many as its readers and its writer, so its connections
     // are too. Cap them here if runs come from elsewhere in numbers.
-    pub fn take(&self) -> Result<Box<dyn Driver>, String> {
-        self.take_idle().map(|(conn, _)| conn)
+    pub fn take(&self, until: Option<Instant>) -> Result<Box<dyn Driver>, String> {
+        self.take_idle(until).map(|(conn, _)| conn)
     }
 
     /// `take`, and whether the connection was an idle one.
-    pub fn take_idle(&self) -> Result<(Box<dyn Driver>, bool), String> {
+    pub fn take_idle(&self, until: Option<Instant>) -> Result<(Box<dyn Driver>, bool), String> {
         let idle = {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             idle.retain(|(since, _)| since.elapsed() < IDLE_FOR);
@@ -147,7 +167,7 @@ impl Pool {
         };
         let conn = match idle {
             Some((_, c)) => (c, true),
-            None => ((self.open)()?, false),
+            None => ((self.open)(until)?, false),
         };
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(conn)
@@ -155,9 +175,9 @@ impl Pool {
 
     /// A new connection, every idle one dropped: one taken was found dead, and those idle beside it likely are too
     /// (the server restarted).
-    pub fn renew(&self) -> Result<Box<dyn Driver>, String> {
+    pub fn renew(&self, until: Option<Instant>) -> Result<Box<dyn Driver>, String> {
         self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        let conn = (self.open)()?;
+        let conn = (self.open)(until)?;
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(conn)
     }
@@ -194,10 +214,16 @@ impl Pool {
 /// The database `url` names, connected: the kind is its scheme. `name`: the system, for what a person is told.
 /// A failure says which system and which kind, never the address: it holds a password.
 pub fn connect(url: &str, name: &str) -> Result<Box<dyn Driver>, String> {
+    connect_until(url, name, None)
+}
+
+/// `connect`, given up at `until` (and after `CONNECTING` in any case) when a server does not answer.
+pub fn connect_until(url: &str, name: &str, until: Option<Instant>) -> Result<Box<dyn Driver>, String> {
+    let until = until.unwrap_or_else(|| Instant::now() + CONNECTING).min(Instant::now() + CONNECTING);
     match url.split_once(':').map_or("", |(scheme, _)| scheme) {
         "sqlite" => Sqlite::open_url(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
-        "postgres" | "postgresql" => postgres::Postgres::open(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
-        "mysql" => mysql::Mysql::open(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        "postgres" | "postgresql" => postgres::Postgres::open(url, name, until).map(|d| Box::new(d) as Box<dyn Driver>),
+        "mysql" => mysql::Mysql::open(url, name, until).map(|d| Box::new(d) as Box<dyn Driver>),
         other => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {}）开头的“{other}:”不认识：可以是 sqlite:、postgres:// 或 mysql://。", crate::appdata::env_key(name))),
     }
 }

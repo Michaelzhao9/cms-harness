@@ -1364,11 +1364,14 @@ pub fn run(conn: &Connection, sys: &crate::System, name: &str, source: &str, cal
 }
 
 /// Several trial runs as one (`trial_requests`): what one writes the next one reads, in the environment's data
-/// (the caller's savepoint, undone when it is done) and in the system's own (this copy of it, thrown away with
-/// the chain). Nothing of it is kept.
+/// (the caller's savepoint, undone when it is done) and in the system's own when that is a SQLite file (this copy
+/// of it, thrown away with the chain). On a server each run starts from the live data again: what the one before
+/// wrote there was undone, its locks with it (`appdata::Own::finish`). Nothing of it is kept.
 #[derive(Default)]
 pub(crate) struct Chain {
     app: std::cell::RefCell<Option<crate::appdata::Draft>>,
+    /// A run of it used its system's own database on a server.
+    apart: std::cell::Cell<bool>,
 }
 
 /// A live run that keeps nothing: the published function against the live data, as it would go at this moment,
@@ -1533,7 +1536,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // The system's own database (`appdata::Own`): a connection of the run's own, taken at its first `sql` and held
     // to its end, what the run writes there kept or undone with the rest of it. A preview's trial uses the drafts'
     // version of it (`appdata::draft`); in a chain of trials, the one the run before this one wrote to.
-    let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()), reading.is_none());
+    // At the writer the write lock is taken first unless the run may be run again (`Call::rerun`) should what it read
+    // change under it.
+    let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()), reading.is_none() && !call.rerun);
     // Room for what the request brought, several times over (as text, parsed, as bytes), besides the run's own.
     let memory = MEMORY + 6 * (call.bytes.len() + call.files.iter().map(|f| f.bytes.len()).sum::<usize>());
     // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
@@ -1573,11 +1578,10 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                                 return halt(&mut stopped, &clock, "这次运行要写数据，换到写入的连接上重新运行。".to_string());
                             }
                             // Waiting for its turn at the writer is not running, as before a run starts. Its own
-                            // database's locks are let go of first, when it has written nothing there; when it has,
-                            // a run at the writer may be waiting for that write: then it waits no longer than its
-                            // time, and the wait is on its clock.
-                            own.pause();
-                            let holds = own.wrote();
+                            // database's locks are let go of first, when it has written nothing there; when it has
+                            // (or the database cannot say), a run at the writer may be waiting for that write: then
+                            // it waits no longer than its time, and the wait is on its clock.
+                            let holds = own.pause();
                             let waited = Instant::now();
                             let Some(got) = (on.writer)(holds.then(|| clock.deadline())) else {
                                 return halt(&mut stopped, &clock, too_long());
@@ -1679,6 +1683,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             Ok(Value::Null)
                         }
                     } else if op == "service" {
+                        // No run waits for its own database's locks while it waits for the service: they are let
+                        // go of, unless it wrote there, which the database itself is asked.
+                        own.pause();
                         if wrote || own.wrote() {
                             Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string())
                         } else if reading.is_none() && !trial {
@@ -1688,8 +1695,6 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             Err(format!("一次运行最多调 {MAX_SERVICE_CALLS} 次外部服务。"))
                         } else {
                             asked += 1;
-                            // No run waits for its own database's locks while it waits for the service.
-                            own.pause();
                             let waited = Instant::now();
                             let a: Value = serde_json::from_str(&args).unwrap_or_default();
                             // Reading the service is SQL on the run's clock, which a wait before may have moved on.
@@ -1853,13 +1858,24 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // savepoint's release on a file of its own, and fails only when that file does: then the run is said to have
     // failed, and what it wrote to its own database is kept, and said to be (a test shows it).
     let chained = chain.is_some() && out.error.is_none() && out.status < 400;
+    if let Some(c) = chain {
+        c.apart.set(c.apart.get() || own.tried_on_server());
+    }
     let (ended, draft) = own.finish(if dry { chained } else { keep && again == Again::No });
     let own_kept = match ended {
         Ok(kept) => kept,
         Err(e) if keep => {
             whole.rollback();
             drop(moved.take());
-            out = failed(format!("系统自己的数据库没有确认提交，这次运行的其余改动都撤回了：{e}"), std::mem::take(&mut out.logs));
+            let said = match e {
+                crate::appdata::NotKept::Refused(e) => format!("系统自己的数据库没有确认提交，这次运行的其余改动都撤回了：{e}"),
+                crate::appdata::NotKept::Unknown(e) => {
+                    // For whoever looks into it later: which run, and when.
+                    eprintln!("{} system {} function {name} ({} {}): its own database got the commit and did not say whether it kept it: {e}", crate::appdata::utc_now(), sys.name, call.method, call.path);
+                    format!("提交时和系统自己的数据库断了线，它有没有存下这次运行写进去的改动，现在不知道；其余的改动都撤回了。再做一次之前先看一下系统自己的数据，免得同一件事做两次：{e}")
+                }
+            };
+            out = failed(said, std::mem::take(&mut out.logs));
             out.ms = started.elapsed().as_millis() as u64;
             return out;
         }
@@ -1880,7 +1896,8 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         }
         // A wrong password is counted whatever the run answered: undone with the rest, a function that answers a
         // failed login with 401 would never lock anyone out.
-        if !trial {
+        // A run that is to be run again counts them then, once.
+        if !trial && again == Again::No {
             let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
             for (account, accounts) in refused_logins {
                 let _ = crate::members::count_failed_login(at, &account, &call.ip, &accounts);
@@ -2310,9 +2327,10 @@ fn filled(v: &Value, answers: &[Value]) -> Result<Value, String> {
 }
 
 /// `try_requests`: several trial requests as one visit. What one writes the next one reads (a note made by the
-/// first can be read by the second, a login's token used by the third), the cookies an answer sets are sent with
-/// the requests after it, and a later request can use an earlier answer (`${1.body.user.token}`). Nothing of it
-/// is kept: the whole visit is undone at its end.
+/// first can be read by the second, a login's token used by the third), except in a system's own database on a
+/// server (`Chain`), which the answer then says; the cookies an answer sets are sent with the requests after it,
+/// and a later request can use an earlier answer (`${1.body.user.token}`). Nothing of it is kept: the whole visit
+/// is undone at its end.
 pub(crate) fn trial_requests(conn: &Connection, sys: &crate::System, a: TryRequests) -> Result<Value, String> {
     if a.requests.is_empty() || a.requests.len() > MAX_CHAIN {
         return Err(format!("requests 里放 1 到 {MAX_CHAIN} 个请求。"));
@@ -2365,9 +2383,17 @@ pub(crate) fn trial_requests(conn: &Connection, sys: &crate::System, a: TryReque
         }
         answers.push(answer);
     }
+    let apart = chain.apart.get();
     drop(chain);
     whole.rollback();
-    let mut out = json!({ "answers": answers, "dry_run": true, "note": "这些请求是连着试的：前一个写下的后一个读得到，最后全部不算数，线上什么都没变。" });
+    let note = match apart {
+        false => "这些请求是连着试的：前一个写下的后一个读得到，最后全部不算数，线上什么都没变。".to_string(),
+        true => format!(
+            "这些请求是连着试的，最后全部不算数，线上什么都没变。这个系统自己的数据在 {} 里，试运行就在线上的数据库上做、每一步做完就撤回：前一个请求写进系统自己数据库的，后一个读不到，每一个都从线上的数据读起；写进记录（集合）的，后一个读得到。",
+            crate::appdata::kind(&sys.name)
+        ),
+    };
+    let mut out = json!({ "answers": answers, "dry_run": true, "note": note });
     if let Some(e) = failed {
         out["stopped"] = json!(e);
     }

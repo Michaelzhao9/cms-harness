@@ -219,3 +219,192 @@ async fn a_run_holding_a_write_on_its_own_tables_waits_for_the_writer_no_longer_
     holder.await.unwrap();
     assert_eq!(rows(&app, "SELECT text FROM notes"), json!([{ "text": "b" }]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn what_a_run_read_before_a_wait_may_change_meanwhile_and_a_conditional_write_sees_it() {
+    let app = pooled_app();
+    service(&app).await;
+    back_end_and(
+        &app,
+        &[
+            ("buy", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); services.call('out', '/slow'); const again = sql.one('SELECT qty FROM stock WHERE id = 1'); const sold = sql.run('UPDATE stock SET qty = qty - 1 WHERE id = 1 AND qty >= 1'); return { read: r.qty, again: again.qty, changes: sold.changes } }"),
+            ("set", "export default function (req) { sql.run('UPDATE stock SET qty = ? WHERE id = 1', [Number(req.query.q)]); return { ok: true } }"),
+        ],
+    );
+    assert_eq!(get(&app, "/api/set?q=1", None).await.0.as_u16(), 200);
+    let a = app.clone();
+    let buying = tokio::spawn(async move { get(&a, "/api/buy", None).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // While it waits for the service, another run sells the last one.
+    let (status, _, body) = get(&app, "/api/set?q=0", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    // After the wait it reads what is there now, and the write that checks finds nothing left to sell: as the
+    // rules for functions say.
+    let (status, _, body) = buying.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert_eq!(body, json!({ "read": 1, "again": 0, "changes": 0 }));
+    assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 0);
+    // The rule, as whoever writes functions is told it.
+    let guide = cms_harness::chat::guide();
+    assert!(guide.contains("之前用 sql 读到的东西不再替你守着") && guide.contains("AND qty >= 1"), "{guide}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_at_the_writer_that_only_reads_its_own_tables_takes_no_write_lock_there() {
+    let app = pooled_app();
+    back_end_and(&app, &[("look", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); const t = Date.now(); while (Date.now() - t < 450) {} db.create('posts', { title: 'seen' }); return r }")]);
+    // Learnt as one that writes the harness's data (it runs at the writer) and only reads its own tables.
+    assert_eq!(get(&app, "/api/look", None).await.0.as_u16(), 200);
+    let a = app.clone();
+    let looking = tokio::spawn(async move { get(&a, "/api/look", None).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Meanwhile a run writes those tables without waiting for it.
+    let started = Instant::now();
+    let (status, _, body) = get(&app, "/api/note?t=a", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert!(started.elapsed() < Duration::from_millis(200), "it waited: {:?}", started.elapsed());
+    assert_eq!(looking.await.unwrap().0.as_u16(), 200);
+}
+
+/// Files named as the harness names its copies, and others beside them that are not its own.
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).map(|d| d.flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn copies_made_before_migrations_keep_to_the_newest_and_leave_everything_else() {
+    let app = pooled_app();
+    back_end(&app);
+    let dir = app.data_dir.join("backups");
+    std::fs::create_dir_all(&dir).unwrap();
+    let older = ["before-migration-site-app-20200101-000001.db", "before-migration-site-app-20200101-000002.db", "before-migration-site-app-20200101-000003.db", "before-migration-site-app-20200101-000004.db"];
+    // An operator's own, beside them: never touched.
+    let theirs = ["my-snapshot.db", "before-migration-site-app-mine.db", "before-migration-site-app-20200101-000001.db.bak", "before-migration-other-app-20200101-000001.db"];
+    for f in older.iter().chain(&theirs) {
+        std::fs::write(dir.join(f), b"x").unwrap();
+    }
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-extra.sql", "content": "ALTER TABLE notes ADD COLUMN extra TEXT;", "note": "t" }));
+    publish_all(&app);
+    // The copy is made just after the publish: the newest three are kept.
+    let ours = |names: &[String]| names.iter().filter(|n| n.starts_with("before-migration-site-app-20") && n.ends_with(".db")).cloned().collect::<Vec<_>>();
+    let started = Instant::now();
+    while !ours(&names_in(&dir)).iter().any(|n| !n.starts_with("before-migration-site-app-2020")) || ours(&names_in(&dir)).len() > 3 {
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", names_in(&dir));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let names = names_in(&dir);
+    let kept = ours(&names);
+    assert_eq!(kept.len(), 3, "{names:?}");
+    assert_eq!(&kept[..2], &older[2..], "{names:?}");
+    for f in theirs {
+        assert!(names.contains(&f.to_string()), "{f} is the operator's: {names:?}");
+    }
+    // The copy is the data as it was before the migration.
+    let copy = cms_harness::db::Connection::open(dir.join(&kept[2])).unwrap();
+    assert_eq!(copy.columns("notes").unwrap(), vec!["id", "text"]);
+}
+
+#[tokio::test]
+async fn what_a_stop_left_of_a_system_s_copies_is_removed_as_it_opens_again() {
+    let app = pooled_app();
+    back_end(&app);
+    let home = app.data_dir.clone();
+    let folder = cms_harness::appdata::path(&home, "site").parent().unwrap().to_path_buf();
+    let left = ["app.preview-0123456789abcdef.db", "app.preview-0123456789abcdef.db-wal", "app.preview-0123456789abcdef.db-shm"];
+    let theirs = ["app.preview-mine.db", "app.preview-0123456789abcdeg.db", "app.db.bak"];
+    for f in left.iter().chain(&theirs) {
+        std::fs::write(folder.join(f), b"x").unwrap();
+    }
+    let backups = home.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::write(backups.join("before-migration-site-app-20200101-000001.db.part"), b"x").unwrap();
+    std::fs::write(backups.join("notes.part"), b"x").unwrap();
+    // The server starts again on the same folder.
+    let again = cms_harness::App::new(another_ledger(&app).unwrap(), cms_harness::store::setup(another_server(&app).unwrap()).unwrap(), home.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    drop(again);
+    let names = names_in(&folder);
+    for f in left {
+        assert!(!names.contains(&f.to_string()), "{f}: {names:?}");
+    }
+    for f in theirs {
+        assert!(names.contains(&f.to_string()), "{f}: {names:?}");
+    }
+    assert_eq!(names_in(&backups), vec!["notes.part"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_publish_s_copy_of_the_data_holds_up_no_write() {
+    let app = pooled_app();
+    back_end(&app);
+    // Data enough that copying it takes a while.
+    let file = cms_harness::appdata::path(&app.data_dir, "site");
+    let own = cms_harness::db::Connection::open(&file).unwrap();
+    own.execute_batch("CREATE TABLE big(b BLOB); INSERT INTO big SELECT randomblob(10000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) SELECT i FROM n);").unwrap();
+    drop(own);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-extra.sql", "content": "ALTER TABLE notes ADD COLUMN extra TEXT;", "note": "t" }));
+    let a = app.clone();
+    let publishing = tokio::task::spawn_blocking(move || publish_all(&a));
+    // Runs that write the system's own tables meanwhile each go through in their time, none held up by the copy.
+    let mut slowest = Duration::ZERO;
+    for i in 0..30 {
+        let started = Instant::now();
+        let (status, _, body) = get(&app, &format!("/api/note?t=n{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "{i}: {body}");
+        slowest = slowest.max(started.elapsed());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    publishing.await.unwrap();
+    // A write takes a few milliseconds here; one that waited for the copy took some hundreds when this was measured.
+    assert!(slowest < Duration::from_millis(150), "{slowest:?}");
+    let backups = app.data_dir.join("backups");
+    let started = Instant::now();
+    let copy = loop {
+        if let Some(f) = names_in(&backups).into_iter().find(|n| n.ends_with(".db")) {
+            break backups.join(f);
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "no copy");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let copy = cms_harness::db::Connection::open(&copy).unwrap();
+    assert_eq!(copy.columns("notes").unwrap(), vec!["id", "text"], "the data as the migration found it");
+    assert_eq!(copy.query_row("SELECT count(*) FROM big", [], |r| r.get::<_, i64>(0)).unwrap(), 20000);
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_log_of_a_system_s_own_data_stays_short_under_readers_that_never_all_stop() {
+    let app = pooled_app();
+    back_end_and(&app, &[("fill", "export default function () { sql.run('DELETE FROM blobs'); sql.run('INSERT INTO blobs SELECT randomblob(100000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20) SELECT i FROM n)'); return {} }")]);
+    let file = cms_harness::appdata::path(&app.data_dir, "site");
+    cms_harness::db::Connection::open(&file).unwrap().execute_batch("CREATE TABLE blobs(b BLOB)").unwrap();
+    // Two readers, each in a read for a moment and out for less, taking turns: never both out at once.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = [0u64, 12]
+        .into_iter()
+        .map(|offset| {
+            let (file, stop) = (file.clone(), stop.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(offset));
+                let c = cms_harness::db::Connection::open(&file).unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    c.execute_batch("BEGIN").unwrap();
+                    let _: i64 = c.query_row("SELECT count(*) FROM blobs", [], |r| r.get(0)).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    c.execute_batch("COMMIT").unwrap();
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            })
+        })
+        .collect();
+    // Two megabytes written each time, sixty times.
+    for _ in 0..60 {
+        let (status, _, body) = get(&app, "/api/fill", None).await;
+        assert_eq!(status.as_u16(), 200, "{body}");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    readers.into_iter().for_each(|r| r.join().unwrap());
+    let log = std::fs::metadata(format!("{}-wal", file.display())).map_or(0, |m| m.len());
+    assert!(log < 40 << 20, "the log is {} MB", log >> 20);
+}

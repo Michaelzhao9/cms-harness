@@ -81,6 +81,13 @@ fn on(kind: &Kind) -> cms_harness::Shared {
         ("hold", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{}'); return r }}", sleep.replace("0.3", "1"))),
         ("add", "export default function (req) { sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); return sql('SELECT text FROM notes ORDER BY text') }".to_string()),
         ("short", "export default function () { return sql.run('UPDATE stock SET qty = ? WHERE id = ?', [1]) }".to_string()),
+        // `place` (made by the test that calls these) writes a note from inside a query.
+        ("order", "export default function (req) { services.call('out', '/fast'); sql.one('SELECT place(?) AS id', [req.query.t]); db.create('posts', { title: req.query.t }); return { ok: true } }".to_string()),
+        ("order2", "export default function (req) { sql.one('SELECT place(?) AS id', [req.query.t]); try { services.call('out', '/fast'); return { called: true } } catch (e) { return { refused: e.message } } }".to_string()),
+        ("svc", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); services.call('out', '/slow'); return { qty: r.qty } }".to_string()),
+        ("login", "export default function () { try { members.login('m@example.com', 'wrong-one') } catch (e) { return { refused: e.message } } return {} }".to_string()),
+        ("member", "export default function () { members.create({ email: 'm@example.com', password: 'secret-12', name: 'M' }); return {} }".to_string()),
+        ("loginbump", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); try {{ members.login('m@example.com', 'wrong-one') }} catch (e) {{}} sql.one('{sleep}'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); db.create('posts', {{ title: 'b' }}); return {{ qty: r.qty }} }}")),
     ];
     for (name, content) in &fns {
         ok(&app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
@@ -91,6 +98,100 @@ fn on(kind: &Kind) -> cms_harness::Shared {
     let published = publish_all(&app);
     assert!(published.to_string().contains("备份那个数据库是它的主人的事"), "{}: the builder is told the harness took no copy: {published}", kind.name);
     app
+}
+
+/// An outside service the system may call, registered as `out`: `/v1/slow` answers after a second and a half.
+async fn service(app: &cms_harness::Shared) {
+    std::env::set_var("HC_FETCH_ALLOW_PRIVATE", "1");
+    let answer = |req: axum::extract::Request| async move {
+        if req.uri().path() == "/v1/slow" {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        axum::response::Response::builder().header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap()
+    };
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, axum::Router::new().fallback(answer)).await.unwrap() });
+    let form = cms_harness::services::Form { name: "out".into(), base, auth: "none".into(), ..Default::default() };
+    cms_harness::services::save(&app.conn(), &app.data_dir, &form).unwrap();
+}
+
+/// What the proxy does to what passes through it.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    Nothing,
+    /// The first answer of the server's that holds these bytes is not passed on: both ends are closed instead.
+    Answer(&'static [u8]),
+    /// The first message to the server that holds these bytes is not passed on: both ends are closed instead.
+    Ask(&'static [u8]),
+    /// Nothing passes either way, and nothing is closed: a server that stopped answering.
+    Silence,
+}
+
+/// A TCP proxy in front of a test database, that does to the connections through it what it is told (`Cut`).
+struct Proxy {
+    port: u16,
+    cut: std::sync::Arc<std::sync::Mutex<Cut>>,
+}
+
+impl Proxy {
+    fn before(url: &str) -> Proxy {
+        use std::io::{Read, Write};
+        let target = url.rsplit_once('@').unwrap().1.split('/').next().unwrap().to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cut = std::sync::Arc::new(std::sync::Mutex::new(Cut::Nothing));
+        let given = cut.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = std::net::TcpStream::connect(&target) else { continue };
+                for (mut from, mut to, answers) in [(client.try_clone().unwrap(), server.try_clone().unwrap(), false), (server, client, true)] {
+                    let cut = given.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = vec![0u8; 1 << 16];
+                        loop {
+                            let n = match from.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            let chunk = &buf[..n];
+                            let holds = |w: &[u8]| chunk.windows(w.len()).any(|x| x == w);
+                            let mut now = cut.lock().unwrap();
+                            match *now {
+                                Cut::Silence => continue,
+                                Cut::Answer(w) if answers && holds(w) => {
+                                    *now = Cut::Nothing;
+                                    break;
+                                }
+                                Cut::Ask(w) if !answers && holds(w) => {
+                                    *now = Cut::Nothing;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            drop(now);
+                            if to.write_all(chunk).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = from.shutdown(std::net::Shutdown::Both);
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Proxy { port, cut }
+    }
+
+    /// `url` through the proxy.
+    fn url(&self, url: &str) -> String {
+        let target = url.rsplit_once('@').unwrap().1.split('/').next().unwrap();
+        url.replace(target, &format!("127.0.0.1:{}", self.port))
+    }
+
+    fn set(&self, cut: Cut) {
+        *self.cut.lock().unwrap() = cut;
+    }
 }
 
 fn rows(app: &cms_harness::Shared, sql: &str) -> Value {
@@ -376,5 +477,141 @@ async fn too_few_values_are_said_in_the_database_s_words() {
         assert_eq!(get(&app, "/api/short", None).await.0.as_u16(), 500, "{}", kind.name);
         let log = ok(&app, &builder(), "function_log", json!({})).to_string();
         assert!(log.contains("sql 没有运行成功") && !log.contains("连接断了"), "{}: {log}", kind.name);
+    }
+}
+
+/// `place(t)`: writes a note, from inside a query.
+fn placing(kind: &Kind) {
+    let mut db = owndb::connect(&kind.url, "site").unwrap();
+    db.batch(match kind.name {
+        "Postgres" => "CREATE FUNCTION place(t TEXT) RETURNS INTEGER LANGUAGE sql AS $$ INSERT INTO notes(text) VALUES (t) RETURNING id $$",
+        _ => "DROP FUNCTION IF EXISTS place; CREATE FUNCTION place(t VARCHAR(100)) RETURNS INT MODIFIES SQL DATA BEGIN INSERT INTO notes(text) VALUES (t); RETURN LAST_INSERT_ID(); END",
+    })
+    .unwrap();
+}
+
+fn posts(app: &cms_harness::Shared) -> i64 {
+    app.conn().query_row("SELECT count(*) FROM records WHERE collection = 'posts'", [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_made_from_inside_a_query_is_never_undone_by_a_wait() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        service(&app).await;
+        placing(&kind);
+        // It calls a service, writes from inside a query, then moves to the harness's writer: the write is kept.
+        let (status, _, body) = get(&app, "/api/order?t=moved", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
+        // It writes from inside a query, then asks to call a service: refused, as after any write, and the write
+        // is kept.
+        let (status, _, body) = get(&app, "/api/order2?t=asked", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        assert!(body["refused"].as_str().is_some_and(|e| e.contains("写过数据")), "{}: {body}", kind.name);
+        assert_eq!(rows(&app, "SELECT text FROM notes ORDER BY text"), json!([{ "text": "asked" }, { "text": "moved" }]), "{}", kind.name);
+        // One that only read lets go of what it read while it waits: a write of the same row does not wait for it.
+        let a = app.clone();
+        let waiting = tokio::spawn(async move { get(&a, "/api/svc", None).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let started = Instant::now();
+        let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        assert!(started.elapsed() < Duration::from_millis(400), "{}: it waited {:?}", kind.name, started.elapsed());
+        assert_eq!(waiting.await.unwrap().0.as_u16(), 200, "{}", kind.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_whose_answer_is_lost_is_kept_or_undone_as_the_database_says_or_said_unknown() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        assert_eq!(get(&app, "/api/count", None).await.0.as_u16(), 200, "{}", kind.name);
+        match kind.name {
+            // The server commits; its answer never comes. Asked on a new connection, it says it kept it: the
+            // harness's part is kept too.
+            "Postgres" => {
+                proxy.set(Cut::Answer(b"COMMIT\0"));
+                let (status, _, body) = get(&app, "/api/both", None).await;
+                assert_eq!(status.as_u16(), 200, "{body} {}", ok(&app, &builder(), "function_log", json!({})));
+                assert_eq!(rows(&app, "SELECT text FROM notes"), json!([{ "text": "kept" }]));
+                assert_eq!(posts(&app), 1);
+            }
+            // The commit never reaches the server, and MySQL cannot be asked afterwards: said unknown, and logged.
+            _ => {
+                proxy.set(Cut::Ask(b"COMMIT"));
+                let (status, _, _) = get(&app, "/api/both", None).await;
+                assert_eq!(status.as_u16(), 500);
+                let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+                assert!(log.contains("不知道"), "{log}");
+                assert_eq!(posts(&app), 0);
+            }
+        }
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_stops_answering_holds_no_run_past_its_time() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        // Learnt as one that writes the harness's data: it runs at the writer.
+        assert_eq!(get(&app, "/api/bump", None).await.0.as_u16(), 200, "{}", kind.name);
+        proxy.set(Cut::Silence);
+        let started = Instant::now();
+        let (status, _, _) = get(&app, "/api/bump", None).await;
+        assert_eq!(status.as_u16(), 500, "{}", kind.name);
+        // Its half second, and two more for the statement to say it was stopped.
+        assert!(started.elapsed() < Duration::from_secs(4), "{}: {:?}", kind.name, started.elapsed());
+        // The writer is free.
+        assert!(ok(&app, &builder(), "create_record", json!({ "collection": "posts", "data": { "title": "w" }, "note": "t" }))["id"].is_number());
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+    }
+}
+
+#[tokio::test]
+async fn a_chain_of_trials_on_a_server_says_its_steps_do_not_see_each_other_s_own_tables() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let out = ok(&app, &builder(), "try_requests", json!({ "requests": [{ "path": "/api/add?t=one" }, { "path": "/api/add?t=two" }] }));
+        assert_eq!(out["answers"][1]["body"], json!([{ "text": "two" }]), "{}: {out}", kind.name);
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains(kind.name) && note.contains("读不到") && !note.contains("前一个写下的后一个读得到"), "{}: {note}", kind.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_wrong_password_in_a_run_done_again_is_counted_once() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        assert_eq!(get(&app, "/api/member", None).await.0.as_u16(), 200, "{}", kind.name);
+        let attempts = || app.conn().query_row("SELECT count(*) FROM member_attempts", [], |r| r.get::<_, i64>(0)).unwrap();
+        let forget = || app.conn().execute("DELETE FROM member_attempts", []).unwrap();
+        // What one wrong password counts.
+        forget();
+        let (_, _, body) = get(&app, "/api/login", None).await;
+        assert!(body["refused"].is_string(), "{body}");
+        let once = attempts();
+        assert!(once > 0);
+        // Learnt as one that writes the harness's data: it runs at the writer.
+        assert_eq!(get(&app, "/api/loginbump", None).await.0.as_u16(), 200, "{}", kind.name);
+        forget();
+        let a = app.clone();
+        let bumping = tokio::spawn(async move { get(&a, "/api/loginbump", None).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Another run changes the row between its read and its write: it is run again from the start.
+        assert_eq!(get(&app, "/api/count?w=1", None).await.0.as_u16(), 200, "{}", kind.name);
+        let (status, _, body) = bumping.await.unwrap();
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 3, "{}", kind.name);
+        assert_eq!(attempts(), once, "{}", kind.name);
     }
 }

@@ -8,110 +8,151 @@
 //!   overwriting the other's change.
 //! - MySQL ends the transaction itself at any change of a table (`CREATE`, `ALTER`, `DROP`…), so a run may not make
 //!   one, and migrations are applied one by one when a release is kept, not tried first (`transactional_ddl`).
-//! - The time limit stops a statement where it is: a watch (`Watch`) asks the server, on a connection of its own,
-//!   to `KILL QUERY` one still going at the deadline.
+//! - Each connection has a thread that owns the driver's connection; statements go to it over a channel and the
+//!   caller waits for the answer until the run's deadline. A statement still going then is stopped (`KILL QUERY`,
+//!   on a connection of its own), and a server that does not even answer that is not waited for: the caller goes
+//!   on, the connection is given up, and its thread ends whenever the server or the network lets it.
+//! - Asked, the server says whether the transaction has written (`session_track_transaction_info`): a run gives
+//!   back a transaction before a wait only when it has not (`Driver::written`).
 
 use super::{Begin, Driver, Ends, Fail, Want};
-use mysql::consts::ColumnType as T;
+use mysql::consts::{CapabilityFlags, ColumnType as T};
 use mysql::prelude::Queryable;
+use mysql::session_state_change::SessionStateChange;
 use serde_json::{json, Map, Value};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+type Job = Box<dyn FnOnce(&mut mysql::Conn) + Send>;
+
 pub struct Mysql {
-    conn: mysql::Conn,
-    watch: Watch,
+    /// The connection's thread takes these in order; `None` once it is closed.
+    jobs: Option<mpsc::Sender<Job>>,
+    /// How to reach the server on a connection of its own, and this connection's id there: to stop its statement.
+    opts: mysql::Opts,
+    id: u32,
     deadline: Option<Instant>,
     open: bool,
+    /// What the server said last of the open transaction (`written`).
+    state: Option<String>,
     /// A statement of its was stopped, or the server went: it is not lent again.
     spent: bool,
 }
 
-/// A thread that stops the connection's statement at its deadline: told when one begins (`Some`) and ends
-/// (`None`), and answering each end with whether it stopped it, once the stopping is done.
-struct Watch {
-    begins: mpsc::Sender<Option<Instant>>,
-    stopped: mpsc::Receiver<bool>,
-}
-
-impl Watch {
-    fn new(opts: mysql::Opts, id: u32) -> Watch {
-        let (begins, told) = mpsc::channel::<Option<Instant>>();
-        let (said, stopped) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("mysql watch".into())
-            .spawn(move || {
-                while let Ok(at) = told.recv() {
-                    let Some(at) = at else { continue };
-                    let killed = match told.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Ok(_) => false,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Ok(mut c) = mysql::Conn::new(opts.clone()) {
-                                let _ = c.query_drop(format!("KILL QUERY {id}"));
-                            }
-                            // Then the statement's end, which the stopping brought.
-                            if told.recv().is_err() {
-                                return;
-                            }
-                            true
-                        }
-                    };
-                    if said.send(killed).is_err() {
-                        return;
-                    }
-                }
-            })
-            .expect("a thread");
-        Watch { begins, stopped }
-    }
-}
+/// How long a stopped statement is given to say so before its connection is given up.
+const GRACE: Duration = Duration::from_secs(2);
 
 fn gone() -> Fail {
     Fail::run("和 MySQL 服务器的连接断了，这次运行的改动全部撤回了：请再试一次。")
 }
 
+/// What the server said with its last answer of the transaction's state, when it said anything.
+fn tracked(c: &mysql::Conn) -> Option<String> {
+    c.session_state_changes().ok()?.iter().find_map(|info| match info.decode().ok()? {
+        SessionStateChange::TransactionState(t) => Some(t.as_str().into_owned()),
+        _ => None,
+    })
+}
+
 impl Mysql {
     /// The database at `url`, connected. A failure says what went wrong in words that hold nothing of the
     /// address, which has a password in it; the server's own words go to its log.
-    pub fn open(url: &str, name: &str) -> Result<Mysql, String> {
+    /// Given up at `until` when the server does not answer.
+    pub fn open(url: &str, name: &str, until: Instant) -> Result<Mysql, String> {
         let failed = |why: &str| format!("系统“{name}”的数据库（MySQL）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
         let opts = mysql::Opts::from_url(url).map_err(|e| {
             eprintln!("system {name}: its MySQL address is not one the driver reads: {e}");
             failed("地址的写法 MySQL 读不懂")
         })?;
-        // A server that stops answering (gone without closing, a network that drops everything) is given up after
-        // a minute of silence: `KILL QUERY` goes over a connection of its own, which that server would not answer
-        // either. A statement it takes longer to answer (a migration of a large table) is cut off with it.
-        // ponytail: one limit for every statement; a connection of its own without it for migrations if they
-        // need longer.
-        let silent = Some(Duration::from_secs(60));
-        let opts: mysql::Opts = mysql::OptsBuilder::from_opts(opts).tcp_connect_timeout(Some(Duration::from_secs(10))).read_timeout(silent).write_timeout(silent).into();
-        let conn = mysql::Conn::new(opts.clone()).map_err(|e| {
-            eprintln!("system {name}: connecting to its MySQL database: {e}");
-            failed(match &e {
-                mysql::Error::MySqlError(e) if e.code == 1045 => "服务器不认这个用户名或密码",
-                mysql::Error::MySqlError(e) if e.code == 1049 => "服务器上没有地址里的这个数据库",
-                mysql::Error::MySqlError(_) => "服务器拒绝了连接",
-                mysql::Error::TlsError(_) => "和服务器建立加密连接没有成功",
-                _ => "到不了服务器（地址或端口不对，或者服务器没开）",
+        // No limit on how long the server may take to answer: a run's own deadline is kept by its caller
+        // (`call`), and a migration is waited for however long it takes. A network that drops everything is found
+        // out by the system's keepalive.
+        let opts: mysql::Opts = mysql::OptsBuilder::from_opts(opts)
+            .tcp_connect_timeout(Some(super::CONNECTING))
+            .tcp_keepalive_time_ms(Some(60_000))
+            .additional_capabilities(CapabilityFlags::CLIENT_SESSION_TRACK)
+            .into();
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let (said, heard) = mpsc::channel();
+        let given = opts.clone();
+        std::thread::Builder::new()
+            .name("mysql".into())
+            .spawn(move || {
+                let mut c = match mysql::Conn::new(given) {
+                    Ok(c) => c,
+                    Err(e) => return drop(said.send(Err(e))),
+                };
+                // Told when asked (`written`); a server without it says nothing, and nothing is given back before
+                // a wait.
+                let _ = c.query_drop("SET SESSION session_track_transaction_info = 'STATE'");
+                let _ = said.send(Ok(c.connection_id()));
+                for job in inbox {
+                    job(&mut c);
+                }
             })
-        })?;
-        let watch = Watch::new(opts, conn.connection_id());
-        Ok(Mysql { conn, watch, deadline: None, open: false, spent: false })
+            .map_err(|e| failed(&e.to_string()))?;
+        // One that takes the connection and says nothing is not waited for; the thread left with it ends when the
+        // server or the network lets it.
+        let id = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Ok(id)) => id,
+            Ok(Err(e)) => {
+                eprintln!("system {name}: connecting to its MySQL database: {e}");
+                return Err(failed(match &e {
+                    mysql::Error::MySqlError(e) if e.code == 1045 => "服务器不认这个用户名或密码",
+                    mysql::Error::MySqlError(e) if e.code == 1049 => "服务器上没有地址里的这个数据库",
+                    mysql::Error::MySqlError(_) => "服务器拒绝了连接",
+                    mysql::Error::TlsError(_) => "和服务器建立加密连接没有成功",
+                    _ => "到不了服务器（地址或端口不对，或者服务器没开）",
+                }));
+            }
+            Err(_) => return Err(failed("服务器没有回应")),
+        };
+        Ok(Mysql { jobs: Some(jobs), opts, id, deadline: None, open: false, state: None, spent: false })
     }
 
-    /// `f` on the connection, stopped at the deadline when it is still going then.
-    fn timed<R>(&mut self, f: impl FnOnce(&mut mysql::Conn) -> R) -> R {
-        let Some(at) = self.deadline else { return f(&mut self.conn) };
-        let _ = self.watch.begins.send(Some(at));
-        let out = f(&mut self.conn);
-        let _ = self.watch.begins.send(None);
-        // A stop that went to the server may land on whatever runs next here: nothing more does.
-        if self.watch.stopped.recv().unwrap_or(true) {
-            self.spent = true;
+    /// `f` on the connection's thread, waited for until the deadline; a statement still going then is stopped.
+    fn call<R: Send + 'static>(&mut self, f: impl FnOnce(&mut mysql::Conn) -> R + Send + 'static) -> Result<R, Fail> {
+        let (answer, heard) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move |c| {
+            let out = f(c);
+            drop(answer.send((out, tracked(c))));
+        });
+        match self.jobs.as_ref().filter(|_| !self.spent).map(|jobs| jobs.send(job)) {
+            Some(Ok(())) => {}
+            _ => return Err(self.lost()),
         }
-        out
+        let got = match self.deadline {
+            None => heard.recv().map_err(|_| self.lost())?,
+            Some(at) => match heard.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(got) => got,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Asked on a connection and a thread of their own, given a few seconds: a server that does not
+                    // answer this one may not answer that one either.
+                    let (opts, id) = (self.opts.clone(), self.id);
+                    std::thread::spawn(move || {
+                        let short = Some(Duration::from_secs(5));
+                        if let Ok(mut c) = mysql::Conn::new(mysql::OptsBuilder::from_opts(opts).read_timeout(short).write_timeout(short)) {
+                            let _ = c.query_drop(format!("KILL QUERY {id}"));
+                        }
+                    });
+                    // A stop that reaches the server after the statement ended stops whatever runs next here:
+                    // nothing more does.
+                    self.spent = true;
+                    heard.recv_timeout(GRACE).map_err(|_| Fail::run("这次运行的时间用完了，正在做的那条 sql 停不下来，连接放弃了；这次运行的改动全部撤回了。"))?
+                }
+            },
+        };
+        let (out, state) = got;
+        if state.is_some() {
+            self.state = state;
+        }
+        Ok(out)
+    }
+
+    fn lost(&mut self) -> Fail {
+        self.spent = true;
+        gone()
     }
 
     fn fail(&mut self, e: mysql::Error) -> Fail {
@@ -121,8 +162,7 @@ impl Mysql {
         }
         let mysql::Error::MySqlError(e) = e else {
             eprintln!("a MySQL connection failed: {e}");
-            self.spent = true;
-            return gone();
+            return self.lost();
         };
         match e.code {
             // InnoDB undid the whole transaction, choosing it to break a deadlock: nothing is lost by doing it
@@ -133,6 +173,20 @@ impl Mysql {
             1792 => Fail::statement("这里只能查询，不能改数据。"),
             _ => Fail::statement(format!("sql 没有运行成功：{}", e.message)),
         }
+    }
+
+    /// Statements without values: the transaction's own, migrations, bookkeeping.
+    fn simple(&mut self, text: &str) -> Result<(), Fail> {
+        let text = text.to_string();
+        let done = self.call(move |c| each(c, &text))?;
+        done.map_err(|e| self.fail(e))
+    }
+}
+
+impl Drop for Mysql {
+    /// The thread ends with the channel, after whatever it is doing; the server ends what was left open.
+    fn drop(&mut self) {
+        self.jobs = None;
     }
 }
 
@@ -228,26 +282,41 @@ impl Driver for Mysql {
         // A live run reads with shared locks, so that one that writes what it read loses no other run's update (a
         // deadlock instead, run again); a trial keeps nothing, and its reads lock nothing live runs would wait for.
         let level = if how == Begin::Trial { "REPEATABLE READ" } else { "SERIALIZABLE" };
-        let done = self.timed(|c| each(c, &format!("SET TRANSACTION ISOLATION LEVEL {level}; {start}")));
-        done.map_err(|e| self.fail(e))?;
+        self.simple(&format!("SET TRANSACTION ISOLATION LEVEL {level}; {start}"))?;
         self.open = true;
         Ok(())
     }
 
     fn commit(&mut self) -> Result<(), Fail> {
-        let done = self.timed(|c| c.query_drop("COMMIT"));
+        let done = self.simple("COMMIT");
         self.open = false;
-        done.map_err(|e| self.fail(e))
+        self.state = None;
+        done
     }
 
     fn rollback(&mut self) {
-        if std::mem::take(&mut self.open) && self.conn.query_drop("ROLLBACK").is_err() {
+        if std::mem::take(&mut self.open) && self.simple("ROLLBACK").is_err() {
             self.spent = true;
         }
+        self.state = None;
     }
 
     fn in_transaction(&mut self) -> bool {
         self.open || self.spent
+    }
+
+    fn written(&mut self) -> Option<bool> {
+        if !self.open {
+            return Some(false);
+        }
+        // Set again, the server says the whole state as it is now (the end of a query's rows says nothing): `W`
+        // in it once a table that keeps transactions was written, or locked to be (`SELECT … FOR UPDATE`),
+        // whatever the statement looked like. A server that says nothing cannot say.
+        self.state = None;
+        match self.call(|c| c.query_drop("SET SESSION session_track_transaction_info = 'STATE'")) {
+            Ok(Ok(())) => self.state.as_deref().map(|s| s.contains('W')),
+            _ => None,
+        }
     }
 
     fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail> {
@@ -258,9 +327,10 @@ impl Driver for Mysql {
         }
         let values: Vec<mysql::Value> = params.iter().map(param).collect();
         let most = crate::appdata::MAX_ROWS + 1;
-        let got = self.timed(|c| -> Result<Result<Ran, String>, mysql::Error> {
+        let text = text.to_string();
+        let got = self.call(move |c| -> Result<Result<Ran, String>, mysql::Error> {
             let values = if values.is_empty() { mysql::Params::Empty } else { mysql::Params::Positional(values) };
-            let mut result = c.exec_iter(text, values)?;
+            let mut result = c.exec_iter(text.as_str(), values)?;
             // What a write says is read before the rows: past them the result is the next one's, if any.
             let (changed, last) = (result.affected_rows(), result.last_insert_id());
             let wrote = result.columns().as_ref().is_empty();
@@ -287,7 +357,7 @@ impl Driver for Mysql {
                 None => Ok((rows, wrote, changed, last)),
             })
         });
-        let (rows, wrote, changed, last) = match got {
+        let (rows, wrote, changed, last) = match got? {
             Ok(Ok(got)) => got,
             Ok(Err(said)) => return Err(Fail::statement(said)),
             Err(e) => return Err(self.fail(e)),
@@ -300,8 +370,7 @@ impl Driver for Mysql {
     }
 
     fn batch(&mut self, text: &str) -> Result<(), Fail> {
-        let done = self.timed(|c| each(c, text));
-        done.map_err(|e| self.fail(e))
+        self.simple(text)
     }
 
     fn migrate(&mut self, text: &str) -> Result<(), Fail> {

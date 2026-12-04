@@ -673,7 +673,11 @@ impl Connection {
             // Readers are in the way for as long as a request takes. One that takes longer is not waited for:
             // what can be folded in is, and the writer that lets go next tries again.
             let _ = c.busy_timeout(std::time::Duration::from_millis(100));
-            let _ = self.checkpoint();
+            // SQLite's own call, not the pragma: a connection kept to its file (`confine`) is refused the pragma.
+            // SAFETY: the handle is this connection's, open for as long as `c` is, and the name a C string.
+            unsafe {
+                rusqlite::ffi::sqlite3_wal_checkpoint_v2(c.handle(), c"main".as_ptr(), rusqlite::ffi::SQLITE_CHECKPOINT_TRUNCATE, std::ptr::null_mut(), std::ptr::null_mut());
+            }
             let _ = c.busy_timeout(self.patience.get());
         }
     }

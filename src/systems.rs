@@ -75,7 +75,7 @@ impl System {
         let Some(file) = crate::appdata::file(&self.home, &self.name) else {
             return Err(crate::appdata::not_here(&self.name, "后台的表单（forms.json）、手动改行（app_rows）和拿出去（take-out）只能用在 SQLite 的数据上"));
         };
-        self.own_pool(conn)?;
+        self.own_pool(conn, std::time::Instant::now() + std::time::Duration::from_secs(30))?;
         let mut held = self.app.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             *held = Some(crate::appdata::open_file(&file, &self.name)?);
@@ -90,7 +90,8 @@ impl System {
     /// A publish applies the migrations it puts live itself, and is stopped by one that fails (`appdata::stage`);
     /// what is found unapplied here came another way (a backup put back, a version switched), and one that fails
     /// says so to whoever asked for the data, all of them undone. Data it already holds is copied aside first.
-    pub fn own_pool(&self, conn: &Connection) -> Result<Arc<crate::owndb::Pool>, String> {
+    /// `until`: the caller's own time limit, past which the look at what is to be done is not waited for.
+    pub fn own_pool(&self, conn: &Connection, until: std::time::Instant) -> Result<Arc<crate::owndb::Pool>, String> {
         let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
         if own.closed {
             return Err(format!("系统“{}”自己的数据正在被换下来（恢复备份、搬动），这次没有动它：稍后再试。", self.name));
@@ -99,17 +100,19 @@ impl System {
             Some(p) => p.clone(),
             None => {
                 let (home, name) = (self.home.clone(), self.name.clone());
-                let p = Arc::new(crate::owndb::Pool::new(move || crate::appdata::connect(&home, &name)));
+                let p = Arc::new(crate::owndb::Pool::new(move |until| crate::appdata::connect_until(&home, &name, until)));
                 own.pool = Some(p.clone());
                 p
             }
         };
         let writes = self.cache.writes();
         if own.checked != Some(writes) {
-            let mut app = pool.take()?;
-            // Every run of the system waits for this: the look at what is to be done not past half a minute, for a
-            // server that stopped answering. Migrations found to do are done however long they take (`migrate`).
-            app.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(30)));
+            // Every run of the system waits for this: the look at what is to be done not past the caller's limit or
+            // half a minute, for a server that stopped answering. Migrations found to do are done however long they
+            // take (`migrate`).
+            let until = until.min(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            let mut app = pool.take(Some(until))?;
+            app.stop_at(Some(until));
             let done = crate::appdata::migrate(conn, &mut *app, || crate::appdata::backup(&self.home, &self.name));
             pool.give(app);
             done?;
@@ -179,6 +182,8 @@ impl System {
         let max = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(4, 8);
         // The writer knows whose it is: a publish finds the system's own data by it.
         conn.belongs_to(&home, name);
+        // What a stop left of its own data's copies.
+        crate::appdata::sweep(&home, name);
         System {
             name: name.to_string(),
             dir,

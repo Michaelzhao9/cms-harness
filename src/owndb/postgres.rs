@@ -35,6 +35,8 @@ pub struct Postgres {
     open: bool,
     /// The connection is of no more use: the server went, or a statement would not stop.
     broken: bool,
+    /// The transaction's id as `written` found it, until the next statement: what `ticket` gives.
+    named: Option<String>,
 }
 
 /// How long a cancelled statement is given to say so before its connection is given up.
@@ -48,7 +50,8 @@ fn gone() -> Fail {
 impl Postgres {
     /// The database at `url`, connected. A failure says what went wrong in words that hold nothing of the
     /// address, which has a password in it; the server's own words go to its log.
-    pub fn open(url: &str, name: &str) -> Result<Postgres, String> {
+    /// Given up at `until` when the server does not answer.
+    pub fn open(url: &str, name: &str, until: Instant) -> Result<Postgres, String> {
         let failed = |why: &str| format!("系统“{name}”的数据库（Postgres）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
         let (mut config, tls) = tls::read(url).map_err(|e| {
             // A word of the address it could not read may be in it: the log only, unless it is about TLS.
@@ -59,7 +62,7 @@ impl Postgres {
                 failed("地址的写法 Postgres 读不懂")
             }
         })?;
-        config.connect_timeout(Duration::from_secs(10));
+        config.connect_timeout(super::CONNECTING);
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
         let tls_kept = tls.clone();
@@ -80,7 +83,9 @@ impl Postgres {
                 }
             })
             .map_err(|e| failed(&e.to_string()))?;
-        let cancel = match heard.recv() {
+        // The driver's own limit is on reaching the server; one that takes the connection and says nothing is not
+        // waited for either, and the thread left with it ends when the server or the network lets it.
+        let cancel = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Ok(cancel)) => cancel,
             Ok(Err(e)) => {
                 eprintln!("system {name}: connecting to its Postgres database: {e}{}", e.source().map(|s| format!(": {s}")).unwrap_or_default());
@@ -93,9 +98,10 @@ impl Postgres {
                 });
                 return Err(failed(&why));
             }
-            Err(_) => return Err(failed("连接的线程意外结束了")),
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(failed("服务器没有回应")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failed("连接的线程意外结束了")),
         };
-        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, deadline: None, open: false, broken: false })
+        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, deadline: None, open: false, broken: false, named: None })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is cancelled.
@@ -131,6 +137,27 @@ impl Postgres {
     fn lost(&mut self) -> Fail {
         self.broken = true;
         gone()
+    }
+
+    /// The open transaction's id (`Some(None)`: it has none yet, having written nothing: Postgres gives one at its
+    /// first write); `None` when the server did not say.
+    fn xid(&mut self) -> Option<Option<String>> {
+        self.named = None;
+        if !self.open {
+            return Some(None);
+        }
+        let got = self.call(|pg| pg.simple_query("SELECT pg_current_xact_id_if_assigned()::text"));
+        match got {
+            Ok(Ok(said)) => said.into_iter().find_map(|m| match m {
+                postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).map(String::from)),
+                _ => None,
+            }),
+            Ok(Err(e)) => {
+                let _ = self.fail(e);
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     /// Statements without values, by the simple protocol: the transaction's own, and migrations.
@@ -493,6 +520,7 @@ impl Driver for Postgres {
 
     fn begin(&mut self, how: Begin) -> Result<(), Fail> {
         self.rollback();
+        self.named = None;
         self.simple(if how == Begin::ReadOnly { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL REPEATABLE READ" })?;
         self.open = true;
         Ok(())
@@ -515,7 +543,32 @@ impl Driver for Postgres {
         self.open || self.broken
     }
 
+    fn written(&mut self) -> Option<bool> {
+        let id = self.xid();
+        self.named = id.clone().flatten();
+        id.map(|id| id.is_some())
+    }
+
+    fn ticket(&mut self) -> Option<String> {
+        match self.named.take() {
+            Some(id) => Some(id),
+            None => self.xid().flatten(),
+        }
+    }
+
+    fn committed(&mut self, ticket: &str) -> Option<bool> {
+        let id = ticket.to_string();
+        let said = self.call(move |pg| pg.query_one("SELECT pg_xact_status($1::text::xid8)", &[&id]).map(|r| r.get::<_, Option<String>>(0))).ok()?.ok()?;
+        match said.as_deref() {
+            Some("committed") => Some(true),
+            Some("aborted") => Some(false),
+            // `in progress`: the server has not finished with it yet.
+            _ => None,
+        }
+    }
+
     fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail> {
+        self.named = None;
         if let Some(word) = refused(text) {
             return Err(refusal(&word));
         }

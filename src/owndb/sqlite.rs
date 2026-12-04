@@ -21,6 +21,8 @@ pub struct Sqlite {
     /// Its file's turn to write, among this process's connections to it (`None` in memory); and whether it has it.
     gate: Option<Arc<Gate>>,
     holding: bool,
+    /// A statement of the open transaction was one that writes (SQLite says so of each exactly).
+    wrote: bool,
 }
 
 /// The connections of this process to one file take turns at its write lock here: one waiting is woken as the
@@ -66,6 +68,9 @@ impl Gate {
     }
 }
 
+/// How long the log may get before a writer empties it: as for the harness's own data (`systems::LOG_LIMIT`).
+const LOG_LIMIT: u64 = 16 << 20;
+
 /// SQLite's word for a lock another connection holds, whichever lock and however long it was waited for.
 fn locked(e: &crate::db::Error) -> bool {
     e.to_string().contains("database is locked")
@@ -75,7 +80,7 @@ impl Sqlite {
     /// A connection on `conn`, a file of the system's own data opened and set up (`appdata::open`).
     pub fn new(conn: Connection) -> Sqlite {
         let gate = conn.path().filter(|p| !p.is_empty()).map(Gate::of);
-        Sqlite { conn, deferred: false, read_only: false, deadline: None, gate, holding: false }
+        Sqlite { conn, deferred: false, read_only: false, deadline: None, gate, holding: false, wrote: false }
     }
 
     /// This connection's turn to write, waited for while the run has time.
@@ -159,6 +164,11 @@ impl Driver for Sqlite {
 
     fn commit(&mut self) -> Result<(), Fail> {
         let done = self.conn.execute_batch("COMMIT").map_err(|e| self.fail(e, false));
+        // The log kept from growing without end under readers that never all stop, as the harness's own
+        // (`Connection::trim_log`): by the writer, its turn still held.
+        if done.is_ok() && self.holding {
+            self.conn.trim_log(LOG_LIMIT);
+        }
         // What a failed commit left open is ended, and the flags with it.
         self.rollback();
         done
@@ -172,6 +182,7 @@ impl Driver for Sqlite {
             let _ = self.conn.execute_batch("PRAGMA query_only = OFF");
         }
         self.deferred = false;
+        self.wrote = false;
         self.done();
     }
 
@@ -184,6 +195,7 @@ impl Driver for Sqlite {
         let st = self.conn.prepare(text).map_err(|e| self.fail(e, false))?;
         let wrote = !st.readonly();
         drop(st);
+        self.wrote |= wrote;
         if wrote && !self.read_only {
             self.turn()?;
         }
@@ -214,6 +226,10 @@ impl Driver for Sqlite {
             Err(e) if self.read_only && e.to_string().contains("readonly") => Err(Fail::statement("这里只能查询，不能改数据。")),
             Err(e) => Err(self.fail(e, wrote)),
         }
+    }
+
+    fn written(&mut self) -> Option<bool> {
+        Some(self.wrote)
     }
 
     fn batch(&mut self, text: &str) -> Result<(), Fail> {
