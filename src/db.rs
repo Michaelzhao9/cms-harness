@@ -672,20 +672,25 @@ impl Connection {
     pub fn trim_log(&self, limit: u64) {
         let c = &self.inner;
         let long = c.path().is_some_and(|path| std::fs::metadata(format!("{path}-wal")).is_ok_and(|log| log.len() > limit));
-        let now = std::time::Instant::now();
-        if long && c.is_autocommit() && self.trim_after.get().is_none_or(|after| now >= after) {
+        if long && c.is_autocommit() {
             // Readers are in the way for as long as a request takes. One that takes longer is not waited for:
-            // what can be folded in is, and the writer that lets go next tries again.
-            let _ = c.busy_timeout(std::time::Duration::from_millis(100));
+            // what can be folded in is, and the writer that lets go next tries again. One that stays (a long
+            // request, the copy before migrations) is waited for once a second, not at every commit with the
+            // writer held: in between a try does not wait, and empties the log as soon as the readers are gone.
+            let now = std::time::Instant::now();
+            let patient = self.trim_after.get().is_none_or(|after| now >= after);
+            let _ = c.busy_timeout(if patient { std::time::Duration::from_millis(100) } else { std::time::Duration::ZERO });
             // SQLite's own call, not the pragma: a connection kept to its file (`confine`) is refused the pragma.
             // SAFETY: the handle is this connection's, open for as long as `c` is, and the name a C string.
             let done = unsafe {
                 rusqlite::ffi::sqlite3_wal_checkpoint_v2(c.handle(), c"main".as_ptr(), rusqlite::ffi::SQLITE_CHECKPOINT_TRUNCATE, std::ptr::null_mut(), std::ptr::null_mut())
             };
             let _ = c.busy_timeout(self.patience.get());
-            // A reader that stays (a long request, the copy before migrations) costs one wait a second, not one
-            // every commit, the writer held.
-            self.trim_after.set((done != rusqlite::ffi::SQLITE_OK).then(|| now + std::time::Duration::from_secs(1)));
+            if done == rusqlite::ffi::SQLITE_OK {
+                self.trim_after.set(None);
+            } else if patient {
+                self.trim_after.set(Some(now + std::time::Duration::from_secs(1)));
+            }
         }
     }
 
@@ -983,7 +988,11 @@ mod tests {
         let next = std::time::Instant::now();
         w.trim_log(0);
         assert!(next.elapsed() < std::time::Duration::from_millis(50), "{:?}", next.elapsed());
-        drop((r, w));
+        // The reader gone, the next try empties the log, within the second as after it.
+        drop(r);
+        w.trim_log(0);
+        assert_eq!(std::fs::metadata(format!("{}-wal", file.display())).map_or(0, |m| m.len()), 0);
+        drop(w);
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", file.display()));
         }
