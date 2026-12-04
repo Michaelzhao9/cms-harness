@@ -772,15 +772,26 @@ pub fn undo(app: &mut dyn Driver, actor: &Actor, t: &Table, id: i64) -> Result<V
                 let locked = t.locked();
                 let b: Map<String, Value> = b.iter().filter(|(c, _)| t.has(c) && !locked.contains(&c.as_str())).map(|(c, v)| (c.clone(), v.clone())).collect();
                 match &now {
-                    // It was deleted: it comes back whole, with its own key.
-                    None => drop(insert(app, t, &b, true)?),
+                    // It was deleted: it comes back whole, with its own key, a number SQLite gave it (`rowid`) too.
+                    None => {
+                        let mut b = b;
+                        if let [id] = t.key.as_slice() {
+                            if !t.has(id) {
+                                b.insert(id.clone(), key.clone());
+                            }
+                        }
+                        drop(insert(app, t, &b, true)?)
+                    }
                     // Only what the change changed: a key the database numbers itself (`GENERATED ALWAYS`) is
                     // never written, not even with its own value.
                     Some(now) => update(app, t, &key, &b.into_iter().filter(|(c, v)| now.get(c) != Some(v)).collect())?,
                 }
             }
         }
-        let back = before.as_ref().map_or_else(|| key.clone(), |b| t.key_of(&t.key_from(b)));
+        let back = match &before {
+            Some(b) if t.key.iter().all(|k| b.contains_key(k)) => t.key_of(&t.key_from(b)),
+            _ => key.clone(),
+        };
         Ok((back.clone(), now, row(app, t, &back)?))
     })?;
     Ok(json!({ "undone": id, "key": key, "row": row(app, t, &key)?, "history": hid }))

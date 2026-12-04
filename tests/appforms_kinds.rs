@@ -210,6 +210,9 @@ async fn a_key_of_several_columns_names_a_row_and_a_table_without_one_is_listed(
         assert!(refused(&app, json!({ "table": "pairs", "action": "get", "key": 1 })).contains("\"a\""), "{k}");
         rows(&app, json!({ "table": "pairs", "action": "delete", "key": { "a": 1, "b": "y" } }));
         assert_eq!(rows(&app, json!({ "table": "pairs" }))["total"], 1, "{k}");
+        let gone = rows(&app, json!({ "table": "pairs", "action": "history", "key": { "a": 1, "b": "y" } }));
+        let back = rows(&app, json!({ "table": "pairs", "action": "undo", "change_id": gone[0]["id"] }));
+        assert_eq!((back["key"].clone(), back["row"]["b"].clone()), (json!({ "a": 1, "b": "y" }), json!("y")), "{k}: {back}");
 
         // A table without a key: listed everywhere; changed by SQLite's row number, on a server not at all.
         let loose = rows(&app, json!({ "table": "loose", "order": "n asc" }));
@@ -220,6 +223,12 @@ async fn a_key_of_several_columns_names_a_row_and_a_table_without_one_is_listed(
         if kind.url.is_none() {
             assert_eq!(loose["key"], "rowid", "{k}");
             rows(&app, json!({ "table": "loose", "action": "change", "key": loose["items"][0]["key"], "values": { "n": 5 } }));
+            // Deleted and taken back: under the same row number, its history with it.
+            let gone = rows(&app, json!({ "table": "loose", "action": "delete", "key": 1 }));
+            let back = rows(&app, json!({ "table": "loose", "action": "undo", "change_id": gone["history"] }));
+            assert_eq!((back["key"].clone(), back["row"]["name"].clone(), back["row"]["n"].clone()), (json!(1), json!("甲"), json!(5)), "{k}: {back}");
+            let kept = rows(&app, json!({ "table": "loose", "action": "history", "key": 1 }));
+            assert_eq!(kept.as_array().map(Vec::len), Some(3), "{k}: {kept}");
             assert!(page.contains("href=\"/admin/d/loose/1\""), "{k}: {page}");
         } else {
             assert_eq!((loose["key"].clone(), loose["items"][0]["key"].clone()), (Value::Null, Value::Null), "{k}");
@@ -229,8 +238,7 @@ async fn a_key_of_several_columns_names_a_row_and_a_table_without_one_is_listed(
 
         // The pages: a row of two columns at its own address; bytes by their size.
         let (_, _, page) = get_with(&app, "/admin/d/pairs", Some(&s.0)).await;
-        let at = page.find("href=\"/admin/d/pairs/").unwrap_or_else(|| panic!("{k}: {page}")) + "href=\"".len();
-        let href = &page[at..at + page[at..].find('"').unwrap()];
+        let href = page.split("href=\"").filter_map(|h| h.split('"').next()).find(|h| h.starts_with("/admin/d/pairs/") && h.contains("%22x%22")).unwrap_or_else(|| panic!("{k}: {page}"));
         let (status, _, row) = get_with(&app, href, Some(&s.0)).await;
         assert!(status.is_success() && row.contains("value=\"一\""), "{k}: {href} {status} {row}");
         let (_, _, row) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
