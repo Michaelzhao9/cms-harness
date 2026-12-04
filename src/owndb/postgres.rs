@@ -59,11 +59,11 @@ impl Postgres {
     pub fn open(url: &str, name: &str, until: Instant) -> Result<Postgres, String> {
         let failed = |why: &str| format!("系统“{name}”的数据库（Postgres）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
         let (mut config, tls) = tls::read(url).map_err(|e| {
-            // A word of the address it could not read may be in it: the log only, unless it is about TLS.
+            // A word of the address it could not read may be in it: not said even in the log, unless it is about TLS.
             if e.contains("ssl") {
                 failed(&e)
             } else {
-                eprintln!("system {name}: its Postgres address is not one the driver reads: {e}");
+                eprintln!("system {name}: its Postgres address is not one the driver reads");
                 failed("地址的写法 Postgres 读不懂")
             }
         })?;

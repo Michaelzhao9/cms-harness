@@ -152,15 +152,44 @@ async fn when_the_harness_s_commit_fails_after_the_own_database_s_what_was_kept_
     assert!(log.to_string().contains("已经存下了"), "{log}");
 }
 
+/// Addresses with a password (`marker-secret`) and a user name in them, on every kind: well written, with a
+/// parameter the driver does not take or a value it cannot read, with an `@`, `/`, `?` or `#` left unescaped in the
+/// password, with no scheme, and with a scheme mistyped.
+fn leaky_addresses() -> Vec<String> {
+    let mut urls: Vec<String> = ["", "?sslmode=bogus&x=marker-secret", "?bogus=marker-secret", "?tcp_keepalive_time_ms=marker-secret"]
+        .iter()
+        .flat_map(|q| ["postgres", "mysql"].map(|kind| format!("{kind}://leaky-user:marker-secret@127.0.0.1:1/leaky-db{q}")))
+        .collect();
+    for kind in ["postgres", "mysql"] {
+        urls.extend(['@', '/', '?', '#'].map(|c| format!("{kind}://leaky-user:marker{c}secret@127.0.0.1:1/leaky-db")));
+    }
+    urls.extend(["leaky-user:marker-secret@127.0.0.1:1/leaky-db".into(), "postgress://leaky-user:marker-secret@127.0.0.1:1/leaky-db".into()]);
+    urls
+}
+
+/// No part of the address in what the admin, a page or the model is told, and no part of the password in the
+/// server's log (stderr), which may name the host, the database and the user. The log is read from a run of this
+/// same test in a process of its own: in this one the test harness keeps it.
 #[test]
-fn a_database_that_cannot_be_reached_is_said_without_its_address() {
-    for url in ["postgres://leaky-user:marker-secret@127.0.0.1:1/leaky-db", "postgres://leaky-user:marker-secret@127.0.0.1:1/leaky-db?sslmode=bogus&x=marker-secret", "mysql://leaky-user:marker-secret@127.0.0.1:1/leaky-db", "mysql://leaky-user:marker-secret@127.0.0.1:1/leaky-db?bogus=marker-secret"] {
-        let said = cms_harness::owndb::connect(url, "site").err().expect("nothing listens there");
+fn a_database_that_cannot_be_reached_is_said_without_its_address_and_the_log_holds_no_part_of_its_password() {
+    if std::env::var_os("HC_TEST_ONLY_CONNECT").is_some() {
+        for url in leaky_addresses() {
+            let _ = cms_harness::owndb::connect(&url, "site");
+        }
+        return;
+    }
+    for url in leaky_addresses() {
+        let said = cms_harness::owndb::connect(&url, "site").err().expect("nothing listens there");
         assert!(said.contains("HC_SYSTEM_DB_SITE"), "{said}");
-        for secret in ["marker-secret", "leaky-user", "leaky-db", "127.0.0.1"] {
-            assert!(!said.contains(secret), "{said}");
+        for secret in ["marker", "secret", "leaky-user", "leaky-db", "127.0.0.1"] {
+            assert!(!said.contains(secret), "{url}: {said}");
         }
     }
+    let me = "a_database_that_cannot_be_reached_is_said_without_its_address_and_the_log_holds_no_part_of_its_password";
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args([me, "--exact", "--nocapture"]).env("HC_TEST_ONLY_CONNECT", "1").output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("connecting to its Postgres database") && log.contains("connecting to its MySQL database"), "{log}");
+    assert!(!log.contains("marker") && !log.contains("secret"), "{log}");
 }
 
 /// A service on this machine, registered as `out`: `/v1/slow` answers after 1.5 s, anything else at once.

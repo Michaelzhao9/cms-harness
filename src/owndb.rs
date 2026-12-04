@@ -298,10 +298,21 @@ pub fn connect(url: &str, name: &str) -> Result<Box<dyn Driver>, String> {
 /// `connect`, given up at `until` (and after `CONNECTING` in any case) when a server does not answer.
 pub fn connect_until(url: &str, name: &str, until: Option<Instant>) -> Result<Box<dyn Driver>, String> {
     let until = until.unwrap_or_else(|| Instant::now() + CONNECTING).min(Instant::now() + CONNECTING);
+    let key = crate::appdata::env_key(name);
     match url.split_once(':').map_or("", |(scheme, _)| scheme) {
         "sqlite" => Sqlite::open_url(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        _ if !in_place(url) => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {key}）里，用户名和密码中的 @ / ? # 要写成 %40 %2F %3F %23：不然密码有一段会被当成服务器、数据库或参数。")),
         "postgres" | "postgresql" => postgres::Postgres::open(url, name, until).map(|d| Box::new(d) as Box<dyn Driver>),
         "mysql" => mysql::Mysql::open(url, name, until).map(|d| Box::new(d) as Box<dyn Driver>),
-        other => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {}）开头的“{other}:”不认识：可以是 sqlite:、postgres:// 或 mysql://。", crate::appdata::env_key(name))),
+        // Nothing of the address is said: without a scheme, what comes before the first `:` is the user name.
+        _ => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {key}）开头不认识：可以是 sqlite:、postgres:// 或 mysql://。")),
     }
+}
+
+/// Whether the user name and password in `url` keep to their place. With an `@`, `/`, `?` or `#` in them unescaped
+/// the drivers read a piece of the password as the host, the database or a parameter, and say it in the log.
+fn in_place(url: &str) -> bool {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    let host_ends = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest.matches('@').count() <= 1 && rest.find('@').is_none_or(|at| at < host_ends)
 }

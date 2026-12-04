@@ -71,8 +71,9 @@ impl Mysql {
     /// Given up at `until` when the server does not answer.
     pub fn open(url: &str, name: &str, until: Instant) -> Result<Mysql, String> {
         let failed = |why: &str| format!("系统“{name}”的数据库（MySQL）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
-        let opts = mysql::Opts::from_url(url).map_err(|e| {
-            eprintln!("system {name}: its MySQL address is not one the driver reads: {e}");
+        // The driver's words are not said even in the log: they may quote a parameter, its value, or the scheme.
+        let opts = mysql::Opts::from_url(url).map_err(|_| {
+            eprintln!("system {name}: its MySQL address is not one the driver reads");
             failed("地址的写法 MySQL 读不懂")
         })?;
         // No limit on how long the server may take to answer: a run's own deadline is kept by its caller
