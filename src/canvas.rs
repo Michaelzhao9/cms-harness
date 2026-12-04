@@ -2619,6 +2619,11 @@ mod tests {
     fn tags_skip_template_and_raw_text() {
         let names: Vec<String> = tags(PAGE).into_iter().map(|t| t.name).collect();
         assert_eq!(names, ["html", "head", "title", "style", "body", "h1", "p", "script", "a"]);
+        // A block with an opener in it is no block: a stray `{{` in text does not run on to a later block's end. In a
+        // template an opener in a block can only be in a string, and that block is still skipped.
+        let names = |src: &str| tags(src).into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(names("<p>Write {{ now</p><a title=\"{{ a }}\">x</a>"), ["p", "a"]);
+        assert_eq!(names("<p>{{ \"{{<b>\" ~ x }}</p><i>{% set y = \"{%<u>\" %}</i>"), ["p", "i"]);
     }
 
     #[test]
