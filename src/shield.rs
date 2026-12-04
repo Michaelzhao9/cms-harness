@@ -360,7 +360,7 @@ enum Class {
     /// each looks something up before it knows who asks; slowed over the limit, never shut out, so the people
     /// who run the site keep their way in whatever else comes from their address.
     Own,
-    /// The bearer-key API: programs, in bursts.
+    /// The bearer-key API, called with a valid key: programs, in bursts. Called without one, it is `Other`.
     Keyed,
     /// A page a visitor opens.
     Page,
@@ -381,13 +381,15 @@ fn class(method: &str, path: &str) -> Class {
         Class::Free
     } else if under("/admin") || under("/_hc") || under("/uploads") {
         Class::Own
-    } else if under("/api/v1/tools") || under("/api/v1/site") || under("/api/v1/media") || path == "/mcp" {
+    } else if under("/api/v1/tools") || under("/api/v1/site") || under("/api/v1/media") || under("/api/v1/uploads") || under("/api/v1/ends") || path == "/mcp" {
         Class::Keyed
     } else if under("/api") || path.split('/').any(|seg| seg == crate::func::DIR) {
         Class::Other
     } else if method == "GET" && path.rsplit('/').next().is_none_or(|last| !last.contains('.') || last.ends_with(".html")) {
         Class::Page
-    } else if matches!(method, "GET" | "HEAD") && (crate::site::BINARY_EXTENSIONS.contains(&path.rsplit_once('.').map_or("", |(_, e)| e)) || [".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".map", ".svg", ".webmanifest"].iter().any(|e| path.ends_with(e))) {
+    // A file of the site is what serving sends as bytes (`site::is_binary`, its extension in any case) or one of the
+    // texts a page pulls in.
+    } else if matches!(method, "GET" | "HEAD") && (crate::site::is_binary(&path.to_ascii_lowercase()) || [".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".map", ".svg", ".webmanifest"].iter().any(|e| path.ends_with(e))) {
         Class::Asset
     } else {
         Class::Other
@@ -431,18 +433,21 @@ impl Shield {
     /// any other, but nobody is shut out for it. `session`: the member's session token the request carries.
     #[allow(clippy::too_many_arguments)]
     pub fn check(&self, client: &str, session: Option<&str>, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
-        self.check_routed(client, session, method, target, false, false, ua, passed, page_made, now)
+        self.check_routed(client, session, method, target, false, false, false, ua, passed, page_made, now)
     }
 
     /// `check`, told whether a route of a system's back end answers the address (`routed`): such a request is a
     /// call to an API wherever the address lies (`/session/me`, `/graphql`, `/v2/orders`), not a page a visitor
     /// opens. It is counted like any call; a program that is no browser may make it, and it is never sent a
-    /// challenge to solve, which only a browser showing a page could. `own`: a route of the system this request is
-    /// for, on a host that system answers, names this very address (no pattern), so it is that system's own even
-    /// where it looks like a probe (a handed-over site's form posting to `/send.php`, `inbox`); an address only a
-    /// pattern takes (`/api/*`), or one another system names, is not, and stays one (`web::own`).
+    /// challenge to solve, which only a browser showing a page could. `unkeyed`: a call to the key API (`keyed`)
+    /// carries no valid key. It is counted like any other call, as a wrong key on the content API is: in the
+    /// address's minute, shut out with it, and refused while it is out. A wrong key is no reason to keep a way open.
+    /// `own`: a route of the system this request is for, on a host that system answers, names this very address (no
+    /// pattern), so it is that system's own even where it looks like a probe (a handed-over site's form posting to
+    /// `/send.php`, `inbox`); an address only a pattern takes (`/api/*`), or one another system names, is not, and
+    /// stays one (`web::own`).
     #[allow(clippy::too_many_arguments)]
-    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, own: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
+    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, unkeyed: bool, own: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
         let path = target.split('?').next().unwrap_or_default();
         let cross_site = page_made;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,6 +470,7 @@ impl Shield {
         }
         let kind = match class(method, path) {
             Class::Page | Class::Asset if routed => Class::Other,
+            Class::Keyed if unkeyed => Class::Other,
             kind => kind,
         };
         if kind == Class::Free {
@@ -524,8 +530,8 @@ impl Shield {
         let kept = matches!(kind, Class::Keyed | Class::Own);
         let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
         c.seen = now;
-        // The bearer-key API answers nothing without a valid key: an agent working fast there is slowed (429), never
-        // shut out, and a shut-out address keeps it (its key's owner may be publishing). The admin likewise.
+        // The bearer-key API with a valid key: an agent working fast there is slowed (429), never shut out, and a
+        // shut-out address keeps it (its key's owner may be publishing). The admin likewise.
         if c.out(now) && !kept {
             return Verdict::Blocked("out");
         }
@@ -660,13 +666,18 @@ impl Shield {
         true
     }
 
-    /// Whether a request for `path` counts towards `missed` when nothing is there: pages, and files of kinds no
-    /// page pulls in (`/backup.zip`). Not the stylesheets, scripts and images of a page (one page with broken
-    /// images would shut its own visitor out), not the content API or a function (an app asking for a record that
-    /// is gone is no scanner), not the admin's paths.
+    /// Whether a request for `path` counts towards `missed` when nothing is there: pages, and texts no page pulls
+    /// in (`/backup.sql`). Not a file of the site, whatever its kind (one page with broken images would shut its
+    /// own visitor out), not the content API or a function (an app asking for a record that is gone is no scanner),
+    /// not the admin's paths.
     pub fn counts_misses(method: &str, path: &str) -> bool {
         let program = path.starts_with("/api/") || path.split('/').any(|seg| seg == crate::func::DIR);
         matches!(class(method, path), Class::Page | Class::Other) && !program
+    }
+
+    /// Whether `method` on `path` is a call to the bearer-key API, which `check_routed` is told has a valid key or not.
+    pub fn keyed(method: &str, path: &str) -> bool {
+        class(method, path) == Class::Keyed
     }
 
     /// Whether `method` on `path` is a call of the system's own, which a member's session makes theirs (`learn`).

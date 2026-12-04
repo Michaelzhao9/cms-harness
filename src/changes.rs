@@ -1294,6 +1294,9 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         return Err(format!("没有可以发布的改动：{}。", why.join("；")));
     }
     let skipped: Vec<String> = no_right.into_iter().chain(held).collect();
+    // Whoever starts it (the publish page, a schedule, an approved request, a publish with no list), a front end's
+    // page that came in as it was goes live with the setting that says so, or the release is refused whole.
+    crate::site::as_is_along(conn, &chosen)?;
 
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
@@ -1643,10 +1646,11 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
             let def = current_def(conn, &collection)?.ok_or_else(|| format!("记录 {id} 所属的集合“{collection}”没有定义，无法恢复。"))?;
             crate::schema::fit(&def, &doc).map_err(|e| format!("{what}不符合集合“{collection}”现在的定义，没有恢复：{e}"))?
         }
-        // What was stored once goes back whatever its size or extension (a later release stores any). A binary must
+        // What was stored once goes back whatever its size or extension (a later release stores any), checked as a
+        // write of it is now: a page of a front end wrapped as it came is never read as a template. A binary must
         // still be bytes: its base64, or a reference to bytes that are still there.
         Target::File(path) if !crate::site::is_binary(path) => {
-            crate::site::check_file_within(path, doc.as_str().unwrap_or_default(), usize::MAX)?;
+            crate::site::check_written_within(conn, path, doc.as_str().unwrap_or_default(), usize::MAX)?;
             doc
         }
         Target::File(path) => {
@@ -1655,9 +1659,8 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
                 crate::site::Stored::Text(text) if crate::site::decode_binary(&text).is_some_and(|b| !b.is_empty()) => {}
                 crate::site::Stored::Text(_) => return Err(format!("{what}已损坏：不是有效的 base64，没有恢复。")),
                 crate::site::Stored::Blob(b) => {
-                    let kept = conn.system().map(|(home, name)| crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob));
-                    if kept.is_some_and(|at| !at.is_file()) {
-                        return Err(format!("{what}的内容已经不在了（{}/{}），没有恢复。", crate::site::FILES_DIR, b.blob));
+                    if bytes_gone(conn, path, &doc.to_string()) {
+                        return Err(format!("{what}的内容已经不在了或不完整（{}/{}），没有恢复。", crate::site::FILES_DIR, b.blob));
                     }
                 }
             }
@@ -1666,6 +1669,12 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
         _ => doc,
     };
     save_draft(conn, actor, target, &doc, note)
+}
+
+/// Whether a file's stored form `json` names bytes that are not in its system's folder whole.
+pub(crate) fn bytes_gone(conn: &Connection, path: &str, json: &str) -> bool {
+    let Ok(crate::site::Stored::Blob(b)) = crate::site::Stored::parse(path, json) else { return false };
+    conn.system().is_some_and(|(home, name)| std::fs::metadata(crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob)).map(|m| m.len()).ok() != Some(b.size))
 }
 
 /// Undoing a release: what each object it changed was before it, back in the draft, so that publishing undoes the
@@ -1702,7 +1711,13 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
             (Target::File(path), Some(live), Some(doc)) => crate::site::same_content(path, live, doc),
             _ => live == doc,
         };
-        if waiting || stays || !same {
+        // A file whose bytes from before are no longer there whole is left as it is, like one changed since: the
+        // rest of the release still goes back.
+        let gone = match (&target, &prev) {
+            (Target::File(path), Some(prev)) => bytes_gone(&tx, path, prev),
+            _ => false,
+        };
+        if waiting || stays || !same || gone {
             left.push(name);
             continue;
         }
@@ -1757,9 +1772,9 @@ pub fn to_current(conn: &Connection, collection: &str, doc: &Value) -> Result<Va
 /// Puts `content` into the draft of a site file, already checked. Content equal to the live copy drops any draft
 /// or pending deletion instead, so nothing waits to be published. Returns false when nothing changed. Equal is the
 /// same bytes: a binary's base64 is equal to a reference to them (`site::same_content`).
-pub fn stage_file(conn: &Connection, actor: &Actor, path: &str, content: &str, note: &str) -> Result<bool, String> {
+pub fn stage_file<'a>(conn: &Connection, actor: &Actor, path: &str, content: impl Into<crate::site::Put<'a>>, note: &str) -> Result<bool, String> {
     let target = Target::File(path.to_string());
-    let doc = Value::String(content.to_string());
+    let doc = file_doc(conn, path, content.into())?;
     let json = doc.to_string();
     let s = slot(conn, &target)?;
     let (published, draft, deleting) = s.map_or((None, None, false), |s| (s.published, s.draft, s.draft_deleted));
@@ -1784,7 +1799,34 @@ pub fn stage_bytes(conn: &Connection, actor: &Actor, path: &str, bytes: &[u8], n
     use base64::Engine;
     let content = base64::engine::general_purpose::STANDARD.encode(bytes);
     crate::site::check_file(path, &content)?;
-    stage_file(conn, actor, path, &content, note)
+    stage_file(conn, actor, path, crate::site::Put::Bytes(bytes), note)
+}
+
+/// A site file's content as its row holds it. A binary's bytes go beside the database (`blobs::put`), flushed to
+/// the disk before the row that names them is written, where this environment writes them there
+/// (`blobs::on_disk`); else into the row as base64, as every release reads it. Text, and bytes put already, as they
+/// are.
+fn file_doc(conn: &Connection, path: &str, put: crate::site::Put) -> Result<Value, String> {
+    use crate::site::Put;
+    use base64::Engine;
+    let b64 = &base64::engine::general_purpose::STANDARD;
+    let place = conn.system().map(|(home, name)| (crate::blobs::on_disk(&home), crate::site::files_dir(&home, &name)));
+    let disk = place.as_ref().filter(|(on, _)| *on).map(|(_, files)| files);
+    let reference = |b: &crate::site::Blob| serde_json::to_value(b).map_err(|e| e.to_string());
+    let bytes: Vec<u8> = match put {
+        Put::Text(t) if !crate::site::is_binary(path) => return Ok(Value::String(t.to_string())),
+        Put::Text(t) if disk.is_none() => return Ok(Value::String(t.to_string())),
+        Put::Text(t) => crate::site::decode_binary(t).ok_or_else(|| format!("站点文件“{path}”不是有效的 base64。"))?,
+        Put::Bytes(b) if disk.is_none() => return Ok(Value::String(b64.encode(b))),
+        Put::Bytes(b) => b.to_vec(),
+        Put::Blob(b) if disk.is_some() => return reference(b),
+        // Put while this environment wrote bytes beside the database, staged once it no longer does: into the row.
+        Put::Blob(b) => {
+            let files = place.map(|(_, f)| f).ok_or_else(|| format!("站点文件“{path}”的内容不在这个系统里。"))?;
+            return Ok(Value::String(b64.encode(crate::site::Stored::Blob(b.clone()).bytes(path, &files)?)));
+        }
+    };
+    reference(&crate::blobs::put(disk.expect("on disk"), &bytes)?)
 }
 
 pub fn setting_title(key: &str) -> &'static str {

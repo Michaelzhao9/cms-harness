@@ -20,7 +20,7 @@ fn b64(bytes: &[u8]) -> String {
 /// `bytes` put into `sys`'s `site-files` as that release puts them; their reference.
 fn kept(sys: &cms_harness::System, bytes: &[u8]) -> String {
     let hash = hex::encode(Sha256::digest(bytes));
-    let at = cms_harness::site::blob_path(&sys.site_files(), &hash);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     std::fs::write(&at, bytes).unwrap();
     json!({ "blob": hash, "size": bytes.len() }).to_string()
@@ -74,6 +74,13 @@ async fn a_file_stored_by_reference_is_served_listed_and_read() {
     assert_eq!(etag, format!("\"{}\"", &hex::encode(Sha256::digest(&png))[..16]), "the validator its base64 in a row would have");
     assert_eq!(fetch(&app, "/img/a.png", Some(&etag)).await.0, StatusCode::NOT_MODIFIED);
     let (status, headers, body) = fetch(&app, "/docs/Guide.PDF", None).await;
+    // The 304 is the reference's own, decided before a byte is read: no kept answer gives it, and no bytes are
+    // needed for it.
+    let a = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::of(&png));
+    std::fs::rename(&a, a.with_extension("away")).unwrap();
+    sys.cache.clear();
+    assert_eq!(fetch(&app, "/img/a.png", Some(&etag)).await.0, StatusCode::NOT_MODIFIED);
+    std::fs::rename(a.with_extension("away"), &a).unwrap();
     assert_eq!((status, headers[header::CONTENT_TYPE].to_str().unwrap(), body), (StatusCode::OK, "application/pdf", pdf.clone()));
     assert_eq!(fetch(&app, "/", None).await.0, StatusCode::OK);
 
@@ -89,11 +96,17 @@ async fn a_file_stored_by_reference_is_served_listed_and_read() {
     assert!(err(&app, &builder(), "write_site_file", json!({ "path": "docs/new.pdf", "content": b64(&pdf), "note": "x" })).contains("扩展名"));
     assert!(err(&app, &builder(), "write_site_file", json!({ "path": "a.JPG", "content": b64(&pdf), "note": "x" })).contains("扩展名"));
 
-    // Bytes that went missing are an error, not an empty file.
+    // Bytes that went missing, or that are not the length their row says, are not there for a visitor: a few
+    // bytes of "not found" (usually for an `<img>`), not an empty file, not the site's error page.
     let gone = kept(&sys, &picture(100, 16));
     live(&sys, "img/gone.png", &gone);
-    std::fs::remove_file(cms_harness::site::blob_path(&sys.site_files(), serde_json::from_str::<Value>(&gone).unwrap()["blob"].as_str().unwrap())).unwrap();
-    assert_eq!(fetch(&app, "/img/gone.png", None).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::parse(serde_json::from_str::<Value>(&gone).unwrap()["blob"].as_str().unwrap()).unwrap());
+    std::fs::remove_file(&at).unwrap();
+    let (status, headers, body) = fetch(&app, "/img/gone.png", None).await;
+    assert_eq!((status, headers[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::NOT_FOUND, "text/plain; charset=utf-8"));
+    assert!(body.len() < 64, "{}", String::from_utf8_lossy(&body));
+    std::fs::write(&at, picture(99, 16)).unwrap();
+    assert_eq!(fetch(&app, "/img/gone.png", None).await.0, StatusCode::NOT_FOUND, "one byte short");
 }
 
 #[test]
@@ -143,10 +156,14 @@ async fn undo_and_restore_put_a_reference_back() {
     publish_all(&app);
     assert_eq!(fetch(&app, "/a.png", None).await.2, v1);
 
-    // A version whose bytes are gone is not put back.
+    // A version whose bytes are cut short or gone is not put back.
     let id: i64 = sys.conn().query_row("SELECT id FROM versions WHERE target = 'file:a.png' ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap();
     ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": b64(&v2), "note": "x" }));
     publish_all(&app);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::of(&v1));
+    std::fs::OpenOptions::new().write(true).open(&at).unwrap().set_len(1).unwrap();
+    let e = err(&app, &builder(), "restore_version", json!({ "target": "file:a.png", "version_id": id, "note": "x" }));
+    assert!(e.contains("不完整"), "{e}");
     std::fs::remove_dir_all(sys.site_files()).unwrap();
     let e = err(&app, &builder(), "restore_version", json!({ "target": "file:a.png", "version_id": id, "note": "x" }));
     assert!(e.contains("不在了"), "{e}");
@@ -226,8 +243,8 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let elsewhere = common::scratch::root().join(format!("hc-blobs-restore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&elsewhere);
     std::fs::create_dir_all(&elsewhere).unwrap();
-    cms_harness::backup::unpack(&archive, &elsewhere, None).unwrap();
-    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&elsewhere, "site"), &hash);
+    as_reader(|| cms_harness::backup::unpack(std::io::Cursor::new(&archive), &elsewhere, None)).unwrap();
+    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&elsewhere, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     assert_eq!(std::fs::read(&at).unwrap(), png);
 
     // Bytes that are not what their name says are refused, and not put where a file would read them.
@@ -235,13 +252,13 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let _ = std::fs::remove_dir_all(&other);
     std::fs::create_dir_all(&other).unwrap();
     let bad: Vec<(String, Vec<u8>)> = all.into_iter().map(|(n, d)| if n == name { (n, b"not these".to_vec()) } else { (n, d) }).collect();
-    let e = cms_harness::backup::unpack(&zip_of(&bad), &other, None).err().unwrap();
+    let e = as_reader(|| cms_harness::backup::unpack(std::io::Cursor::new(&zip_of(&bad)), &other, None)).err().unwrap();
     assert!(e.contains("对不上"), "{e}");
-    assert!(!cms_harness::site::blob_path(&cms_harness::site::files_dir(&other, "site"), &hash).exists());
+    assert!(!cms_harness::site::blob_path(&cms_harness::site::files_dir(&other, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap()).exists());
     // A name that is not a hash is nothing of ours.
     let mut odd = bad;
     odd.push(("site-files/ab/not-a-hash".into(), b"x".to_vec()));
-    assert!(cms_harness::backup::unpack(&zip_of(&odd), &other, None).err().unwrap().contains("不认识"));
+    assert!(cms_harness::backup::unpack(std::io::Cursor::new(&zip_of(&odd)), &other, None).err().unwrap().contains("不认识"));
     let _ = std::fs::remove_dir_all(&elsewhere);
     let _ = std::fs::remove_dir_all(&other);
 }
@@ -258,7 +275,7 @@ async fn a_moved_end_takes_the_bytes_of_its_files_along() {
     live(&sys, "b/logo.png", &kept(&sys, &png));
     ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "拆出去" }));
     let staff = app.system("staff").unwrap();
-    assert!(cms_harness::site::blob_path(&staff.site_files(), &hex::encode(Sha256::digest(&png))).is_file());
+    assert!(cms_harness::site::blob_path(&staff.site_files(), &cms_harness::site::BlobHash::of(&png)).is_file());
     let (status, _, body) = fetch(&app, "/b/logo.png", None).await;
     assert_eq!((status, body), (StatusCode::OK, png));
 }
@@ -310,4 +327,87 @@ fn this_release_stores_files_as_the_previous_one_reads_them() {
         assert!(serde_json::from_str::<String>(json).is_ok(), "the previous release reads every one as a string: {json}");
     }
     assert!(!app.site().site_files().exists(), "nothing written beside the database");
+}
+
+#[tokio::test]
+async fn a_move_takes_bytes_only_a_version_names_and_a_failed_one_leaves_nothing() {
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "b", "title": "乙", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "b/index.html", "content": "<h1>乙</h1>", "note": "x" }));
+    publish_all(&app);
+    let sys = app.site();
+    let (old, now) = (picture(2600, 12), picture(2700, 13));
+    live(&sys, "b/logo.png", &kept(&sys, &now));
+    // Only an old version names these bytes.
+    sys.conn()
+        .execute("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES ((SELECT max(id) FROM releases), 'file:b/logo.png', ?1, ?2, 't', 't')", params![kept(&sys, &now), kept(&sys, &old)])
+        .unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "staff", "title": "员工", "note": "x" }));
+    let staff = app.system("staff").unwrap();
+    let there = |b: &[u8]| cms_harness::site::blob_path(&staff.site_files(), &cms_harness::site::BlobHash::of(b));
+    // A folder that cannot take the bytes: the move fails whole, and nothing is left under a name there.
+    std::fs::create_dir_all(staff.site_files()).unwrap();
+    std::fs::write(staff.site_files().join(".tmp"), b"in the way").unwrap();
+    let e = err(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "confirm": "b", "note": "x" }));
+    assert!(e.contains("一样"), "{e}");
+    assert!(!there(&now).exists() && !there(&old).exists());
+    assert_eq!(fetch(&app, "/b/logo.png", None).await.2, now);
+    std::fs::remove_file(staff.site_files().join(".tmp")).unwrap();
+    ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "confirm": "b", "note": "x" }));
+    assert_eq!((std::fs::read(there(&now)).unwrap(), std::fs::read(there(&old)).unwrap()), (now, old));
+}
+
+#[tokio::test]
+async fn a_move_keeps_the_whole_copy_the_target_has_over_one_as_long_from_here() {
+    let app = pooled_app();
+    open_floor(&app);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "b", "title": "乙", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "b/index.html", "content": "<h1>乙</h1>", "note": "x" }));
+    // An earlier logo, kept in the history only.
+    let (old, new) = (picture(2500, 12), picture(2500, 13));
+    for png in [&old, &new] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": "b/logo.png", "content": b64(png), "note": "x" }));
+        publish_all(&app);
+    }
+    ok(&app, &builder(), "create_system", json!({ "name": "staff", "title": "员工", "note": "x" }));
+    let (sys, staff) = (app.site(), app.system("staff").unwrap());
+    kept(&staff, &old);
+    // Here its bytes went bad and kept their length (a backup leaves out what only the history names, and says so);
+    // there they are whole, and stay so.
+    let hash = cms_harness::site::BlobHash::of(&old);
+    std::fs::write(cms_harness::site::blob_path(&sys.site_files(), &hash), vec![0u8; old.len()]).unwrap();
+    ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "confirm": "b", "note": "x" }));
+    assert!(std::fs::read(cms_harness::site::blob_path(&staff.site_files(), &hash)).unwrap() == old);
+    let (status, _, body) = fetch(&app, "/b/logo.png", None).await;
+    assert_eq!((status, body == new), (StatusCode::OK, true));
+}
+
+/// What a stop left, put right by the tick: bytes a sweep had taken aside and not yet put back go back on the next
+/// tick, however recent the last sweep was (the first tick is as the server starts); an archive the settings page
+/// was taking in, untouched for a day, goes with the next sweep, and one still coming stays.
+#[test]
+fn what_a_stopped_sweep_or_restore_left_is_put_right_by_the_tick() {
+    let app = pooled_app();
+    open_floor(&app);
+    let sys = app.site();
+    let files = sys.site_files();
+    let bytes = b"bytes a row names".to_vec();
+    let hash = cms_harness::site::BlobHash::of(&bytes);
+    std::fs::create_dir_all(files.join(".tmp")).unwrap();
+    let aside = files.join(".tmp").join(format!("swept-{hash}-0123456789abcdef"));
+    std::fs::write(&aside, &bytes).unwrap();
+    // A sweep just ran: the next whole one is an hour off.
+    std::fs::write(files.join(".swept"), b"").unwrap();
+    let (old, new) = (app.data_dir.join(".restore-00ff.zip"), app.data_dir.join(".restore-11ee.zip"));
+    std::fs::write(&old, b"PK").unwrap();
+    std::fs::File::options().append(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600)).unwrap();
+    std::fs::write(&new, b"PK").unwrap();
+    cms_harness::blobs::sweep(&sys).unwrap();
+    assert_eq!(std::fs::read(cms_harness::site::blob_path(&files, &hash)).unwrap(), bytes, "put back");
+    assert!(!aside.exists());
+    std::fs::remove_file(files.join(".swept")).unwrap();
+    cms_harness::blobs::sweep(&sys).unwrap();
+    assert!(!old.exists() && new.exists(), "a day untouched goes, one still coming stays");
 }

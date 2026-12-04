@@ -61,7 +61,7 @@ fn a_whole_backup_brings_each_system_s_own_data_back_and_sets_aside_what_it_repl
 
     on_app(&app, "shop", "INSERT INTO p(name) VALUES ('备份之后');");
     on_app(&app, "site", "DELETE FROM p;");
-    backup::restore_live(&app, &bytes).unwrap();
+    backup::restore_live(&app, std::io::Cursor::new(&bytes)).unwrap();
     assert_eq!((names(&app, "shop"), names(&app, "site")), (vec!["鼓".to_string()], vec!["站".to_string()]));
     // What it replaced is beside it, whole.
     let set = aside(&dir, "shop");
@@ -81,7 +81,7 @@ fn one_system_s_backup_brings_its_own_data_back() {
     backup::export_system(&app, &app.system("shop").unwrap(), &mut out).unwrap();
     let bytes = out.into_inner();
     on_app(&app, "shop", "UPDATE p SET name = '改了';");
-    backup::restore_system_live(&app, "shop", &bytes).unwrap();
+    backup::restore_system_live(&app, "shop", std::io::Cursor::new(&bytes)).unwrap();
     assert_eq!(names(&app, "shop"), ["鼓"]);
     assert_eq!(aside(&dir, "shop").len(), 1);
 }
@@ -108,7 +108,7 @@ fn an_older_archive_without_own_data_restores_and_sets_the_current_one_aside() {
     let older = older.finish().unwrap().into_inner();
     assert!(!entries(&older).iter().any(|n| n.ends_with("app.db")));
     on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('之后');");
-    backup::restore_system_live(&app, "shop", &older).unwrap();
+    backup::restore_system_live(&app, "shop", std::io::Cursor::new(&older)).unwrap();
     assert!(names(&app, "shop").is_empty(), "the data is of the archive's moment: it had none");
     assert_eq!(aside(&dir, "shop").len(), 1, "what was there is kept");
 }
@@ -122,7 +122,7 @@ fn a_deleted_system_comes_back_with_its_own_data() {
     let saved = dir.join("backups").join(out["backup"].as_str().unwrap());
     let bytes = std::fs::read(&saved).unwrap();
     assert!(entries(&bytes).contains(&"systems/shop/app.db".into()));
-    backup::restore_system_live(&app, "shop", &bytes).unwrap();
+    backup::restore_system_live(&app, "shop", std::io::Cursor::new(&bytes)).unwrap();
     assert_eq!(names(&app, "shop"), ["鼓"]);
 }
 
@@ -205,4 +205,20 @@ fn migrations_are_applied_all_or_none_after_the_data_is_copied_aside() {
     migration("003-half.sql", "ALTER TABLE p ADD COLUMN half TEXT; COMMIT;");
     assert!(err(&app, &b, "publish", json!({ "system": "shop", "note": "x" })).contains("COMMIT"));
     assert!(!raw().has_column("p", "half").unwrap());
+}
+
+#[test]
+fn delete_and_move_refuse_in_words_when_their_backup_cannot_be_taken() {
+    let (app, dir) = server();
+    ok(&app, &builder(), "set_end", json!({ "name": "b", "title": "乙", "note": "x" }));
+    // Where backups go is taken by a file: none can be written there.
+    std::fs::write(dir.join("backups"), b"not a folder").unwrap();
+    let e = err(&app, &builder(), "delete_system", json!({ "name": "shop", "confirm": "shop", "note": "x" }));
+    assert!(e.contains("没有删") && e.contains("备份"), "{e}");
+    assert!(app.system("shop").is_some() && dir.join("systems/shop").exists(), "nothing of it went");
+    let e = err(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x" }));
+    assert!(e.contains("没有挪") && e.contains("备份"), "{e}");
+    assert!(app.system("staff").is_none() && !dir.join("systems/staff").exists(), "nothing was made for it");
+    let ends: Vec<String> = ok(&app, &reader(), "list_ends", json!({})).as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+    assert!(ends.contains(&"b".to_string()), "{ends:?}");
 }

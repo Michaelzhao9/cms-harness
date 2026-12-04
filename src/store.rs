@@ -303,10 +303,20 @@ pub struct Environment {
 /// `systems/site/data.db`. An environment from before systems (one database at `old`) is converted first
 /// (`convert_old`).
 pub fn open_environment(data: &Path, old: &Path) -> Result<Environment, String> {
+    open_environment_as(data, old, &crate::upgrade::me())
+}
+
+/// `open_environment` by the program of version `me`. A data folder it makes now (no ledger, no database from
+/// before) was never run by anything older: it cannot go back below `me` (`upgrade::made`).
+pub fn open_environment_as(data: &Path, old: &Path, me: &str) -> Result<Environment, String> {
     let site_file = system_file(data, "site");
+    let new = !ledger_file(data).exists() && !old.is_file();
     convert_old(data, old)?;
     let ledger = ledger_file(data);
     let ledger = open_ledger(&ledger.to_string_lossy()).map_err(|e| format!("打不开账本 {}：{e}", ledger.display()))?;
+    if new {
+        crate::upgrade::made(data, me)?;
+    }
     private_dir(site_file.parent().unwrap_or(data)).map_err(|e| format!("创建数据目录失败：{e}"))?;
     let site = open(&site_file.to_string_lossy()).map_err(|e| e.to_string())?;
     Ok(Environment { ledger, site })

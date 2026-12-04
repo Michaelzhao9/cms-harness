@@ -339,8 +339,13 @@ fn requests_shaped_like_an_attack_are_refused_and_three_shut_the_client_out() {
 #[test]
 fn asking_for_one_missing_address_after_another_is_a_scan() {
     let (s, t) = (Shield::default(), Instant::now());
-    assert!(Shield::counts_misses("GET", "/old-page") && Shield::counts_misses("GET", "/backup.zip"));
+    assert!(Shield::counts_misses("GET", "/old-page") && Shield::counts_misses("GET", "/backup.sql") && Shield::counts_misses("GET", "/notes.txt"));
     assert!(!Shield::counts_misses("GET", "/img/gone.png") && !Shield::counts_misses("GET", "/api/v1/content/news/9") && !Shield::counts_misses("GET", "/admin/x"));
+    // Any kind of file serving sends as bytes, its extension in any case, is a file of the site: every extension
+    // that is not a text one, a scanner's guesses at archives and configs included.
+    for file in ["/gallery/IMG_0001.JPG", "/docs/Guide.PDF", "/audio/a.mp3", "/backup.zip", "/site.tar.gz", "/db.bak", "/config.yml", "/web.config"] {
+        assert!(!Shield::counts_misses("GET", file), "{file}");
+    }
     get(&s, "1.1.1.1", "/a", CHROME, t);
     for i in 0..30 {
         assert!(!s.missed("1.1.1.1", t), "miss {i}: a dead link now and then is no scan");
@@ -498,7 +503,7 @@ async fn twenty_members_in_one_office_call_their_functions_through_the_door() {
 #[test]
 fn an_address_a_route_answers_is_a_call_and_not_a_page() {
     let (s, t) = (Shield::default(), Instant::now());
-    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, false, ua, None, false, at);
+    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, false, false, ua, None, false, at);
     // A program may ask it, as it may ask anything under /api: an app, another server, a script.
     for ua in ["curl/8.4.0", "python-requests/2.32", "axios/1.7.2", "okhttp/4.12.0", "Go-http-client/2.0"] {
         assert!(matches!(get(&s, ua, "/session/me", ua, t), Verdict::Blocked(_)) || ua.starts_with("okhttp"), "{ua}: unrouted, the same address is a page");
@@ -542,6 +547,68 @@ async fn a_route_outside_api_answers_a_program_as_soon_as_it_is_published() {
     ok(&app, &b, "write_site_file", serde_json::json!({ "path": "_server/routes.json", "content": "[]", "note": "t" }));
     publish_all(&app);
     assert_eq!(fetch(&app, "/session/me", "curl/8.4.0").await.0, StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn a_zip_sent_in_parts_through_the_key_api_is_not_taken_for_a_flood() {
+    let (s, now) = (Shield::default(), Instant::now());
+    let id = "0123456789abcdef0123456789abcdef";
+    // A big zip on a fast line: hundreds of 16 MiB parts in a minute, then the wrap.
+    for at in 0..600u64 {
+        let v = s.check("203.0.113.9", None, "PUT", &format!("/api/v1/uploads/{id}?at={}", at << 24), "", None, false, now);
+        assert_eq!(v, Verdict::Pass, "part {at}");
+    }
+    assert_eq!(s.check("203.0.113.9", None, "POST", "/api/v1/ends/wrap?upload=x", "", None, false, now), Verdict::Pass);
+    // The site's pages are still open to the one who sent them.
+    assert_eq!(get(&s, "203.0.113.9", "/", CHROME, now), Verdict::Pass);
+}
+
+#[test]
+fn a_gallery_of_pictures_in_capitals_is_counted_as_the_sites_files() {
+    let (s, t) = (Shield::default(), Instant::now());
+    // Five pages of 50 pictures in a minute, each revalidated: over a page's 240, well under a file's 2,400.
+    for i in 0..300 {
+        assert_eq!(get(&s, "3.3.3.3", &format!("/gallery/IMG_{i:04}.JPG"), CHROME, t), Verdict::Pass, "picture {i}");
+    }
+}
+
+/// A request from `peer` through the whole door, with `key` as its bearer key (or none).
+async fn from(app: &cms_harness::Shared, peer: &str, req: axum::http::request::Builder, key: Option<&str>) -> StatusCode {
+    let req = match key {
+        Some(k) => req.header(header::AUTHORIZATION, format!("Bearer {k}")),
+        None => req,
+    };
+    let mut req = req.header(header::USER_AGENT, CHROME).body(axum::body::Body::from("{}")).unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(format!("{peer}:50000").parse::<std::net::SocketAddr>().unwrap()));
+    cms_harness::api::router(app.clone()).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn a_call_to_the_key_api_without_a_valid_key_counts_as_any_other_and_can_shut_the_address_out() {
+    let limit = Config::default().per_minute;
+    // A minute of wrong and missing keys is the address's minute, as on the content API: not the key API's five.
+    let (one, two) = (app(), app());
+    let app = one;
+    let k = key(&app, &[cms_harness::auth::Scope::Structure]);
+    let peer = "203.0.113.7";
+    for i in 0..limit {
+        let key = if i % 2 == 0 { Some("hc_not_a_key") } else { None };
+        assert_eq!(from(&app, peer, Request::post("/api/v1/ends/wrap?end=x&note=x"), key).await, StatusCode::UNAUTHORIZED, "call {i}");
+    }
+    assert_eq!(from(&app, peer, Request::post("/api/v1/uploads"), Some("hc_not_a_key")).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(from(&app, peer, Request::get("/"), None).await, StatusCode::TOO_MANY_REQUESTS, "the pages share that minute");
+    assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), Some(&k)).await, StatusCode::OK, "a valid key keeps its own count");
+    // Shaped like an attack, three of them shut the address out, as anywhere else.
+    let app = two;
+    let k = key(&app, &[cms_harness::auth::Scope::Structure]);
+    let peer = "203.0.113.8";
+    for _ in 0..3 {
+        assert_eq!(from(&app, peer, Request::post("/api/v1/ends/wrap?end=x&note=%3Cscript%3E"), Some("hc_not_a_key")).await, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(from(&app, peer, Request::get("/"), None).await, StatusCode::FORBIDDEN, "shut out");
+    assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), None).await, StatusCode::FORBIDDEN, "the key API too, without a key");
+    assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), Some(&k)).await, StatusCode::OK, "a valid key still gets through");
+    assert_eq!(from(&app, "203.0.113.9", Request::get("/"), None).await, StatusCode::OK, "nobody else is");
 }
 
 /// A POST from `client` to `path` on `host`, as a browser sends a form.

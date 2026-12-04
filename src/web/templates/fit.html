@@ -13,11 +13,15 @@
 <div class="page env fit">
 <p class="cfg-of"><a href="{{ ("/admin/e/" ~ end.name ~ "/basics") if end.name else "/admin/basics" }}">{{ end.title if end.name else ("网站"|t) }} · {{ "配置"|t }}</a></p>
 <h1>{{ "适配情况"|t }}</h1>
-<p class="lede">{% if check.ok %}{{ "它在草稿里已经能照原样工作。"|t }}{% else %}{{ "它还有地方要补，补完才能照原样工作。"|t }}{% endif %} <code>{{ end.path }}</code></p>
+<p class="lede">{% if check.finished == false %}{{ "还在检查它：项目很大，检查还没做完。"|t }}{% elif check.ok %}{{ "它在草稿里已经能照原样工作。"|t }}{% else %}{{ "它还有地方要补，补完才能照原样工作。"|t }}{% endif %} <code>{{ end.path }}</code></p>
 
 <section aria-labelledby="fit-left">
 <h2 id="fit-left">{{ "还差什么"|t }}</h2>
-{% if check.problems -%}
+{% if check.finished == false -%}
+<p class="by"><a href="/admin/env/fit?end={{ end.name }}">{{ "过一会儿再看适配情况"|t }}</a></p>
+{%- elif check.error -%}
+<p class="by">{{ check.error }}</p>
+{%- elif check.problems -%}
 <ul class="went">
 {% for p in check.problems -%}
 <li><span class="grow"><span class="name">{{ kinds[p.kind]|t }}</span><span class="by"><span class="mono">{{ p.at }}</span> · {{ p.file }}</span>{% if hints[p.kind] %}<span class="by hint">{{ hints[p.kind]|t }}</span>{% endif %}</span></li>

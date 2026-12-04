@@ -156,7 +156,8 @@ impl Ops {
         now.saturating_duration_since(self.started).as_secs() / SLOT_SECS
     }
 
-    /// One request answered: for `path`, with `status`, `bytes` of body (0 when it streams), after `took`.
+    /// One request answered: for `path`, with `status`, `bytes` of body (0 when it streams: `sent` adds those
+    /// once they have gone), after `took`.
     pub fn record(&self, path: &str, status: u16, bytes: u64, took: Duration, now: Instant) {
         let at = self.slot_at(now);
         let micros = took.as_micros().min(u64::MAX as u128) as u64;
@@ -177,6 +178,15 @@ impl Ops {
         e.n = e.n.saturating_add(1);
         e.c5 = e.c5.saturating_add((status >= 500) as u32);
         e.micros = e.micros.saturating_add(micros);
+    }
+
+    /// The bytes of a body that streamed, counted as they were sent, added once it is over.
+    pub fn sent(&self, bytes: u64, now: Instant) {
+        let at = self.slot_at(now);
+        let mut st = self.lock();
+        let s = st.all.slot(at);
+        s.bytes = s.bytes.saturating_add(bytes);
+        st.bytes = st.bytes.saturating_add(bytes);
     }
 
     /// One request the shield stopped, and why (its event kind).

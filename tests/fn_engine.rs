@@ -110,7 +110,7 @@ async fn after_a_restore_a_function_is_the_one_the_restored_database_has() {
     file(&app, "_fn/v.js", "export default () => 2");
     publish_all(&app);
     assert_eq!(get(&app, "/_fn/v", None).await.2, json!(2));
-    cms_harness::backup::restore_live(&app, &backup.into_inner()).unwrap();
+    cms_harness::backup::restore_live(&app, std::io::Cursor::new(&backup.into_inner())).unwrap();
     // Published once more since the backup, as the 2 was: the counters stand where they stood for the 2, but what
     // they count now is another file.
     file(&app, "_fn/v.js", "export default () => 3");

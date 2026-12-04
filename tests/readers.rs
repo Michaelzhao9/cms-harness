@@ -304,7 +304,7 @@ async fn after_a_restore_readers_read_the_restored_database() {
     // Readers are open, and have read the database that is about to go.
     assert!(fetch(&app, "/").await.2.contains("After the backup"));
     assert!(fetch(&app, "/api/v1/content/news").await.2.contains("After the backup"));
-    cms_harness::backup::restore_live(&app, &backup.into_inner()).unwrap();
+    cms_harness::backup::restore_live(&app, std::io::Cursor::new(&backup.into_inner())).unwrap();
     for path in ["/", "/api/v1/content/news", "/api/v1/search?q=news"] {
         let (_, _, body) = fetch(&app, path).await;
         assert!(body.contains("First news") && !body.contains("After the backup"), "{path}: {body}");

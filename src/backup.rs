@@ -39,10 +39,6 @@ fn files_entry(name: &str) -> String {
     if name == SITE { format!("{}/", crate::site::FILES_DIR) } else { format!("systems/{name}/{}/", crate::site::FILES_DIR) }
 }
 
-/// The largest archive a restore reads, and the most it may unpack to.
-pub const MAX_ARCHIVE: usize = 1 << 30;
-const MAX_UNPACKED: u64 = 8 << 30;
-
 /// One system as an archive holds it.
 pub struct Part<'a> {
     pub name: &'a str,
@@ -56,6 +52,12 @@ pub struct Part<'a> {
 /// Writes an archive to `out`: the `ledger` when there is one (a whole backup), and each of `parts` with its own
 /// data (`appdata`, in the environment whose data folder is `data_dir`) when it has some.
 pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
+    write_with(ledger, parts, data_dir, Archive::new(out), false)
+}
+
+/// `write`. `as_is`: the copy a restore takes of what is there before it, which bytes already broken do not stop
+/// (the restore is how they come back); they are left out of it and said in the log.
+fn write_with<W: Write + Seek>(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, archive: Archive<W>, as_is: bool) -> Result<(), String> {
     let mut dbs: Vec<(String, PathBuf)> = vec![];
     let result = (|| {
         if let Some(l) = ledger {
@@ -77,9 +79,15 @@ pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: 
             }
         }
         let uploads: Vec<(String, PathBuf)> = parts.iter().map(|p| (uploads_entry(p.name), p.uploads.clone())).collect();
-        let files: Vec<(String, PathBuf)> = parts.iter().map(|p| (files_entry(p.name), p.files.clone())).collect();
+        // The bytes of site files the copied databases name, and only those: what nothing names is no part of it.
+        let mut files = vec![];
+        for p in parts {
+            let db = dbs.iter().find(|(n, _)| *n == db_entry(p.name)).map(|(_, db)| db).ok_or_else(|| format!("写备份失败：系统“{}”的数据库没有复制下来。", p.name))?;
+            let copied = Connection::open(db.to_str().unwrap_or_default()).map_err(|e| format!("读取复制的数据库失败：{e}"))?;
+            files.push(named_in(&copied, p.name, &p.files)?);
+        }
         let systems: Vec<serde_json::Value> = parts.iter().map(|p| serde_json::json!({ "name": p.name, "title": p.title })).collect();
-        write_zip(&dbs, 2, &uploads, &files, systems, out)
+        archive.finish(&dbs, 2, &uploads, &files, systems, as_is)
     })();
     for (_, tmp) in &dbs {
         remove_db(tmp);
@@ -90,7 +98,11 @@ pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: 
 /// The whole backup of an environment that is its `ledger` and system `site` alone, its uploads under
 /// `data_dir/uploads`.
 pub fn export(ledger: &Connection, site: &Connection, data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
-    write(Some(ledger), &[Part { name: SITE, title: SITE, conn: site, uploads: data_dir.join("uploads"), files: crate::site::files_dir(data_dir, SITE) }], data_dir, out)
+    write(Some(ledger), &[site_part(site, data_dir)], data_dir, out)
+}
+
+fn site_part<'a>(site: &'a Connection, data_dir: &Path) -> Part<'a> {
+    Part { name: SITE, title: SITE, conn: site, uploads: data_dir.join("uploads"), files: crate::site::files_dir(data_dir, SITE) }
 }
 
 /// The backup taken before an environment from before systems is converted (`store::convert_old`): its one
@@ -103,7 +115,7 @@ pub fn save_old(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
     let written = save_db(conn, &tmp).and_then(|()| {
         let file = crate::store::private_file(&path).map_err(|e| format!("写备份失败：{e}"))?;
-        write_zip(&[(OLD.into(), tmp.clone())], 1, &[("uploads/".into(), data_dir.join("uploads"))], &[], vec![], file)
+        Archive::new(file).finish(&[(OLD.into(), tmp.clone())], 1, &[("uploads/".into(), data_dir.join("uploads"))], &[], vec![], false)
     });
     remove_db(&tmp);
     if written.is_err() {
@@ -193,55 +205,144 @@ fn own(system: &crate::System) -> crate::db::Result<Option<Connection>> {
 /// The archive: `backup.json` (`format` 1 is one database as `harness.db`, 2 the ledger and the systems, with the
 /// systems' names and titles), the databases under their names, then the uploads, each folder under its name, then
 /// the bytes of site files stored by reference (`files`), each folder under its name.
-fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf)], files: &[(String, PathBuf)], systems: Vec<serde_json::Value>, out: impl Write + Seek) -> Result<(), String> {
-    let fail = |e: &dyn std::fmt::Display| format!("写备份失败：{e}");
-    let mut zip = zip::ZipWriter::new(out);
-    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
-    let manifest = serde_json::json!({ "format": format, "app": "cms-harness", "version": env!("CARGO_PKG_VERSION"),
-        "created_at": chrono_now(), "whole": dbs.iter().any(|(n, _)| n == LEDGER || n == OLD), "systems": systems });
-    zip.start_file("backup.json", opts).map_err(|e| fail(&e))?;
-    zip.write_all(serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes()).map_err(|e| fail(&e))?;
-    for (name, db) in dbs {
-        zip.start_file(name.as_str(), opts).map_err(|e| fail(&e))?;
-        std::io::copy(&mut std::fs::File::open(db).map_err(|e| fail(&e))?, &mut zip).map_err(|e| fail(&e))?;
+/// One system's bytes of site files an archive holds: those its copied database names (`blobs::namers`), each with
+/// a site file that names it and whether that file's live copy or draft does.
+struct Named<'a> {
+    at: String,
+    system: &'a str,
+    dir: PathBuf,
+    hashes: Vec<(crate::site::BlobHash, String, bool)>,
+}
+
+/// A writer that takes the SHA-256 of what goes through it.
+struct Hashing<W>(W, sha2::Sha256);
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.0.write(buf)?;
+        self.1.update(&buf[..n]);
+        Ok(n)
     }
-    // Uploads are already compressed images and PDFs: stored as they are.
-    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
-    for (at, uploads) in uploads {
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// What of system `name`'s site files' bytes (in `dir`) the rows of `conn` name (`blobs::namers`): each once, with a
+/// file that names it, a live copy or draft first.
+fn named_in<'a>(conn: &Connection, name: &'a str, dir: &Path) -> Result<Named<'a>, String> {
+    let mut by: std::collections::BTreeMap<crate::site::BlobHash, (String, bool)> = Default::default();
+    for n in crate::blobs::namers(conn)? {
+        let had = by.entry(n.blob.blob).or_insert((n.path.clone(), n.current));
+        if n.current && !had.1 {
+            *had = (n.path, true);
+        }
+    }
+    Ok(Named { at: files_entry(name), system: name, dir: dir.to_path_buf(), hashes: by.into_iter().map(|(h, (path, current))| (h, path, current)).collect() })
+}
+
+fn fail(e: &dyn std::fmt::Display) -> String {
+    format!("写备份失败：{e}")
+}
+
+/// A backup being written. Uploads and the bytes of site files may go in first (`pack`), and each goes in once: a
+/// restore packs them before it takes the writers, and once it holds them only its databases and what came since.
+/// They never change under their names, and one that went since stays in the backup taken before, as a file
+/// nobody named.
+struct Archive<W: Write + Seek> {
+    zip: zip::ZipWriter<W>,
+    packed: std::collections::HashSet<String>,
+}
+
+impl<W: Write + Seek> Archive<W> {
+    fn new(out: W) -> Self {
+        Archive { zip: zip::ZipWriter::new(out), packed: Default::default() }
+    }
+
+    /// The manifest and the databases, then the uploads and bytes not packed yet; the archive is then whole.
+    fn finish(mut self, dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf)], files: &[Named], systems: Vec<serde_json::Value>, as_is: bool) -> Result<(), String> {
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
+        let manifest = serde_json::json!({ "format": format, "app": "cms-harness", "version": env!("CARGO_PKG_VERSION"),
+            "created_at": chrono_now(), "whole": dbs.iter().any(|(n, _)| n == LEDGER || n == OLD), "systems": systems });
+        self.zip.start_file("backup.json", opts).map_err(|e| fail(&e))?;
+        self.zip.write_all(serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes()).map_err(|e| fail(&e))?;
+        for (name, db) in dbs {
+            self.zip.start_file(name.as_str(), opts).map_err(|e| fail(&e))?;
+            std::io::copy(&mut std::fs::File::open(db).map_err(|e| fail(&e))?, &mut self.zip).map_err(|e| fail(&e))?;
+        }
+        self.pack(uploads, files, as_is)?;
+        self.zip.finish().map_err(|e| fail(&e))?;
+        Ok(())
+    }
+
+    /// The uploads of each folder of `uploads` and the bytes `files` name, those not in yet.
+    fn pack(&mut self, uploads: &[(String, PathBuf)], files: &[Named], as_is: bool) -> Result<(), String> {
+        let zip = &mut self.zip;
+        // Uploads are already compressed images and PDFs: stored as they are.
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+        for (at, uploads) in uploads {
         // The site's files, then members' own (`m/`).
         for (dir, under) in [(uploads.to_path_buf(), String::new()), (uploads.join(crate::media::MEMBER_DIR), format!("{}/", crate::media::MEMBER_DIR))] {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             let mut names: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| upload_name_ok(n)).collect();
             names.sort();
             for name in names {
-                zip.start_file(format!("{at}{under}{name}"), stored).map_err(|e| fail(&e))?;
-                std::io::copy(&mut std::fs::File::open(dir.join(&name)).map_err(|e| fail(&e))?, &mut zip).map_err(|e| fail(&e))?;
+                let entry = format!("{at}{under}{name}");
+                if !self.packed.insert(entry.clone()) {
+                    continue;
+                }
+                zip.start_file(entry, stored).map_err(|e| fail(&e))?;
+                std::io::copy(&mut std::fs::File::open(dir.join(&name)).map_err(|e| fail(&e))?, zip).map_err(|e| fail(&e))?;
             }
         }
     }
-    for (at, dir) in files {
-        let Ok(folders) = std::fs::read_dir(dir) else { continue };
-        let mut folders: Vec<String> = folders.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
-        folders.sort();
-        for folder in folders {
-            let Ok(entries) = std::fs::read_dir(dir.join(&folder)) else { continue };
-            let mut names: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| blob_name_ok(&format!("{folder}/{n}")).is_some()).collect();
-            names.sort();
-            for name in names {
-                zip.start_file(format!("{at}{folder}/{name}"), stored).map_err(|e| fail(&e))?;
-                std::io::copy(&mut std::fs::File::open(dir.join(&folder).join(&name)).map_err(|e| fail(&e))?, &mut zip).map_err(|e| fail(&e))?;
+    // Each is read whole into the archive and its hash checked as it goes: bytes that a file's live copy or draft
+    // names and that are missing, or are not what their name says, stop the backup and are named, rather than
+    // giving an archive that restores a file with nothing behind it, or one no clean machine accepts. Bytes only an
+    // earlier version or a hand edit names are left out and said in the log: nobody can put them back, and they
+    // must not stop every backup after. So are any in the copy a restore takes first (`as_is`).
+    for f in files {
+        for (hash, by, current) in &f.hashes {
+            use sha2::Digest;
+            let name = format!("{}{}/{hash}", f.at, &hash.as_str()[..2]);
+            if !self.packed.insert(name.clone()) {
+                continue;
             }
+            // (why, whether its entry was begun)
+            let packed: Result<(), (String, bool)> = match std::fs::File::open(crate::site::blob_path(&f.dir, hash)) {
+                Err(e) => Err((format!("读不出来：{e}"), false)),
+                Ok(mut file) => {
+                    zip.start_file(name, stored).map_err(|e| fail(&e))?;
+                    let mut into = Hashing(&mut *zip, Default::default());
+                    match std::io::copy(&mut file, &mut into) {
+                        Err(e) => Err((format!("读不出来：{e}"), true)),
+                        Ok(_) if hex::encode(into.1.finalize()) != hash.as_str() => Err(("和它的名字对不上，已经坏了".into(), true)),
+                        Ok(_) => Ok(()),
+                    }
+                }
+            };
+            let Err((why, begun)) = packed else { continue };
+            let said = format!("系统“{}”的站点文件“{by}”的内容（{}/{}/{hash}）{why}", f.system, crate::site::FILES_DIR, &hash.as_str()[..2]);
+            if *current && !as_is {
+                return Err(format!("备份没有写成：{said}。重新上传这个文件，或者删掉它并发布，再备份。"));
+            }
+            if begun {
+                zip.abort_file().map_err(|e| fail(&e))?;
+            }
+            eprintln!("备份里没有带上{said}。");
         }
     }
-    zip.finish().map_err(|e| fail(&e))?;
     Ok(())
+    }
 }
 
 /// `<first two characters>/<sha256>`: where `site::blob_path` keeps bytes. The hash of a file is checked when it
 /// is restored.
-fn blob_name_ok(name: &str) -> Option<&str> {
+fn blob_name_ok(name: &str) -> Option<crate::site::BlobHash> {
     let (folder, hash) = name.split_once('/')?;
-    (crate::site::is_hash(hash) && hash.starts_with(folder) && folder.len() == 2).then_some(hash)
+    crate::site::BlobHash::parse(hash).filter(|_| hash.starts_with(folder) && folder.len() == 2)
 }
 
 /// Names the media store gives files: hex, a dot, a short extension. Anything else is not ours.
@@ -273,11 +374,23 @@ pub struct Unpacked {
     systems: Vec<(String, String, PathBuf)>,
     /// The own data (`appdata`) of those systems of it that have some, by name.
     apps: Vec<(String, PathBuf)>,
+    /// A system of it whose rows name bytes beside the database, where binaries go into rows now.
+    needs_reader: Option<String>,
 }
 
 impl Unpacked {
     fn remove(&self) {
         self.ledger.iter().chain(self.systems.iter().map(|(_, _, f)| f)).chain(self.apps.iter().map(|(_, f)| f)).for_each(|f| remove_db(f));
+    }
+
+    /// Called just before the first database of it is put in, once nothing else can refuse the restore: when its
+    /// rows name bytes beside the database (`needs_reader`), no release before the first that reads them
+    /// (`blobs::FIRST_READER`) may run here from now on. A restore that is refused leaves the floor as it was.
+    fn keep_out_older(&self, data_dir: &Path) -> Result<(), String> {
+        let Some(sys) = &self.needs_reader else { return Ok(()) };
+        crate::upgrade::raise_floor(data_dir, crate::blobs::FIRST_READER).map_err(|e| format!("{e}没有恢复。"))?;
+        eprintln!("restore: system {sys}'s files are kept beside its database; this environment can no longer go back below {}", crate::blobs::FIRST_READER);
+        Ok(())
     }
 
     /// The archive's own data of system `name`, if it has some.
@@ -303,7 +416,7 @@ enum Entry {
     /// An upload: of which system, its name under that system's uploads.
     Upload(String, String),
     /// The bytes of a site file stored by reference: of which system, their SHA-256.
-    Blob(String, String),
+    Blob(String, crate::site::BlobHash),
 }
 
 /// What an entry of an archive is; `None`: nothing of ours.
@@ -323,7 +436,7 @@ fn entry(name: &str) -> Option<Entry> {
     let files = |rest: &str| rest.strip_prefix(crate::site::FILES_DIR)?.strip_prefix('/').map(String::from);
     let blob = |sys: &str, at: String| match at.is_empty() || (at.len() == 3 && at.ends_with('/')) {
         true => Some(Entry::Other),
-        false => blob_name_ok(&at).map(|hash| Entry::Blob(sys.into(), hash.into())),
+        false => blob_name_ok(&at).map(|hash| Entry::Blob(sys.into(), hash)),
     };
     if let Some(at) = files(name) {
         return blob(SITE, at);
@@ -349,24 +462,24 @@ fn uploads_of(data_dir: &Path, name: &str) -> PathBuf {
     if name == SITE { data_dir.join("uploads") } else { data_dir.join("systems").join(name).join("uploads") }
 }
 
-/// Checks `bytes` and unpacks it: the databases to temporary files beside where they go in `data_dir` (each opened
+/// Checks `archive` and unpacks it, an entry at a time (an archive is never in memory, whatever its size; what it
+/// may unpack to is what the disk has room for): the databases to temporary files beside where they go in `data_dir` (each opened
 /// once, so each is a working one, and a ledger has at least one builder), uploads into each system's uploads
 /// (they are named by content, so existing files are never overwritten with something else). `only`: of that
 /// system alone, out of a backup of one system or of the whole; else the whole, which a backup of one system is
 /// not.
-pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpacked, String> {
-    let bad = |e: &dyn std::fmt::Display| format!("备份文件读不出来：{e}。请选择 CMS Harness 导出的 zip 备份。");
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| bad(&e))?;
+pub fn unpack<R: Read + Seek>(archive: R, data_dir: &Path, only: Option<&str>) -> Result<Unpacked, String> {
+    let mut zip = zip::ZipArchive::new(archive).map_err(|e| unreadable(&e))?;
     let mut total = 0u64;
     // (entry, of which system: `None` the ledger)
     let mut dbs: Vec<(String, Option<String>)> = vec![];
     let mut upload_names: Vec<(String, String, String)> = vec![];
-    let mut blobs: Vec<(String, String, String)> = vec![];
+    let mut blobs: Vec<(String, String, crate::site::BlobHash)> = vec![];
     let mut apps: Vec<String> = vec![];
     for i in 0..zip.len() {
-        let f = zip.by_index_raw(i).map_err(|e| bad(&e))?;
+        let f = zip.by_index_raw(i).map_err(|e| unreadable(&e))?;
         total = total.saturating_add(f.size());
-        let name = f.name().map_err(|e| bad(&e))?.to_string();
+        let name = f.name().map_err(|e| unreadable(&e))?.to_string();
         match entry(&name) {
             None => return Err(format!("备份里有不认识的文件“{name}”：这不是 CMS Harness 导出的备份。")),
             Some(Entry::Other) => {}
@@ -388,8 +501,11 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
         Some(sys) if !has(sys) => return Err(format!("备份里没有系统“{sys}”的数据库。")),
         _ => {}
     }
-    if total > MAX_UNPACKED {
-        return Err("备份解压后太大：最多 8 GB。".into());
+    // What each entry says it holds is all it is read for (the zip reader stops at it), so the sum is what it costs.
+    let room = crate::blobs::room(data_dir)?;
+    if total > room {
+        let mb = |n: u64| n.div_ceil(1 << 20);
+        return Err(format!("备份解压后有 {} MB，这台服务器的磁盘上还能放 {} MB（要留出 2 GB）：没有恢复。", mb(total), mb(room)));
     }
     let titles: Vec<(String, String)> = zip
         .by_name("backup.json")
@@ -410,7 +526,7 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
         (Some(sys), Some(of)) => sys == of,
         (Some(_), None) => false,
     };
-    let mut unpacked = Unpacked { ledger: None, systems: vec![], apps: vec![] };
+    let mut unpacked = Unpacked { ledger: None, systems: vec![], apps: vec![], needs_reader: None };
     for (_, of) in dbs.iter().filter(|(_, of)| wanted(of)) {
         match of {
             None => unpacked.ledger = Some(crate::store::ledger_file(data_dir).with_extension(&suffix)),
@@ -432,19 +548,12 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
     if old && only.is_none() {
         unpacked.ledger = Some(crate::store::ledger_file(data_dir).with_extension(&suffix));
     }
-    let write = |zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str, to: &Path| -> Result<(), String> {
-        let mut f = zip.by_name(name).map_err(|e| bad(&e))?;
-        let mut out = crate::store::private_file(to).map_err(|e| format!("写入“{}”失败：{e}", to.display()))?;
-        // `take` bounds what a lying header could unpack to.
-        std::io::copy(&mut (&mut f).take(MAX_UNPACKED), &mut out).map_err(|e| bad(&e))?;
-        Ok(())
-    };
     let checked = (|| -> Result<(), String> {
         let unreadable = |e: &dyn std::fmt::Display| format!("备份里的数据库打不开：{e}");
         for (sys, _, to) in &unpacked.systems {
             if old {
                 // One database from before systems: the ledger is made from it, then taken out of it.
-                write(&mut zip, OLD, to)?;
+                put_entry(&mut zip, OLD, to)?;
                 let conn = crate::store::setup(crate::store::setup_ledger(crate::store::connect(&to.to_string_lossy()).map_err(|e| unreadable(&e))?).map_err(|e| unreadable(&e))?).map_err(|e| unreadable(&e))?;
                 if let Some(ledger) = &unpacked.ledger {
                     crate::store::write_ledger(&conn, ledger)?;
@@ -452,12 +561,12 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
                 crate::store::take_ledger_out(&conn)?;
                 conn.checkpoint().map_err(|e| e.to_string())?;
             } else {
-                write(&mut zip, &db_entry(sys), to)?;
+                put_entry(&mut zip, &db_entry(sys), to)?;
             }
         }
         if let Some(ledger) = &unpacked.ledger {
             if !old {
-                write(&mut zip, LEDGER, ledger)?;
+                put_entry(&mut zip, LEDGER, ledger)?;
             }
             let ledger = crate::store::open_ledger(&ledger.to_string_lossy()).map_err(|e| unreadable(&e))?;
             let builders: i64 = ledger.query_row("SELECT count(*) FROM admins WHERE role = 'builder'", [], |r| r.get(0)).map_err(|e| format!("备份里的数据库不完整：{e}"))?;
@@ -470,47 +579,94 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
             crate::store::open(&to.to_string_lossy()).map_err(|e| unreadable(&e))?.checkpoint().map_err(|e| e.to_string())?;
         }
         for (sys, to) in &unpacked.apps {
-            write(&mut zip, &app_entry(sys), to)?;
+            put_entry(&mut zip, &app_entry(sys), to)?;
             Connection::open(to).and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))).map_err(|e| unreadable(&e))?;
         }
         Ok(())
     })();
+    // Rows that name bytes beside the database, restored where binaries go into rows: no release before the first
+    // that reads them may run here from now on (`keep_out_older`, once nothing else can refuse). A program older
+    // than that cannot keep them out (a floor above itself would keep it out too), so it restores none of it.
+    let checked = checked.and_then(|()| {
+        if crate::blobs::on_disk(data_dir) {
+            return Ok(());
+        }
+        for (sys, _, db) in &unpacked.systems {
+            let conn = Connection::open(db).map_err(|e| format!("备份里的数据库打不开：{e}"))?;
+            if !crate::blobs::namers(&conn)?.is_empty() {
+                unpacked.needs_reader = Some(sys.clone());
+                break;
+            }
+        }
+        let (me, first) = (crate::upgrade::me(), crate::blobs::FIRST_READER);
+        match unpacked.needs_reader.is_some() && crate::upgrade::older(&me, first) {
+            true => Err(format!("这个备份里有存在数据库旁边的文件，要 {first} 或更新的版本才能恢复；这个程序是 {me}：没有恢复，数据和之前一样。")),
+            false => Ok(()),
+        }
+    });
     if let Err(e) = checked {
         unpacked.remove();
         return Err(e);
     }
-    for (entry, sys, name) in upload_names.iter().filter(|(_, sys, _)| unpacked.systems.iter().any(|(s, _, _)| s == sys)) {
+    // An upload is named by what it holds, so one there already is left; one cut short (the disk filled) never
+    // takes its name, nor do the databases stay behind.
+    let uploaded = upload_names.iter().filter(|(_, sys, _)| unpacked.systems.iter().any(|(s, _, _)| s == sys)).try_for_each(|(entry, sys, name)| {
         let uploads = uploads_of(data_dir, sys);
         crate::store::private_dir(&uploads.join(crate::media::MEMBER_DIR)).map_err(|e| format!("创建上传目录失败：{e}"))?;
         let to = uploads.join(name);
-        if !to.exists() {
-            write(&mut zip, entry, &to)?;
+        if to.exists() {
+            return Ok(());
+        }
+        let part = data_dir.join(format!(".restore-{}.part", rand_suffix()));
+        let put = put_entry(&mut zip, entry, &part).and_then(|()| std::fs::rename(&part, &to).map_err(|e| format!("写入“{}”失败：{e}", to.display())));
+        if put.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        put
+    });
+    if let Err(e) = uploaded {
+        unpacked.remove();
+        return Err(e);
+    }
+    // Each is checked against its name before it is put where a site file reads it, and put as a new file even
+    // where the same bytes are there already: a running server's sweep then leaves it until the restored rows name
+    // it (`blobs::sweep_now`). All of them are on the disk before the restored databases take their place.
+    let mut put: std::collections::BTreeMap<PathBuf, Vec<crate::blobs::Written>> = Default::default();
+    for (entry, sys, hash) in blobs.iter().filter(|(_, sys, _)| unpacked.systems.iter().any(|(s, _, _)| s == sys)) {
+        let files = crate::site::files_dir(data_dir, sys);
+        let written = crate::blobs::Writer::new(&files).and_then(|mut w| {
+            let mut f = zip.by_name(entry).map_err(|e| unreadable(&e))?;
+            std::io::copy(&mut f, &mut w).map_err(|e| unreadable(&e))?;
+            w.finish_checked(hash).map_err(|_| format!("备份里的“{entry}”和它的名字对不上：备份已损坏，没有恢复。"))
+        });
+        match written {
+            Ok(w) => put.entry(files).or_default().push(w),
+            Err(e) => {
+                unpacked.remove();
+                return Err(e);
+            }
         }
     }
-    // Named by their hash, so one that is there already is these bytes. Each is checked against its name before it
-    // is put where a site file reads it.
-    for (entry, sys, hash) in blobs.iter().filter(|(_, sys, _)| unpacked.systems.iter().any(|(s, _, _)| s == sys)) {
-        let to = crate::site::blob_path(&crate::site::files_dir(data_dir, sys), hash);
-        if to.exists() {
-            continue;
-        }
-        let part = to.with_extension(format!("restore-{}", rand_suffix()));
-        let put = to.parent().map_or(Ok(()), |d| crate::store::private_dir(d).map_err(|e| format!("创建 {} 失败：{e}", d.display()))).and_then(|_| write(&mut zip, entry, &part)).and_then(|_| {
-            use sha2::Digest;
-            let mut sha = sha2::Sha256::new();
-            std::fs::File::open(&part).and_then(|mut f| std::io::copy(&mut f, &mut sha)).map_err(|e| bad(&e))?;
-            match hex::encode(sha.finalize()) == *hash {
-                true => std::fs::rename(&part, &to).map_err(|e| format!("写入“{}”失败：{e}", to.display())),
-                false => Err(format!("备份里的“{entry}”和它的名字对不上：备份已损坏，没有恢复。")),
-            }
-        });
-        if let Err(e) = put {
-            let _ = std::fs::remove_file(&part);
+    for (files, written) in put {
+        if let Err(e) = crate::blobs::place(&files, written) {
             unpacked.remove();
             return Err(e);
         }
     }
     Ok(unpacked)
+}
+
+fn unreadable(e: &dyn std::fmt::Display) -> String {
+    format!("备份文件读不出来：{e}。请选择 CMS Harness 导出的 zip 备份。")
+}
+
+/// Entry `name` of `zip` into a new file `to`, a buffer at a time. No more than the entry says it holds is read: the
+/// zip reader refuses one that inflates past it.
+fn put_entry<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str, to: &Path) -> Result<(), String> {
+    let mut f = zip.by_name(name).map_err(|e| unreadable(&e))?;
+    let mut out = crate::store::private_file(to).map_err(|e| format!("写入“{}”失败：{e}", to.display()))?;
+    std::io::copy(&mut f, &mut out).map_err(|e| unreadable(&e))?;
+    Ok(())
 }
 
 pub(crate) fn remove_db(path: &Path) {
@@ -569,18 +725,57 @@ fn put_app(home: &Path, name: &str, from: Option<&Path>) -> Result<(), String> {
 
 /// A backup of the ledger and these systems as they are now, before a restore replaces them:
 /// `<data>/backups/<name>-<time>.zip`.
-fn before_restore(app: &crate::App, name: &str, titles: &[(String, String)], ledger: Option<&Connection>, held: &[(&crate::System, &Connection)]) -> Result<PathBuf, String> {
-    let parts: Vec<Part> = held
-        .iter()
-        .map(|(s, c)| Part { name: &s.name, title: titles.iter().find(|(n, _)| *n == s.name).map_or(s.name.as_str(), |(_, t)| t.as_str()), conn: c, uploads: s.uploads(), files: s.site_files() })
-        .collect();
-    kept(&app.data_dir, name, |file| write(ledger, &parts, &app.data_dir, file))
+/// The backup a restore takes of what it replaces, begun before the writers are taken: the uploads of `systems`
+/// and the bytes their rows name now go in on readers (`Archive::pack`), so that reading and hashing them holds
+/// no write. Kept as `<data>/backups/<name>-<time>.zip`.
+struct Before {
+    path: PathBuf,
+    archive: Option<Archive<std::fs::File>>,
+    kept: bool,
+}
+
+/// Not finished: not kept.
+impl Drop for Before {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Before {
+    fn begin(data_dir: &Path, name: &str, systems: &[&crate::System]) -> Result<Before, String> {
+        let dir = data_dir.join("backups");
+        crate::store::private_dir(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        let path = dir.join(format!("{name}-{}.zip", chrono_now().replace(':', "-")));
+        let file = crate::store::private_file(&path).map_err(|e| fail(&e))?;
+        let mut before = Before { path, archive: Some(Archive::new(file)), kept: false };
+        for s in systems {
+            let named = named_in(&s.read(), &s.name, &s.site_files())?;
+            if let Some(a) = before.archive.as_mut() {
+                a.pack(&[(uploads_entry(&s.name), s.uploads())], &[named], true)?;
+            }
+        }
+        Ok(before)
+    }
+
+    /// The rest, with the writers held (`held`): their databases, and what came since `begin`.
+    fn finish(mut self, app: &crate::App, titles: &[(String, String)], ledger: Option<&Connection>, held: &[(&crate::System, &Connection)]) -> Result<PathBuf, String> {
+        let parts: Vec<Part> = held
+            .iter()
+            .map(|(s, c)| Part { name: &s.name, title: titles.iter().find(|(n, _)| *n == s.name).map_or(s.name.as_str(), |(_, t)| t.as_str()), conn: c, uploads: s.uploads(), files: s.site_files() })
+            .collect();
+        let archive = self.archive.take().ok_or("备份已经写过了")?;
+        write_with(ledger, &parts, &app.data_dir, archive, true)?;
+        self.kept = true;
+        Ok(self.path.clone())
+    }
 }
 
 /// Where the automatic backup before a restore goes: `<data>/backups/before-restore-<time>.zip`,
 /// of an environment that is its `ledger` and system `site` alone.
 pub fn safety_copy(ledger: &Connection, site: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
-    kept(data_dir, "before-restore", |file| export(ledger, site, data_dir, file))
+    kept(data_dir, "before-restore", |file| write_with(Some(ledger), &[site_part(site, data_dir)], data_dir, Archive::new(file), true))
 }
 
 /// What a restore leaves behind of the logins: none comes back, a session that was ended since, a browser an
@@ -609,13 +804,14 @@ fn settle(sys: Option<&crate::System>, conn: &Connection, data_dir: &Path, went_
 /// a SQLite file of its own; one the harness holds and the archive does not is taken out of it (its data stays
 /// where it was, and in the backup taken before). Each restored system's own data is put back as the archive has
 /// it (`put_app`). Returns where the backup of the old environment went.
-pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
+pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<PathBuf, String> {
     let systems = app.systems();
     let in_memory = |conn: &Connection| conn.path() == Some("");
-    if in_memory(&app.ledger().conn()) || systems.iter().any(|s| in_memory(&s.conn())) {
+    // Asked of a reader: a writer may be busy for a while yet, and nothing below waits for one before it must.
+    if in_memory(&app.ledger().read()) || systems.iter().any(|s| in_memory(&s.read())) {
         return Err("这个数据库在内存里，不能恢复。".into());
     }
-    let unpacked = unpack(bytes, &app.data_dir, None)?;
+    let unpacked = unpack(archive, &app.data_dir, None)?;
     let Some(ledger_file) = unpacked.ledger.clone() else {
         unpacked.remove();
         return Err("这是一个系统的备份，不是整个环境的。".into());
@@ -630,6 +826,14 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
         unpacked.remove();
         return Err(format!("系统“{name}”启动时没能打开，现在恢复整个环境会把它的数据丢在一边：先让它能打开（看服务器日志），再恢复。"));
     }
+    // The uploads and the bytes the rows name go into the backup of what is replaced while nothing is held.
+    let before = match Before::begin(&app.data_dir, "before-restore", &systems.iter().map(|s| &**s).collect::<Vec<_>>()) {
+        Ok(b) => b,
+        Err(e) => {
+            unpacked.remove();
+            return Err(e);
+        }
+    };
     // No reader stays on a file that is about to go: they are closed, and open again on the one put in. Before the
     // writers are taken: a run on a reader that goes on to write waits for the writer, and is waited for. The
     // systems' writers are taken before the ledger's, as everywhere (`App::ledger`).
@@ -650,13 +854,17 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     let mut ledger = app.ledger().conn();
     let went_to: Vec<Vec<(String, String)>> = held.iter().map(|c| crate::services::hosts(c)).collect();
     let pairs: Vec<(&crate::System, &Connection)> = systems.iter().zip(&held).map(|(s, c)| (&**s, &**c)).collect();
-    let saved = match before_restore(app, "before-restore", &titles, Some(&ledger), &pairs) {
+    let saved = match before.finish(app, &titles, Some(&ledger), &pairs) {
         Ok(p) => p,
         Err(e) => {
             unpacked.remove();
             return Err(e);
         }
     };
+    if let Err(e) = unpacked.keep_out_older(&app.data_dir) {
+        unpacked.remove();
+        return Err(e);
+    }
     // Each of the archive's systems, then the ledger.
     let mut made: Vec<(String, String, Connection)> = vec![];
     let mut done = Ok(());
@@ -731,7 +939,7 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
 /// Restores system `name` alone, out of a backup of it or of the whole environment, leaving the ledger and every
 /// other system as they are. A system the harness no longer holds (deleted) is made again from it, a SQLite file of
 /// its own. Returns where the backup of what it replaced went, or, for one made again, where it is.
-pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+pub fn restore_system_live<R: Read + Seek>(app: &crate::App, name: &str, archive: R) -> Result<PathBuf, String> {
     if !system_named(name) {
         return Err(format!("没有叫“{name}”的系统。"));
     }
@@ -740,9 +948,11 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
         if at.exists() {
             return Err(format!("“{name}”的位置（{}）上已经有数据了，没有动它。", at.display()));
         }
-        let unpacked = unpack(bytes, &app.data_dir, Some(name))?;
+        let unpacked = unpack(archive, &app.data_dir, Some(name))?;
         let (_, title, file) = &unpacked.systems[0];
-        let opened = swap_file(file, &at)
+        let opened = unpacked
+            .keep_out_older(&app.data_dir)
+            .and_then(|()| swap_file(file, &at))
             .and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)))
             .and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")));
         unpacked.remove();
@@ -755,11 +965,18 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
         app.add_system(Arc::new(crate::System::new(name, app.data_dir.clone(), app.data_dir.join("systems").join(name), conn)));
         return Ok(at);
     };
-    if sys.conn().path() == Some("") {
+    if sys.read().path() == Some("") {
         return Err("这个数据库在内存里，不能恢复。".into());
     }
-    let unpacked = unpack(bytes, &app.data_dir, Some(name))?;
+    let unpacked = unpack(archive, &app.data_dir, Some(name))?;
     let titles = crate::systems::titles(&app.ledger().read());
+    let before = match Before::begin(&app.data_dir, &format!("before-restore-{name}"), &[&sys]) {
+        Ok(b) => b,
+        Err(e) => {
+            unpacked.remove();
+            return Err(e);
+        }
+    };
     let _closed = sys.pause_readers();
     let mut conn = sys.conn();
     let _closed_app = match sys.close_app() {
@@ -770,14 +987,17 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
         }
     };
     let went_to = crate::services::hosts(&conn);
-    let saved = match before_restore(app, &format!("before-restore-{name}"), &titles, None, &[(&sys, &conn)]) {
+    let saved = match before.finish(app, &titles, None, &[(&sys, &conn)]) {
         Ok(p) => p,
         Err(e) => {
             unpacked.remove();
             return Err(e);
         }
     };
-    let put_in = put(&mut conn, &unpacked.systems[0].2, &saved, false).and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)));
+    let put_in = unpacked
+        .keep_out_older(&app.data_dir)
+        .and_then(|()| put(&mut conn, &unpacked.systems[0].2, &saved, false))
+        .and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)));
     unpacked.remove();
     put_in?;
     settle(Some(&sys), &conn, &app.data_dir, &went_to)?;

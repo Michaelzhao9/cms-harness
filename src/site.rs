@@ -28,6 +28,13 @@ pub const SERVER_DIR: &str = "_server";
 pub fn is_server_path(path: &str) -> bool {
     path.strip_prefix(SERVER_DIR).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
+
+/// Whether the server keeps a site file for itself: its back end (`SERVER_DIR`: routes, forms, migrations, the
+/// lens) and its functions' source. Never sent to a visitor, and never something a wrapped project brings or takes
+/// away.
+pub fn kept_by_server(path: &str) -> bool {
+    is_server_path(path) || crate::func::is_fn_path(path)
+}
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// A binary file's decoded size: enough for fonts, images and short clips.
 pub const MAX_BINARY_BYTES: usize = 5 << 20;
@@ -165,9 +172,7 @@ pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(
     if path == crate::appforms::FORMS {
         crate::appforms::parse(content)?;
     }
-    if crate::func::is_fn_path(path) && !matches!(ext(path), "js" | "mjs" | "ts") {
-        return Err(format!("站点文件“{path}”不能放在 _fn 文件夹里：那里只放服务器端的函数（.js 或 .ts），页面和样式放在别处。"));
-    }
+    functions_only(path)?;
     if is_binary(path) {
         let bytes = decode_binary(content).ok_or_else(|| format!("站点文件“{path}”是二进制文件，内容必须是标准 base64 编码。"))?;
         if bytes.is_empty() {
@@ -191,18 +196,35 @@ pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(
     }
 }
 
-/// `check_file` for a file written by hand (the canvas): one of a front end wrapped as it came (`as_is`) is checked as
-/// the wrap checked it, its pages never as templates (they are its own) and its built files as big as the wrap took.
+/// `check_file` for a file written by hand (the canvas) or by the assistant: `check_written_within` with
+/// `MAX_FILE_BYTES`.
 pub fn check_written(conn: &Connection, path: &str, content: &str) -> Result<(), String> {
+    check_written_within(conn, path, content, MAX_FILE_BYTES)
+}
+
+/// How a text file is checked before its draft is written, by anyone (a hand edit, the assistant, a restore, an
+/// undo): `check_file_within`, except in a front end wrapped as it came (`as_is`), which is checked as the wrap
+/// checked it: its pages never as templates (they are its own), and its files as big as the wrap took.
+pub fn check_written_within(conn: &Connection, path: &str, content: &str, max_text: usize) -> Result<(), String> {
     if as_is(conn, Mode::Preview, path).is_none() {
-        return check_file(path, content);
+        return check_file_within(path, content, max_text);
     }
+    let max = max_text.max(MAX_BINARY_BYTES);
     if !path.ends_with(".html") {
-        return check_file_within(path, content, MAX_BINARY_BYTES);
+        return check_file_within(path, content, max);
     }
     check_path(path)?;
-    match content.len() > MAX_BINARY_BYTES {
-        true => Err(format!("站点文件“{path}”太大：每个文件最多 {} MB（{MAX_BINARY_BYTES} 字节），现在有 {} 字节。", MAX_BINARY_BYTES >> 20, content.len())),
+    functions_only(path)?;
+    match content.len() > max {
+        true => Err(format!("站点文件“{path}”太大：每个文件最多 {} MB（{max} 字节），现在有 {} 字节。", max >> 20, content.len())),
+        false => Ok(()),
+    }
+}
+
+/// A `_fn` folder holds the server's functions alone: a page there would never be served.
+fn functions_only(path: &str) -> Result<(), String> {
+    match crate::func::is_fn_path(path) && !matches!(ext(path), "js" | "mjs" | "ts") {
+        true => Err(format!("站点文件“{path}”不能放在 _fn 文件夹里：那里只放服务器端的函数（.js 或 .ts），页面和样式放在别处。")),
         false => Ok(()),
     }
 }
@@ -501,9 +523,7 @@ pub fn robots(origin: &str) -> String {
 /// `setting:ends`, which names its 端) is: published without it, the live site would read the page as a template.
 /// Such a file, listed while only the draft of the setting marks it, goes live with that setting or not at all. The
 /// setting is not added here: it is the whole system's, and whoever lists it is checked for it as for any target.
-/// ponytail: asked by the `publish` tool (the admin's publish page goes through it); a publish that calls
-/// `changes::publish` with its own list (a schedule, an approved request, an undone release, a channel) does not ask
-/// it yet: the one place for all of them is `changes::run_publish`.
+/// Asked by every release (`changes::run_publish`) of what it is about to put live, and by its dry run.
 pub fn as_is_along(conn: &Connection, list: &[crate::changes::Target]) -> Result<(), String> {
     use crate::changes::Target;
     let newly = |p: &str| as_is(conn, Mode::Preview, p).is_some() && as_is(conn, Mode::Live, p).is_none();
@@ -708,12 +728,55 @@ pub enum Stored {
     Blob(Blob),
 }
 
-/// A reference to a site file's bytes: their SHA-256 (64 lowercase hex characters) and their length.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A reference to a site file's bytes: their SHA-256 and their length. A field a later release adds is read past,
+/// so going back to this release keeps reading its rows, as long as a row stays under the 4096 bytes the sweep reads
+/// a reference in (`blobs::NAMERS`): one longer is not read as naming its bytes.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Blob {
-    pub blob: String,
+    pub blob: BlobHash,
     pub size: u64,
+}
+
+/// A SHA-256 as a reference names it: 64 lowercase hex characters. One is made only through this check (`parse`,
+/// `of`, or read from a row), so the name `blob_path` builds from it never leaves the folder.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BlobHash(String);
+
+impl BlobHash {
+    pub fn parse(s: &str) -> Option<BlobHash> {
+        let hex = s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        hex.then(|| BlobHash(s.to_string()))
+    }
+
+    /// The SHA-256 of `bytes`.
+    pub fn of(bytes: &[u8]) -> BlobHash {
+        use sha2::Digest;
+        BlobHash(hex::encode(sha2::Sha256::digest(bytes)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BlobHash {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        BlobHash::parse(&s).ok_or_else(|| format!("“{s}”不是一个 SHA-256"))
+    }
+}
+
+impl From<BlobHash> for String {
+    fn from(h: BlobHash) -> String {
+        h.0
+    }
+}
+
+impl std::fmt::Display for BlobHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl Stored {
@@ -724,9 +787,9 @@ impl Stored {
             return serde_json::from_str(json).map(Stored::Text).map_err(|e| corrupt(e.to_string()));
         }
         let b: Blob = serde_json::from_str(json).map_err(|e| corrupt(e.to_string()))?;
-        match is_hash(&b.blob) && is_binary(path) {
+        match is_binary(path) {
             true => Ok(Stored::Blob(b)),
-            false => Err(corrupt("引用的不是一个二进制文件的 SHA-256".into())),
+            false => Err(corrupt("只有二进制文件按引用存".into())),
         }
     }
 
@@ -736,10 +799,20 @@ impl Stored {
             Stored::Text(t) if is_binary(path) => decode_binary(&t).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。")),
             Stored::Text(t) => Ok(t.into_bytes()),
             Stored::Blob(b) => {
-                let bytes = std::fs::read(blob_path(files, &b.blob)).map_err(|e| format!("站点文件“{path}”的内容读不出来（{FILES_DIR}/{}）：{e}", b.blob))?;
+                use std::io::Read;
+                let unread = |e: std::io::Error| format!("站点文件“{path}”的内容读不出来（{FILES_DIR}/{}）：{e}", b.blob);
+                let short = |len: u64| format!("站点文件“{path}”的内容不完整：应有 {} 字节，只有 {len} 字节。", b.size);
+                // The length is the file's own, looked at before a byte is read: a wrong file is not read whole.
+                let file = std::fs::File::open(blob_path(files, &b.blob)).map_err(unread)?;
+                let len = file.metadata().map_err(unread)?.len();
+                if len != b.size {
+                    return Err(short(len));
+                }
+                let mut bytes = Vec::with_capacity(len as usize);
+                file.take(len + 1).read_to_end(&mut bytes).map_err(unread)?;
                 match bytes.len() as u64 == b.size {
                     true => Ok(bytes),
-                    false => Err(format!("站点文件“{path}”的内容不完整：应有 {} 字节，只有 {} 字节。", b.size, bytes.len())),
+                    false => Err(short(bytes.len() as u64)),
                 }
             }
         }
@@ -755,14 +828,39 @@ impl Stored {
     }
 }
 
-/// 64 lowercase hex characters: a SHA-256 as a reference names it.
-pub(crate) fn is_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+/// What a site file is staged with (`changes::stage_file`): text, or a binary's base64, as a row holds it; a
+/// binary's bytes; or bytes already put beside the database (`blobs::Writer`).
+#[derive(Clone, Copy)]
+pub enum Put<'a> {
+    Text(&'a str),
+    Bytes(&'a [u8]),
+    Blob(&'a Blob),
+}
+
+impl<'a> From<&'a str> for Put<'a> {
+    fn from(t: &'a str) -> Self {
+        Put::Text(t)
+    }
+}
+
+impl<'a> From<&'a String> for Put<'a> {
+    fn from(t: &'a String) -> Self {
+        Put::Text(t)
+    }
+}
+
+impl<'a> From<&'a Stored> for Put<'a> {
+    fn from(s: &'a Stored) -> Self {
+        match s {
+            Stored::Text(t) => Put::Text(t),
+            Stored::Blob(b) => Put::Blob(b),
+        }
+    }
 }
 
 /// Where the bytes named `hash` are kept in a system's `site-files` folder: `<first two characters>/<hash>`.
-pub fn blob_path(files: &std::path::Path, hash: &str) -> std::path::PathBuf {
-    files.join(&hash[..2]).join(hash)
+pub fn blob_path(files: &std::path::Path, hash: &BlobHash) -> std::path::PathBuf {
+    files.join(&hash.0[..2]).join(&hash.0)
 }
 
 /// The `site-files` folder of system `name` in the environment whose data folder is `home`: the site's in `home`,
@@ -784,8 +882,7 @@ pub fn same_content(path: &str, a: &str, b: &str) -> bool {
     match (Stored::parse(path, a), Stored::parse(path, b)) {
         (Ok(Stored::Blob(x)), Ok(Stored::Blob(y))) => x.blob == y.blob,
         (Ok(Stored::Blob(r)), Ok(Stored::Text(t))) | (Ok(Stored::Text(t)), Ok(Stored::Blob(r))) => {
-            use sha2::Digest;
-            decode_binary(&t).is_some_and(|bytes| bytes.len() as u64 == r.size && hex::encode(sha2::Sha256::digest(&bytes)) == r.blob)
+            decode_binary(&t).is_some_and(|bytes| bytes.len() as u64 == r.size && BlobHash::of(&bytes) == r.blob)
         }
         _ => false,
     }
@@ -1925,7 +2022,7 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
         if f.is_dir() || is_junk(&name) {
             continue;
         }
-        declared += f.size();
+        declared = declared.saturating_add(f.size());
         entries.push((i, name, f.size()));
     }
     if entries.len() > MAX_ENTRIES {
@@ -1939,6 +2036,7 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
 
     let mut problems = vec![];
     let mut files: Vec<(String, String)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
     for (i, name, size) in entries {
         let path = strip.as_deref().and_then(|t| name.strip_prefix(t)).unwrap_or(&name).to_string();
@@ -1975,7 +2073,7 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
             };
             text
         };
-        if files.iter().any(|(p, _)| *p == path) {
+        if !seen.insert(path.clone()) {
             problems.push(format!("“{path}”在压缩包里出现了不止一次。"));
             continue;
         }
