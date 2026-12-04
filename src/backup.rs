@@ -33,6 +33,12 @@ fn uploads_entry(name: &str) -> String {
     if name == SITE { "uploads/".into() } else { format!("systems/{name}/uploads/") }
 }
 
+/// Where the bytes of system `name`'s site files stored by reference are in an archive (`site::FILES_DIR`), as
+/// `<first two characters>/<sha256>` under it: `site`'s at the top, like its uploads.
+fn files_entry(name: &str) -> String {
+    if name == SITE { format!("{}/", crate::site::FILES_DIR) } else { format!("systems/{name}/{}/", crate::site::FILES_DIR) }
+}
+
 /// The largest archive a restore reads, and the most it may unpack to.
 pub const MAX_ARCHIVE: usize = 1 << 30;
 const MAX_UNPACKED: u64 = 8 << 30;
@@ -43,6 +49,8 @@ pub struct Part<'a> {
     pub title: &'a str,
     pub conn: &'a Connection,
     pub uploads: PathBuf,
+    /// Its `site-files` folder (`System::site_files`).
+    pub files: PathBuf,
 }
 
 /// Writes an archive to `out`: the `ledger` when there is one (a whole backup), and each of `parts` with its own
@@ -69,8 +77,9 @@ pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: 
             }
         }
         let uploads: Vec<(String, PathBuf)> = parts.iter().map(|p| (uploads_entry(p.name), p.uploads.clone())).collect();
+        let files: Vec<(String, PathBuf)> = parts.iter().map(|p| (files_entry(p.name), p.files.clone())).collect();
         let systems: Vec<serde_json::Value> = parts.iter().map(|p| serde_json::json!({ "name": p.name, "title": p.title })).collect();
-        write_zip(&dbs, 2, &uploads, systems, out)
+        write_zip(&dbs, 2, &uploads, &files, systems, out)
     })();
     for (_, tmp) in &dbs {
         remove_db(tmp);
@@ -81,7 +90,7 @@ pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: 
 /// The whole backup of an environment that is its `ledger` and system `site` alone, its uploads under
 /// `data_dir/uploads`.
 pub fn export(ledger: &Connection, site: &Connection, data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
-    write(Some(ledger), &[Part { name: SITE, title: SITE, conn: site, uploads: data_dir.join("uploads") }], data_dir, out)
+    write(Some(ledger), &[Part { name: SITE, title: SITE, conn: site, uploads: data_dir.join("uploads"), files: crate::site::files_dir(data_dir, SITE) }], data_dir, out)
 }
 
 /// The backup taken before an environment from before systems is converted (`store::convert_old`): its one
@@ -94,7 +103,7 @@ pub fn save_old(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
     let written = save_db(conn, &tmp).and_then(|()| {
         let file = crate::store::private_file(&path).map_err(|e| format!("写备份失败：{e}"))?;
-        write_zip(&[(OLD.into(), tmp.clone())], 1, &[("uploads/".into(), data_dir.join("uploads"))], vec![], file)
+        write_zip(&[(OLD.into(), tmp.clone())], 1, &[("uploads/".into(), data_dir.join("uploads"))], &[], vec![], file)
     });
     remove_db(&tmp);
     if written.is_err() {
@@ -165,6 +174,7 @@ fn write_live(app: &crate::App, systems: &[&crate::System], with_ledger: bool, o
             title: titles.iter().find(|(n, _)| *n == s.name).map_or(s.name.as_str(), |(_, t)| t.as_str()),
             conn: o.as_ref().unwrap_or_else(|| h.as_deref().expect("held when not owned")),
             uploads: s.uploads(),
+            files: s.site_files(),
         })
         .collect();
     write(ledger_own.as_ref().or(ledger_held.as_deref()), &parts, &app.data_dir, out)
@@ -181,8 +191,9 @@ fn own(system: &crate::System) -> crate::db::Result<Option<Connection>> {
 }
 
 /// The archive: `backup.json` (`format` 1 is one database as `harness.db`, 2 the ledger and the systems, with the
-/// systems' names and titles), the databases under their names, then the uploads, each folder under its name.
-fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf)], systems: Vec<serde_json::Value>, out: impl Write + Seek) -> Result<(), String> {
+/// systems' names and titles), the databases under their names, then the uploads, each folder under its name, then
+/// the bytes of site files stored by reference (`files`), each folder under its name.
+fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf)], files: &[(String, PathBuf)], systems: Vec<serde_json::Value>, out: impl Write + Seek) -> Result<(), String> {
     let fail = |e: &dyn std::fmt::Display| format!("写备份失败：{e}");
     let mut zip = zip::ZipWriter::new(out);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
@@ -208,8 +219,29 @@ fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf
             }
         }
     }
+    for (at, dir) in files {
+        let Ok(folders) = std::fs::read_dir(dir) else { continue };
+        let mut folders: Vec<String> = folders.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+        folders.sort();
+        for folder in folders {
+            let Ok(entries) = std::fs::read_dir(dir.join(&folder)) else { continue };
+            let mut names: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| blob_name_ok(&format!("{folder}/{n}")).is_some()).collect();
+            names.sort();
+            for name in names {
+                zip.start_file(format!("{at}{folder}/{name}"), stored).map_err(|e| fail(&e))?;
+                std::io::copy(&mut std::fs::File::open(dir.join(&folder).join(&name)).map_err(|e| fail(&e))?, &mut zip).map_err(|e| fail(&e))?;
+            }
+        }
+    }
     zip.finish().map_err(|e| fail(&e))?;
     Ok(())
+}
+
+/// `<first two characters>/<sha256>`: where `site::blob_path` keeps bytes. The hash of a file is checked when it
+/// is restored.
+fn blob_name_ok(name: &str) -> Option<&str> {
+    let (folder, hash) = name.split_once('/')?;
+    (crate::site::is_hash(hash) && hash.starts_with(folder) && folder.len() == 2).then_some(hash)
 }
 
 /// Names the media store gives files: hex, a dot, a short extension. Anything else is not ours.
@@ -270,6 +302,8 @@ enum Entry {
     App(String),
     /// An upload: of which system, its name under that system's uploads.
     Upload(String, String),
+    /// The bytes of a site file stored by reference: of which system, their SHA-256.
+    Blob(String, String),
 }
 
 /// What an entry of an archive is; `None`: nothing of ours.
@@ -286,10 +320,21 @@ fn entry(name: &str) -> Option<Entry> {
     if let Some(u) = name.strip_prefix("uploads/") {
         return kept_name(u).then(|| Entry::Upload(SITE.into(), u.to_string()));
     }
+    let files = |rest: &str| rest.strip_prefix(crate::site::FILES_DIR)?.strip_prefix('/').map(String::from);
+    let blob = |sys: &str, at: String| match at.is_empty() || (at.len() == 3 && at.ends_with('/')) {
+        true => Some(Entry::Other),
+        false => blob_name_ok(&at).map(|hash| Entry::Blob(sys.into(), hash.into())),
+    };
+    if let Some(at) = files(name) {
+        return blob(SITE, at);
+    }
     let rest = name.strip_prefix("systems/")?;
     let (sys, rest) = rest.split_once('/')?;
     if !system_named(sys) {
         return None;
+    }
+    if let Some(at) = files(rest).filter(|_| sys != SITE) {
+        return blob(sys, at);
     }
     match rest {
         "" | "uploads/" => Some(Entry::Other),
@@ -316,6 +361,7 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
     // (entry, of which system: `None` the ledger)
     let mut dbs: Vec<(String, Option<String>)> = vec![];
     let mut upload_names: Vec<(String, String, String)> = vec![];
+    let mut blobs: Vec<(String, String, String)> = vec![];
     let mut apps: Vec<String> = vec![];
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(|e| bad(&e))?;
@@ -327,6 +373,7 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
             Some(Entry::Db(of)) => dbs.push((name.clone(), of)),
             Some(Entry::App(sys)) => apps.push(sys),
             Some(Entry::Upload(sys, u)) => upload_names.push((name.clone(), sys, u)),
+            Some(Entry::Blob(sys, hash)) => blobs.push((name.clone(), sys, hash)),
         }
     }
     let old = dbs.iter().any(|(n, _)| n == OLD);
@@ -440,6 +487,29 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
             write(&mut zip, entry, &to)?;
         }
     }
+    // Named by their hash, so one that is there already is these bytes. Each is checked against its name before it
+    // is put where a site file reads it.
+    for (entry, sys, hash) in blobs.iter().filter(|(_, sys, _)| unpacked.systems.iter().any(|(s, _, _)| s == sys)) {
+        let to = crate::site::blob_path(&crate::site::files_dir(data_dir, sys), hash);
+        if to.exists() {
+            continue;
+        }
+        let part = to.with_extension(format!("restore-{}", rand_suffix()));
+        let put = to.parent().map_or(Ok(()), |d| crate::store::private_dir(d).map_err(|e| format!("创建 {} 失败：{e}", d.display()))).and_then(|_| write(&mut zip, entry, &part)).and_then(|_| {
+            use sha2::Digest;
+            let mut sha = sha2::Sha256::new();
+            std::fs::File::open(&part).and_then(|mut f| std::io::copy(&mut f, &mut sha)).map_err(|e| bad(&e))?;
+            match hex::encode(sha.finalize()) == *hash {
+                true => std::fs::rename(&part, &to).map_err(|e| format!("写入“{}”失败：{e}", to.display())),
+                false => Err(format!("备份里的“{entry}”和它的名字对不上：备份已损坏，没有恢复。")),
+            }
+        });
+        if let Err(e) = put {
+            let _ = std::fs::remove_file(&part);
+            unpacked.remove();
+            return Err(e);
+        }
+    }
     Ok(unpacked)
 }
 
@@ -502,7 +572,7 @@ fn put_app(home: &Path, name: &str, from: Option<&Path>) -> Result<(), String> {
 fn before_restore(app: &crate::App, name: &str, titles: &[(String, String)], ledger: Option<&Connection>, held: &[(&crate::System, &Connection)]) -> Result<PathBuf, String> {
     let parts: Vec<Part> = held
         .iter()
-        .map(|(s, c)| Part { name: &s.name, title: titles.iter().find(|(n, _)| *n == s.name).map_or(s.name.as_str(), |(_, t)| t.as_str()), conn: c, uploads: s.uploads() })
+        .map(|(s, c)| Part { name: &s.name, title: titles.iter().find(|(n, _)| *n == s.name).map_or(s.name.as_str(), |(_, t)| t.as_str()), conn: c, uploads: s.uploads(), files: s.site_files() })
         .collect();
     kept(&app.data_dir, name, |file| write(ledger, &parts, &app.data_dir, file))
 }

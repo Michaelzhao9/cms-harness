@@ -185,7 +185,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
     let roots: Vec<PathBuf> = std::iter::once(dir.to_path_buf()).chain(domains.iter().map(|d| dir.join(d))).collect();
     for path in files.iter().map(|p| format!("/{p}")).chain(site.then(|| "/robots.txt".to_string())) {
         let rel = path.trim_start_matches('/');
-        let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), rel)? } else { None };
+        let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), &sys.site_files(), rel)? } else { None };
         let body = match stored {
             Some(bytes) => bytes,
             None => {
@@ -213,7 +213,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         summary.files += 1;
     }
     for path in transpiled {
-        let Some(source) = stored(&sys.conn(), path)? else { continue };
+        let Some(source) = stored(&sys.conn(), &sys.site_files(), path)? else { continue };
         let body = crate::pages::transpiled(path, &String::from_utf8_lossy(&source))?;
         let body = built(&body, &names).into_owned();
         for root in &roots {
@@ -228,7 +228,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             // As it came: its own `200.html` (copied with its files), or the home page of one that routes itself.
             Some((_, said)) => match files.contains(&fallback) || said["routes_itself"] != true {
                 true => None,
-                false => stored(&sys.conn(), &format!("{surface}index.html"))?,
+                false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?,
             },
             // What the live site answers at an address with no file there: its `200.html`, when it has one.
             None => {
@@ -281,13 +281,10 @@ fn is_transpiled(path: &str) -> bool {
     [".jsx", ".ts", ".tsx"].iter().any(|e| path.ends_with(e))
 }
 
-/// The live site file at `path` as it is stored: a binary decoded. `None` when there is none.
-fn stored(conn: &crate::db::Connection, path: &str) -> Result<Option<Vec<u8>>, String> {
-    let Some(content) = crate::site::file(conn, crate::site::Mode::Live, path)? else { return Ok(None) };
-    match crate::site::is_binary(path) {
-        true => crate::site::decode_binary(&content).map(Some).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。")),
-        false => Ok(Some(content.into_bytes())),
-    }
+/// The live site file at `path` as it is stored: a binary decoded, or read from `files` (the system's
+/// `site-files`). `None` when there is none.
+fn stored(conn: &crate::db::Connection, files: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
+    crate::site::bytes(conn, files, crate::site::Mode::Live, path)
 }
 
 /// `text` with every quoted address whose file name is one of `names` (scripts a take-out writes built beside
@@ -434,10 +431,10 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let site = site(app, &Source::Copy(&live), &live, &dir.join("site")).await?;
     // Files no page reaches, which the site never handed to anyone (they often hold a password): beside `site/`,
     // never in it, so putting `site/` on a host cannot publish them.
-    for (path, bytes) in crate::site::held_back_files(&live.conn(), crate::site::Mode::Live)? {
+    for (path, bytes) in crate::site::held_back_files(&live.conn(), &live.site_files(), crate::site::Mode::Live)? {
         write(&dir.join("held-back").join(&path), &bytes)?;
     }
-    let templates = templates(&live.conn(), &dir.join("templates"))?;
+    let templates = templates(&live.conn(), &live.site_files(), &dir.join("templates"))?;
     let data = dir.join("data");
     std::fs::create_dir_all(&data).map_err(|e| format!("建不了 {}：{e}", data.display()))?;
     let conn = sys.conn();
@@ -469,7 +466,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     write(&data.join("member-files.json"), &pretty(&member_files))?;
     let title = crate::systems::titles(&app.ledger().read()).into_iter().find(|(n, _)| *n == sys.name).map(|(_, t)| t);
     write(&dir.join("system.json"), &pretty(&shape(&conn, &sys.name, title, &ends)?))?;
-    let back_end = back_end(&conn, &dir.join("back-end"))?;
+    let back_end = back_end(&conn, &sys.site_files(), &dir.join("back-end"))?;
 
     let names: Vec<String> = defs.iter().map(|(n, _)| n.clone()).collect();
     let routes = crate::appdata::routes(&conn, true)?.unwrap_or_default();
@@ -903,7 +900,7 @@ fn linked(conn: &crate::db::Connection, v: &mut Value) {
 /// The live sources of the pages (every `.html` the site draws: pages, record pages, `200.html`, the parts pages pull
 /// in), written under `to` as they are. A front end wrapped as it came is not drawn: its pages are in `site/` as
 /// they came. Returns how many.
-fn templates(conn: &crate::db::Connection, to: &Path) -> Result<usize, String> {
+fn templates(conn: &crate::db::Connection, files: &Path, to: &Path) -> Result<usize, String> {
     let paths: Vec<String> = conn
         .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
@@ -911,7 +908,7 @@ fn templates(conn: &crate::db::Connection, to: &Path) -> Result<usize, String> {
     let mut n = 0;
     for path in paths {
         let skip = crate::site::is_server_path(&path) || crate::site::held_back(conn, crate::site::Mode::Live, &path) || crate::site::as_is(conn, crate::site::Mode::Live, &path).is_some();
-        if let (false, Some(bytes)) = (skip, stored(conn, &path)?) {
+        if let (false, Some(bytes)) = (skip, stored(conn, files, &path)?) {
             write(&to.join(&path), &bytes)?;
             n += 1;
         }
@@ -1087,15 +1084,14 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
 /// The live files of the back end's folder (`site::SERVER_DIR`) and every function's code (`func::DIR`, in the back
 /// end's folder or a 端's) written under `to` as they are: the back end's own without its folder's name, a 端's at
 /// its path (`office/_fn/…`). Not `INTERFACE.md`, which holds what was written there. Returns their paths under `to`.
-fn back_end(conn: &crate::db::Connection, to: &Path) -> Result<Vec<String>, String> {
+fn back_end(conn: &crate::db::Connection, files: &Path, to: &Path) -> Result<Vec<String>, String> {
     let paths: Vec<String> = conn
         .prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
         .map_err(|e| format!("读取站点文件失败：{e}"))?;
     let mut out = vec![];
     for path in paths.iter().filter(|p| (crate::site::is_server_path(p) || crate::func::is_fn_path(p)) && *p != crate::appdata::INTERFACE) {
-        let Some(content) = crate::site::file(conn, crate::site::Mode::Live, path)? else { continue };
-        let bytes = if crate::site::is_binary(path) { crate::site::decode_binary(&content).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。"))? } else { content.into_bytes() };
+        let Some(bytes) = stored(conn, files, path)? else { continue };
         let rel = path.strip_prefix(crate::site::SERVER_DIR).map_or(path.as_str(), |p| p.trim_start_matches('/')).to_string();
         // `_server/_fn/a.js` (a route's) and `_fn/a.js` (the site's own address `/_fn/a`) would be one file here.
         if out.contains(&rel) {

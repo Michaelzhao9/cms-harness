@@ -155,21 +155,13 @@ fn content_is_checked_on_write() {
 }
 
 #[test]
-fn at_most_two_thousand_files() {
+fn no_limit_on_how_many_files() {
     let app = app();
-    for i in 0..2000 {
-        write(&app, &format!("f/{i}.txt"), "x");
-    }
-    assert!(write_err(&app, "one-more.txt", "x").contains("2000"));
-    // Rewriting an existing file is fine.
-    write(&app, "f/7.txt", "y");
-    ok(&app, &builder(), "delete_site_file", json!({ "path": "f/7.txt", "note": "n" }));
+    let names: Vec<String> = (0..2001).map(|i| format!("f/{i}.txt")).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+    assert_eq!(upload(&app, &zip_of(&entries)).unwrap()["written"], 2001);
     write(&app, "one-more.txt", "x");
-    // A live file rewritten and then deleted frees its slot too.
-    publish_all(&app);
-    write(&app, "f/8.txt", "changed");
-    ok(&app, &builder(), "delete_site_file", json!({ "path": "f/8.txt", "note": "n" }));
-    write(&app, "two-more.txt", "x");
+    assert_eq!(listed(&app).len(), 2002);
 }
 
 #[test]
@@ -397,12 +389,6 @@ fn bundles_are_size_limited() {
     let e = upload(&app, &zip_of(&entries)).unwrap_err();
     assert!(e.contains("50 MB"), "{e}");
 
-    // More than 2000 files.
-    let names: Vec<String> = (0..2001).map(|i| format!("f{i}.txt")).collect();
-    let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
-    let e = upload(&app, &zip_of(&entries)).unwrap_err();
-    assert!(e.contains("2000"), "{e}");
-
     // A header that understates the size is caught while reading.
     let mut zip = zip_of(&[("liar.txt", &vec![b'a'; 3 << 20])]);
     let n = zip.len();
@@ -417,17 +403,6 @@ fn bundles_are_size_limited() {
     assert!(upload(&app, b"not a zip").unwrap_err().contains("zip"));
     assert!(cms_harness::tools::call(&app, &builder(), "upload_site_bundle", json!({ "zip_base64": "***", "note": "n" })).unwrap_err().contains("base64"));
     assert_eq!(listed(&app), vec![]);
-}
-
-#[test]
-fn a_bundle_counts_toward_the_file_limit() {
-    let app = app();
-    for i in 0..1999 {
-        write(&app, &format!("f/{i}.txt"), "x");
-    }
-    let e = upload(&app, &zip_of(&[("a.txt", b"x"), ("b.txt", b"x")])).unwrap_err();
-    assert!(e.contains("2000"), "{e}");
-    upload(&app, &zip_of(&[("a.txt", b"x"), ("f/1.txt", b"y")])).unwrap();
 }
 
 // ---- the publish review ----

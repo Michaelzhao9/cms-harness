@@ -36,8 +36,8 @@ const PART_BYTES: u64 = 16 << 20;
 /// The most that is inflated of one file in all: a zip bomb, or a PDF whose every page points at one huge stream,
 /// costs this much and no more.
 const TOTAL_BYTES: u64 = 128 << 20;
-/// Entries a zip may have before it is refused unread, as a project's zip is.
-const MAX_ENTRIES: usize = crate::site::MAX_FILES;
+/// Entries a zip may have before it is refused unread.
+const MAX_ENTRIES: usize = 2_000;
 /// Names an archive's list shows.
 const MAX_LISTED: usize = 200;
 /// Pages of a PDF that are looked at.

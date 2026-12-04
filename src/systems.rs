@@ -249,6 +249,11 @@ impl System {
         }
     }
 
+    /// The bytes of its site files stored by reference: `<dir>/site-files` (`site::Stored::Blob`).
+    pub fn site_files(&self) -> PathBuf {
+        self.dir.join(crate::site::FILES_DIR)
+    }
+
     /// Its uploads: `<dir>/uploads`, members' own in `m/` under it.
     pub fn uploads(&self) -> PathBuf {
         self.dir.join("uploads")

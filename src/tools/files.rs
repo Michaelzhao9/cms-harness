@@ -159,7 +159,6 @@ pub(crate) fn new_page_file(sys: &str, conn: &Connection, title: &str, address: 
     if crate::site::file(conn, preview, &file)?.is_some() || crate::site::file(conn, preview, &format!("{address}/index.html"))?.is_some() {
         return Err(format!("已经有 /{address} 这个网页了：换一个网址，或者直接打开它来改。"));
     }
-    changes::check_file_count(conn, std::slice::from_ref(&file))?;
     // In the look of the home page of its folder, else of its 端's, else of the site's.
     let dir = address.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
     let end_home = crate::ends::of(&ends, &address).map(|e| format!("{}/index.html", e.name));
@@ -237,8 +236,8 @@ pub(super) struct CheckEnd {
     pub(super) forget_seen: bool,
 }
 
-/// (status, current content) of a site file that exists; the draft copy when there is one.
-pub(super) fn site_file(conn: &Connection, path: &str) -> Result<Option<(&'static str, String)>, String> {
+/// (status, current content as stored) of a site file that exists; the draft copy when there is one.
+pub(super) fn site_file(conn: &Connection, path: &str) -> Result<Option<(&'static str, crate::site::Stored)>, String> {
     let row: Option<(Option<String>, Option<String>, bool)> = conn
         .query_row("SELECT published, draft, draft_deleted FROM site_files WHERE path = ?1", [path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
@@ -246,8 +245,7 @@ pub(super) fn site_file(conn: &Connection, path: &str) -> Result<Option<(&'stati
     let Some((published, draft, deleting)) = row.filter(|(p, d, _)| p.is_some() || d.is_some()) else { return Ok(None) };
     let status = changes::status(published.is_some(), draft.is_some(), deleting);
     let json = draft.or(published).unwrap_or_default();
-    let content = serde_json::from_str(&json).map_err(|e| format!("站点文件“{path}”已损坏：{e}"))?;
-    Ok(Some((status, content)))
+    Ok(Some((status, crate::site::Stored::parse(path, &json)?)))
 }
 
 pub(super) fn no_file(path: &str) -> String {
@@ -261,20 +259,33 @@ pub(super) fn list_site_files(conn: &Connection) -> Result<Value, String> {
     let mut out = vec![];
     for path in paths {
         let Some((status, content)) = site_file(conn, &path)? else { continue };
-        if crate::site::is_binary(&path) {
-            let bytes = crate::site::decode_binary(&content).map_or(0, |b| b.len());
-            out.push(json!({ "path": path, "status": status, "bytes": bytes, "binary": true }));
-        } else {
-            out.push(json!({ "path": path, "status": status, "bytes": content.len(), "lines": content.lines().count() }));
+        match content {
+            crate::site::Stored::Text(text) if !crate::site::is_binary(&path) => {
+                out.push(json!({ "path": path, "status": status, "bytes": text.len(), "lines": text.lines().count() }))
+            }
+            stored => out.push(json!({ "path": path, "status": status, "bytes": stored.size(&path), "binary": true })),
         }
     }
     Ok(Value::Array(out))
 }
 
-pub(super) fn get_site_file(conn: &Connection, a: PathArgs) -> Result<Value, String> {
+pub(super) fn get_site_file(sys: &crate::System, conn: &Connection, a: PathArgs) -> Result<Value, String> {
+    use base64::Engine;
     crate::site::check_path(&a.path)?;
     let (status, content) = site_file(conn, &a.path)?.ok_or_else(|| no_file(&a.path))?;
-    let mut out = json!({ "path": a.path, "status": status, "content": content, "binary": crate::site::is_binary(&a.path) });
+    let binary = crate::site::is_binary(&a.path);
+    let content = match content {
+        crate::site::Stored::Text(text) => json!(text),
+        // Kept as bytes on disk: sent as base64 as a binary in a row is, when no larger than one may be written.
+        stored if stored.size(&a.path) <= crate::site::MAX_BINARY_BYTES as u64 => {
+            json!(base64::engine::general_purpose::STANDARD.encode(stored.bytes(&a.path, &sys.site_files())?))
+        }
+        stored => {
+            let note = format!("这个文件有 {} MB，内容不在这里返回：访问 /{} 可以看到它。", stored.size(&a.path) >> 20, a.path);
+            return Ok(json!({ "path": a.path, "status": status, "binary": binary, "bytes": stored.size(&a.path), "note": note }));
+        }
+    };
+    let mut out = json!({ "path": a.path, "status": status, "content": content, "binary": binary });
     let edits = crate::canvas::edits_of(&changes::setting(conn, crate::canvas::KEY, true), &a.path);
     if !edits.is_empty() {
         // What the user changed by hand on the canvas, element by element (`<path>#<n>`: the n-th start tag).
@@ -293,7 +304,6 @@ pub(super) fn write_site_file(conn: &Connection, actor: &Actor, a: WriteSiteFile
     let content = if crate::site::is_binary(&a.path) { a.content.split_whitespace().collect() } else { a.content };
     crate::site::check_file(&a.path, &content)?;
     crate::func::check_imports(conn, &a.path, &content)?;
-    changes::check_file_count(conn, std::slice::from_ref(&a.path))?;
     store_site_file(conn, actor, &a.path, content, note, a.replace_hand_edits)?;
     Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
 }
@@ -316,6 +326,7 @@ pub(super) fn edit_site_file(conn: &Connection, actor: &Actor, a: EditSiteFile) 
         return Err(format!("“{}”是二进制文件，不能改其中一段：用 write_site_file 整个换掉。", a.path));
     }
     let (_, old) = site_file(conn, &a.path)?.filter(|(status, _)| *status != "deleting").ok_or_else(|| no_file(&a.path))?;
+    let crate::site::Stored::Text(old) = old else { return Err(format!("“{}”是二进制文件，不能改其中一段。", a.path)) };
     if a.find.is_empty() {
         return Err("find 不能为空：写上文件里现有的、要被换掉的那段文字。".into());
     }
@@ -390,7 +401,6 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
             deleted += 1;
         }
     }
-    changes::check_file_count(&tx, &paths)?;
     let mut written = 0;
     for (path, content) in &files {
         written += changes::stage_file(&tx, actor, path, content, note)? as usize;
@@ -444,7 +454,6 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
             deleted += 1;
         }
     }
-    changes::check_file_count(&tx, &paths)?;
     let mut written = 0;
     for (path, content) in &wrapped.files {
         written += changes::stage_file(&tx, actor, path, content, note)? as usize;

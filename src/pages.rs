@@ -261,7 +261,7 @@ impl Visit<'_> {
             if site::check_path(&name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(&name) || site::is_server_path(&name) || site::held_back(self.conn, self.mode, &name) {
                 continue;
             }
-            if let Some(content) = site::file(self.conn, self.mode, &name)? {
+            if let Some(content) = site::stored(self.conn, self.mode, &name)? {
                 return self.file(&name, content);
             }
         }
@@ -396,8 +396,26 @@ impl Visit<'_> {
         resp
     }
 
-    /// A site file as its type says: `.html` rendered, `.jsx/.ts/.tsx` transpiled, binaries decoded.
-    fn file(&self, name: &str, content: String) -> Result<Response, String> {
+    /// A site file as its type says: `.html` rendered, `.jsx/.ts/.tsx` transpiled, binaries decoded or read from the
+    /// system's `site-files`.
+    fn file(&self, name: &str, content: site::Stored) -> Result<Response, String> {
+        // A validator, so the browser revalidates instead of downloading again. The gzip copy goes out with the same
+        // validator made weak (`W/`): either matches.
+        let unchanged = |etag: &str| self.mode == Mode::Live && self.if_none_match.as_deref().map(|v| v.trim_start_matches("W/")) == Some(etag);
+        let not_modified = |etag: String| self.finish((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response(), None);
+        let content = match content {
+            site::Stored::Text(text) => text,
+            // Its name is its hash, so its validator is known before a byte of it is read: the same one its base64
+            // in a row would have.
+            site::Stored::Blob(b) => {
+                let etag = format!("\"{}\"", &b.blob[..16]);
+                if unchanged(&etag) {
+                    return Ok(not_modified(etag));
+                }
+                let body = site::Stored::Blob(b).bytes(name, &self.sys.site_files())?;
+                return Ok(self.send_file(name, body, etag, Default::default()));
+            }
+        };
         if name.ends_with(".html") {
             let page = self.page(name, json!({}), StatusCode::OK);
             // A fragment asked for by its own address, which cannot stand without what its page gives it: it is
@@ -430,12 +448,15 @@ impl Visit<'_> {
             if self.mode == Mode::Preview && name.ends_with(".css") { rewrite_css(&text, self.base) } else { text }.into_bytes()
         };
         let asked = under.map(|u| u.asked.take()).unwrap_or_default();
-        // A validator, so the browser revalidates instead of downloading again.
         let etag = format!("\"{}\"", &hex::encode(Sha256::digest(&body))[..16]);
-        // The gzip copy goes out with the same validator made weak (`W/`): either matches.
-        if self.mode == Mode::Live && self.if_none_match.as_deref().map(|v| v.trim_start_matches("W/")) == Some(etag.as_str()) {
-            return Ok(self.finish((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response(), None));
+        if unchanged(&etag) {
+            return Ok(not_modified(etag));
         }
+        Ok(self.send_file(name, body, etag, asked))
+    }
+
+    /// A site file's bytes sent, and kept like a page (`keep`).
+    fn send_file(&self, name: &str, body: Vec<u8>, etag: String, asked: std::collections::BTreeSet<String>) -> Response {
         // The site's own stylesheets, scripts and pictures are kept like its pages, until the file is published
         // again: read from the database, decoded, transpiled and gzipped once (a picture not gzipped at all), not
         // for every visitor. Under the address without its query, for every query: a file is the same whatever
@@ -443,12 +464,12 @@ impl Visit<'_> {
         // ponytail: pictures share the pages' bytes (`cache::MAX_BYTES`, oldest out first); give files a budget of
         // their own if a site's pictures push its pages out.
         let Some(key) = self.cache_key().map(|_| self.bare_key()) else {
-            return Ok(self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body).into_response(), None));
+            return self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body).into_response(), None);
         };
         let resp = self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body.clone()).into_response(), None);
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
         let deps = candidates(rel).into_iter().chain([name.to_string(), crate::appdata::SETTINGS.to_string()]).map(|c| format!("f:{c}")).chain(asked).collect();
-        Ok(self.keep(key, resp, deps, body, true))
+        self.keep(key, resp, deps, body, true)
     }
 
     /// The language this request is in, on a multilingual site.

@@ -486,8 +486,9 @@ fn rebase(text: &str, old: &str, new: &str) -> String {
     out
 }
 
-/// The uploads the moved records and pages show, and the moved accounts' own files, copied into the new system's
-/// folder. Returns the files made (removed again if the move fails).
+/// The uploads the moved records and pages show, the moved accounts' own files, and the bytes moved site files are
+/// stored by (`site-files`), copied into the new system's folder. Returns the files made (removed again if the move
+/// fails).
 fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> Result<Vec<PathBuf>, String> {
     let mut args = vec![];
     let coll = within(&plan.collections, &mut args);
@@ -499,9 +500,21 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
     let files = rows(s, &format!("SELECT path, published, draft FROM site_files WHERE {}", in_folders(&plan.folders, &mut fargs)), fargs, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
     })?;
-    for (path, p, d) in files {
+    // The bytes the files that go are stored by (`site::Stored::Blob`), in any of their versions too.
+    let mut blobs: BTreeSet<String> = BTreeSet::new();
+    let mut vargs = vec![];
+    let versions = rows(s, &format!("SELECT substr(target, 6), doc, prev FROM versions WHERE target IN (SELECT 'file:' || path FROM site_files WHERE {})", in_folders(&plan.folders, &mut vargs)), vargs, |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+    })?;
+    for (path, p, d) in files.into_iter().chain(versions) {
         if !crate::site::is_binary(&path) {
             texts.extend([p, d]);
+            continue;
+        }
+        for json in [p, d].iter().flatten() {
+            if let Ok(crate::site::Stored::Blob(b)) = crate::site::Stored::parse(&path, json) {
+                blobs.insert(b.blob);
+            }
         }
     }
     let old = from.upload_url();
@@ -529,6 +542,21 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
                 let _ = std::fs::remove_file(f);
             }
             return Err(format!("复制上传的文件 {name} 失败：{e}"));
+        }
+        made.push(dst);
+    }
+    // Linked where the two folders are on one disk, copied where not: the bytes never change under their name.
+    for hash in blobs {
+        let (src, dst) = (crate::site::blob_path(&from.site_files(), &hash), crate::site::blob_path(&target.site_files(), &hash));
+        if !src.is_file() || dst.exists() {
+            continue;
+        }
+        let copied = dst.parent().map_or(Ok(()), crate::store::private_dir).and_then(|_| std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(drop)));
+        if let Err(e) = copied {
+            for f in &made {
+                let _ = std::fs::remove_file(f);
+            }
+            return Err(format!("复制站点文件的内容 {hash} 失败：{e}"));
         }
         made.push(dst);
     }

@@ -448,8 +448,8 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
     }
     // Kept, and handed back on take-out, but not served: such files often hold passwords or keys.
     let held_back: Vec<String> = unused.iter().map(|p| stored(end, p)).filter(|p| files.iter().any(|(f, _)| f == p)).collect();
-    if files.len() > site::MAX_FILES {
-        return Err(format!("这个项目有 {} 个文件，一个环境最多 {} 个。", files.len(), site::MAX_FILES));
+    if files.len() > site::MAX_ENTRIES {
+        return Err(format!("这个项目有 {} 个文件，一次最多 {} 个。", files.len(), site::MAX_ENTRIES));
     }
 
     let mut notes: Vec<String> = vec![];
@@ -1444,7 +1444,7 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
             keep(&mut outside, origin, near, file, name);
         }
     };
-    for path in paths.iter().filter(|p| p.starts_with(&folder) && !p.starts_with(crate::appdata::SERVER) && !crate::func::is_fn_path(p)) {
+    for path in paths.iter().filter(|p| p.starts_with(&folder) && !p.starts_with(crate::appdata::SERVER) && !crate::func::is_fn_path(p) && !site::is_binary(p)) {
         let Some(text) = crate::site::file(conn, Mode::Preview, path)? else { continue };
         if is_script(path) {
             script(path, &text, path, &mut add);

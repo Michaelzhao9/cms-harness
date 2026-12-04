@@ -292,7 +292,7 @@ pub(super) fn nav_file(conn: &crate::db::Connection, address: &str) -> Result<Op
     let mut files = crate::pages::candidates(rel);
     files.push("index.html".into());
     for file in files {
-        if site::check_path(&file).is_err() {
+        if site::check_path(&file).is_err() || site::is_binary(&file) {
             continue;
         }
         let Some(source) = site::file(conn, Mode::Preview, &file)? else { continue };

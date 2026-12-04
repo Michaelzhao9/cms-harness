@@ -13,7 +13,8 @@ use std::sync::{mpsc, Arc, Mutex};
 
 /// Text extensions a site file may have.
 pub const EXTENSIONS: [&str; 15] = ["html", "css", "js", "mjs", "jsx", "ts", "tsx", "json", "svg", "txt", "md", "xml", "webmanifest", "map", "sql"];
-/// Binary extensions: stored as base64, served as bytes.
+/// Binary extensions a file may be written with: stored as base64, served as bytes. A file stored by a later release
+/// may have any other extension (`is_binary`).
 pub const BINARY_EXTENSIONS: [&str; 13] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "woff", "woff2", "ttf", "otf", "mp4", "webm"];
 /// Path prefixes the server's own routes use; `mcp` is reserved as a whole path.
 const RESERVED: [&str; 4] = ["admin/", "api/", "uploads/", "_hc/"];
@@ -30,7 +31,8 @@ pub fn is_server_path(path: &str) -> bool {
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// A binary file's decoded size: enough for fonts, images and short clips.
 pub const MAX_BINARY_BYTES: usize = 5 << 20;
-pub const MAX_FILES: usize = 2_000;
+/// Entries in one zip: a guard on the machine (each becomes a row), not a limit on the site.
+pub const MAX_ENTRIES: usize = 200_000;
 /// Uncompressed total of one bundle.
 pub const MAX_BUNDLE_BYTES: usize = 50 << 20;
 /// The page of a folder that answers every address in it no file answers, with a 200: a project that routes
@@ -56,13 +58,16 @@ pub(crate) fn is_script(path: &str) -> bool {
     matches!(ext(path), "js" | "mjs" | "jsx" | "ts" | "tsx")
 }
 
+/// Whether a site file holds bytes rather than text: its name has an extension and it is not a text one
+/// (`EXTENSIONS`). Such a file is stored as base64 in its row, or by reference (`Stored::Blob`).
 pub fn is_binary(path: &str) -> bool {
-    BINARY_EXTENSIONS.contains(&ext(path))
+    let name = path.rsplit('/').next().unwrap_or_default();
+    matches!(name.rsplit_once('.'), Some((stem, e)) if !stem.is_empty() && !EXTENSIONS.contains(&e))
 }
 
-/// The `Content-Type` a site file is served with.
+/// The `Content-Type` a site file is served with, by its extension in any case.
 pub fn content_type(path: &str) -> &'static str {
-    match ext(path) {
+    match ext(path).to_ascii_lowercase().as_str() {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" | "jsx" | "ts" | "tsx" => "text/javascript; charset=utf-8",
@@ -84,6 +89,18 @@ pub fn content_type(path: &str) -> &'static str {
         "otf" => "font/otf",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "pdf" => "application/pdf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "eot" => "application/vnd.ms-fontobject",
+        "wasm" => "application/wasm",
+        "csv" => "text/csv; charset=utf-8",
+        "zip" => "application/zip",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
         _ => "application/octet-stream",
     }
 }
@@ -94,7 +111,8 @@ pub fn decode_binary(content: &str) -> Option<Vec<u8>> {
 }
 
 /// Relative, `[A-Za-z0-9._/-]` (case-sensitive), no `..`, no empty or `.` segment, at most 200 characters, not a
-/// reserved route, an allowed extension.
+/// reserved route, a name with an extension. Which extensions a file may be written with is `check_file`'s: a path
+/// that passes here may name a file a later release stored, which this one reads.
 pub fn check_path(path: &str) -> Result<(), String> {
     let name = path.rsplit('/').next().unwrap_or_default();
     let why = if path.is_empty() {
@@ -111,8 +129,8 @@ pub fn check_path(path: &str) -> Result<(), String> {
         "不能有空的路径段或只有 . 的路径段，也不能以 / 结尾".into()
     } else if path == "mcp" || RESERVED.iter().any(|r| path.starts_with(r)) {
         "admin/、api/、uploads/、_hc/ 开头的路径和 mcp 留给系统自己的页面和接口".into()
-    } else if !matches!(name.rsplit_once('.'), Some((stem, e)) if !stem.is_empty() && (EXTENSIONS.contains(&e) || BINARY_EXTENSIONS.contains(&e))) {
-        format!("扩展名必须是 {} 之一（文本），或 {} 之一（二进制，内容用 base64）", EXTENSIONS.join("、"), BINARY_EXTENSIONS.join("、"))
+    } else if !matches!(name.rsplit_once('.'), Some((stem, e)) if !stem.is_empty() && !e.is_empty()) {
+        extension_rule()
     } else {
         return Ok(());
     };
@@ -127,7 +145,7 @@ pub fn check_file(path: &str, content: &str) -> Result<(), String> {
 
 /// `check_file` with another ceiling for text files: a wrapped project's built scripts often pass 1 MB.
 pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(), String> {
-    check_path(path)?;
+    check_extension(path)?;
     // A system's migrations are the only SQL among its files, and its routes are checked as they are written.
     if ext(path) == "sql" && !path.starts_with(crate::appdata::MIGRATIONS) {
         return Err(format!("“{path}”：.sql 文件只能放在 {} 下面，是系统自己数据的迁移。", crate::appdata::MIGRATIONS));
@@ -164,6 +182,19 @@ pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(
     }
 }
 
+/// `check_path`, and an extension a file may be written with: one of `EXTENSIONS` or `BINARY_EXTENSIONS`.
+pub fn check_extension(path: &str) -> Result<(), String> {
+    check_path(path)?;
+    match EXTENSIONS.contains(&ext(path)) || BINARY_EXTENSIONS.contains(&ext(path)) {
+        true => Ok(()),
+        false => Err(format!("站点文件路径“{path}”不合法：{}。", extension_rule())),
+    }
+}
+
+fn extension_rule() -> String {
+    format!("扩展名必须是 {} 之一（文本），或 {} 之一（二进制，内容用 base64）", EXTENSIONS.join("、"), BINARY_EXTENSIONS.join("、"))
+}
+
 /// 1-based line and column (in characters) of a byte offset.
 fn line_col(source: &str, offset: usize) -> (usize, usize) {
     let before = source.get(..offset.min(source.len())).unwrap_or(source);
@@ -182,6 +213,10 @@ fn script_error(path: &str, source: &str, errors: &[oxc::diagnostics::OxcDiagnos
 /// How a script file is read: by its extension. A `.js` file may be a classic script (a vendor library);
 /// everything else is a module.
 pub(crate) fn source_type(path: &str) -> Option<oxc::span::SourceType> {
+    // `.cjs`, `.mts`, `.cts`: kept as bytes, as a later release brings them in, never read as scripts here.
+    if is_binary(path) {
+        return None;
+    }
     let kind = oxc::span::SourceType::from_path(path).ok()?;
     Some(if ext(path) == "js" { kind.with_unambiguous(true) } else { kind.with_module(true) })
 }
@@ -452,21 +487,115 @@ pub fn held_back(conn: &Connection, mode: Mode, path: &str) -> bool {
     crate::changes::setting(conn, HELD_BACK, mode == Mode::Preview).as_array().is_some_and(|l| l.iter().any(|p| p.as_str() == Some(path)))
 }
 
-/// The files held back from visitors (`HELD_BACK`) as `mode` sees them, each with its bytes as stored (a binary
-/// decoded): for a take-out, which hands back every file that came in, these too.
-pub fn held_back_files(conn: &Connection, mode: Mode) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The files held back from visitors (`HELD_BACK`) as `mode` sees them, each with its bytes (`bytes`): for a
+/// take-out, which hands back every file that came in, these too. `files` is the system's `site-files` folder.
+pub fn held_back_files(conn: &Connection, files: &std::path::Path, mode: Mode) -> Result<Vec<(String, Vec<u8>)>, String> {
     let list = crate::changes::setting(conn, HELD_BACK, mode == Mode::Preview);
     let mut out = vec![];
     for path in list.as_array().into_iter().flatten().filter_map(Value::as_str) {
-        let Some(content) = file(conn, mode, path)? else { continue };
-        let bytes = if is_binary(path) { decode_binary(&content).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。"))? } else { content.into_bytes() };
+        let Some(bytes) = bytes(conn, files, mode, path)? else { continue };
         out.push((path.to_string(), bytes));
     }
     Ok(out)
 }
 
-/// A site file's content as `mode` sees it; `None` when it does not exist there.
-pub fn file(conn: &Connection, mode: Mode, path: &str) -> Result<Option<String>, String> {
+/// The folder under a system's own (`System::dir`) that keeps the bytes of the site files stored by reference.
+pub const FILES_DIR: &str = "site-files";
+
+/// A site file as it is stored. Text, and a binary's base64, is a JSON string in its row. A reference,
+/// `{"blob":"<sha256, hex>","size":<bytes>}`, names bytes kept in the system's `site-files` folder (`blob_path`): a
+/// later release stores a binary that way. Only a binary file (`is_binary`) is ever stored by reference.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stored {
+    Text(String),
+    Blob(Blob),
+}
+
+/// A reference to a site file's bytes: their SHA-256 (64 lowercase hex characters) and their length.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blob {
+    pub blob: String,
+    pub size: u64,
+}
+
+impl Stored {
+    /// What a row holds (`published`, `draft`, a version's `doc`), read.
+    pub fn parse(path: &str, json: &str) -> Result<Stored, String> {
+        let corrupt = |e: String| format!("站点文件“{path}”已损坏：{e}");
+        if !json.trim_start().starts_with('{') {
+            return serde_json::from_str(json).map(Stored::Text).map_err(|e| corrupt(e.to_string()));
+        }
+        let b: Blob = serde_json::from_str(json).map_err(|e| corrupt(e.to_string()))?;
+        match is_hash(&b.blob) && is_binary(path) {
+            true => Ok(Stored::Blob(b)),
+            false => Err(corrupt("引用的不是一个二进制文件的 SHA-256".into())),
+        }
+    }
+
+    /// Its bytes: text as it is, a binary's base64 decoded, a reference's file read from `files`.
+    pub fn bytes(self, path: &str, files: &std::path::Path) -> Result<Vec<u8>, String> {
+        match self {
+            Stored::Text(t) if is_binary(path) => decode_binary(&t).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。")),
+            Stored::Text(t) => Ok(t.into_bytes()),
+            Stored::Blob(b) => {
+                let bytes = std::fs::read(blob_path(files, &b.blob)).map_err(|e| format!("站点文件“{path}”的内容读不出来（{FILES_DIR}/{}）：{e}", b.blob))?;
+                match bytes.len() as u64 == b.size {
+                    true => Ok(bytes),
+                    false => Err(format!("站点文件“{path}”的内容不完整：应有 {} 字节，只有 {} 字节。", b.size, bytes.len())),
+                }
+            }
+        }
+    }
+
+    /// How many bytes it holds.
+    pub fn size(&self, path: &str) -> u64 {
+        match self {
+            Stored::Text(t) if is_binary(path) => decode_binary(t).map_or(0, |b| b.len() as u64),
+            Stored::Text(t) => t.len() as u64,
+            Stored::Blob(b) => b.size,
+        }
+    }
+}
+
+/// 64 lowercase hex characters: a SHA-256 as a reference names it.
+pub(crate) fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Where the bytes named `hash` are kept in a system's `site-files` folder: `<first two characters>/<hash>`.
+pub fn blob_path(files: &std::path::Path, hash: &str) -> std::path::PathBuf {
+    files.join(&hash[..2]).join(hash)
+}
+
+/// The `site-files` folder of system `name` in the environment whose data folder is `home`: the site's in `home`,
+/// another system's in its own folder (`System::dir`).
+pub fn files_dir(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+    match name == crate::systems::SITE {
+        true => home.join(FILES_DIR),
+        false => home.join("systems").join(name).join(FILES_DIR),
+    }
+}
+
+/// Whether two stored forms of a file (`published`, `draft`, a version's `doc`, as JSON) hold the same bytes: a
+/// binary's base64 and a reference to the same bytes do.
+pub fn same_content(path: &str, a: &str, b: &str) -> bool {
+    let reference = |s: &str| s.trim_start().starts_with('{');
+    if a == b || !(reference(a) || reference(b)) {
+        return a == b;
+    }
+    match (Stored::parse(path, a), Stored::parse(path, b)) {
+        (Ok(Stored::Blob(x)), Ok(Stored::Blob(y))) => x.blob == y.blob,
+        (Ok(Stored::Blob(r)), Ok(Stored::Text(t))) | (Ok(Stored::Text(t)), Ok(Stored::Blob(r))) => {
+            use sha2::Digest;
+            decode_binary(&t).is_some_and(|bytes| bytes.len() as u64 == r.size && hex::encode(sha2::Sha256::digest(&bytes)) == r.blob)
+        }
+        _ => false,
+    }
+}
+
+/// A site file as `mode` sees it, as it is stored; `None` when it does not exist there.
+pub fn stored(conn: &Connection, mode: Mode, path: &str) -> Result<Option<Stored>, String> {
     let row: Option<(Option<String>, Option<String>, bool)> = conn
         .query_row("SELECT published, draft, draft_deleted FROM site_files WHERE path = ?1", [path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
@@ -477,7 +606,23 @@ pub fn file(conn: &Connection, mode: Mode, path: &str) -> Result<Option<String>,
         Mode::Preview if deleting => None,
         Mode::Preview => draft.or(published),
     };
-    json.map(|j| serde_json::from_str(&j).map_err(|e| format!("站点文件“{path}”已损坏：{e}"))).transpose()
+    json.map(|j| Stored::parse(path, &j)).transpose()
+}
+
+/// A site file's bytes as `mode` sees it (`Stored::bytes`); `None` when it does not exist there. `files` is the
+/// system's `site-files` folder (`System::site_files`).
+pub fn bytes(conn: &Connection, files: &std::path::Path, mode: Mode, path: &str) -> Result<Option<Vec<u8>>, String> {
+    stored(conn, mode, path)?.map(|s| s.bytes(path, files)).transpose()
+}
+
+/// A site file's content as `mode` sees it: its text, or a binary's base64; `None` when it does not exist there. A
+/// binary stored by reference is read with `bytes`.
+pub fn file(conn: &Connection, mode: Mode, path: &str) -> Result<Option<String>, String> {
+    match stored(conn, mode, path)? {
+        Some(Stored::Text(t)) => Ok(Some(t)),
+        Some(Stored::Blob(_)) => Err(format!("站点文件“{path}”是二进制文件，存在 {FILES_DIR} 里：要按字节读。")),
+        None => Ok(None),
+    }
 }
 
 /// Whether a site file is there as `mode` sees it (`file`), asked without reading it.
@@ -1531,8 +1676,8 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
         declared += f.size();
         entries.push((i, name, f.size()));
     }
-    if entries.len() > MAX_FILES {
-        return Err(format!("压缩包里有 {} 个文件，站点最多 {MAX_FILES} 个文件。", entries.len()));
+    if entries.len() > MAX_ENTRIES {
+        return Err(format!("压缩包里有 {} 个文件，一次最多 {MAX_ENTRIES} 个。", entries.len()));
     }
     if declared > MAX_BUNDLE_BYTES as u64 {
         return Err(format!("压缩包解压后有 {} MB，一次最多 50 MB。", declared >> 20));
@@ -1545,7 +1690,7 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
     let mut total = 0usize;
     for (i, name, size) in entries {
         let path = strip.as_deref().and_then(|t| name.strip_prefix(t)).unwrap_or(&name).to_string();
-        if let Err(e) = check_path(&path) {
+        if let Err(e) = check_extension(&path) {
             problems.push(e);
             continue;
         }

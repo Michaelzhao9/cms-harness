@@ -387,7 +387,7 @@ fn class(method: &str, path: &str) -> Class {
         Class::Other
     } else if method == "GET" && path.rsplit('/').next().is_none_or(|last| !last.contains('.') || last.ends_with(".html")) {
         Class::Page
-    } else if matches!(method, "GET" | "HEAD") && (crate::site::is_binary(path) || [".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".map", ".svg", ".webmanifest"].iter().any(|e| path.ends_with(e))) {
+    } else if matches!(method, "GET" | "HEAD") && (crate::site::BINARY_EXTENSIONS.contains(&path.rsplit_once('.').map_or("", |(_, e)| e)) || [".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".map", ".svg", ".webmanifest"].iter().any(|e| path.ends_with(e))) {
         Class::Asset
     } else {
         Class::Other

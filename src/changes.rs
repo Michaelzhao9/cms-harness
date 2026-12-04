@@ -782,7 +782,7 @@ pub fn pending(conn: &Connection) -> Result<Vec<Pending>, String> {
             kind,
             title,
             fields: {
-                let mut fields = if kind == "changed" { changed_keys(&old, &new) } else { vec![] };
+                let mut fields = if kind == "changed" && !matches!(target, Target::File(_)) { changed_keys(&old, &new) } else { vec![] };
                 if let Target::Record(id) = &target {
                     if draft_owner(conn, *id)?.is_some() {
                         fields.push("提交人".to_string());
@@ -1630,9 +1630,24 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
             let def = current_def(conn, &collection)?.ok_or_else(|| format!("记录 {id} 所属的集合“{collection}”没有定义，无法恢复。"))?;
             crate::schema::fit(&def, &doc).map_err(|e| format!("{what}不符合集合“{collection}”现在的定义，没有恢复：{e}"))?
         }
+        // What was stored once goes back whatever its size or extension (a later release stores any). A binary must
+        // still be bytes: its base64, or a reference to bytes that are still there.
+        Target::File(path) if !crate::site::is_binary(path) => {
+            crate::site::check_file_within(path, doc.as_str().unwrap_or_default(), usize::MAX)?;
+            doc
+        }
         Target::File(path) => {
-            crate::site::check_file(path, doc.as_str().unwrap_or_default())?;
-            check_file_count(conn, std::slice::from_ref(path))?;
+            crate::site::check_path(path)?;
+            match crate::site::Stored::parse(path, &doc.to_string())? {
+                crate::site::Stored::Text(text) if crate::site::decode_binary(&text).is_some_and(|b| !b.is_empty()) => {}
+                crate::site::Stored::Text(_) => return Err(format!("{what}已损坏：不是有效的 base64，没有恢复。")),
+                crate::site::Stored::Blob(b) => {
+                    let kept = conn.system().map(|(home, name)| crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob));
+                    if kept.is_some_and(|at| !at.is_file()) {
+                        return Err(format!("{what}的内容已经不在了（{}/{}），没有恢复。", crate::site::FILES_DIR, b.blob));
+                    }
+                }
+            }
             doc
         }
         _ => doc,
@@ -1668,7 +1683,13 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
         };
         // The notes cannot be deleted: the release that first wrote them leaves them as they are.
         let stays = prev.is_none() && target == Target::Notes;
-        if waiting || stays || now.and_then(|s| s.published).filter(|_| !deleted) != doc {
+        let live = now.and_then(|s| s.published).filter(|_| !deleted);
+        // A binary file's base64 and a reference to the same bytes are the same file.
+        let same = match (&target, &live, &doc) {
+            (Target::File(path), Some(live), Some(doc)) => crate::site::same_content(path, live, doc),
+            _ => live == doc,
+        };
+        if waiting || stays || !same {
             left.push(name);
             continue;
         }
@@ -1720,34 +1741,23 @@ pub fn to_current(conn: &Connection, collection: &str, doc: &Value) -> Result<Va
 
 // ---- site files ----
 
-/// Refuses when writing these paths would leave more than `site::MAX_FILES` files once everything pending is published.
-pub fn check_file_count(conn: &Connection, paths: &[String]) -> Result<(), String> {
-    let kept = names(conn, "SELECT path FROM site_files WHERE draft_deleted = 0 AND (draft IS NOT NULL OR published IS NOT NULL)")?;
-    let mut all: std::collections::HashSet<&str> = kept.iter().map(String::as_str).collect();
-    all.extend(paths.iter().map(String::as_str));
-    let max = crate::site::MAX_FILES;
-    if all.len() > max {
-        return Err(format!("站点最多 {max} 个文件，这次写入后会有 {} 个：请先删掉不用的文件。", all.len()));
-    }
-    Ok(())
-}
-
 /// Puts `content` into the draft of a site file, already checked. Content equal to the live copy drops any draft
-/// or pending deletion instead, so nothing waits to be published. Returns false when nothing changed.
+/// or pending deletion instead, so nothing waits to be published. Returns false when nothing changed. Equal is the
+/// same bytes: a binary's base64 is equal to a reference to them (`site::same_content`).
 pub fn stage_file(conn: &Connection, actor: &Actor, path: &str, content: &str, note: &str) -> Result<bool, String> {
     let target = Target::File(path.to_string());
     let doc = Value::String(content.to_string());
     let json = doc.to_string();
     let s = slot(conn, &target)?;
     let (published, draft, deleting) = s.map_or((None, None, false), |s| (s.published, s.draft, s.draft_deleted));
-    if published.as_deref() == Some(json.as_str()) {
+    if published.as_deref().is_some_and(|p| crate::site::same_content(path, p, &json)) {
         let pending = draft.is_some() || deleting;
         if pending {
             clear_draft(conn, &target)?;
         }
         return Ok(pending);
     }
-    if !deleting && draft.as_deref() == Some(json.as_str()) {
+    if !deleting && draft.as_deref().is_some_and(|d| crate::site::same_content(path, d, &json)) {
         return Ok(false);
     }
     save_draft(conn, actor, &target, &doc, note)?;
