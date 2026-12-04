@@ -347,3 +347,39 @@ async fn app_data_does_not_wait_for_the_system_s_writer() {
     drop(held);
     assert!(looked.is_ok(), "app_data waited for the writer");
 }
+
+/// E9. A look whose five seconds run out part-way (its asks held up by rows another session holds) does not give up
+/// on the runs it had no time left to ask after: past its time every ask answers nothing at once. The next look
+/// finds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_out_of_time_does_not_give_up_on_the_runs_it_did_not_ask() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let ids: Vec<String> = (0..4).map(|i| format!("{}.e9-{i}", app.harness_id)).collect();
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let rows: Vec<String> = ids.iter().map(|id| format!("('{id}', NULL)")).collect();
+        db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES {}", rows.join(", "))).unwrap();
+        let site = app.site();
+        for (i, id) in ids.iter().enumerate() {
+            // Asked after for two hours, the last one last.
+            site.conn()
+                .execute(
+                    "INSERT INTO runs_to_check(id, at, method, path, ticket, state) VALUES (?1, datetime('now', ?2), 'POST', '/api/e9', ?3, 'asking')",
+                    [id, &format!("-{} minutes", 120 - i), &format!("0:{id}")],
+                )
+                .unwrap();
+        }
+        // Another session holds the first three rows: each ask waits for them, past the look's time.
+        let mut holder = owndb::connect(&kind.url, "site").unwrap();
+        holder.begin(Begin::Write).unwrap();
+        holder.run(&format!("SELECT id FROM _hc_commits WHERE id IN ('{}', '{}', '{}') FOR UPDATE", ids[0], ids[1], ids[2]), &[], Want::All).unwrap();
+        // Its connection given up once its time is past, the look itself may fail: what it said stands.
+        let _ = cms_harness::appdata::settle(&site);
+        holder.rollback();
+        let state = |id: &str| site.read().query_row("SELECT state FROM runs_to_check WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(state(&ids[3]), "asking", "{}: not asked, and not given up on", kind.name);
+        cms_harness::appdata::settle(&site).unwrap();
+        assert_eq!(state(&ids[3]), "kept", "{}", kind.name);
+    }
+}

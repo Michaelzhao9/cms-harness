@@ -1767,7 +1767,8 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
         let state = match app.committed(&ticket) {
             Some(true) => "kept",
             Some(false) => "undone",
-            None if old => "unknown",
+            // Past the look's own time every ask answers nothing at once: not a reason to give up on the run.
+            None if old && std::time::Instant::now() < until => "unknown",
             None => {
                 waiting = true;
                 continue;
