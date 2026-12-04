@@ -36,8 +36,10 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     // under (`/bend/orders`).
     let asked = req.extensions().get::<super::address::Moved>().map_or_else(|| path.clone(), |m| m.0.split(['?', '#']).next().unwrap_or("/").to_string());
     let sys = super::Sys::of(&app, req.extensions());
-    if let Some((func, params)) = super::route_of(sys, req.method().as_str().to_string(), asked).await {
-        return super::func::routed(app, req, func, params).await;
+    match super::route_of(sys, req.method().as_str().to_string(), asked).await {
+        Ok(Some((func, params))) => return super::func::routed(app, req, func, params).await,
+        Err(busy) => return busy.into_response(),
+        Ok(None) => {}
     }
     // A server function's address: the script is run, never sent.
     if crate::func::is_fn_path(req.uri().path().trim_start_matches('/')) {

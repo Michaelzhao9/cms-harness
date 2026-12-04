@@ -393,10 +393,11 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
         // One of the harness's own public addresses (`/api/v1/…`, `/account/…`, `/uploads/…`), which a route of
         // the system claims: the front end was written for that address, and the system answers it. The harness's
         // own answer is at `/_hc/…` (`harness_alias`), which no route takes.
-        if let Some((func, params)) = claimed(&app, &req).await {
-            return (browser, func::routed(app, req, func, params).await);
+        match claimed(&app, &req).await {
+            Ok(Some((func, params))) => return (browser, func::routed(app, req, func, params).await),
+            Err(busy) => return (browser, busy.into_response()),
+            Ok(None) => return (browser, next.run(req).await),
         }
-        return (browser, next.run(req).await);
     }
     if path == "/admin/login" || path.starts_with("/admin/static/") {
         return (browser, next.run(req).await);
@@ -473,7 +474,7 @@ struct Aliased;
 /// The route of the request's system that claims an address the harness answers too (one its router matched),
 /// with what its pattern took. Never one of the harness's own (`appdata::reserved`), nor an address asked at
 /// `/_hc/…`, nor where a ChatGPT sign-in of the admin's comes back.
-fn claimed(app: &Shared, req: &Request) -> impl std::future::Future<Output = Option<(String, serde_json::Map<String, serde_json::Value>)>> + Send + 'static {
+fn claimed(app: &Shared, req: &Request) -> impl std::future::Future<Output = Result<Option<Claim>, Busy>> + Send + 'static {
     let path = req.uri().path();
     let skip = req.extensions().get::<axum::extract::MatchedPath>().is_none() || req.extensions().get::<Aliased>().is_some() || crate::appdata::reserved(path) || path == crate::chatgpt::CALLBACK;
     // On an 端's own address the route is matched as its front end asked it, as `site::serve` does.
@@ -481,20 +482,57 @@ fn claimed(app: &Shared, req: &Request) -> impl std::future::Future<Output = Opt
     let (sys, method) = (Sys::of(app, req.extensions()), req.method().as_str().to_string());
     async move {
         if skip {
-            return None;
+            return Ok(None);
         }
         route_of(sys, method, asked).await
     }
 }
 
-/// The function a route of `sys` names for `method` on `path`, with what the route's pattern took: from the routes
-/// held in memory while they are fresh, else read off the async threads.
-pub(crate) async fn route_of(sys: std::sync::Arc<crate::System>, method: String, path: String) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
-    let find = move || crate::appdata::find(&sys.routes_now(), &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p));
-    match crate::cache::at_once(&find) {
-        Some(found) => found,
-        None => tokio::task::spawn_blocking(find).await.ok().flatten(),
+/// A function a route names, with what the route's pattern took.
+type Claim = (String, serde_json::Map<String, serde_json::Value>);
+
+/// The function a route of `sys` names for `method` on `path`: from the routes held in memory while they are fresh,
+/// else read again (`reading`). The request is the system's own, so it waits for them rather than go by routes a
+/// publish may have changed, unless the system is too busy.
+pub(crate) async fn route_of(sys: std::sync::Arc<crate::System>, method: String, path: String) -> Result<Option<Claim>, Busy> {
+    let find = move |routes: &[crate::appdata::Route]| crate::appdata::find(routes, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p));
+    if let Some(found) = crate::cache::at_once(|| find(&sys.routes_now())) {
+        return Ok(found);
     }
+    reading(sys, move |s, conn| find(&s.routes(conn))).await
+}
+
+/// A system holds its share of the server's threads already (`reading`): what its request is answered.
+pub(crate) struct Busy;
+
+impl IntoResponse for Busy {
+    fn into_response(self) -> Response {
+        crate::api::error_response(StatusCode::SERVICE_UNAVAILABLE, crate::calls::BUSY.into())
+    }
+}
+
+/// `f` with a reader of `sys`, off the async threads: one free now, else one waited for while the system holds no
+/// more than its share of the server's threads (`calls::Room`). Past that, `Busy`: a system whose readers are all
+/// held for long would otherwise take every thread with requests waiting for them, and every other system's
+/// requests would wait behind them.
+pub(crate) async fn reading<T: Send + 'static>(sys: std::sync::Arc<crate::System>, f: impl FnOnce(&crate::System, &crate::Read) -> T + Send + 'static) -> Result<T, Busy> {
+    let busy = |_| Busy;
+    let s = sys.clone();
+    let now = tokio::task::spawn_blocking(move || match s.read_now() {
+        Some(conn) => Ok(f(&s, &conn)),
+        None => Err(f),
+    });
+    let f = match now.await.map_err(busy)? {
+        Ok(done) => return Ok(done),
+        Err(f) => f,
+    };
+    let room = crate::calls::Room::take(&sys).ok_or(Busy)?;
+    tokio::task::spawn_blocking(move || {
+        let _room = room;
+        f(&sys, &sys.read())
+    })
+    .await
+    .map_err(busy)
 }
 
 /// The cookie that keeps which system the back office shows.

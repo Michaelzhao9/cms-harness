@@ -442,3 +442,61 @@ async fn a_system_with_every_reader_out_holds_up_no_other_systems_requests() {
     assert_eq!(found.as_deref(), Some("b"));
 }
 
+/// A POST of `body` to `path` on `host`, from `client` (an address of its own): its status.
+async fn posted(app: &Shared, host: &str, path: &str, client: u32, body: Vec<u8>) -> StatusCode {
+    let peer = std::net::SocketAddr::from(([10, (client >> 16) as u8, (client >> 8) as u8, client as u8], 4000));
+    let req = Request::post(path).header(header::HOST, host).header(header::CONTENT_TYPE, "text/plain").extension(axum::extract::ConnectInfo(peer));
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let _ = resp.into_body().collect().await;
+    status
+}
+
+/// A request to system b's 端 on its own address, while every reader of b is out, waits for one rather than going by
+/// what it last read of b: a route a publish has added since answers, and a body limit it has lowered holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_systems_own_requests_wait_for_its_routes_and_limits_as_published() {
+    // On files, so that b has readers; at an address an 端 can have a subdomain of.
+    let dir = std::env::temp_dir().join(format!("cms-harness-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = cms_harness::App::new(file_ledger(&dir), cms_harness::store::setup(file_db()).unwrap(), dir, "https://example.com".into(), "测试站".into());
+    let _ = app.env_end_subdomains.set(true);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "b", "title": "B", "note": "建" }));
+    ok(&app, &builder(), "set_end", json!({ "system": "b", "name": "bend", "title": "B 端", "note": "建" }));
+    let file = |path: &str, content: &str| ok(&app, &builder(), "write_site_file", json!({ "system": "b", "path": path, "content": content, "note": "写" }));
+    file("_server/_fn/hello.js", "export default () => 'hi'");
+    file("_server/routes.json", r#"[{"method": "POST", "path": "/echo", "fn": "hello"}]"#);
+    file("_server/interface.md", "- POST /echo：回答 hi\n- POST /orders：回答 hi\n");
+    ok(&app, &builder(), "publish", json!({ "system": "b", "note": "发布" }));
+    let host = "bend.example.com";
+    // Read once: b's routes and its body limit (the server's own, 20 MB).
+    assert_eq!(posted(&app, host, "/echo", 1, b"x".to_vec()).await, StatusCode::OK);
+    file("_server/routes.json", r#"[{"method": "POST", "path": "/echo", "fn": "hello"}, {"method": "POST", "path": "/orders", "fn": "hello"}]"#);
+    file("_server/server.json", r#"{"max_body_mb": 1}"#);
+    ok(&app, &builder(), "publish", json!({ "system": "b", "note": "发布" }));
+
+    let b = app.system("b").unwrap();
+    let (took, taken) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let b = b.clone();
+        std::thread::spawn(move || {
+            let held: Vec<_> = (0..b.readers().2).map(|_| b.read()).collect();
+            took.send(held.len()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(4));
+        })
+    };
+    let max = taken.recv().unwrap();
+    assert!(max > 0 && b.readers() == (max, 0, max), "every one of b's readers is out: {:?}", b.readers());
+    let (a, c) = (app.clone(), app.clone());
+    let orders = tokio::spawn(async move { posted(&a, host, "/orders", 2, b"x".to_vec()).await });
+    let large = tokio::spawn(async move { posted(&c, host, "/echo", 3, vec![b'x'; 2 << 20]).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waited = (!orders.is_finished(), !large.is_finished());
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let answered = (orders.await.unwrap(), large.await.unwrap());
+    assert_eq!(waited, (true, true), "both waited for a reader of b: {answered:?}");
+    assert_eq!(answered, (StatusCode::OK, StatusCode::PAYLOAD_TOO_LARGE), "the route added, the limit lowered");
+}

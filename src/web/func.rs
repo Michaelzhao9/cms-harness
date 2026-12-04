@@ -346,13 +346,16 @@ fn events(heard: tokio::sync::broadcast::Receiver<func::Signal>, me: Option<i64>
 async fn run(app: Shared, req: Request, route: Option<(String, serde_json::Map<String, Value>)>) -> Response {
     let (parts, body) = req.into_parts();
     let sys = super::Sys::of(&app, &parts.extensions);
-    // As last read, while nothing was written since (`cache::Recent`): most calls take no connection for it.
+    // As last read, while nothing was written since (`cache::Recent`): most calls take no connection for it. Else
+    // read again, waiting for a reader if need be: a limit a publish has raised is not refused meanwhile.
     let limit = match sys.fns.max_body.fresh(sys.cache.writes()) {
         Some(limit) => limit,
         None => {
-            let s = sys.clone();
-            let read = move || s.fns.max_body.last_or(s.cache.writes(), || s.read_now().map(|c| crate::appdata::max_body(&c))).unwrap_or(func::BODY);
-            tokio::task::spawn_blocking(read).await.unwrap_or(func::BODY)
+            let read = |s: &crate::System, c: &crate::Read| s.fns.max_body.get(c.writes(), || Some(crate::appdata::max_body(c))).map_or(func::BODY, |(limit, _)| limit);
+            match super::reading(sys.clone(), read).await {
+                Ok(limit) => limit,
+                Err(busy) => return busy.into_response(),
+            }
         }
     };
     let Ok(bytes) = axum::body::to_bytes(body, limit).await else {

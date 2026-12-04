@@ -97,7 +97,25 @@ pub const FRESH: Duration = Duration::from_millis(100);
 /// Something every request asks the database, as this server last read it: read again once it is `FRESH` old, or
 /// once this server has written since (`Cache::writes`).
 pub struct Recent<T> {
-    last: Mutex<Option<(Instant, u64, T)>>,
+    last: Mutex<Option<Held<T>>>,
+}
+
+struct Held<T> {
+    value: T,
+    /// When it was read, and the count of writes it was read at.
+    at: Instant,
+    seen: u64,
+    /// When `last_or` last found the database too busy to read it again: it goes on with this value until `FRESH`
+    /// after, rather than try again for every request. That makes the value no fresher (`fresh`, `get`).
+    busy: Option<Instant>,
+}
+
+impl<T: Clone> Held<T> {
+    /// The value, while it is fresh; or, with `busy`, while the database was found busy a moment ago.
+    fn good(&self, writes: u64, busy: bool) -> Option<T> {
+        let fresh = self.seen == writes && self.at.elapsed() < FRESH;
+        (fresh || (busy && self.busy.is_some_and(|b| b.elapsed() < FRESH))).then(|| self.value.clone())
+    }
 }
 
 impl<T> Default for Recent<T> {
@@ -155,37 +173,35 @@ impl<T: Clone> Recent<T> {
     /// The value as `get` has it, for whoever must go on rather than wait for a database that is busy (where a
     /// request goes is decided from every system's, not only the one it is for). `read` starts only a read that need
     /// not wait (`System::read_now`); when it cannot (`None`) the value is the last one read, however old, and it is
-    /// read again once that is no longer fresh. Nothing before the first read.
+    /// tried again `FRESH` later (inside `at_once` too: no request waits for it meanwhile). That value is never
+    /// taken for a fresh one by `get` or `fresh`. Nothing before the first read.
     pub fn last_or(&self, writes: u64, read: impl FnOnce() -> Option<T>) -> Option<T> {
         self.read_or(writes, read, true).map(|(v, _)| v)
     }
 
     fn read_or(&self, writes: u64, read: impl FnOnce() -> Option<T>, last_if_not: bool) -> Option<(T, bool)> {
         if AT_ONCE.get().is_some() {
-            let held = self.fresh(writes);
+            let held = self.held(writes, last_if_not);
             if held.is_none() {
                 would_wait();
             }
             return held.map(|v| (v, false));
         }
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, seen, v)) = last.as_ref() {
-            if *seen == writes && at.elapsed() < FRESH {
-                return Some((v.clone(), false));
-            }
+        if let Some(v) = last.as_ref().and_then(|h| h.good(writes, last_if_not)) {
+            return Some((v, false));
         }
         let at = Instant::now();
-        let Some(v) = read() else {
+        let Some(value) = read() else {
             if !last_if_not {
                 return None;
             }
-            // Fresh again for as long as a read is: tried once more after that, not on every request meanwhile.
-            let (stamp, seen, v) = last.as_mut()?;
-            (*stamp, *seen) = (at, writes);
-            return Some((v.clone(), false));
+            let held = last.as_mut()?;
+            held.busy = Some(at);
+            return Some((held.value.clone(), false));
         };
-        *last = Some((at, writes, v.clone()));
-        Some((v, true))
+        *last = Some(Held { value: value.clone(), at, seen: writes, busy: None });
+        Some((value, true))
     }
 
     /// The value while it is still good, without reading it again: for whoever would rather go on without than
@@ -193,12 +209,17 @@ impl<T: Clone> Recent<T> {
     /// Nor does it wait for whoever is reading it again just now (`get` holds on for as long as its read takes,
     /// which is as long as the database takes): it is asked from the async runtime, whose threads must not stop.
     pub fn fresh(&self, writes: u64) -> Option<T> {
+        self.held(writes, false)
+    }
+
+    /// `fresh`; with `busy`, also the value `last_or` went on with a moment ago.
+    fn held(&self, writes: u64, busy: bool) -> Option<T> {
         let last = match self.last.try_lock() {
             Ok(last) => last,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        last.as_ref().filter(|(at, seen, _)| *seen == writes && at.elapsed() < FRESH).map(|(_, _, v)| v.clone())
+        last.as_ref()?.good(writes, busy)
     }
 
     fn forget(&self) {

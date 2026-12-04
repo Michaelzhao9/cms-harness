@@ -240,7 +240,7 @@ fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said
 }
 
 /// What a call is answered when its system holds its share of the server's threads already (`Room`).
-const BUSY: &str = "这个系统现在太忙，请稍后再试。";
+pub(crate) const BUSY: &str = "这个系统现在太忙，请稍后再试。";
 
 /// The most of the server's threads for waiting (tokio's blocking pool: 512, as `main` makes the runtime) one
 /// system's function runs may hold at once, waiting for its connection or running. Past that its calls are
@@ -253,11 +253,12 @@ const BUSY: &str = "这个系统现在太忙，请稍后再试。";
 // pool's size from the runtime and take a share of what is free if systems get stuck together.
 const SHARE: usize = 512 / 4;
 
-/// One of the server's threads, held by one of a system's function runs (`SHARE`); given back when dropped.
-struct Room(Arc<System>);
+/// One of the server's threads, held by one of a system's function runs (`SHARE`), or by one of its requests
+/// waiting for a reader (`web::reading`); given back when dropped.
+pub(crate) struct Room(Arc<System>);
 
 impl Room {
-    fn take(sys: &Arc<System>) -> Option<Room> {
+    pub(crate) fn take(sys: &Arc<System>) -> Option<Room> {
         let held = sys.fns.running.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let room = Room(sys.clone());
         (held < SHARE).then_some(room)
