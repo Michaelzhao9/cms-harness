@@ -28,8 +28,10 @@ fn back_end_and(app: &cms_harness::Shared, more: &[(&str, &str)]) {
         ok(app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
     }
     ok(app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
-    // `sell` reads at length on purpose: a busy machine is not to stop it at the usual half second.
-    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": if *name == "sell" { 5000 } else { 500 } })).collect();
+    // `sell` and `fill` are given time to spare: a busy machine is not to stop them at the usual half second before
+    // they come to what their tests watch.
+    let time = |name: &str| if matches!(name, "sell" | "fill") { 5000 } else { 500 };
+    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": time(name) })).collect();
     write_routes(app, "site", &serde_json::to_string(&routes).unwrap());
     publish_all(app);
 }
@@ -412,36 +414,45 @@ async fn the_log_of_a_system_s_own_data_stays_short_under_readers_that_never_all
             })
         })
         .collect();
-    // Two megabytes written each time, sixty times.
+    // Two megabytes written each time, sixty times. The log is held under its limit (16 MB) and a quarter of it
+    // with a fill's writes for each wait that finds the readers still in it (`Connection::trim_log`): at no time
+    // near forty, unless five waits running find them so.
+    let log = || std::fs::metadata(format!("{}-wal", file.display())).map_or(0, |m| m.len());
+    let mut most = 0;
     for _ in 0..60 {
         let (status, _, body) = get(&app, "/api/fill", None).await;
         assert_eq!(status.as_u16(), 200, "{body}");
+        most = most.max(log());
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     readers.into_iter().for_each(|r| r.join().unwrap());
-    let log = std::fs::metadata(format!("{}-wal", file.display())).map_or(0, |m| m.len());
-    assert!(log < 40 << 20, "the log is {} MB", log >> 20);
+    assert!(most < 40 << 20, "the log reached {} MB", most >> 20);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_run_that_called_a_service_reads_with_the_write_lock_so_no_other_write_fails_it() {
     let app = pooled_app();
     service(&app).await;
-    // A query that takes a while on SQLite.
-    let slow = "SELECT count(*) AS n FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 1500000) SELECT x FROM c)";
-    let sell = format!("export default function (req) {{ if (!req.query.w) return sql.one('SELECT qty FROM stock WHERE id = 1'); services.call('out', '/fast'); const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{slow}'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 10]); return {{ qty: r.qty }} }}");
-    back_end_and(&app, &[("sell", &sell)]);
-    // Learnt as a function that only reads.
+    let sell = "export default function (req) { if (req.query.w) services.call('out', '/fast'); const r = sql.one('SELECT qty FROM stock WHERE id = 1'); if (req.query.w) sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 10]); return { qty: r.qty } }";
+    back_end_and(&app, &[("sell", sell)]);
+    // Learnt as a function that only reads: its runs begin without the write lock.
     assert_eq!(get(&app, "/api/sell", None).await.0.as_u16(), 200);
-    // This time it calls a service, then reads and writes: it cannot be run again, the service would be asked
-    // twice. Another run writes the same table while it reads.
-    let a = app.clone();
-    let selling = tokio::spawn(async move { get(&a, "/api/sell?w=1", None).await });
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+    // Another writer is at work on the same table, and stays until the test says: a run that has read and written
+    // nothing cannot be held between the two (any wait lets its lock go, `Own::pause`), so the other writer is held.
+    let file = cms_harness::appdata::path(&app.data_dir, "site");
+    let other = cms_harness::db::Connection::open(&file).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE; UPDATE stock SET qty = 1 WHERE id = 1").unwrap();
+    // This run calls a service, then reads and writes: it cannot be run again, the service would be asked twice.
+    // So it reads with the write lock taken first, and waits for the other writer, here until its time (5 s) is up.
+    // Without the lock it would read at once, and its write would then find the table changed under it.
+    let (status, _, body) = get(&app, "/api/sell?w=1", None).await;
+    assert_eq!(status.as_u16(), 500, "{body}");
+    let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+    assert!(log.contains("一直被别的运行占着写"), "{log}");
+    // The other writer done, the run reads what it wrote, and both writes are kept.
+    other.execute_batch("COMMIT").unwrap();
+    let (status, _, body) = get(&app, "/api/sell?w=1", None).await;
     assert_eq!(status.as_u16(), 200, "{body}");
-    let (status, _, body) = selling.await.unwrap();
-    assert_eq!(status.as_u16(), 200, "{body} {}", ok(&app, &builder(), "function_log", json!({})));
     assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 11, "neither write is lost");
 }
 

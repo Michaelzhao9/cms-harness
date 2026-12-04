@@ -431,8 +431,8 @@ pub struct Connection {
     write_first: Cell<bool>,
     /// How long it waits for a lock another connection holds: rusqlite's five seconds until `wait_for_writers` says.
     patience: Cell<std::time::Duration>,
-    /// Not before then does `trim_log` try again: its last try found a reader in the way.
-    trim_after: Cell<Option<std::time::Instant>>,
+    /// The log's length from which `trim_log` waits for the readers again: its last wait found one in the way.
+    trim_after: Cell<Option<u64>>,
     /// One of `readers`: it only reads.
     reader: bool,
     /// After its deadline no statement begins (`stop_at`), until the transaction ends.
@@ -669,28 +669,33 @@ impl Connection {
     /// after a commit never waits: it stops at the oldest state a reader is still on, and the log cannot start
     /// over while a reader is in it. So with readers that are never all idle at once the log only grows: 900 MB in
     /// 40 seconds of reading and writing flat out, when this was measured.
+    ///
+    /// How long the log gets: past `limit`, the writer waits a moment for the readers in its way at its next
+    /// commit. A wait that finds them still in it (a long request, the copy before migrations) is not made again
+    /// until the log has grown by another quarter of `limit`; the commits in between try without waiting, and
+    /// empty the log as soon as the readers are gone. So the log stays under `limit`, plus a quarter of it and one
+    /// transaction for each wait that found the readers still in it, and a reader that stays costs the writer one
+    /// wait for each quarter of `limit` written, not one at every commit. Nothing shortens the log past what a
+    /// reader that stays is still reading: it is emptied at the first commit after that reader goes.
     pub fn trim_log(&self, limit: u64) {
         let c = &self.inner;
-        let long = c.path().is_some_and(|path| std::fs::metadata(format!("{path}-wal")).is_ok_and(|log| log.len() > limit));
-        if long && c.is_autocommit() {
-            // Readers are in the way for as long as a request takes. One that takes longer is not waited for:
-            // what can be folded in is, and the writer that lets go next tries again. One that stays (a long
-            // request, the copy before migrations) is waited for once a second, not at every commit with the
-            // writer held: in between a try does not wait, and empties the log as soon as the readers are gone.
-            let now = std::time::Instant::now();
-            let patient = self.trim_after.get().is_none_or(|after| now >= after);
-            let _ = c.busy_timeout(if patient { std::time::Duration::from_millis(100) } else { std::time::Duration::ZERO });
-            // SQLite's own call, not the pragma: a connection kept to its file (`confine`) is refused the pragma.
-            // SAFETY: the handle is this connection's, open for as long as `c` is, and the name a C string.
-            let done = unsafe {
-                rusqlite::ffi::sqlite3_wal_checkpoint_v2(c.handle(), c"main".as_ptr(), rusqlite::ffi::SQLITE_CHECKPOINT_TRUNCATE, std::ptr::null_mut(), std::ptr::null_mut())
-            };
-            let _ = c.busy_timeout(self.patience.get());
-            if done == rusqlite::ffi::SQLITE_OK {
-                self.trim_after.set(None);
-            } else if patient {
-                self.trim_after.set(Some(now + std::time::Duration::from_secs(1)));
-            }
+        let Some(log) = c.path().and_then(|path| std::fs::metadata(format!("{path}-wal")).ok()).map(|m| m.len()) else { return };
+        if log <= limit || !c.is_autocommit() {
+            return;
+        }
+        // Readers are in the way for as long as a request takes: a moment's wait finds them gone.
+        let patient = self.trim_after.get().is_none_or(|from| log >= from);
+        let _ = c.busy_timeout(if patient { std::time::Duration::from_millis(100) } else { std::time::Duration::ZERO });
+        // SQLite's own call, not the pragma: a connection kept to its file (`confine`) is refused the pragma.
+        // SAFETY: the handle is this connection's, open for as long as `c` is, and the name a C string.
+        let done = unsafe {
+            rusqlite::ffi::sqlite3_wal_checkpoint_v2(c.handle(), c"main".as_ptr(), rusqlite::ffi::SQLITE_CHECKPOINT_TRUNCATE, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        let _ = c.busy_timeout(self.patience.get());
+        if done == rusqlite::ffi::SQLITE_OK {
+            self.trim_after.set(None);
+        } else if patient {
+            self.trim_after.set(Some(log + limit / 4));
         }
     }
 
@@ -973,28 +978,92 @@ mod tests {
         assert_eq!(conn.query_row("SELECT json_extract(?1, '$.n')", [doc], |r| r.get::<_, i64>(0)).unwrap(), 3);
     }
 
-    #[test]
-    fn a_reader_in_the_way_of_trimming_the_log_is_waited_for_once_a_second_not_every_commit() {
-        let file = std::env::temp_dir().join(format!("hc-db-trim-{}.db", std::process::id()));
+    /// A database file of a test's own in WAL, its log's length, and its removal.
+    fn wal_file(name: &str) -> (std::path::PathBuf, Connection) {
+        let file = std::env::temp_dir().join(format!("hc-db-{name}-{}.db", std::process::id()));
         let w = Connection::open(&file).unwrap();
         assert!(w.use_wal());
-        w.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
-        let r = Connection::open(&file).unwrap();
-        r.execute_batch("BEGIN").unwrap();
-        r.query_row("SELECT count(*) FROM t", [], |x| x.get::<_, i64>(0)).unwrap();
-        w.execute_batch("INSERT INTO t VALUES (2)").unwrap();
-        w.trim_log(0);
-        w.execute_batch("INSERT INTO t VALUES (3)").unwrap();
-        let next = std::time::Instant::now();
-        w.trim_log(0);
-        assert!(next.elapsed() < std::time::Duration::from_millis(50), "{:?}", next.elapsed());
-        // The reader gone, the next try empties the log, within the second as after it.
-        drop(r);
-        w.trim_log(0);
-        assert_eq!(std::fs::metadata(format!("{}-wal", file.display())).map_or(0, |m| m.len()), 0);
-        drop(w);
+        w.execute_batch("CREATE TABLE t(a)").unwrap();
+        (file, w)
+    }
+
+    fn log_len(file: &std::path::Path) -> u64 {
+        std::fs::metadata(format!("{}-wal", file.display())).map_or(0, |m| m.len())
+    }
+
+    fn remove(file: &std::path::Path) {
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", file.display()));
         }
+    }
+
+    #[test]
+    fn a_reader_that_stays_in_the_way_of_trimming_the_log_is_waited_for_once_a_stretch_not_every_commit() {
+        let (file, w) = wal_file("trim");
+        let r = Connection::open(&file).unwrap();
+        r.execute_batch("BEGIN").unwrap();
+        r.query_row("SELECT count(*) FROM t", [], |x| x.get::<_, i64>(0)).unwrap();
+        // Past the limit: waited for once.
+        w.execute_batch("INSERT INTO t VALUES (randomblob(100000))").unwrap();
+        w.trim_log(64 << 10);
+        // A small write after: not waited for again.
+        w.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+        let next = std::time::Instant::now();
+        w.trim_log(64 << 10);
+        assert!(next.elapsed() < std::time::Duration::from_millis(50), "{:?}", next.elapsed());
+        // The reader gone, the next try empties the log.
+        drop(r);
+        w.trim_log(64 << 10);
+        assert_eq!(log_len(&file), 0);
+        drop(w);
+        remove(&file);
+    }
+
+    /// Readers that take turns, never both out, after one that stayed in the way of the first wait: the log is
+    /// held to its limit and a quarter for each wait that found them still in it, not to whatever a stretch of
+    /// time lets the writer add.
+    #[test]
+    fn the_log_stays_short_under_readers_that_move_on_after_one_stayed() {
+        let (file, w) = wal_file("turns");
+        let limit: u64 = 1 << 20;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = [0u64, 3]
+            .into_iter()
+            .map(|offset| {
+                let (file, stop) = (file.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(offset));
+                    let c = Connection::open(&file).unwrap();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        c.execute_batch("BEGIN").unwrap();
+                        c.query_row("SELECT count(*) FROM t", [], |x| x.get::<_, i64>(0)).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        c.execute_batch("COMMIT").unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                })
+            })
+            .collect();
+        let stays = Connection::open(&file).unwrap();
+        stays.execute_batch("BEGIN").unwrap();
+        stays.query_row("SELECT count(*) FROM t", [], |x| x.get::<_, i64>(0)).unwrap();
+        let mut stays = Some(stays);
+        let mut most = 0;
+        for _ in 0..300 {
+            w.execute_batch("INSERT INTO t VALUES (randomblob(128000))").unwrap();
+            let long = log_len(&file) > limit;
+            w.trim_log(limit);
+            // In the way of the first wait only.
+            if long {
+                stays = None;
+            }
+            most = most.max(log_len(&file));
+        }
+        assert!(stays.is_none());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        readers.into_iter().for_each(|r| r.join().unwrap());
+        assert!(most < 2 * limit, "the log reached {most} bytes");
+        drop(w);
+        remove(&file);
     }
 }
