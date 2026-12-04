@@ -35,13 +35,15 @@
 <span class="crumb"><span class="mk" aria-hidden="true"></span>{% for c in it.crumb %}<span>{{ c|t }}</span>{% endfor %}<span class="kind">{{ it.kind_label|t }}</span></span>
 {% for p in it.pairs %}<span class="pair"><span class="field">{{ p.field|t }}</span>{% if p.old %}<s>{{ p.old|t }}</s>{% endif %}<b>{{ p.new|t }}</b></span>
 {% endfor -%}
+{% if it.picture %}<span class="pics">{% if it.picture.old %}<span class="pic"><img src="{{ it.picture.old }}" alt="" loading="lazy"><span class="by">{{ "现在的"|t }}</span></span>{% endif %}{% if it.picture.new %}<span class="pic"><img src="{{ it.picture.new }}" alt="" loading="lazy"><span class="by">{{ "发布以后"|t }}</span></span>{% endif %}</span>
+{% endif -%}
 {% if it.did %}{% for d in it.did %}<span class="pair">{{ d|t }}</span>
 {% endfor %}{% if it.loses %}<span class="loses">{{ "这一步会删掉数据。发布时先把现在的数据备份一份，放在数据文件夹的 backups 里。"|t }}</span>{% endif %}
 {%- elif it.summary %}<span class="pair">{{ it.summary|t }}</span>{% endif %}
 <span class="by">{{ it.actor|who|t }}{% if it.note %}{{ "："|t }}{{ it.note|t }}{% endif %}</span>
 {% if not it.can %}<span class="by">{{ "需要"|t }} {{ it.need|t }} {{ "权限才能发布这一项，请找管理员。"|t }}</span>{% endif %}
 {%- if it.can %}</label>{% else %}</div>{% endif %}
-<span class="row-acts"><a class="txt" href="{{ it.href|safe }}">{{ "去看看"|t }}</a>{% if it.entry %}<button type="button" class="txt js-only" data-take-back="{{ it.entry }}">{{ "撤销这处"|t }}</button>{% endif %}</span>
+<span class="row-acts"><a class="txt" href="{{ it.href|safe }}">{{ "去看看"|t }}</a>{% if it.entry %}<button type="button" class="txt js-only" data-take-back="{{ it.entry }}">{{ "撤销这处"|t }}</button>{% endif %}{% if it.discard %}<button type="submit" class="txt" formaction="/admin/publish/discard" formnovalidate name="discard" value="{{ it.target }}">{{ "丢弃这处"|t }}</button>{% endif %}</span>
 </div>
 {% else -%}
 <p class="empty">{{ "没有待发布的改动。改了内容或结构之后，会在这里一起过目。"|t }}</p>

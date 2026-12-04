@@ -819,3 +819,71 @@ async fn site_pictures_are_grouped_and_replaced_everywhere_or_in_one_place() {
         assert_eq!(left, Vec::<&str>::new(), "{at} still shows Chinese");
     }
 }
+
+/// A picture replaced is a draft: what waits to be published shows it as it is live beside how it will be, and
+/// discards it alone. The new file 只换这一处 made is not discarded while the page's draft still shows it: that
+/// change goes first.
+#[tokio::test]
+async fn a_replaced_picture_waits_to_be_published_old_beside_new_and_is_discarded_alone() {
+    let app = app();
+    wrap(&app, &site(), false);
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let send = |path: &'static str, form: Vec<(&'static str, Option<&'static str>, Vec<u8>)>| {
+        let (app, s) = (app.clone(), s.clone());
+        async move {
+            let mut parts: Vec<(&str, Option<&str>, &[u8])> = vec![("csrf", None, s.1.as_bytes()), ("back", None, b"/admin/pictures")];
+            parts.extend(form.iter().map(|(k, f, v)| (*k, *f, v.as_slice())));
+            post_multipart(&app, path, &s.0, &parts).await
+        }
+    };
+    for path in ["img/w1.jpg", "img/w2.jpg"] {
+        let (_, to) = send("/admin/pictures/replace", vec![("path", None, path.as_bytes().to_vec()), ("file", Some("new"), JPEG.to_vec())]).await;
+        assert_eq!(to, "/admin/pictures?done=1");
+    }
+    let (_, _, page) = get_with(&app, "/admin/pictures", Some(&s.0)).await;
+    let page = unescaped(&page);
+    let form = page.split("action=\"/admin/pictures/one\"").find(|f| f.split("</form>").next().unwrap().contains("name=\"path\" value=\"img/w3.jpg\""));
+    let at = form.and_then(|f| f.split("value=\"").filter_map(|v| v.split('"').next()).find(|v| v.starts_with("item-3.html "))).unwrap_or_else(|| panic!("{page}")).to_string();
+    let (_, to) = send("/admin/pictures/one", vec![("path", None, b"img/w3.jpg".to_vec()), ("end", None, vec![]), ("at", None, at.into_bytes()), ("file", Some("new.jpg"), JPEG.to_vec())]).await;
+    assert_eq!(to, "/admin/pictures?done=1");
+
+    // Old beside new: each picture's two addresses give the live bytes and the draft's; a new file has no old one.
+    let (status, _, review) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{review}");
+    let review = unescaped(&review);
+    let shown: Vec<&str> = review.split("src=\"").skip(1).filter_map(|v| v.split('"').next()).filter(|v| v.starts_with("/admin/publish/picture?")).collect();
+    let of = |file: &str, live: bool| shown.iter().find(|u| u.contains(&format!("path=img%2F{file}")) && u.contains("live=1") == live).map(|u| u.to_string());
+    for file in ["w1.jpg", "w2.jpg"] {
+        let (old, new) = (of(file, true).unwrap_or_else(|| panic!("{file}: {shown:?}")), of(file, false).unwrap_or_else(|| panic!("{file}: {shown:?}")));
+        assert_eq!(get_with(&app, &old, Some(&s.0)).await.2, String::from_utf8_lossy(PNG), "{old}");
+        assert_eq!(get_with(&app, &new, Some(&s.0)).await.2, String::from_utf8_lossy(JPEG), "{new}");
+    }
+    assert!(of("w3-2.jpg", false).is_some() && of("w3-2.jpg", true).is_none(), "{shown:?}");
+    // Not a picture, or not a site's: nothing is served.
+    assert_eq!(get_with(&app, "/admin/publish/picture?path=item-3.html", Some(&s.0)).await.0, axum::http::StatusCode::NOT_FOUND);
+    assert!(!get_with(&app, "/admin/publish/picture?path=img%2Fw1.jpg&live=1", None).await.0.is_success(), "not without signing in");
+
+    // Discarded one at a time from there.
+    let discard = |target: &'static str| {
+        let (app, s) = (app.clone(), s.clone());
+        async move { post_form(&app, "/admin/publish/discard", Some(&s), &[("discard", target)]).await }
+    };
+    let pending = || ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let all = pending();
+    assert_eq!(all, ["file:img/w1.jpg", "file:img/w2.jpg", "file:img/w3-2.jpg", "file:item-3.html"]);
+    let (status, _, told) = discard("file:img/w3-2.jpg").await;
+    assert!(!status.is_redirection() && unescaped(&told).contains("item-3.html"), "{status}: {told}");
+    assert_eq!(pending(), all, "nothing discarded while the page's draft shows the new file");
+    for (target, left) in [("file:item-3.html", 3), ("file:img/w3-2.jpg", 2), ("file:img/w1.jpg", 1)] {
+        let (status, headers, page) = discard(target).await;
+        assert_eq!((status, headers.get("location").map(|l| l.to_str().unwrap().to_string())), (axum::http::StatusCode::SEE_OTHER, Some("/admin/publish".to_string())), "{target}: {page}");
+        assert_eq!(pending().len(), left, "{target}");
+    }
+    assert_eq!(pending(), ["file:img/w2.jpg"]);
+    let live: Option<String> = app.site().conn().query_row("SELECT draft FROM site_files WHERE path = 'img/w1.jpg'", [], |r| r.get(0)).unwrap();
+    assert_eq!(live, None, "the draft is gone; what is live stays");
+    post_form(&app, "/admin/settings/appearance", Some(&s), &[("lang", "en")]).await;
+    let review = get_with(&app, "/admin/publish", Some(&s.0)).await.2;
+    assert!(review.contains("Once published") && review.contains("Discard this") && !review.contains("发布以后") && !review.contains("丢弃这处"), "{review}");
+}

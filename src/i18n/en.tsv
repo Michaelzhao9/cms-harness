@@ -1783,6 +1783,14 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 助手：	Assistant: 
 去看看	Show
 撤销这处	Undo this
+现在的	Now
+发布以后	Once published
+丢弃这处	Discard this
+在「网站图片」里换了 {}	Replaced {} in Site pictures
+在「网站图片」里只换了 {} 的这一处	Replaced one picture of {} in Site pictures
+没有这张图片。	There is no such picture.
+这里只能丢弃站点文件的改动。	Only a site file's change can be discarded here.
+“{}”的改动还用着“{}”：先丢弃那个页面的改动。	The change to “{}” still shows “{}”: discard that page's change first.
 你的角色不能改这处改动的内容，所以不能撤销或重做它。	Your role cannot change what this change is about, so it cannot undo or redo it.
 撤销以后，这里又被改过了，不能重做了：可以在对话里说要改成什么。	This was changed again after the undo, so it can no longer be redone: tell the chat what it should be.
 这处改动没有撤销，不用重做。	This change was not undone; there is nothing to redo.

@@ -722,12 +722,22 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
             Target::File(path) => path.strip_prefix(crate::appdata::MIGRATIONS).and_then(|file| foreseen.iter().find(|c| c.name == file)),
             _ => None,
         };
+        // A picture is seen, as it is live beside as it will be.
+        let picture = match &target {
+            Target::File(path) if picture_file(path) => {
+                let at = |live: &str| format!("/admin/publish/picture{}", content::query_string(&[("path", path), ("live", live)]));
+                json!({ "old": (p["kind"] != "created").then(|| at("1")), "new": (p["kind"] != "deleted").then(|| at("")) })
+            }
+            _ => Value::Null,
+        };
+        // A file's change is discarded from here, one at a time; one the canvas made is taken back with its step.
+        let discard = matches!(target, Target::File(_)) && entry.is_none() && actor.can(changes::own_scope(&target));
         items.push(json!({
             "target": name, "kind": p["kind"], "kind_label": kind_label(p["kind"].as_str().unwrap_or_default()),
             "did": migration.map(|c| &c.did), "loses": migration.is_some_and(|c| !c.lost.is_empty()),
             "crumb": crumb, "pairs": pairs, "summary": summary, "actor": p["actor"], "note": p["note"], "can": can,
             "checked": can && checked.is_none_or(|c| c.iter().any(|t| t == name)), "need": missing_scopes(&actor, &target),
-            "entry": entry, "href": super::chat::place(&target),
+            "entry": entry, "href": super::chat::place(&target), "picture": picture, "discard": discard,
         }));
         if can {
             publishable.push(target);
@@ -827,6 +837,76 @@ fn releases_page(app: &Office, user: &AdminUser, restored: bool, error: Option<S
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     let ctx = json!({ "releases": list, "restored": restored, "error": error, "restore_note": RESTORE_NOTE });
     Ok(Out::Page(status, "releases.html", content::shell(app, user, "releases", ctx)))
+}
+
+/// A picture file of the site that the review shows: a binary whose extension names an image format, not the
+/// server's own.
+fn picture_file(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    crate::site::is_binary(path) && image::ImageFormat::from_extension(&ext).is_some() && !crate::canvas::server_file(path)
+}
+
+/// `GET /admin/publish/picture?path=…&live=1`: a picture as it is live (`live`) or as its draft has it, for the
+/// review to show the two side by side. Pictures only, within the person's surfaces.
+pub async fn publish_picture(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    let got = tokio::task::spawn_blocking(move || {
+        let path = content::param(&q, "path").to_string();
+        let mode = if content::param(&q, "live") == "1" { crate::site::Mode::Live } else { crate::site::Mode::Preview };
+        let conn = app.sys.read();
+        if !picture_file(&path) || crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|r| !r.file(&path)) {
+            return Ok(None);
+        }
+        crate::site::bytes(&conn, &app.sys.site_files(), mode, &path).map(|b| b.map(|b| (crate::site::content_type(&path), b)))
+    })
+    .await;
+    match got {
+        Ok(Ok(Some((kind, bytes)))) => ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response(),
+        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "没有这张图片。").into_response(),
+        Ok(Err(e)) => content::internal(e).into_response(),
+        Err(e) => content::internal(format!("服务器内部错误：{e}")).into_response(),
+    }
+}
+
+/// `POST /admin/publish/discard`: one file's change (`discard`, a target) discarded, from the review. A new
+/// picture stays while a page's draft still shows it: that page's change goes first.
+pub async fn publish_discard(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    content::blocking(move || {
+        let target = posted.one("discard").to_string();
+        let Ok(Target::File(path)) = Target::parse(&target) else {
+            return publish_page(&app, &user, None, PUBLISH_NOTE, Some("这里只能丢弃站点文件的改动。".into()));
+        };
+        // The writer is let go before the review below takes it again.
+        let shown = shown_by_draft(&app.sys.conn(), &path).map_err(content::internal)?;
+        if let Some(page) = shown {
+            return publish_page(&app, &user, None, PUBLISH_NOTE, Some(format!("“{page}”的改动还用着“{path}”：先丢弃那个页面的改动。")));
+        }
+        match content::tool(&app, &user, "discard_draft", json!({ "target": target })) {
+            Ok(_) => Ok(Out::Go("/admin/publish".into())),
+            Err(e) => publish_page(&app, &user, None, PUBLISH_NOTE, Some(e)),
+        }
+    })
+    .await
+}
+
+/// A page whose draft names the picture at `path` when that picture is new (never published): discarding the
+/// picture first would leave the page showing nothing.
+fn shown_by_draft(conn: &Connection, path: &str) -> Result<Option<String>, String> {
+    if !picture_file(path) || crate::site::stored(conn, crate::site::Mode::Live, path)?.is_some() {
+        return Ok(None);
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut q = conn.prepare("SELECT path FROM site_files WHERE draft IS NOT NULL AND NOT draft_deleted").map_err(|e| e.to_string())?;
+    let pages: Vec<String> = q.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?.filter_map(Result::ok).filter(|p: &String| crate::canvas::page_template(p)).collect();
+    for page in pages {
+        if crate::site::file(conn, crate::site::Mode::Preview, &page)?.is_some_and(|html| html.contains(name)) {
+            return Ok(Some(page));
+        }
+    }
+    Ok(None)
 }
 
 pub async fn publish_review(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {

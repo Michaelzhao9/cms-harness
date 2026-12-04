@@ -124,6 +124,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/pictures/one", post(pictures::one).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/media", get(content::media_library).post(content::upload).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/publish", get(admin::publish_review).post(admin::publish))
+        .route("/admin/publish/picture", get(admin::publish_picture))
+        .route("/admin/publish/discard", post(admin::publish_discard))
         .route("/admin/publish/schedule", post(admin::schedule))
         .route("/admin/publish/schedule/{id}/cancel", post(admin::cancel_schedule))
         .route("/admin/releases", get(admin::release_history))
