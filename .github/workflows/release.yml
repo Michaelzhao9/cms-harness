@@ -64,7 +64,8 @@ jobs:
           mkdir "$dir"
           bin=target/${{ matrix.target }}/release/cms-harness
           [ -f "$bin.exe" ] && bin="$bin.exe"
-          cp "$bin" LICENSE README.md README.zh-CN.md "$dir/"
+          cp "$bin" LICENSE THIRD-PARTY-NOTICES.md README.md README.zh-CN.md "$dir/"
+          cp -R licenses "$dir/"
           if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$dir.zip" "$dir" >/dev/null; else tar czf "$dir.tar.gz" "$dir"; fi
       - uses: actions/upload-artifact@v4
         with:

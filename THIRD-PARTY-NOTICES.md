@@ -1,0 +1,24 @@
+# Third-party notices
+
+CMS Harness is licensed under the [AGPL-3.0](LICENSE). Most of what it is built from is linked in under permissive
+licences (MIT, Apache-2.0, BSD, ISC and the like), listed in `Cargo.lock` with each crate's own licence on crates.io.
+The parts below come under a licence with conditions of its own, and are named here with what that licence asks.
+
+## unixODBC 2.3.14 (LGPL-2.1-or-later)
+
+- **What it is:** the ODBC driver manager. On Linux and macOS it is compiled into the `cms-harness` binary, so that a
+  system's own database can be reached through ODBC (an `odbc:` address) without unixODBC installed on the server.
+  It loads a database vendor's ODBC driver only when an address names one. On Windows the binary uses the driver
+  manager that comes with Windows instead, and nothing of unixODBC is in it.
+- **Who made it:** Peter Harvey, Nick Gorham and the contributors named in its `AUTHORS` file.
+- **Licence:** the GNU Lesser General Public License, version 2.1 or (at your option) any later version. The full text
+  is in [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt).
+- **Its source:** <https://www.unixodbc.org/unixODBC-2.3.14.tar.gz>. The copy that is compiled is the one in the Rust
+  crate `unix-odbc` 0.1.4 (<https://crates.io/crates/unix-odbc>), unchanged, which `odbc-api` builds with its
+  `vendored-unix-odbc` feature (see `Cargo.toml`).
+- **Changing it:** the LGPL lets you replace unixODBC in the program with a version you changed. The complete source
+  of CMS Harness is in this repository, so you can: put your changed copy of the `unix-odbc` crate in a folder, add
+  `[patch.crates-io] unix-odbc = { path = "<that folder>" }` to `Cargo.toml`, and build with
+  `cargo build --release`. To use the unixODBC installed on your own system instead, remove the
+  `vendored-unix-odbc` feature from the `odbc-api` line in `Cargo.toml`: the binary then loads `libodbc` from the
+  system when it starts.

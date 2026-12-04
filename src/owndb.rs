@@ -9,6 +9,7 @@
 //! own locking decides between them; on SQLite they read side by side and write one at a time.
 
 mod mysql;
+mod odbc;
 mod postgres;
 mod sqlite;
 mod tls;
@@ -320,11 +321,13 @@ pub fn connect_until(url: &str, name: &str, until: Option<Instant>) -> Result<Bo
     let key = crate::appdata::env_key(name);
     match url.split_once(':').map_or("", |(scheme, _)| scheme) {
         "sqlite" => Sqlite::open_url(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        // A connection string, not a URL: `in_place` is not its rule.
+        "odbc" => odbc::Odbc::open(&url["odbc:".len()..], name, until).map(|d| Box::new(d) as Box<dyn Driver>),
         _ if !in_place(url) => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {key}）里，用户名和密码中的 @ / ? # 要写成 %40 %2F %3F %23：不然密码有一段会被当成服务器、数据库或参数。")),
         "postgres" | "postgresql" => postgres::Postgres::open(url, name, until).map(|d| Box::new(d) as Box<dyn Driver>),
         "mysql" => mysql::Mysql::open(url, name, until).map(|d| Box::new(d) as Box<dyn Driver>),
         // Nothing of the address is said: without a scheme, what comes before the first `:` is the user name.
-        _ => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {key}）开头不认识：可以是 sqlite:、postgres:// 或 mysql://。")),
+        _ => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {key}）开头不认识：可以是 sqlite:、postgres://、mysql:// 或 odbc:。")),
     }
 }
 

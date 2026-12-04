@@ -72,6 +72,7 @@ pub fn kind(name: &str) -> &'static str {
         None | Some("sqlite") => "SQLite",
         Some("postgres" | "postgresql") => "Postgres",
         Some("mysql") => "MySQL",
+        Some("odbc") => "ODBC",
         Some(_) => "?",
     }
 }

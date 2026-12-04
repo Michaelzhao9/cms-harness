@@ -51,6 +51,15 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 tower = { version = "0.5", features = ["util"] }
 webpki-roots = "1"
 
+# ... and through ODBC (`owndb::odbc`), its wide calls; on Unix the driver manager (unixODBC, LGPL: see
+# THIRD-PARTY-NOTICES.md) is built in, so the harness starts with no ODBC installed and loads a vendor's driver only
+# when an address names one. Windows has its own.
+[target.'cfg(unix)'.dependencies]
+odbc-api = { version = "30", default-features = false, features = ["odbc_version_3_80", "wide", "vendored-unix-odbc"] }
+
+[target.'cfg(windows)'.dependencies]
+odbc-api = { version = "30", default-features = false, features = ["odbc_version_3_80", "wide"] }
+
 [dev-dependencies]
 # A browser's side of a socket route, for the tests.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
