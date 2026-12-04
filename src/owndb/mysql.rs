@@ -194,6 +194,8 @@ impl Mysql {
             1205 => Fail::run("这次运行等别的运行占着的数据等得太久，MySQL 不再等了，这次运行的改动全部撤回了：请再试一次。"),
             1317 => Fail::run("这次运行的时间用完了，正在做的那条 sql 被停下了。"),
             1792 => Fail::statement("这里只能查询，不能改数据。"),
+            // MySQL names the user and the harness's host (`'user'@'host'`), parts of the address.
+            1044 | 1142 | 1143 | 1370 => Fail::statement(format!("sql 没有运行成功：数据库的用户没有这样做的权限（MySQL {}）。", e.code)),
             _ => Fail::statement(format!("sql 没有运行成功：{}", e.message)),
         }
     }

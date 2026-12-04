@@ -36,7 +36,7 @@ pub fn read(url: &str) -> Result<(postgres::Config, Option<Tls>), String> {
         ("require", None) => (SslMode::Require, Some(Check::Nothing)),
         ("require", Some(_)) | ("verify-ca", _) => (SslMode::Require, Some(Check::Chain)),
         ("verify-full", _) => (SslMode::Require, Some(Check::Full)),
-        (other, _) => return Err(format!("数据库地址里的 sslmode={other} 不认识：可以是 disable、prefer、require、verify-ca 或 verify-full。")),
+        (_, _) => return Err("数据库地址里 sslmode 的值不认识：可以是 disable、prefer、require、verify-ca 或 verify-full。".into()),
     };
     config.ssl_mode(ssl);
     Ok((config, check.map(|check| tls(check, root.as_deref())).transpose()?))
@@ -71,7 +71,7 @@ fn tls(check: Check, root: Option<&str>) -> Result<Tls, String> {
     let file = root.filter(|r| *r != "system");
     match file {
         Some(path) => {
-            let unread = |e: &dyn std::fmt::Display| format!("读不了 sslrootcert 指定的证书 {path}：{e}");
+            let unread = |e: &dyn std::fmt::Display| format!("读不了 sslrootcert 指定的证书：{e}");
             for cert in CertificateDer::pem_file_iter(path).map_err(|e| unread(&e))? {
                 let cert = cert.map_err(|e| unread(&e))?;
                 roots.add(cert.clone()).map_err(|e| unread(&e))?;

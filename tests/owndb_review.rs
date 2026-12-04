@@ -289,3 +289,46 @@ async fn a_migration_may_not_name_the_harness_s_tables_in_escapes() {
         assert!(made[0]["t"].is_null(), "{}: {made}", kind.name);
     }
 }
+
+/// E17. Nothing of a system's address is said back: not the value of `sslmode` it could not read, not the path of
+/// the certificate `sslrootcert` names.
+#[test]
+fn what_cannot_be_read_of_an_address_is_said_without_it() {
+    let said = |url: &str| owndb::connect(url, "site").err().unwrap();
+    let e = said("postgres://u:pw@127.0.0.1:1/db?sslmode=zzmode");
+    assert!(e.contains("sslmode") && !e.contains("zzmode"), "{e}");
+    let e = said("postgres://u:pw@127.0.0.1:1/db?sslmode=verify-full&sslrootcert=/nowhere/zzroot.pem");
+    assert!(e.contains("sslrootcert") && !e.contains("zzroot") && !e.contains("nowhere"), "{e}");
+}
+
+/// E17. MySQL names the database user and the harness's host in a refusal for want of rights (`'user'@'host'`),
+/// which goes to the function log: said without them.
+#[test]
+fn a_refusal_for_want_of_rights_names_no_user() {
+    let Some(kind) = kinds().into_iter().find(|k| k.name == "MySQL") else { return };
+    let _one = ONE.blocking_lock();
+    let mut root = owndb::connect(&kind.url, "site").unwrap();
+    root.batch(kind.reset).unwrap();
+    root.batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    root.batch("DROP USER IF EXISTS 'hczzuser'@'%'").unwrap();
+    root.batch("CREATE USER 'hczzuser'@'%' IDENTIFIED BY 'hc-test-only'").unwrap();
+    root.batch("GRANT SELECT ON hc_test.t TO 'hczzuser'@'%'").unwrap();
+    let url = kind.url.replacen("root:", "hczzuser:", 1);
+    let said = match owndb::connect(&url, "site") {
+        Err(e) => e,
+        Ok(mut limited) => limited.run("INSERT INTO t VALUES (1)", &[], Want::Run).err().map(|e| e.said).unwrap_or_default(),
+    };
+    root.batch("DROP USER 'hczzuser'@'%'").unwrap();
+    assert!(!said.is_empty() && !said.contains("hczzuser"), "{said}");
+}
+
+/// E17. SQLite's words for a file it cannot open name the file, which a `sqlite:` address names: said without it.
+#[test]
+fn a_sqlite_file_that_cannot_be_opened_is_said_without_its_path() {
+    let at = std::env::temp_dir().join(format!("hc-review-{}", std::process::id())).join("zzfile.db");
+    // A folder where the file would be: SQLite cannot open it.
+    std::fs::create_dir_all(&at).unwrap();
+    let e = cms_harness::appdata::open_file(&at, "site").err().unwrap();
+    std::fs::remove_dir_all(at.parent().unwrap()).unwrap();
+    assert!(!e.contains("zzfile") && !e.contains("hc-review"), "{e}");
+}

@@ -96,13 +96,18 @@ pub fn open(home: &Path, name: &str) -> Result<Connection, String> {
     open_file(&path(home, name), name)
 }
 
+/// SQLite's words for a file it could not open, without the file: they name it, and a `sqlite:` address names it.
+fn unopened(e: impl std::fmt::Display, file: &Path) -> String {
+    e.to_string().replace(&*file.to_string_lossy(), "…")
+}
+
 /// Opens (making it when it is not there yet) the SQLite file `file` of system `name`'s own data, with the table
 /// that remembers migrations, and keeps it to that file.
 pub fn open_file(file: &Path, name: &str) -> Result<Connection, String> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了系统 {name} 的数据文件夹：{e}"))?;
     }
-    let conn = Connection::open(file).map_err(|e| format!("打不开系统 {name} 自己的数据（{}）：{e}", file.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()))?;
+    let conn = Connection::open(file).map_err(|e| format!("打不开系统 {name} 自己的数据：{}", unopened(e, file)))?;
     if !conn.use_wal() {
         // It works all the same, readers and writers waiting for each other; a publish copies it before its
         // migrations instead of after (`Before::take`).
@@ -178,7 +183,7 @@ pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
     if !from.exists() {
         return Ok(false);
     }
-    let c = Connection::open(&from).map_err(|e| format!("打不开系统 {name} 自己的数据：{e}"))?;
+    let c = Connection::open(&from).map_err(|e| format!("打不开系统 {name} 自己的数据：{}", unopened(e, &from)))?;
     // Under a name of its own until it is whole: one cut off by a stop is never taken for a copy.
     let part = PathBuf::from(format!("{}.part", to.display()));
     let _ = std::fs::remove_file(&part);
@@ -302,7 +307,7 @@ pub fn has_tables(home: &Path, name: &str) -> Result<bool, String> {
     if !from.exists() {
         return Ok(false);
     }
-    let tables = Connection::open(&from).and_then(|c| c.tables()).map_err(|e| format!("打不开系统 {name} 自己的数据：{e}"))?;
+    let tables = Connection::open(&from).and_then(|c| c.tables()).map_err(|e| format!("打不开系统 {name} 自己的数据：{}", unopened(e, &from)))?;
     Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_")))
 }
 
