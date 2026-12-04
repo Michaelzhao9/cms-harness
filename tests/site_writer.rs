@@ -1100,6 +1100,56 @@ async fn a_front_end_that_came_in_as_it_was_is_served_byte_for_byte_with_its_pic
     }
 }
 
+/// The server says at start, for each data folder, where a binary's bytes go and why: the setting, or how far back
+/// the folder may still go.
+#[test]
+fn the_server_says_at_start_where_a_folders_bytes_go_and_why() {
+    let program = env!("CARGO_BIN_EXE_cms-harness");
+    let said = |setting: Option<&str>| {
+        let data = std::env::temp_dir().join(format!("hc-start-{:016x}", rand::random::<u64>()));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let mut run = std::process::Command::new(program);
+        run.env("HC_DATA", &data).env("HC_PORT", &port).env_remove("HC_SITE_FILES").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        if let Some(v) = setting {
+            run.env("HC_SITE_FILES", v);
+        }
+        let mut child = run.spawn().unwrap();
+        let err = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                if line.starts_with("站点文件") {
+                    let _ = tx.send(line);
+                }
+            }
+        });
+        // A guard against a server that never says it, not a measure.
+        let line = rx.recv_timeout(Duration::from_secs(60));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&data);
+        line.unwrap()
+    };
+    let made_by = env!("CARGO_PKG_VERSION");
+    let closed = said(None);
+    if cms_harness::upgrade::older(made_by, cms_harness::blobs::FIRST_READER) {
+        // Below the first reader, which this build is: this release's rule, the same for every folder, and no
+        // setting it would ignore, no release it has not.
+        assert!(closed.contains(cms_harness::blobs::ROWS) && !closed.contains("HC_SITE_FILES") && !closed.contains(cms_harness::blobs::FIRST_READER), "{closed}");
+    } else {
+        assert!(closed.contains("1 个系统存在磁盘上") && closed.contains(&format!("最多退回到 {made_by}")), "{closed}");
+    }
+    // The setting raises the floor to the first reader, which a program below it cannot do: there it is ignored,
+    // and the line says so.
+    let set = said(Some("disk"));
+    if cms_harness::upgrade::older(made_by, cms_harness::blobs::FIRST_READER) {
+        assert!(set.contains("这个版本不认 HC_SITE_FILES=disk") && set.contains(cms_harness::blobs::ROWS), "{set}");
+    } else {
+        assert!(set.contains("1 个系统存在磁盘上") && set.contains("设了 HC_SITE_FILES=disk"), "{set}");
+    }
+}
+
 #[test]
 fn a_data_folder_made_by_a_release_that_reads_references_writes_them_from_the_start() {
     let folder = || {
