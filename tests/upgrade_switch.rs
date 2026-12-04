@@ -1,6 +1,8 @@
 //! Upgrading and going back, with the built program and a real browser's requests: a rehearsal on a copy, the
 //! switch, a version that does not pass handing back, and nothing written before or since ever missing.
 #![cfg(unix)]
+#[path = "common/scratch.rs"]
+mod scratch;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -43,7 +45,7 @@ struct Site {
 
 impl Site {
     fn new(name: &str, env: &[(&'static str, &'static str)]) -> Site {
-        let data = std::env::temp_dir().join(format!("cms-harness-switch-{name}-{}", std::process::id()));
+        let data = scratch::root().join(format!("cms-harness-switch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(data.join("versions")).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

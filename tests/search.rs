@@ -113,7 +113,7 @@ async fn a_visitor_submission_is_searchable_at_once() {
 
 #[test]
 fn an_older_database_is_indexed_when_opened() {
-    let path = std::env::temp_dir().join(format!("hc-search-{}.db", std::process::id()));
+    let path = common::scratch::root().join(format!("hc-search-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
         let conn = cms_harness::store::open(path.to_str().unwrap()).unwrap();

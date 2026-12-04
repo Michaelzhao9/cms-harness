@@ -4,6 +4,8 @@
 //!
 //! What a unique field calls the same must be the same on every kind, and on the take-out's `collections.db` (the
 //! SQLite tables here): the cases are run on each and must come out alike.
+#[path = "common/scratch.rs"]
+mod scratch;
 use cms_harness::owncoll::{self, Kind};
 use cms_harness::owndb::{self, Driver, Want};
 use cms_harness::schema::CollectionDef;
@@ -108,7 +110,7 @@ fn each_kind_makes_the_tables_and_keeps_records_and_unique_values_alike() {
         ("day", json!("2024-06-01"), json!("2024-06-01T00:00:00Z"), true),
     ];
     let mut seen = vec![];
-    let dir = std::env::temp_dir().join(format!("owncoll-servers-{}", std::process::id()));
+    let dir = scratch::root().join(format!("owncoll-servers-{}", std::process::id()));
     for (kind, url) in kinds(&dir) {
         let mut db = owndb::connect(&url, "own").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
         let (version, _) = db.run(if kind == Kind::Sqlite { "SELECT sqlite_version() AS v" } else { "SELECT version() AS v" }, &[], Want::One).unwrap();

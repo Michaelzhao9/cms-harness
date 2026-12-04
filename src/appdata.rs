@@ -1870,7 +1870,7 @@ mod tests {
 
     #[test]
     fn sql_reads_and_writes_its_own_tables() {
-        let dir = std::env::temp_dir().join(format!("hc-appdata-{}", std::process::id()));
+        let dir = crate::scratch::root().join(format!("hc-appdata-{}", std::process::id()));
         let raw = open(&dir, "s").unwrap();
         raw.execute_batch("CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, price REAL)").unwrap();
         let mut app = crate::owndb::Sqlite::new(raw);
@@ -1906,7 +1906,7 @@ mod tests {
     #[test]
     fn a_run_that_read_without_the_lock_finds_out_when_it_comes_to_write_after_another() {
         // SQLite refuses at once to let a transaction that read write after another wrote: the run must start over.
-        let dir = std::env::temp_dir().join(format!("hc-appdata-stale-{}", std::process::id()));
+        let dir = crate::scratch::root().join(format!("hc-appdata-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let setup = open(&dir, "s").unwrap();
         setup.execute_batch("CREATE TABLE c(n INTEGER); INSERT INTO c VALUES (0);").unwrap();
@@ -1932,7 +1932,7 @@ mod tests {
 
     #[test]
     fn the_copy_before_migrations_on_a_file_not_in_wal_does_not_stop_their_commit() {
-        let home = std::env::temp_dir().join(format!("hc-appdata-nowal-{}", std::process::id()));
+        let home = crate::scratch::root().join(format!("hc-appdata-nowal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let file = path(&home, "nowal");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1950,7 +1950,7 @@ mod tests {
 
     #[test]
     fn the_read_a_copy_before_migrations_is_made_from_holds_up_no_write() {
-        let home = std::env::temp_dir().join(format!("hc-appdata-held-{}", std::process::id()));
+        let home = crate::scratch::root().join(format!("hc-appdata-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let file = path(&home, "held");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1968,7 +1968,7 @@ mod tests {
 
     #[test]
     fn the_copy_before_migrations_has_its_name_before_the_tables_change() {
-        let home = std::env::temp_dir().join(format!("hc-appdata-part-{}", std::process::id()));
+        let home = crate::scratch::root().join(format!("hc-appdata-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let file = path(&home, "parted");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();

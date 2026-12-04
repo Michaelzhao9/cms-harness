@@ -223,7 +223,7 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     assert_eq!(all.iter().find(|(n, _)| *n == name).map(|(_, d)| d.clone()), Some(png.clone()), "{:?}", all.iter().map(|(n, _)| n).collect::<Vec<_>>());
 
     // Into an empty environment: the bytes are where the restored row finds them.
-    let elsewhere = std::env::temp_dir().join(format!("hc-blobs-restore-{}", std::process::id()));
+    let elsewhere = common::scratch::root().join(format!("hc-blobs-restore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&elsewhere);
     std::fs::create_dir_all(&elsewhere).unwrap();
     cms_harness::backup::unpack(&archive, &elsewhere, None).unwrap();
@@ -231,7 +231,7 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     assert_eq!(std::fs::read(&at).unwrap(), png);
 
     // Bytes that are not what their name says are refused, and not put where a file would read them.
-    let other = std::env::temp_dir().join(format!("hc-blobs-bad-{}", std::process::id()));
+    let other = common::scratch::root().join(format!("hc-blobs-bad-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&other);
     std::fs::create_dir_all(&other).unwrap();
     let bad: Vec<(String, Vec<u8>)> = all.into_iter().map(|(n, d)| if n == name { (n, b"not these".to_vec()) } else { (n, d) }).collect();
@@ -270,7 +270,7 @@ async fn a_take_out_hands_back_the_bytes() {
     let png = picture(3500, 11);
     live(&sys, "index.html", &json!("<h1>首页</h1><img src=\"/a.png\" alt=\"\">").to_string());
     live(&sys, "a.png", &kept(&sys, &png));
-    let dir = std::env::temp_dir().join(format!("hc-blobs-take-out-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("hc-blobs-take-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     assert_eq!(std::fs::read(dir.join("site/a.png")).unwrap(), png);

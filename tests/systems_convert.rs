@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hc-systems-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-systems-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

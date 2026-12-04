@@ -117,7 +117,7 @@ fn start(dir: &std::path::Path, env: &[(&str, &str)]) -> Result<Server, String> 
 }
 
 fn temp_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("hc-round-three-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-round-three-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

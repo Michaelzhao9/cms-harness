@@ -1,6 +1,8 @@
 //! Which version runs, with the built program: the installed one hands over to the version the data folder
 //! names, never to one that does not check out, and a version that was tried confirms itself or is put aside.
 #![cfg(unix)]
+#[path = "common/scratch.rs"]
+mod scratch;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,7 +23,7 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Folder {
-        let dir = std::env::temp_dir().join(format!("cms-harness-upgrade-{name}-{}", std::process::id()));
+        let dir = scratch::root().join(format!("cms-harness-upgrade-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("versions")).unwrap();
         Folder(dir)

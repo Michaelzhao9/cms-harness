@@ -1439,7 +1439,7 @@ mod tests {
             "fields": [{"name": "title", "title": "名称", "type": "text", "unique": true}, {"name": "code", "title": "编号", "type": "text", "unique": true}]
         }))
         .unwrap();
-        let at = std::env::temp_dir().join(format!("hc-collections-{:016x}.db", rand::random::<u64>()));
+        let at = crate::scratch::root().join(format!("hc-collections-{:016x}.db", rand::random::<u64>()));
         let records = vec![json!({"id": 1, "title": "雪", "code": "a", "_version": 0}), json!({"id": 2, "title": "雪", "code": "b", "_version": 0})];
         let repeats = super::collections_db(&at, &[("drums", &def, records)]);
         let db = crate::db::Connection::open(&at).unwrap();

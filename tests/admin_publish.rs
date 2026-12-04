@@ -489,7 +489,7 @@ async fn site_notes_and_password_are_changed_in_settings() {
 
 #[test]
 fn an_old_database_gets_the_admin_prefs_column() {
-    let path = std::env::temp_dir().join(format!("hc-old-{}.db", std::process::id()));
+    let path = common::scratch::root().join(format!("hc-old-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
         let conn = cms_harness::db::Connection::open(&path).unwrap();

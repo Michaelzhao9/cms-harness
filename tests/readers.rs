@@ -319,7 +319,7 @@ async fn after_a_restore_readers_read_the_restored_database() {
 
 #[tokio::test]
 async fn without_readers_a_read_uses_the_writer() {
-    let dir = std::env::temp_dir().join(format!("cms-harness-test-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("cms-harness-test-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let memory = cms_harness::App::new(cms_harness::store::setup_ledger(Connection::open_in_memory().unwrap()).unwrap(), cms_harness::store::setup(Connection::open_in_memory().unwrap()).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into());
     assert!(memory.conn().readers().is_none(), "a database in memory cannot be opened twice");
@@ -457,7 +457,7 @@ async fn posted(app: &Shared, host: &str, path: &str, client: u32, body: Vec<u8>
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_systems_own_requests_wait_for_its_routes_and_limits_as_published() {
     // On files, so that b has readers; at an address an 端 can have a subdomain of.
-    let dir = std::env::temp_dir().join(format!("cms-harness-busy-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("cms-harness-busy-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let app = cms_harness::App::new(file_ledger(&dir), cms_harness::store::setup(file_db()).unwrap(), dir, "https://example.com".into(), "测试站".into());
     let _ = app.env_end_subdomains.set(true);

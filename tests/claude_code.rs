@@ -22,7 +22,7 @@ async fn the_chat_runs_through_claude_code_and_keeps_its_own_tools() {
         eprintln!("python3 is not here: the stand-in for claude cannot run, so this test checks nothing");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("hc-fake-claude-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("hc-fake-claude-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let fake = dir.join("claude");
     std::fs::write(&fake, format!("#!/bin/sh\nexec python3 -I {}/tests/fake_claude.py \"$@\"\n", env!("CARGO_MANIFEST_DIR"))).unwrap();

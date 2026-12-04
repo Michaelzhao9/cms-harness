@@ -35,7 +35,7 @@ fn whether_a_slug_is_taken_is_an_index_lookup() {
 
 #[test]
 fn a_database_from_before_gets_the_new_indexes_when_it_is_opened() {
-    let path = std::env::temp_dir().join(format!("cms-harness-old-indexes-{}.db", std::process::id()));
+    let path = common::scratch::root().join(format!("cms-harness-old-indexes-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     drop(cms_harness::store::open(path.to_str().unwrap()).unwrap());
     {
@@ -179,7 +179,7 @@ async fn a_list_still_gives_the_right_total_with_filters_sorts_and_pages() {
 
 /// A data directory of its own, as a server has it.
 fn data_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("cms-harness-stress-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("cms-harness-stress-{:016x}", rand::random::<u64>()));
     cms_harness::store::private_dir(&dir).unwrap();
     dir
 }

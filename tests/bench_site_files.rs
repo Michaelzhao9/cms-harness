@@ -112,7 +112,7 @@ fn what_storing_on_disk_would_cost() {
     // The new path's floor: every entry read from the zip, hashed and written once to a file named by its hash.
     let files = site(1752, 2546, 348, 113 * 1024);
     let total: usize = files.iter().map(|(_, b)| b.len()).sum();
-    let dir = std::env::temp_dir().join(format!("hc-bench-blobs-{}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-bench-blobs-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let zpath = dir.join("in.zip");
     let t = Instant::now();
@@ -196,7 +196,7 @@ async fn what_serving_a_stored_file_costs() {
         println!("router, one at a time: {label:<44} {:>9.3} ms each  {:>7.0} /s", per * 1000.0, 1.0 / per);
     }
     // The same bytes from a file named by their hash.
-    let dir = std::env::temp_dir().join(format!("hc-bench-serve-{}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-bench-serve-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     for (label, bytes, n) in [("113 KB file", &small, 2000), ("4.5 MB file", &large, 100)] {
         let p = dir.join(hex::encode(sha2::Sha256::digest(bytes)));
@@ -219,7 +219,7 @@ async fn many_pictures_against_the_page_budget() {
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
     let who = builder();
     let n = 1900; // 1,900 x 113 KB = 210 MB against the 64 MB page budget
-    let dir = std::env::temp_dir().join(format!("hc-bench-rr-{}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-bench-rr-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut on_disk = vec![];
     for i in 0..n {

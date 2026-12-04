@@ -197,7 +197,7 @@ fn the_level_out_of_the_box_is_the_full_one() {
     // Nothing saved in the database turns it down.
     let app = app();
     app.ledger().conn().execute("INSERT INTO site_settings(key, value) VALUES ('shield', '{\"mode\":\"off\"}')", []).unwrap();
-    let again = cms_harness::App::new(common::ledger(), common::store(), std::env::temp_dir(), "http://127.0.0.1:4200".into(), "x".into());
+    let again = cms_harness::App::new(common::ledger(), common::store(), common::scratch::dir(), "http://127.0.0.1:4200".into(), "x".into());
     assert_eq!(again.shield.config().mode, Mode::Standard);
 }
 

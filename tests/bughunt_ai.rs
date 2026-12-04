@@ -40,7 +40,7 @@ fn env() -> &'static Env {
         let (telegram, pages) = (listen(), listen());
         std::env::set_var("HC_TELEGRAM_API", format!("http://{}", telegram.local_addr().unwrap()));
         std::env::set_var("HC_FETCH_ALLOW_PRIVATE", "1");
-        let dir = std::env::temp_dir().join(format!("hc-bughunt-{}", std::process::id()));
+        let dir = common::scratch::root().join(format!("hc-bughunt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (fake, claude_log) = (dir.join("claude"), dir.join("log.jsonl"));
         std::fs::write(&fake, format!("#!/bin/sh\nexec python3 -I {}/tests/fake_claude.py \"$@\"\n", env!("CARGO_MANIFEST_DIR"))).unwrap();

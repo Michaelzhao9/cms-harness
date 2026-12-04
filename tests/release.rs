@@ -356,10 +356,10 @@ async fn a_request_carries_nothing_about_the_site() {
 async fn the_server_looks_when_it_starts() {
     let github = Origin::new(NOW).await;
     github.publish(&release("99.1.0", false));
-    let data = std::env::temp_dir().join(format!("cms-harness-release-{}", std::process::id()));
+    let data = common::scratch::root().join(format!("cms-harness-release-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut running = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"))
+    let mut running = common::scratch::Running(std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"))
         .env("HC_DATA", &data)
         .env("HC_HOST", "127.0.0.1")
         .env("HC_PORT", port.to_string())
@@ -370,7 +370,7 @@ async fn the_server_looks_when_it_starts() {
         .env_remove("HC_DATABASE_URL")
         .env_remove("HC_TLS")
         .spawn()
-        .unwrap();
+        .unwrap());
     let seen = upgrade::versions(&data).join("seen.json");
     let started = std::time::Instant::now();
     while !seen.exists() && started.elapsed() < Duration::from_secs(60) && running.try_wait().unwrap().is_none() {

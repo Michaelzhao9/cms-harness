@@ -24,7 +24,7 @@ async fn the_live_site_becomes_static_files() {
     ok(&app, &builder(), "publish", json!({ "note": "上线", "targets": ["collection:news", "record:1", "file:index.html", "file:news/_item.html",
         "file:contact.html", "file:style.css", "file:app.jsx", "file:layout.html"] }));
 
-    let dir = std::env::temp_dir().join(format!("hc-export-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-export-{:016x}", rand::random::<u64>()));
     let s = cms_harness::export::export(&app, &app.site(), &dir).await.unwrap();
     let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
     assert!(read("index.html").contains("鼓手大赛"));

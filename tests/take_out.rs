@@ -18,7 +18,7 @@ async fn a_system_on_the_new_path_carries_its_front_end_its_data_and_its_interfa
     publish_all(&app);
     let (status, _, _) = get(&app, "/api/products", None).await;
     assert_eq!(status.as_u16(), 200);
-    let dir = std::env::temp_dir().join(format!("hc-take-out-new-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("hc-take-out-new-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let t = cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     let interface = std::fs::read_to_string(dir.join("INTERFACE.md")).unwrap();
@@ -70,7 +70,7 @@ async fn a_system_on_the_old_path_carries_its_collections_its_people_and_the_har
     let made = ok(&app, &b, "create_member", on(json!({ "email": "laowang", "password": "pass-123456", "name": "老王" })));
     ok(&app, &b, "set_member_tags", on(json!({ "id": made["id"], "tags": ["仓库"] })));
 
-    let dir = std::env::temp_dir().join(format!("hc-take-out-old-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("hc-take-out-old-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let t = cms_harness::export::take_out(&app, &app.system("staff").unwrap(), &dir).await.unwrap();
     // A 端's function answers at its own address: the system's own back end, its code taken out.
@@ -714,7 +714,7 @@ fn outward_ip() -> Option<std::net::IpAddr> {
 /// `standalone/server.mjs` started on free ports of the take-out at `dir`, killed when dropped: the site's port, and
 /// each wrapped 端's own.
 struct Standalone {
-    child: std::process::Child,
+    child: common::scratch::Running,
     port: u16,
     ends: Vec<(String, u16)>,
     /// Where what it says on stderr goes (beside the take-out), and is printed from when a test fails.
@@ -736,14 +736,14 @@ impl Standalone {
             Some(options) => command.env("RUN_OPTIONS", options),
             None => command.env_remove("RUN_OPTIONS"),
         };
-        let mut child = command
+        let mut child = common::scratch::Running(command
             .arg(dir.join("standalone/server.mjs"))
             .arg("0")
             .current_dir(std::env::temp_dir())
             .stdout(std::process::Stdio::piped())
             .stderr(std::fs::File::create(&err).unwrap())
             .spawn()
-            .unwrap();
+            .unwrap());
         let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
         let port_of = |line: &str| line.trim().rsplit(':').next().unwrap().parse::<u16>().unwrap_or_else(|_| panic!("server.mjs did not start: {line:?}"));
         let mut ends = vec![];
@@ -934,7 +934,7 @@ async fn the_take_out_s_documents_say_every_call_every_template_function_and_eve
 }
 
 fn out(what: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("hc-take-out-{what}-{:016x}", rand::random::<u64>()))
+    common::scratch::root().join(format!("hc-take-out-{what}-{:016x}", rand::random::<u64>()))
 }
 
 fn read(dir: &std::path::Path, rel: &str) -> String {

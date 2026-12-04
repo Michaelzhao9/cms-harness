@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// A server on files (a restore needs them), its top account made, with system `shop` beside `site`.
 fn server() -> (Shared, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("hc-appbackup-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-appbackup-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let app = App::new(file_ledger(&dir), store::open(dir.join("harness.db").to_str().unwrap()).unwrap(), dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
     cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();

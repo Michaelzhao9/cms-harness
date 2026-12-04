@@ -40,7 +40,7 @@ async fn login_sets_a_strict_http_only_cookie_and_redirects() {
 
 #[tokio::test]
 async fn https_origin_adds_secure_and_hsts() {
-    let dir = std::env::temp_dir().join(format!("cms-harness-test-https-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("cms-harness-test-https-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let app = App::new(common::ledger_in(&dir), common::store(), dir, "https://cms.example".into(), "站".into());
     assert!(app.secure_cookies);

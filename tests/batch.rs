@@ -510,7 +510,7 @@ fn a_transaction_nobody_owns_is_undone_before_a_batch_begins() {
 }
 
 /// The server's binary on `dir`, once it says it has started; with its port.
-fn serve(dir: &std::path::Path) -> (std::process::Child, u16) {
+fn serve(dir: &std::path::Path) -> (common::scratch::Running, u16) {
     use std::io::BufRead;
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"));
@@ -518,7 +518,7 @@ fn serve(dir: &std::path::Path) -> (std::process::Child, u16) {
     for unset in ["HC_DB", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS"] {
         c.env_remove(unset);
     }
-    let mut child = c.spawn().unwrap();
+    let mut child = common::scratch::Running(c.spawn().unwrap());
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     out.read_line(&mut line).unwrap();
@@ -545,7 +545,7 @@ fn get_from(port: u16, path: &str, ip: &str) -> Option<u16> {
 /// (`synchronous = FULL`), which a killed process cannot show.
 #[test]
 fn every_run_answered_kept_is_there_after_the_server_is_killed_right_after_the_answer() {
-    let dir = std::env::temp_dir().join(format!("hc-batch-kill-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-batch-kill-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("systems/site")).unwrap();
     {
         let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(&dir).to_string_lossy()).unwrap();

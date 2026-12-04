@@ -161,7 +161,7 @@ async fn a_wrapped_site_comes_back_byte_for_byte_through_take_out() {
         assert_eq!(src(&app, path).as_bytes(), *bytes, "{path} is stored as it came");
     }
     publish_all(&app);
-    let dir = std::env::temp_dir().join(format!("hc-wrap-take-out-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("hc-wrap-take-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     for (path, bytes) in files {
@@ -227,7 +227,7 @@ async fn files_no_page_reaches_are_kept_but_held_back_until_made_public() {
     let kept = cms_harness::site::held_back_files(&app.site().conn(), &app.site().site_files(), cms_harness::site::Mode::Live).unwrap();
     assert!(kept.iter().any(|(p, b)| p == "studio/config.json" && b.as_slice() == b"{\"db_password\": \"x\"}"), "{kept:?}");
     assert!(!kept.iter().any(|(p, _)| p == "studio/app.js"));
-    let dir = std::env::temp_dir().join(format!("hc-wrap-held-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("hc-wrap-held-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     assert_eq!(std::fs::read(dir.join("held-back/studio/config.json")).unwrap(), b"{\"db_password\": \"x\"}", "the take-out folder has it as it came");
@@ -353,7 +353,7 @@ async fn a_wrapped_end_goes_out_as_it_came_and_its_deep_links_still_answer() {
     publish_all(&app);
     // Served under its 端's folder, the live site moves its addresses there: in its answer only.
     assert!(status_and_text(&app, "/shop/").await.1.contains("/shop/assets/app.js"));
-    let dir = std::env::temp_dir().join(format!("hc-wrap-end-out-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("hc-wrap-end-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     for (path, bytes) in files {

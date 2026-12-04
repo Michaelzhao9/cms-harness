@@ -29,7 +29,7 @@ fn record_ids_are_never_reused() {
 
 #[test]
 fn legacy_site_settings_move_into_published_options() {
-    let path = std::env::temp_dir().join(format!("cms-harness-legacy-{}.db", std::process::id()));
+    let path = common::scratch::root().join(format!("cms-harness-legacy-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
         let conn = cms_harness::db::Connection::open(&path).unwrap();

@@ -146,7 +146,7 @@ async fn a_member_has_a_quota_and_unused_files_go_after_a_day() {
 #[tokio::test]
 async fn a_backup_carries_members_files_and_an_export_leaves_them_out() {
     // A data directory and a database a restore can swap, as a real server has.
-    let dir = std::env::temp_dir().join(format!("hc-member-files-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-member-files-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let conn = cms_harness::store::open(dir.join("harness.db").to_str().unwrap()).unwrap();
     let app = cms_harness::App::new(common::file_ledger(&dir), conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());

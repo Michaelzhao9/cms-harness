@@ -800,13 +800,13 @@ mod tests {
 
     #[test]
     fn keys_open_only_where_they_were_sealed() {
-        let dir = std::env::temp_dir().join(format!("hc-seal-{}", std::process::id()));
+        let dir = crate::scratch::root().join(format!("hc-seal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let sealed = seal(&dir, "sms:secret", "sk-123456").unwrap();
         assert!(!sealed.contains("sk-123456"));
         assert_eq!(open(&dir, "sms:secret", &sealed).unwrap(), "sk-123456");
         assert!(open(&dir, "maps:secret", &sealed).is_err(), "moved to another service it does not open");
-        let other = std::env::temp_dir().join(format!("hc-seal-other-{}", std::process::id()));
+        let other = crate::scratch::root().join(format!("hc-seal-other-{}", std::process::id()));
         std::fs::create_dir_all(&other).unwrap();
         assert!(open(&other, "sms:secret", &sealed).unwrap_err().contains("重新填"), "another server's key does not open it");
         let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&other));
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_key_sealed_before_keys_were_bound_to_hosts_is_bound_to_the_host_it_has() {
-        let dir = std::env::temp_dir().join(format!("hc-bind-{}", std::process::id()));
+        let dir = crate::scratch::root().join(format!("hc-bind-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let conn = crate::store::setup(Connection::open_in_memory().unwrap()).unwrap();
         let old = |name: &str| {

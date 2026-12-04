@@ -452,7 +452,7 @@ async fn a_migration_that_fails_at_publish_is_said_and_undone_where_the_database
 #[tokio::test]
 async fn a_sqlite_file_the_environment_names_holds_the_tables_in_place_of_app_db() {
     let _one = ONE.lock().await;
-    let elsewhere = std::env::temp_dir().join(format!("hc-own-{:016x}.db", rand::random::<u64>()));
+    let elsewhere = common::scratch::root().join(format!("hc-own-{:016x}.db", rand::random::<u64>()));
     std::env::set_var("HC_SYSTEM_DB_SITE", format!("sqlite:{}", elsewhere.display()));
     let app = pooled_app();
     let b = builder();
@@ -885,7 +885,7 @@ fn the_oldest_postgres_taken_keeps_a_run_s_writes_and_an_older_one_is_refused() 
 fn a_server_silent_after_the_handshake_is_not_waited_for_past_the_time_given() {
     for kind in kinds() {
         let _one = ONE.blocking_lock();
-        let home = std::env::temp_dir().join(format!("cms-harness-silent-{}", std::process::id()));
+        let home = common::scratch::root().join(format!("cms-harness-silent-{}", std::process::id()));
         let proxy = Proxy::before(&kind.url);
         proxy.set(Cut::Hold(b"_hc_migrations"));
         std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));

@@ -238,7 +238,7 @@ async fn the_environment_overrides_the_saved_choice() {
 
 #[tokio::test]
 async fn the_cli_recovers_a_locked_out_admin_without_a_restart() {
-    let dir = std::env::temp_dir().join(format!("cms-harness-test-cli-{:016x}", rand::Rng::gen::<u64>(&mut rand::thread_rng())));
+    let dir = common::scratch::root().join(format!("cms-harness-test-cli-{:016x}", rand::Rng::gen::<u64>(&mut rand::thread_rng())));
     std::fs::create_dir_all(&dir).unwrap();
     let cli = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness")).args(args).env("HC_DATA", &dir).env_remove("HC_DB").env_remove("HC_ORIGIN").output().unwrap()

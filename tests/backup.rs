@@ -8,7 +8,7 @@ use std::io::{Cursor, Read, Write};
 /// An app with a data directory, as a real server has, with one published record and one upload, on a SQLite file
 /// (a backup of a database in memory cannot be restored into it).
 fn file_app() -> (Shared, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("hc-backup-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-backup-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
     let conn = store::open(dir.join("harness.db").to_str().unwrap()).unwrap();
     let app = App::new(common::file_ledger(&dir), conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
@@ -90,7 +90,7 @@ fn bad_archives_change_nothing() {
         assert!(e.contains(needle), "{needle}: {e}");
     }
     // A backup without a builder would lock everyone out.
-    let empty = std::env::temp_dir().join(format!("hc-nobody-{:016x}", rand::random::<u64>()));
+    let empty = common::scratch::root().join(format!("hc-nobody-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&empty).unwrap();
     let nobody = App::new(common::file_ledger(&empty), store::open(empty.join("harness.db").to_str().unwrap()).unwrap(), empty, "http://127.0.0.1:4200".into(), "x".into());
     let e = backup::restore_live(&app, &archive(&nobody)).unwrap_err();

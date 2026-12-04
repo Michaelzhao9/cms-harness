@@ -15,7 +15,7 @@ const MIN: i64 = 60;
 /// An environment with a data folder, as a real server has (a database in memory cannot be restored into), its
 /// top account `builder@test`, and system `b` beside `site`, each with a live `notes` collection holding one note.
 fn two() -> (Shared, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("hc-systems-{:016x}", rand::random::<u64>()));
+    let dir = common::scratch::root().join(format!("hc-systems-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
     let conn = store::open(dir.join("site.db").to_str().unwrap()).unwrap();
     let app = App::new(common::file_ledger(&dir), conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());

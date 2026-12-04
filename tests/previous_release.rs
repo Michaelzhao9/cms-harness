@@ -35,7 +35,7 @@ async fn the_previous_release_comes_back_by_the_backup_taken_before_the_conversi
         eprintln!("HC_PREVIOUS_BINARY is not set: not checked.");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("cms-harness-previous-{}", std::process::id()));
+    let dir = common::scratch::root().join(format!("cms-harness-previous-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // A data folder as the last release keeps it: one database with everything, made by that release, with an

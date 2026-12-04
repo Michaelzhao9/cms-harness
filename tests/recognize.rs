@@ -512,7 +512,7 @@ fn a_generated_static_export_is_recognized_as_its_expected_admin_says() {
     if numbers.first().copied().unwrap_or(0) < 22 {
         return tell(&format!("SKIPPED: {TEST}: no `node` 22 or later on this machine, so the export was not generated."));
     }
-    let out = std::env::temp_dir().join(format!("hc-recognize-export-{}", std::process::id()));
+    let out = common::scratch::root().join(format!("hc-recognize-export-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     let made = std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/existing/export/generate.mjs")).arg("--out").arg(&out).output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));

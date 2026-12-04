@@ -57,6 +57,9 @@ pub mod routes;
 pub mod schedule;
 pub mod search;
 pub mod serve;
+#[cfg(test)]
+#[path = "../tests/common/scratch.rs"]
+pub(crate) mod scratch;
 pub mod services;
 pub mod shield;
 pub mod systems;

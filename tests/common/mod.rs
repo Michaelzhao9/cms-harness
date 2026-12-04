@@ -15,7 +15,7 @@ pub fn node() -> (String, Vec<u32>) {
     (version, numbers)
 }
 use cms_harness::{store, App, Shared};
-use rand::Rng;
+pub mod scratch;
 
 /// An empty database for one test: SQLite in memory. With `HC_TEST_FILE` set it is a SQLite file, so every test
 /// reads through the readers as a real server does (a database in memory has none).
@@ -55,9 +55,7 @@ pub fn ledger() -> cms_harness::db::Connection {
 }
 
 fn temp_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("cms-harness-test-{:016x}", rand::thread_rng().gen::<u64>()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch::dir()
 }
 
 /// An app at its own public address (`https://example.com`).
