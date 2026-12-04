@@ -1217,6 +1217,40 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A run past its memory ends the process it ran in, and that process is reused: the runs sent to it after that one
+/// never began there, and go to the next process instead of failing with it.
+#[tokio::test]
+async fn a_run_past_its_memory_ends_no_other_run_in_the_standalone_back_end() {
+    if !has_node("a_run_past_its_memory_ends_no_other_run_in_the_standalone_back_end") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    let files = [
+        ("index.html", "<h1>店</h1>"),
+        ("_fn/hog.js", "export default () => { const a = []; while (true) a.push({ n: a.length, s: 'x'.repeat(64) + a.length }); }"),
+        ("_fn/ok.js", "export default () => 'ok'"),
+    ];
+    for (path, content) in files {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("past-memory");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let server = Standalone::start(&dir);
+    let port = server.port;
+    let hog = std::thread::spawn(move || exchange(port, "GET", "/_fn/hog", "").0);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let others: Vec<_> = (0..4).map(|_| std::thread::spawn(move || exchange(port, "GET", "/_fn/ok", ""))).collect();
+    assert_eq!(hog.join().unwrap(), 500);
+    for other in others {
+        assert_eq!(other.join().unwrap(), (200, "\"ok\"".to_string()), "a run sent after it is not ended with it");
+    }
+    assert!(server.said().contains("hog.js：用掉的内存超过了上限（"), "{}", server.said());
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The harness runs every function in a context of its own: nothing a run leaves behind is there in the next. The
 /// Node back end keeps its processes from one run to the next, and gives the same: each pair is a run that leaves
 /// something and a run that looks for it, asked of both.

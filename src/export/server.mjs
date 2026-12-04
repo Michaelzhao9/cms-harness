@@ -17,17 +17,21 @@
 //   and a module (a name, or a folder below `_fn`, beginning with `_`) have none of their own.
 // - One run is one transaction over both files, undone when the run throws, replies with a status of 400 or more,
 //   gives an answer that cannot be sent (checked as the harness checks it), or runs past its time. Runs go one at a
-//   time, each in a process of its own (a few are started ahead), so a function file is loaded afresh for every
-//   run, as in the harness.
+//   time, in the order they came, to a process of their own (4 more are kept ready). Each has a context of its own
+//   there (`vm`), as in the harness: its own globals and built-ins, its own copy of the function file and of what it
+//   imports, and only JavaScript's own globals and the host API, not Node's.
 //
 // Its guards, at the top of the file: what `back-end/_server/server.json` says, else the harness's own defaults.
 // - `TIME_MS` (a route's `time_ms` for its function): a run still going then is undone and answered 500. One that
 //   never lets go (a loop that never waits, one long SQL statement) is ended `GRACE_MS` later.
-// - `MEMORY_MB`: a run's script gets the harness's 32 MB (one more in a process started ahead), and six times its
-//   request body more, as in the harness; one that needs more is ended and answered 500. Byte buffers
-//   (`ArrayBuffer`, `Buffer`) are kept outside that limit in Node: only the time limit stops them.
-// - A run's process ends with the server when it can: a run busy in a loop when the server alone was killed
-//   (`kill <pid>`) goes on, holding the database, until it is ended too (Ctrl+C ends both).
+// - `MEMORY_MB`: a run's script gets the harness's 32 MB (one more in a process kept ready), and six times its
+//   request body more, as in the harness; one that needs more ends its process, is undone and answered 500, and the
+//   server and the runs after it go on. The limit is the process's: room for the run and for up to `KEEP_MB` that
+//   the process may hold between runs, so a run that finds it holding less gets up to that much more than in the
+//   harness, never less. A run with a larger body gets a process of its own. Byte buffers (`ArrayBuffer`) are kept
+//   outside that limit in Node: only the time limit stops them.
+// - A run's process ends with the server: when the server alone is killed (`kill -9 <pid>`), a thread in each of
+//   them sees it within a tenth of a second and ends it, so a run busy in a loop does not go on holding the database.
 // - `MAX_BODY`: a function takes a request body up to it; a larger one is answered 413. Elsewhere a body is read to
 //   its end and dropped, as the harness does not look at it.
 // - An address that climbs out of its folder (`../`, encoded once or twice) is refused (403), as the harness's
@@ -54,10 +58,10 @@
 //   in the harness.
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; `sql(…)` runs
-//   the first statement of its text and ignores what follows a `;`; a function's script also sees Node's globals.
-//   On the site's port `/<端>/…` is sent to `http://<host>:<its port>/`: behind a proxy that opens one port, have
-//   the proxy send each 端's address to its port.
-// - TypeScript functions need Node 22.18 or later (it strips the types).
+//   the first statement of its text and ignores what follows a `;`; a run has `setTimeout` and `clearTimeout`
+//   (ended with it), which the harness has not; a name imported from another file is the value it had once that file
+//   ran (an exported `let` changed later is not followed). On the site's port `/<端>/…` is sent to
+//   `http://<host>:<its port>/`: behind a proxy that opens one port, have the proxy send each 端's address to its port.
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -578,9 +582,9 @@ const SPARES = 4;
 // The least room a run has in one, beside what the process holds: the harness's, and a request body of up to 1/6 MB
 // (below). A run with a larger body starts a process of its own, ended after it.
 const SPARE_MB = MEMORY_MB + 1;
-// What a process may hold between runs. Node never lets go of a module it compiled for a context (`vm`'s
-// SourceTextModule, Node 22 to 26), so every run leaves its context behind, about 150 KB, and what its file keeps.
-// ponytail: a process holding more than this after a run is ended (one in about 70 runs of a small function).
+// What a process may hold between runs. A run's context is let go with it; what is left is what Node keeps (its
+// compiled scripts), and, without Node's parser (`loadModules`), every run's context, about 150 KB each.
+// ponytail: a process holding more than this after a run and a collection is ended, the cheap test of one left unfit.
 const KEEP_MB = 16;
 // How long past its time a run that never lets go (a loop, one long SQL statement) has before it is ended from here.
 // ponytail: a commit that itself takes longer than this is ended halfway and answered 500, though SQLite may have

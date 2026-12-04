@@ -840,5 +840,7 @@ src/export/server.mjs | if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) return s
 src/export/server.mjs | const MEMORY_MB = 32; | server.mjs: a worker's heap is the harness's 32 MB
 src/export/server.mjs | const SPARES = 4; | README: it keeps 4 processes ready
 src/export/server.mjs | const GRACE_MS = 1000; | README: a run that never lets go is ended a second after its time
+src/export/server.mjs | const KEEP_MB = 16; | README: a process holding more than 16 MB after a run is replaced; a run may get up to 16 MB more than in the harness
+src/export/server.mjs | process.ppid !== workerData && process.kill(process.pid, 'SIGKILL'), 100); | README: a run's process ends itself within a tenth of a second of its server's end
 src/export/server.mjs | MEMORY_MB + Math.ceil((6 * bytes.length) / 1048576) | server.mjs: and six times the request body more, as func.rs gives it
 src/export/server.mjs | const strange = !routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..'); | server.mjs: outside a route, an address part with a slash, backslash, NUL, . or .. is refused
