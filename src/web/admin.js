@@ -1841,7 +1841,7 @@ if (cbar && frame) {
       cbar.hidden = false;
       placeBar();
       // Pressed on something written in the file that the canvas could not read: what it took instead, and why.
-      if (m.hidden === true) canvasWhy(HIDDEN_WHY, '');
+      if (m.hidden === true) canvasWhy(HIDDEN_WHY, '', tr('不能单独选中', 'Cannot be selected on its own'));
       // A drag that comes with the same press waits for this when it is of a drawn element (`canvasStep`).
       csel.info = canvasInfo();
       // A right click asks what can be done with it.
@@ -2227,8 +2227,8 @@ function canvasAsking(on) {
 
 /** Says in the bar why the words of a drawn element cannot change here (`why`: its head, up to the colon, is shown;
  * all of it on hover), with the edit written for the assistant, sent from the bar. */
-function canvasWhy(why, text) {
-  if (!csel || !cbar || !ask || ask.disabled) return toast(tr('文字没改成', 'Text not changed'), why, true);
+function canvasWhy(why, text, title = tr('文字没改成', 'Text not changed')) {
+  if (!csel || !cbar || !ask || ask.disabled) return toast(title, why, true);
   canvasAsking(true);
   const head = $('[data-c-askwhy]', cbar), at = why.search(/[：:]/);
   head.textContent = at > 0 ? why.slice(0, at) : why;
