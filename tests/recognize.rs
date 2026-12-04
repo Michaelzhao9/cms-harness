@@ -307,7 +307,7 @@ fn recognizing_changes_no_byte_of_the_site() {
     drop(conn);
     let before = rows(&app);
     let more: Vec<&str> = before.iter().map(|r| r.0.as_str()).filter(|p| !files.iter().any(|f| f.0 == *p)).collect();
-    assert_eq!(more, ["_server/_fn/inbox_contact.js", "_server/forms.json", "_server/interface.md", "_server/migrations/001-inbox-contact.sql", "_server/routes.json"], "the contact form's back end, drafted");
+    assert_eq!(more, ["_server/_fn/inbox_contact.js", "_server/forms.json", "_server/interface.md", "_server/migrations/001-inbox-senders.sql", "_server/migrations/002-inbox-contact.sql", "_server/routes.json"], "the contact form's back end, drafted");
     rerun(&app);
     correct(&app);
     rerun(&app);
@@ -1063,7 +1063,7 @@ async fn a_site_s_own_form_is_answered_and_what_it_sends_is_a_row_in_the_admin()
 
     // Drafted, nothing live: the back end that answers the form; its page as it came.
     let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
-    for f in ["_server/routes.json", "_server/forms.json", "_server/_fn/inbox_send.js", "_server/migrations/001-inbox-send.sql"] {
+    for f in ["_server/routes.json", "_server/forms.json", "_server/_fn/inbox_send.js", "_server/migrations/001-inbox-senders.sql", "_server/migrations/002-inbox-send.sql"] {
         assert!(pending.contains(&format!("file:{f}")), "{f}: {pending:?}");
     }
     assert_eq!(draft_of(&app, "contact.html"), contact);
@@ -1171,4 +1171,73 @@ async fn a_surface_s_pictures_are_offered_under_the_surface() {
     let pictures = get_with(&app, "/admin/pictures?end=shop", Some(&s.0)).await.2;
     assert!(pictures.contains(&format!("{link} aria-current=\"page\"")) && pictures.contains("p3.jpg"), "{pictures}");
     assert!(get_with(&app, "/admin/env/fit?end=shop", Some(&s.0)).await.2.contains(link), "on its fit page too");
+}
+
+/// A small site whose contact page posts a form to `send.php` (with `extra` in it), wrapped and published.
+fn contact_site(app: &Shared, extra: &str) -> Vec<(String, Vec<u8>)> {
+    let page = |body: &str| format!("<!DOCTYPE html><html><head><title>T</title></head><body>{body}</body></html>");
+    let contact = page(&format!("<h2>Contact</h2><form action=\"send.php\" method=\"post\"><p><label>Name</label><input name=\"name\"></p><p><label>Message</label><textarea name=\"message\"></textarea></p>{extra}<button>Send</button></form>"));
+    let files = vec![("index.html".to_string(), page("<a href=\"contact.html\">Contact</a>").into_bytes()), ("contact.html".to_string(), contact.into_bytes())];
+    wrap(app, &files, false);
+    publish_all(app);
+    files
+}
+
+/// A form posted from `ip` as a browser whose first language is `lang` sends it: the status and the page.
+async fn sent(app: &Shared, ip: [u8; 4], lang: &str, form: &str) -> (axum::http::StatusCode, String) {
+    use axum::http::header;
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::post("/send.php")
+        .header(header::USER_AGENT, CHROME)
+        .header(header::ACCEPT_LANGUAGE, lang)
+        .header(header::REFERER, "https://shop.example/contact.html")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(form.to_string()))
+        .unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((ip, 4000))));
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// How many rows the form's table has, live.
+fn kept(app: &Shared) -> i64 {
+    let rows = ok(app, &builder(), "app_data", json!({ "sql": "SELECT count(*) AS n FROM inbox_send" }));
+    rows[0]["n"].as_i64().unwrap_or_else(|| panic!("{rows}"))
+}
+
+/// What a handed-over site's form takes is what the server takes from a visitor's own submission (`access`): at
+/// most 64 KiB a sending and 20 an hour from one address, refused with a page that says so in the same words; a
+/// sending with nothing filled in keeps nothing. A field named like a placeholder of the function is only a name.
+#[tokio::test]
+async fn a_site_s_form_takes_what_a_visitor_s_own_submission_takes() {
+    let app = app();
+    contact_site(&app, "<input type=\"hidden\" name=\"lang\" value=\"zh\"><input name=\"a{INSERT}b{FIELDS}\">");
+    let ip = |n: u8| [203, 0, 113, n];
+    let (s, page) = sent(&app, ip(1), "zh-CN,zh", &format!("name=a&message={}", "x".repeat(64 * 1024))).await;
+    assert!(s == axum::http::StatusCode::BAD_REQUEST && page.contains("提交的内容太长了。"), "{s} {page}");
+    let (s, page) = sent(&app, ip(1), "en-US,en", &format!("name=a&message={}", "字".repeat(22 * 1024))).await;
+    assert!(s == axum::http::StatusCode::BAD_REQUEST && page.contains("The submission is too long."), "counted in bytes: {s} {page}");
+    // Nothing a visitor fills in: a hidden field's value is not something sent.
+    for empty in ["", "name=&message=", "lang=zh&name=+++&message=%0A"] {
+        let (s, page) = sent(&app, ip(2), "zh-CN", empty).await;
+        assert!(s == axum::http::StatusCode::BAD_REQUEST && page.contains("什么都没有填写"), "{empty:?}: {s} {page}");
+    }
+    assert_eq!(kept(&app), 0);
+    // A sending just under the size is kept; the odd name is a field like any other.
+    let (s, page) = sent(&app, ip(3), "zh-CN", &format!("name=a&a%7BINSERT%7Db%7BFIELDS%7D=odd&message={}", "x".repeat(60 * 1024))).await;
+    assert_eq!(s, axum::http::StatusCode::SEE_OTHER, "{page}");
+    let odd = ok(&app, &builder(), "app_data", json!({ "sql": "SELECT a_insert_b_fields AS v FROM inbox_send" }));
+    assert_eq!(odd, json!([{ "v": "odd" }]));
+    // 20 an hour from one address, counted as a visitor's submissions are; the next refused as they are.
+    for i in 1..20 {
+        assert_eq!(sent(&app, ip(3), "zh-CN", &format!("name=n{i}")).await.0, axum::http::StatusCode::SEE_OTHER, "sending {i}");
+    }
+    let (s, page) = sent(&app, ip(3), "zh-CN", "name=late").await;
+    assert!(s == axum::http::StatusCode::TOO_MANY_REQUESTS && page.contains("提交太频繁：每小时最多 20 次，请过一会儿再试。"), "{s} {page}");
+    let (s, page) = sent(&app, ip(3), "en", "name=late").await;
+    assert!(s == axum::http::StatusCode::TOO_MANY_REQUESTS && page.contains("at most 20 an hour"), "{s} {page}");
+    assert_eq!(sent(&app, ip(4), "zh-CN", "name=other").await.0, axum::http::StatusCode::SEE_OTHER, "another address");
+    assert_eq!(kept(&app), 21);
 }

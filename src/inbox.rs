@@ -11,6 +11,10 @@
 //! site itself is the system's own address space), one on a database of another kind than SQLite (its table is
 //! made otherwise). A file sent with a form is not kept. What was drafted is kept in the lens (`KEY`), so that
 //! recognizing again drafts nothing twice and a route a person took away stays away.
+//!
+//! A form takes what the server takes from a visitor's own submission (`access::submit`): at most
+//! `access::MAX_SUBMIT_BYTES` a sending and `access::PUBLIC_PER_HOUR` an hour from one address, refused in the same
+//! words; a sending with nothing filled in keeps nothing.
 
 use crate::appdata::{INTERFACE, MIGRATIONS, ROUTES};
 use crate::appforms::FORMS;
@@ -27,6 +31,8 @@ const MAX_FIELDS: usize = 50;
 /// The columns every table has besides the form's own.
 const SENT: &str = "提交时间";
 const PAGE: &str = "页面";
+/// The table every form's function counts its senders in, a row a sending from an address, kept an hour.
+const SENDERS: &str = "inbox_senders";
 
 /// What recognizing drafts for a surface's forms (`plan`): the files, the lens's new entries, and why a form
 /// that looked like one to answer was not given a back end (by its place among the forms).
@@ -114,6 +120,7 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
     }
     let functions: HashSet<String> = paths(conn, "_server/_fn/")?.into_iter().collect();
     let mut taken: HashSet<String> = shown.iter().filter_map(|s| s["table"].as_str().map(String::from)).collect();
+    taken.insert(SENDERS.to_string());
     let mut described = crate::site::file(conn, Mode::Preview, INTERFACE)?.unwrap_or_else(|| "# 接口说明\n".into());
     let (mut next, width) = migrations
         .iter()
@@ -123,6 +130,13 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
         })
         .max()
         .map_or((1, 3), |(n, w)| (n + 1, w.max(3)));
+    if !texts.contains(SENDERS) {
+        out.files.push((
+            format!("{MIGRATIONS}{next:0width$}-{}.sql", SENDERS.replace('_', "-")),
+            format!("-- Written when the site was recognized: who sent a form of the site within the hour, by address as the server\n-- counts a visitor, so that one address sends at most {} an hour. A row older than an hour is deleted.\nCREATE TABLE IF NOT EXISTS {SENDERS} (\n  sent_by TEXT NOT NULL,\n  at TEXT NOT NULL DEFAULT (datetime('now'))\n);\n", crate::access::PUBLIC_PER_HOUR),
+        ));
+        next += 1;
+    }
     for (_, f) in todo {
         let to = f["to"].as_str().unwrap_or_default();
         let stem = to.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
@@ -136,7 +150,7 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
         taken.insert(table.clone());
         // The form's own fields, each a column; a file is not kept.
         let mut used: HashSet<String> = ["id", "sent_at", "page"].map(String::from).into();
-        let mut columns: Vec<(String, String, String, &str)> = vec![];
+        let mut columns: Vec<(String, String, String, &str, bool)> = vec![];
         for x in f["fields"].as_array().into_iter().flatten().filter(|x| x["type"] != "file").take(MAX_FIELDS) {
             let name = x["name"].as_str().unwrap_or_default();
             let base = ident(name, &format!("field_{}", columns.len() + 1));
@@ -147,7 +161,7 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
             }
             used.insert(column.clone());
             let label = x["label"].as_str().unwrap_or(name).to_string();
-            columns.push((name.to_string(), column, label, if x["type"] == "textarea" { "long_text" } else { "text" }));
+            columns.push((name.to_string(), column, label, if x["type"] == "textarea" { "long_text" } else { "text" }, x["type"] != "hidden"));
         }
         if columns.is_empty() {
             continue;
@@ -164,16 +178,25 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
             ", ?".repeat(columns.len())
         );
         let names: Vec<&str> = columns.iter().map(|c| c.0.as_str()).collect();
+        // Each field's name and whether a visitor fills it in (not hidden; every one, when the form has none such).
+        let visible = columns.iter().any(|c| c.4);
+        let fields: Vec<(&str, bool)> = columns.iter().map(|c| (c.0.as_str(), c.4 || !visible)).collect();
+        // The names, the only text from the page, go in last: nothing in them is read as a placeholder.
         let script = FUNCTION
             .replace("{ACTION}", action)
             .replace("{TABLE}", &table)
-            .replace("{FIELDS}", &serde_json::to_string(&names).map_err(|e| e.to_string())?)
-            .replace("{INSERT}", &serde_json::to_string(&insert).map_err(|e| e.to_string())?);
+            .replace("{SENDERS}", SENDERS)
+            .replace("{MAX_BYTES}", &crate::access::MAX_SUBMIT_BYTES.to_string())
+            .replace("{PER_HOUR}", &crate::access::PUBLIC_PER_HOUR.to_string())
+            .replace("{INSERT}", &serde_json::to_string(&insert).map_err(|e| e.to_string())?)
+            .replace("{FIELDS}", &serde_json::to_string(&fields).map_err(|e| e.to_string())?);
         out.files.push((format!("_server/_fn/{table}.js"), script));
         described.push_str(&format!(
-            "\n## POST {to}\n\n网站页面上的表单「{}」提交到这里，像浏览器提交表单那样（application/x-www-form-urlencoded 或 multipart/form-data），字段：{}。谁都可以提交。每次提交存成表 {table} 的一行（带提交时间和从哪个页面提交的），回答 303，回到那个页面，地址后面加 ?sent=1。\n",
+            "\n## POST {to}\n\n网站页面上的表单「{}」提交到这里，像浏览器提交表单那样（application/x-www-form-urlencoded 或 multipart/form-data），字段：{}。谁都可以提交。每次提交存成表 {table} 的一行（带提交时间和从哪个页面提交的），回答 303，回到那个页面，地址后面加 ?sent=1。和访客自己的提交一样：一次最多 {} 字节（超过回答 400），同一个地址一小时最多 {} 次（超过回答 429），什么都没填的不存（回答 400）；拒绝时回答一个说明原因的网页。没有验证码。\n",
             name.replace(['\n', '\r'], " "),
-            serde_json::to_string(&names).map_err(|e| e.to_string())?
+            serde_json::to_string(&names).map_err(|e| e.to_string())?,
+            crate::access::MAX_SUBMIT_BYTES,
+            crate::access::PUBLIC_PER_HOUR
         ));
         routes.push(json!({ "method": "POST", "path": to, "fn": table }));
         let mut fields = vec![json!({ "column": "sent_at", "label": SENT, "kind": "datetime" }), json!({ "column": "page", "label": PAGE, "kind": "text" })];
@@ -192,17 +215,58 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
 }
 
 /// The function a form's address runs. Only a path of this site is gone back to: what the browser says the form
-/// was sent from, without its host; the home page when it says nothing usable.
+/// was sent from, without its host; the home page when it says nothing usable. Refused, the visitor gets a page
+/// saying why, as the server's own form posts do (`members::submit_form`), in the browser's first language.
 const FUNCTION: &str = r##"// Written when the site was recognized: what is sent with the form at {ACTION} is kept as a row of {TABLE},
-// and the visitor goes back to the page they sent it from.
-const FIELDS = {FIELDS};
+// and the visitor goes back to the page they sent it from. It takes what the server takes from a visitor's own
+// submission: at most {MAX_BYTES} bytes a sending and {PER_HOUR} an hour from one address (counted in {SENDERS}, each
+// kept an hour); a sending with nothing filled in keeps nothing.
 const INSERT = {INSERT};
+const MAX_BYTES = {MAX_BYTES};
+const PER_HOUR = {PER_HOUR};
+const SAID = {
+  title: ["没有提交成功", "Not submitted"],
+  back: ["返回修改", "Go back and fix it"],
+  empty: ["什么都没有填写，没有提交。", "Nothing was filled in, so nothing was sent."],
+  long: ["提交的内容太长了。", "The submission is too long."],
+  often: ["提交太频繁：每小时最多 {PER_HOUR} 次，请过一会儿再试。", "Too many submissions: at most {PER_HOUR} an hour. Please try again later."],
+};
+// Each field's name, and whether a visitor fills it in.
+const FIELDS = {FIELDS};
+
+// Text's length in UTF-8 bytes, as the server measures a submission.
+function bytes(text) {
+  let n = 0;
+  for (const c of text) {
+    const p = c.codePointAt(0);
+    n += p < 0x80 ? 1 : p < 0x800 ? 2 : p < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+// The page a refused sending is answered with: Chinese unless the browser's first language is another.
+function refused(req, status, why) {
+  const first = String(req.headers["accept-language"] || "").split(",")[0].trim().toLowerCase();
+  const k = first === "" || first.startsWith("zh") ? 0 : 1;
+  const html = `<!doctype html><html lang="${k ? "en" : "zh-CN"}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${SAID.title[k]}</title><body style="font:16px/1.6 -apple-system,'PingFang SC',sans-serif;max-width:36rem;margin:15vh auto;padding:0 24px"><h1 style="font-size:22px">${SAID.title[k]}</h1><p>${SAID[why][k]}</p><p><a href="javascript:history.back()">${SAID.back[k]}</a></p>`;
+  return reply(status, html, { headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" } });
+}
 
 export default function (req) {
   const body = req.body && typeof req.body === "object" ? req.body : {};
+  const values = FIELDS.map(([name]) => (body[name] == null ? null : String(body[name])));
+  if (!FIELDS.some(([, asked], i) => asked && values[i] !== null && values[i].trim() !== "")) return refused(req, 400, "empty");
+  const kept = {};
+  FIELDS.forEach(([name], i) => {
+    if (values[i] !== null) kept[name] = values[i];
+  });
+  if (bytes(JSON.stringify(kept)) > MAX_BYTES) return refused(req, 400, "long");
+  sql.run("DELETE FROM {SENDERS} WHERE at <= datetime('now', '-1 hour')");
+  if (sql.one("SELECT count(*) AS n FROM {SENDERS} WHERE sent_by = ?", [req.ip]).n >= PER_HOUR) return refused(req, 429, "often");
   let back = String(req.headers.referer || "").replace(/^[a-z][a-z0-9+.-]*:\/\/[^\/]*/i, "").split("#")[0];
   if (!/^\/(?!\/)[\x21-\x7e]*$/.test(back) || back.includes("\\")) back = "/";
-  sql.run(INSERT, [back.split("?")[0], ...FIELDS.map((name) => (body[name] == null ? null : String(body[name])))]);
+  sql.run(INSERT, [back.split("?")[0], ...values]);
+  sql.run("INSERT INTO {SENDERS} (sent_by) VALUES (?)", [req.ip]);
   return reply(303, "", { headers: { Location: back + (back.includes("?") ? "&" : "?") + "sent=1" } });
 }
 "##;
