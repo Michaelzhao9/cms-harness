@@ -1149,7 +1149,7 @@
   function applyDrag() {
     const d = drag;
     if (!d || !d.at) return;
-    const { x, y, free } = d.at;
+    const { x, y, free, centre, shift } = d.at;
     d.at = null;
     let dx = x - d.x0, dy = y - d.y0;
     const r = d.rect0, L = d.lines;
@@ -1177,13 +1177,19 @@
     } else {
       const dir = d.dir;
       // The edge pulled snaps as a moved one does.
-      const sx = free ? null : dir.includes("e") ? snapTo([r.right + dx], L, "xs") : dir.includes("w") ? snapTo([r.left + dx], L, "xs") : null;
-      const sy = free ? null : dir.includes("s") ? snapTo([r.bottom + dy], L, "ys") : dir.includes("n") ? snapTo([r.top + dy], L, "ys") : null;
+      let sx = free ? null : dir.includes("e") ? snapTo([r.right + dx], L, "xs") : dir.includes("w") ? snapTo([r.left + dx], L, "xs") : null;
+      let sy = free ? null : dir.includes("s") ? snapTo([r.bottom + dy], L, "ys") : dir.includes("n") ? snapTo([r.top + dy], L, "ys") : null;
       if (sx) dx += sx.d;
       if (sy) dy += sy.d;
-      guide = guideOf(rec({ left: r.left + (dir.includes("w") ? dx : 0), right: r.right + (dir.includes("e") ? dx : 0), top: r.top + (dir.includes("n") ? dy : 0), bottom: r.bottom + (dir.includes("s") ? dy : 0) }), sx, sy);
-      const w = dir.includes("e") ? d.w0 + dx : dir.includes("w") ? d.w0 - dx : null;
-      const h = dir.includes("s") ? d.h0 + dy : dir.includes("n") ? d.h0 - dy : null;
+      // With Alt, from the centre: the opposite edge moves as far the other way.
+      const k = centre ? 2 : 1;
+      let w = dir.includes("e") ? d.w0 + k * dx : dir.includes("w") ? d.w0 - k * dx : null;
+      let h = dir.includes("s") ? d.h0 + k * dy : dir.includes("n") ? d.h0 - k * dy : null;
+      // A picture keeps its proportions from a corner, unless Shift frees them: the side pulled the farther leads,
+      // and the other follows (its own snap no longer holds).
+      if (w != null && h != null && d.ratio && !shift) {
+        if (Math.abs(w / d.w0 - 1) >= Math.abs(h / d.h0 - 1)) { h = w / d.ratio; sy = null; } else { w = h * d.ratio; sx = null; }
+      }
       // Said once for the whole drag: these two do not change from frame to frame.
       if (!d.began) {
         d.began = true;
@@ -1192,10 +1198,13 @@
       }
       if (w != null) { d.w = Math.max(8, fix(w, sx)); dragSet(d, "width", d.w + "px"); }
       if (h != null) { d.h = Math.max(8, fix(h, sy)); dragSet(d, "height", d.h + "px"); }
-      // Pulling a left or top handle keeps the opposite edge where it was.
-      const tx = d.t0[0] + (dir.includes("w") && d.w ? d.w0 - d.w : 0);
-      const ty = d.t0[1] + (dir.includes("n") && d.h ? d.h0 - d.h : 0);
-      if (tx !== d.t0[0] || ty !== d.t0[1]) dragSet(d, "translate", `${fix(tx, sx)}px ${fix(ty, sy)}px`);
+      // Pulling a left or top handle keeps the opposite edge where it was; from the centre, the centre stays.
+      const gw = w != null ? d.w0 - d.w : 0, gh = h != null ? d.h0 - d.h : 0;
+      const tx = d.t0[0] + (centre ? gw / 2 : dir.includes("w") ? gw : 0);
+      const ty = d.t0[1] + (centre ? gh / 2 : dir.includes("n") ? gh : 0);
+      if (tx !== d.t0[0] || ty !== d.t0[1]) dragSet(d, "translate", `${fix(tx, sx || centre)}px ${fix(ty, sy || centre)}px`);
+      const left = r.left + tx - d.t0[0], top = r.top + ty - d.t0[1];
+      guide = guideOf(rec({ left, top, right: left + (w != null ? d.w : d.w0), bottom: top + (h != null ? d.h : d.h0) }), sx, sy);
     }
   }
   // A place snapped to a line is kept to the hundredth, as the server keeps it: it lands on the line, not a part of a
@@ -1334,7 +1343,8 @@
       e.preventDefault();
       const b = sel.getBoundingClientRect();
       const same = matches(selKey);
-      drag = rec({ kind: "size", el: sel, key: selKey, same, was: begin(selKey, same), dir: handle.dataset.dir, x0: e.clientX, y0: e.clientY, t0: getT(sel), w0: b.width, h0: b.height, rect0: b, lines: snapLines(sel, same) });
+      drag = rec({ kind: "size", el: sel, key: selKey, same, was: begin(selKey, same), dir: handle.dataset.dir, x0: e.clientX, y0: e.clientY, t0: getT(sel), w0: b.width, h0: b.height, rect0: b, lines: snapLines(sel, same),
+        ratio: /^(img|video|svg)$/.test(sel.localName) && b.height > 0 ? b.width / b.height : 0 });
       return;
     }
     // A form field takes a quick press for typing; held, it is selected like any element. Dragged, it selects text.
@@ -1392,7 +1402,7 @@
     if (!drag) return;
     e.preventDefault();
     // Where the pointer is now; the next frame moves the element there (applyDrag).
-    drag.at = { x: e.clientX, y: e.clientY, free: e.metaKey || e.ctrlKey };
+    drag.at = { x: e.clientX, y: e.clientY, free: e.metaKey || e.ctrlKey, centre: e.altKey, shift: e.shiftKey };
     redraw();
   }, true);
   onPerson(document, "pointerup", (e) => {

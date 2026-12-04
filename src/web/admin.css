@@ -1610,6 +1610,8 @@ body.chat-mini:has(.stage.insp-open) .pen { right: 346px; }
   transition: background-color var(--fast) ease, box-shadow var(--fast) ease; }
 .inum[hidden] { display: none; }
 .inum span { flex: none; color: var(--muted); white-space: nowrap; }
+/* A label that scrubs its number when dragged sideways. */
+.inum span.scrub { cursor: ew-resize; user-select: none; -webkit-user-select: none; touch-action: none; }
 .inum em { flex: none; color: var(--ink-3); font-style: normal; }
 .inum input { flex: 1 1 0; width: 100%; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: right;
   font-variant-numeric: tabular-nums; -moz-appearance: textfield; outline: 0; }

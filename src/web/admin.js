@@ -2233,6 +2233,7 @@ if (cbar && frame) {
 
 const insp = $('[data-insp]');
 let inspOn = false;
+let scrubbing = null; // the number field whose label is being dragged: the panel does not write over it meanwhile
 try {
   inspOn = sessionStorage.getItem('hc-insp') === '1';
 } catch {
@@ -2314,7 +2315,7 @@ function fillInsp() {
   path.append(here);
 
   const s = csel.style;
-  const busy = (el) => document.activeElement === el;
+  const busy = (el) => document.activeElement === el || el === scrubbing;
   const size = num(s.fontSize) || 16;
   // Type is set on what holds words, and on a block for all the words in it; a picture or a line has none.
   const shows = { text: !/^(img|hr|video|audio|svg|iframe|canvas|input|select|textarea)$/.test(csel.tag), img: csel.tag === 'img', gap: /grid|flex/.test(s.display || '') };
@@ -2473,6 +2474,44 @@ if (insp && cbar && frame) {
     el.addEventListener('change', () => {
       const n = Math.max(0, Math.min(100, Number(el.value)));
       put(el.dataset.iPct, n >= 100 ? '' : String(n / 100));
+    });
+  }
+  // A number field's label scrubs it: dragged sideways, the value follows (a step every 2 px, ten with Shift), the
+  // preview shows each one and it is saved once, when the pointer lets go.
+  for (const label of $$('.inum > span', insp)) {
+    const input = label.parentElement.querySelector('input[type="number"]');
+    if (!input) continue;
+    label.classList.add('scrub');
+    label.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !csel || input.disabled) return;
+      e.preventDefault();
+      label.setPointerCapture(e.pointerId);
+      const step = Number(input.step) || 1, from = Number(input.value) || 0, x0 = e.clientX;
+      const lo = input.min === '' ? -Infinity : Number(input.min), hi = input.max === '' ? Infinity : Number(input.max);
+      const src = csel.src;
+      let moved = false;
+      scrubbing = input;
+      const move = (m) => {
+        const v = Math.min(hi, Math.max(lo, from + Math.round((m.clientX - x0) / 2) * step * (m.shiftKey ? 10 : 1)));
+        const text = String(Math.round(v * 1000) / 1000);
+        if (text === input.value) return;
+        moved = true;
+        input.value = text;
+        const d = input.dataset;
+        if (d.iNum) post({ type: 'hc:style', src, prop: d.iNum, value: `${text}${d.unit}` });
+        else if (d.iPos) post({ type: 'hc:style', src, prop: 'translate', value: $$('[data-i-pos]', insp).map((i) => `${Number(i.value) || 0}px`).join(' ') });
+        else if (d.iPct) post({ type: 'hc:style', src, prop: d.iPct, value: String(Number(text) / 100) });
+      };
+      const up = () => {
+        label.removeEventListener('pointermove', move);
+        label.removeEventListener('pointerup', up);
+        label.removeEventListener('pointercancel', up);
+        scrubbing = null;
+        if (moved && csel?.src === src) input.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      label.addEventListener('pointermove', move);
+      label.addEventListener('pointerup', up);
+      label.addEventListener('pointercancel', up);
     });
   }
   $('[data-i-font]', insp).addEventListener('change', (e) => put('font-family', e.target.value));
