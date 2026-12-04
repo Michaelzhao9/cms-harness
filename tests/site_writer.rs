@@ -715,3 +715,19 @@ async fn undoing_a_release_whose_earlier_bytes_are_gone_leaves_that_file_and_tak
     let (back, left) = cms_harness::changes::undo(&app.site().conn(), &builder(), release, "撤回").unwrap();
     assert_eq!((back, left), (vec!["file:a.html".to_string()], vec!["file:a.png".to_string()]));
 }
+
+#[tokio::test]
+async fn a_front_end_that_came_in_as_it_was_is_served_byte_for_byte_with_its_pictures_beside_the_database() {
+    let app = open_app();
+    let page: &[u8] = b"<!doctype html><title>Old</title><h1>Hello {{ 7*7 }}</h1><p>50% off {% if sale %}</p><img src=\"pic.png\">";
+    let pic = picture(4000, 51);
+    ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", page), ("pic.png", &pic)])));
+    publish_all(&app);
+    let stored: String = app.site().conn().query_row("SELECT published FROM site_files WHERE path = 'pic.png'", [], |r| r.get(0)).unwrap();
+    assert!(stored.contains("\"blob\""), "{stored}");
+    for (path, want) in [("/", page.to_vec()), ("/index.html", page.to_vec()), ("/pic.png", pic)] {
+        let resp = cms_harness::api::router(app.clone()).oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert_eq!(resp.into_body().collect().await.unwrap().to_bytes().to_vec(), want, "{path}");
+    }
+}

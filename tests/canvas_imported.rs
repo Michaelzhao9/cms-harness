@@ -389,3 +389,40 @@ async fn a_page_added_inside_a_front_end_that_came_in_is_one_of_its_pages() {
     let live = get_text(&app, "/shop/contact").await;
     assert!(live.contains("href=\"/shop/app.css\"") && live.contains("{{ menu") && live.contains("<h1>Contact &#123;us&#125;</h1>"), "{live}");
 }
+
+#[tokio::test]
+async fn an_earlier_version_of_a_page_that_came_in_as_it_was_comes_back_as_its_bytes() {
+    let app = app();
+    wrap(&app, "", &[("index.html", OLD.as_bytes())]);
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let by_hand = |text: &'static str| {
+        let (app, s) = (app.clone(), s.clone());
+        async move {
+            let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#7"), ("tag", "p"), ("text", text)]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    by_hand("Changed by hand").await;
+    publish_all(&app);
+    assert_ne!(get_text(&app, "/").await, OLD);
+
+    // The version that came in, put back: checked as any write of it is (never as a template), its bytes as they were.
+    let versions = ok(&app, &reader(), "list_versions", json!({ "target": "file:index.html" }));
+    let first = versions.as_array().unwrap().iter().filter_map(|v| v["id"].as_i64()).min().unwrap();
+    ok(&app, &builder(), "restore_version", json!({ "target": "file:index.html", "version_id": first, "note": "放回原样" }));
+    assert_eq!(draft(&app, "index.html"), OLD);
+    let base = preview_base(&app, &s.0).await;
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert!(preview.contains(">Hello {{ 7*7 }}</h1>") && preview.contains(">50% off {% if sale %}</p>"), "{preview}");
+    publish_all(&app);
+    assert_eq!(get_text(&app, "/").await, OLD);
+
+    // Undoing a release of a hand edit puts the page back the same way.
+    by_hand("Changed again").await;
+    let release = publish_all(&app)["release_id"].as_i64().unwrap();
+    ok(&app, &builder(), "undo_release", json!({ "release_id": release, "note": "撤回" }));
+    assert_eq!(draft(&app, "index.html"), OLD);
+    publish_all(&app);
+    assert_eq!(get_text(&app, "/").await, OLD);
+}

@@ -327,7 +327,7 @@ pub(super) fn write_site_file(conn: &Connection, actor: &Actor, a: WriteSiteFile
     let note = check_note(&a.note)?;
     // Base64 may arrive wrapped in lines; it is stored as one.
     let content = if crate::site::is_binary(&a.path) { a.content.split_whitespace().collect() } else { a.content };
-    crate::site::check_file(&a.path, &content)?;
+    crate::site::check_written(conn, &a.path, &content)?;
     crate::func::check_imports(conn, &a.path, &content)?;
     store_site_file(conn, actor, &a.path, content, note, a.replace_hand_edits)?;
     Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
@@ -364,7 +364,7 @@ pub(super) fn edit_site_file(conn: &Connection, actor: &Actor, a: EditSiteFile) 
     }
     let new = old.replace(a.find.as_str(), &a.replace);
     // A file that came in with a wrapped project may stay as large as it came.
-    crate::site::check_file_within(&a.path, &new, crate::site::MAX_BINARY_BYTES)?;
+    crate::site::check_written_within(conn, &a.path, &new, crate::site::MAX_BINARY_BYTES)?;
     crate::func::check_imports(conn, &a.path, &new)?;
     let bytes = new.len();
     store_site_file(conn, actor, &a.path, new, note, a.replace_hand_edits)?;

@@ -1637,10 +1637,11 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
             let def = current_def(conn, &collection)?.ok_or_else(|| format!("记录 {id} 所属的集合“{collection}”没有定义，无法恢复。"))?;
             crate::schema::fit(&def, &doc).map_err(|e| format!("{what}不符合集合“{collection}”现在的定义，没有恢复：{e}"))?
         }
-        // What was stored once goes back whatever its size or extension (a later release stores any). A binary must
+        // What was stored once goes back whatever its size or extension (a later release stores any), checked as a
+        // write of it is now: a page of a front end wrapped as it came is never read as a template. A binary must
         // still be bytes: its base64, or a reference to bytes that are still there.
         Target::File(path) if !crate::site::is_binary(path) => {
-            crate::site::check_file_within(path, doc.as_str().unwrap_or_default(), usize::MAX)?;
+            crate::site::check_written_within(conn, path, doc.as_str().unwrap_or_default(), usize::MAX)?;
             doc
         }
         Target::File(path) => {

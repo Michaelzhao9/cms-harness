@@ -189,18 +189,26 @@ pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(
     }
 }
 
-/// `check_file` for a file written by hand (the canvas): one of a front end wrapped as it came (`as_is`) is checked as
-/// the wrap checked it, its pages never as templates (they are its own) and its built files as big as the wrap took.
+/// `check_file` for a file written by hand (the canvas) or by the assistant: `check_written_within` with
+/// `MAX_FILE_BYTES`.
 pub fn check_written(conn: &Connection, path: &str, content: &str) -> Result<(), String> {
+    check_written_within(conn, path, content, MAX_FILE_BYTES)
+}
+
+/// How a text file is checked before its draft is written, by anyone (a hand edit, the assistant, a restore, an
+/// undo): `check_file_within`, except in a front end wrapped as it came (`as_is`), which is checked as the wrap
+/// checked it: its pages never as templates (they are its own), and its files as big as the wrap took.
+pub fn check_written_within(conn: &Connection, path: &str, content: &str, max_text: usize) -> Result<(), String> {
     if as_is(conn, Mode::Preview, path).is_none() {
-        return check_file(path, content);
+        return check_file_within(path, content, max_text);
     }
+    let max = max_text.max(MAX_BINARY_BYTES);
     if !path.ends_with(".html") {
-        return check_file_within(path, content, MAX_BINARY_BYTES);
+        return check_file_within(path, content, max);
     }
     check_path(path)?;
-    match content.len() > MAX_BINARY_BYTES {
-        true => Err(format!("站点文件“{path}”太大：每个文件最多 {} MB（{MAX_BINARY_BYTES} 字节），现在有 {} 字节。", MAX_BINARY_BYTES >> 20, content.len())),
+    match content.len() > max {
+        true => Err(format!("站点文件“{path}”太大：每个文件最多 {} MB（{max} 字节），现在有 {} 字节。", max >> 20, content.len())),
         false => Ok(()),
     }
 }
