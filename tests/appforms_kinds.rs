@@ -76,7 +76,7 @@ fn kinds() -> Vec<Kind> {
         out.push(Kind {
             name: "MySQL",
             url: Some(url),
-            reset: "DROP TABLE IF EXISTS products, pairs, loose, ghost, big, digits, _hc_migrations, _hc_history, _hc_commits",
+            reset: "DROP TABLE IF EXISTS products, pairs, loose, ghost, big, digits, odd, _hc_migrations, _hc_history, _hc_commits",
             tables: r"CREATE TABLE products(id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, kind VARCHAR(20), price DECIMAL(10,2), on_sale BOOLEAN NOT NULL DEFAULT 0,
                         at DATETIME, info JSON, pic BLOB, doubled DECIMAL(12,2) AS (price * 2) STORED, KEY products_price(price)) DEFAULT CHARSET=utf8mb4;
                       CREATE TABLE pairs(a INT NOT NULL, b VARCHAR(20) NOT NULL, note TEXT, PRIMARY KEY(a, b)) DEFAULT CHARSET=utf8mb4;
@@ -269,6 +269,94 @@ async fn a_key_of_several_columns_names_a_row_and_a_table_without_one_is_listed(
         assert_eq!(status.as_u16(), 303, "{k}: {body}");
         let found = rows(&app, json!({ "table": "products", "search": "踩镲" }));
         assert!(found["items"][0]["row"]["on_sale"] == true || found["items"][0]["row"]["on_sale"] == 1, "{k}: {found}");
+    }
+}
+
+/// What an input of a page shows for field `column`: its type and its value, as a browser would send it back.
+fn shown(page: &str, column: &str) -> (String, String) {
+    let at = page.find(&format!("id=\"f-{column}\"")).unwrap_or_else(|| panic!("no field {column}: {page}"));
+    let tag = &page[at..at + page[at..].find('>').unwrap()];
+    let attr = |name: &str| tag.split(&format!("{name}=\"")).nth(1).map(|v| v[..v.find('"').unwrap()].to_string()).unwrap_or_default();
+    let value = attr("value").replace("&#x2f;", "/").replace("&quot;", "\"").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    (attr("type"), value)
+}
+
+/// A column of a type the forms cannot read as it is is shown as its text and the table listed; one they cannot
+/// write back (MySQL's `BIT`) is not changed by hand. A save from a row's page leaves alone what that page could not
+/// put in its inputs (a time of `infinity`, a zero date, microseconds, `NaN`: shown as text), and a number of many
+/// places is written as it was typed, not through a float.
+#[tokio::test]
+async fn odd_columns_are_listed_and_a_save_leaves_what_its_inputs_cannot_hold() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let k = kind.name;
+        let b = builder();
+        let (tables, long) = match k {
+            "Postgres" => (
+                "CREATE TYPE date_kind AS ENUM ('early', 'late');
+                 CREATE TABLE odd(id INTEGER PRIMARY KEY, name TEXT, until TIMESTAMPTZ, amount NUMERIC(40,10), mood date_kind, span daterange, path jsonpath);
+                 INSERT INTO odd VALUES (1, 'a', 'infinity', 'NaN', 'late', '[2026-01-01,2026-02-01)', '$.a'),
+                   (2, 'b', '2026-12-04 10:00:00.123456+00', 1, 'early', NULL, NULL);",
+                true,
+            ),
+            "MySQL" => (
+                "CREATE TABLE odd(id INT PRIMARY KEY, name VARCHAR(20), until DATETIME(6), amount DECIMAL(40,10), flags BIT(3)) DEFAULT CHARSET=utf8mb4;
+                 INSERT INTO odd VALUES (1, 'a', NULL, 1.5, b'101'), (2, 'b', '2026-12-04 10:00:00.123456', 1, b'001');",
+                true,
+            ),
+            _ => (
+                "CREATE TABLE odd(id INTEGER PRIMARY KEY, name TEXT, until TIMESTAMP, amount NUMERIC);
+                 INSERT INTO odd VALUES (1, 'a', '2026-12-04 10:00:00.123456', 'NaN'), (2, 'b', '2026-12-04 10:00:00.123456', 1);",
+                false,
+            ),
+        };
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/002-odd.sql", "content": tables, "note": "t" }));
+        let forms = FORMS.trim_end().trim_end_matches(']').to_string()
+            + r#", {"table": "odd", "title": "怪", "fields": [{"column": "name", "kind": "text"}, {"column": "until", "kind": "datetime"}, {"column": "amount", "kind": "number"}]}]"#;
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": forms, "note": "t" }));
+        publish_all(&app);
+        if let ("MySQL", Some(url)) = (k, &kind.url) {
+            // A zero date, as a site that came with its database may have: MySQL takes one only when told to.
+            owndb::connect(url, "site").unwrap().batch("SET SESSION sql_mode = ''; UPDATE odd SET until = '0000-00-00 00:00:00' WHERE id = 1").unwrap();
+        }
+        let list = rows(&app, json!({ "table": "odd", "order": "id asc" }));
+        assert_eq!(list["total"], 2, "{k}: {list}");
+        let first = &list["items"][0]["row"];
+        match k {
+            "Postgres" => assert_eq!((first["mood"].as_str(), first["span"].as_str(), first["path"].as_str()), (Some("late"), Some("[2026-01-01,2026-02-01)"), Some("$.\"a\""))),
+            "MySQL" => {
+                assert_eq!(first["flags"], "101", "{k}: {list}");
+                assert!(list["locked"].to_string().contains("flags"), "{k}: {list}");
+                assert!(refused(&app, json!({ "table": "odd", "action": "change", "key": 1, "values": { "flags": "1" } })).contains("后台只显示它"), "{k}");
+            }
+            _ => {}
+        }
+        let s = admin_session(&app, "builder").await;
+        for id in [1, 2] {
+            let before = rows(&app, json!({ "table": "odd", "action": "get", "key": id }));
+            let (_, _, page) = get_with(&app, &format!("/admin/d/odd/{id}"), Some(&s.0)).await;
+            let (until, amount) = (shown(&page, "until"), shown(&page, "amount"));
+            // Each kind's odd time is one its input cannot hold.
+            assert_eq!(until.0, "text", "{k} {id}: {until:?}");
+            let seen = page.split("name=\"seen\" value=\"").nth(1).map(|v| v[..v.find('"').unwrap()].to_string()).unwrap();
+            let fields = [("v.name", format!("改{id}")), ("v.until", until.1.clone()), ("v.amount", amount.1.clone()), ("seen", seen)];
+            let fields: Vec<(&str, &str)> = fields.iter().map(|(a, b)| (*a, b.as_str())).collect();
+            let (status, _, body) = post_form(&app, &format!("/admin/d/odd/{id}"), Some(&s), &fields).await;
+            assert_eq!(status.as_u16(), 303, "{k} {id}: {body}");
+            let after = rows(&app, json!({ "table": "odd", "action": "get", "key": id }));
+            assert_eq!((after["name"].as_str(), &after["until"], &after["amount"]), (Some(format!("改{id}").as_str()), &before["until"], &before["amount"]), "{k} {id}: {before} {after}");
+        }
+        if long {
+            // Thirty places, typed into the page: as typed, not as a float would round it.
+            let many = "123456789012345678901234567890.1234567891";
+            let (_, _, page) = get_with(&app, "/admin/d/odd/2", Some(&s.0)).await;
+            let seen = page.split("name=\"seen\" value=\"").nth(1).map(|v| v[..v.find('"').unwrap()].to_string()).unwrap();
+            let (status, _, body) = post_form(&app, "/admin/d/odd/2", Some(&s), &[("v.amount", many), ("seen", &seen)]).await;
+            assert_eq!(status.as_u16(), 303, "{k}: {body}");
+            let after = rows(&app, json!({ "table": "odd", "action": "get", "key": 2 }));
+            assert_eq!(after["amount"].as_str(), Some(many), "{k}: {after}");
+        }
     }
 }
 

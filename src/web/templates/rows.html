@@ -77,11 +77,12 @@
 {%- if f.kind == "long_text" %}
 <textarea class="in" id="f-{{ f.column }}" name="{{ f.name }}" rows="5">
 {{ f.value }}</textarea>
-{%- elif f.kind == "number" or f.kind == "money" %}
+{#- A value its own input cannot hold (`holds`) is shown in the text field at the end, as it is. -#}
+{%- elif (f.kind == "number" or f.kind == "money") and f.holds %}
 <input class="in" id="f-{{ f.column }}" type="number" step="{{ '0.01' if f.kind == 'money' else 'any' }}" name="{{ f.name }}" value="{{ f.value }}">
-{%- elif f.kind == "date" %}
+{%- elif f.kind == "date" and f.holds %}
 <input class="in" id="f-{{ f.column }}" type="date" name="{{ f.name }}" value="{{ f.value }}">
-{%- elif f.kind == "datetime" %}
+{%- elif f.kind == "datetime" and f.holds %}
 <input class="in" id="f-{{ f.column }}" type="datetime-local" step="1" name="{{ f.name }}" value="{{ f.value }}">
 {%- elif f.kind == "choice" or f.kind == "link" %}
 <select class="in" id="f-{{ f.column }}" name="{{ f.name }}">

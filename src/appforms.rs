@@ -267,15 +267,15 @@ impl Table {
         self.column(column).is_some()
     }
 
-    /// The columns no one changes by hand: bytes, and what the database works out itself.
+    /// The columns no one changes by hand: bytes, what the database works out itself, and what is only shown.
     fn locked(&self) -> Vec<&str> {
-        self.columns.iter().filter(|c| c.binary || c.generated).map(|c| c.name.as_str()).collect()
+        self.columns.iter().filter(|c| c.binary || c.generated || c.as_text).map(|c| c.name.as_str()).collect()
     }
 
     /// Its columns as `app_rows` describes them: the database's type, the kind of field, and whether a person may
     /// change it.
     fn described(&self) -> Value {
-        self.columns.iter().map(|c| json!({ "name": c.name, "type": c.kind, "kind": kind_of(c), "locked": c.binary || c.generated })).collect()
+        self.columns.iter().map(|c| json!({ "name": c.name, "type": c.kind, "kind": kind_of(c), "locked": c.binary || c.generated || c.as_text })).collect()
     }
 
     /// `values` as they are written: each a column of the table a person may change, a time without a zone in a
@@ -287,8 +287,13 @@ impl Table {
         let mut out = Map::new();
         for (c, v) in values {
             let Some(col) = self.column(c) else { return Err(format!("表“{}”没有“{c}”这一列。", self.name)) };
-            if col.binary || col.generated {
-                return Err(format!("表“{}”的“{c}”列{}，后台不改它。", self.name, if col.binary { "存的是二进制的内容（后台只显示它有多大）" } else { "是数据库自己算出来的" }));
+            if col.binary || col.generated || col.as_text {
+                let why = match (col.binary, col.generated) {
+                    (true, _) => "存的是二进制的内容（后台只显示它有多大）".to_string(),
+                    (_, true) => "是数据库自己算出来的".to_string(),
+                    _ => format!("是 {} 类型，后台只显示它", col.kind),
+                };
+                return Err(format!("表“{}”的“{c}”列{why}，后台不改它。", self.name));
             }
             let v = match v.as_str() {
                 Some(s) if col.kind.contains("with time zone") && zoneless(s) => json!(format!("{s}+00")),

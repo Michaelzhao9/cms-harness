@@ -748,12 +748,23 @@ impl Driver for Postgres {
                 let (name, kind) = (r["name"].as_str().unwrap_or_default().to_string(), r["kind"].as_str().unwrap_or_default().to_lowercase());
                 let q = self.quote(&name);
                 let binary = kind == "bytea";
-                // What `cell` reads as it is; the rest as Postgres writes it.
-                let read_as_is = ["boolean", "smallint", "integer", "bigint", "real", "double precision", "numeric", "text", "character", "json", "date", "timestamp", "uuid"].iter().any(|t| kind.starts_with(t)) && !kind.ends_with("[]");
+                // What `cell` reads as it is, by the type's whole name less its size (`numeric(10,2)`, `timestamp(3)
+                // with time zone`): a type of the owner's named `date_kind`, `daterange` or `jsonpath` is not among them.
+                // The rest as Postgres writes it, which it reads back the same way.
+                let base = match (kind.find('('), kind.find(')')) {
+                    (Some(a), Some(b)) if a < b => format!("{}{}", &kind[..a], &kind[b + 1..]),
+                    _ => kind.clone(),
+                };
+                let read_as_is = [
+                    "boolean", "smallint", "integer", "bigint", "real", "double precision", "numeric", "text", "character", "character varying", "json", "jsonb", "date",
+                    "timestamp without time zone", "timestamp with time zone", "uuid",
+                ]
+                .contains(&base.as_str());
                 super::Column {
                     key: r["key"].as_u64().unwrap_or(0) as usize,
                     generated: r["generated"] == true,
                     binary,
+                    as_text: false,
                     read: if binary { format!("octet_length({q})") } else if read_as_is { q.clone() } else { format!("CAST({q} AS TEXT)") },
                     text: format!("CAST({q} AS TEXT)"),
                     name,

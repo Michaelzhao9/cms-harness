@@ -284,6 +284,7 @@ impl Driver for Sqlite {
                     // 2 and 3: worked out from the other columns, kept or not.
                     generated: matches!(r["hidden"].as_i64(), Some(2 | 3)),
                     binary,
+                    as_text: false,
                     read: if binary { format!("length(CAST({q} AS BLOB))") } else { q.clone() },
                     text: format!("CAST({q} AS TEXT)"),
                     name,

@@ -126,6 +126,8 @@ pub struct Column {
     pub generated: bool,
     /// Bytes: shown as how many there are, never written by hand.
     pub binary: bool,
+    /// Of a type the forms cannot write back as they show it (MySQL's `BIT`): read as its text, never written by hand.
+    pub as_text: bool,
     /// What reads it as a value `run` hands back: the column itself, its text, or for bytes how many there are.
     pub read: String,
     /// It as text, to search in.

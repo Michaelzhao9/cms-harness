@@ -544,12 +544,15 @@ impl Driver for Mysql {
                 let (name, kind) = (r["name"].as_str().unwrap_or_default().to_string(), r["kind"].as_str().unwrap_or_default().to_string());
                 let q = self.quote(&name);
                 // Bytes, and shapes kept as bytes.
-                let binary = ["blob", "binary", "geometry", "point", "linestring", "polygon"].iter().any(|t| kind.contains(t));
+                let binary = ["blob", "binary", "geometry", "geomcollection", "point", "linestring", "polygon"].iter().any(|t| kind.contains(t));
+                // Bits: shown as ones and zeros. Written back as that text they would be its characters' bytes.
+                let bits = kind.starts_with("bit(");
                 super::Column {
                     key: r["key"].as_u64().unwrap_or(0) as usize,
                     generated: r["generated"].as_i64() == Some(1),
                     binary,
-                    read: if binary { format!("OCTET_LENGTH({q})") } else { q.clone() },
+                    as_text: bits,
+                    read: if binary { format!("OCTET_LENGTH({q})") } else if bits { format!("BIN({q})") } else { q.clone() },
                     text: format!("CAST({q} AS CHAR)"),
                     name,
                     kind,

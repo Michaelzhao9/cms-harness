@@ -69,7 +69,13 @@ fn from_input(f: &Field, raw: &str) -> Result<Value, String> {
     if raw.is_empty() {
         return Ok(Value::Null);
     }
-    let number = || raw.parse::<i64>().map(Value::from).or_else(|_| raw.parse::<f64>().map(Value::from)).map_err(|_| format!("“{}”要填一个数字。", f.label));
+    // A whole number that fits as one; any other as its text, for the database to read: through a 64-bit float a
+    // decimal of many places, or a whole number past 2^63, would come out rounded.
+    let number = || match raw.parse::<i64>() {
+        Ok(n) => Ok(Value::from(n)),
+        Err(_) if is_number(raw) => Ok(json!(raw)),
+        Err(_) => Err(format!("“{}”要填一个数字。", f.label)),
+    };
     Ok(match f.kind.as_str() {
         "number" => number()?,
         "money" => json!((raw.parse::<f64>().map_err(|_| format!("“{}”要填金额，比如 12.50。", f.label))? * 100.0).round() / 100.0),
@@ -79,6 +85,52 @@ fn from_input(f: &Field, raw: &str) -> Result<Value, String> {
         "choice" if !f.options.iter().any(|o| o == raw) => return Err(format!("“{}”只能选给出的几项。", f.label)),
         _ => json!(raw),
     })
+}
+
+/// A number as an `<input type="number">` holds it (HTML's valid floating-point number): `-1.5e3`, not `NaN`.
+fn is_number(s: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (s, exp) = s.split_once(['e', 'E']).map_or((s, None), |(m, e)| (m, Some(e)));
+    let whole = match s.split_once('.') {
+        Some((i, f)) => digits(i) && digits(f),
+        None => digits(s),
+    };
+    whole && exp.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
+}
+
+/// Whether the input a field of `kind` is shown in can hold `text` as it is. One that cannot (Postgres's `infinity`,
+/// MySQL's zero date, a year before 1, a time to the microsecond, a number `NaN`) the browser shows empty and sends
+/// back empty: saving another field of the row would empty the column. Such a value is shown in a text field.
+fn holds(kind: &str, text: &str) -> bool {
+    let two = |s: &str, most: u32| s.len() == 2 && s.parse::<u32>().is_ok_and(|n| n <= most);
+    // A day the month has: WebKit empties `2026-02-30` too.
+    let date = |d: &str| match d.split('-').collect::<Vec<_>>()[..] {
+        [y, m, day] if y.len() == 4 && m.len() == 2 && day.len() == 2 => match (y.parse::<u32>(), m.parse::<u32>(), day.parse::<u32>()) {
+            (Ok(y), Ok(m), Ok(day)) if y >= 1 && (1..=12).contains(&m) => {
+                let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+                (1..=[31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m as usize - 1]).contains(&day)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    let time = |t: &str| {
+        let (hms, part) = t.split_once('.').map_or((t, None), |(a, b)| (a, Some(b)));
+        let ok = match hms.split(':').collect::<Vec<_>>()[..] {
+            [h, m] => two(h, 23) && two(m, 59),
+            [h, m, s] => two(h, 23) && two(m, 59) && two(s, 59),
+            _ => false,
+        };
+        ok && part.is_none_or(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    text.is_empty()
+        || match kind {
+            "date" => date(text),
+            "datetime" => text.split_once('T').is_some_and(|(d, t)| date(d) && time(t)),
+            "number" => is_number(text),
+            _ => true,
+        }
 }
 
 /// A value as the list and the history say it.
@@ -258,7 +310,7 @@ fn fields(form: &Form, row: &Value, typed: Option<&Typed>, links: &Links) -> Vec
             // What a field nobody changes by hand reads as, a link by the name of what it points at.
             let named: HashMap<String, String> = links.get(&f.column).into_iter().flatten().cloned().collect();
             json!({ "name": name, "column": f.column, "label": f.label, "kind": f.kind, "value": value, "checked": value == "1", "options": options, "thumb": thumb(f, &row[&f.column]),
-                "readonly": f.readonly, "required": f.required, "shown": show(f, &row[&f.column], &named) })
+                "readonly": f.readonly, "required": f.required, "shown": show(f, &row[&f.column], &named), "holds": holds(&f.kind, &value) })
         })
         .collect()
 }
@@ -341,6 +393,13 @@ fn values_of(app: &Office, user: &AdminUser, form: &Form, posted: &Posted, curre
     // What the system fills in itself is not a person's to type, whatever a form sent.
     for f in form.fields.iter().filter(|f| !f.readonly) {
         let Some(raw) = posted.fields.get(&format!("v.{}", f.column)).and_then(|v| v.last()) else { continue };
+        // Sent back as it was shown: left as it is, whatever it reads as.
+        if let Some(row) = current {
+            let was = to_input(f, &row[&f.column]);
+            if !was.is_empty() && raw.trim() == was.trim() {
+                continue;
+            }
+        }
         let new = from_input(f, raw)?;
         if f.required && new.is_null() && !posted.files.iter().any(|(input, ..)| input.strip_prefix("upload.") == Some(f.column.as_str())) {
             return Err(format!("“{}”要填。", f.label));
@@ -441,5 +500,22 @@ pub async fn undo(app: Office, Extension(user): Extension<AdminUser>, Path((tabl
     match checked(&user, req).await {
         Ok(_) => blocking(move || act(&app, &user, &table, &key, json!({ "table": table, "action": "undo", "change_id": id }))).await,
         Err(o) => o.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// What WebKit's inputs keep, as a probe of it found (each other value it sends back empty).
+    #[test]
+    fn a_value_is_put_in_its_own_input_only_where_the_browser_keeps_it() {
+        for kept in ["2026-12-04T10:00:00", "2026-12-04T10:00:00.123", "0001-01-01T00:00:00", "2024-02-29T00:00"] {
+            assert!(super::holds("datetime", kept), "{kept}");
+        }
+        for emptied in ["2026-12-04T10:00:00.123456", "0000-00-00T00:00:00", "infinity", "2026-02-29T00:00"] {
+            assert!(!super::holds("datetime", emptied), "{emptied}");
+        }
+        assert!(super::holds("date", "0500-06-01") && !super::holds("date", "2026-02-30") && !super::holds("date", "-infinity"));
+        assert!(super::holds("number", "123456789012345678901234567890.1234567891") && super::holds("number", "-1.5e3"));
+        assert!(!super::holds("number", "NaN") && !super::holds("number", "Infinity") && !super::holds("number", ".5"));
     }
 }
