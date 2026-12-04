@@ -166,12 +166,12 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         pages.retain(|(path, _, _)| (home || path != "/") && !wrapped(path));
         // Not a file of the site: the back end's folder, a function's source, a file held back (a take-out puts
         // those in a folder of their own), or one only members may open. A page's source is drawn, not served.
-        let held = crate::changes::setting(&conn, crate::site::HELD_BACK, false);
+        let held = crate::site::held_list(&conn, crate::site::Mode::Live).ok_or("读不出哪些站点文件不给访客（held_back）：没有导出。")?;
         let files: Vec<String> = published(&conn)?
             .into_iter()
             .filter(|p| !p.ends_with(".html") || wrapped(p))
             .filter(|p| answered(p) && !crate::site::is_server_path(p) && !crate::func::is_fn_path(p) && !crate::ends::closed(&ends, p))
-            .filter(|p| !held.as_array().is_some_and(|l| l.iter().any(|h| h.as_str() == Some(p.as_str()))))
+            .filter(|p| !held.contains(p))
             .collect();
         // Each place a `200.html` answers what has no file of its own: the site, then each 端.
         let surfaces: Vec<String> = site.then(String::new).into_iter().chain(ends.iter().map(|e| format!("{}/", e.name))).collect();
@@ -489,7 +489,9 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     // Read off the system itself, as it is: the copy has its doors open and its drafts dropped.
     let (ends, hosts, held_back, pending) = {
         let conn = sys.conn();
-        let held: Vec<String> = crate::changes::setting(&conn, crate::site::HELD_BACK, false).as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+        let live = published(&conn)?;
+        // Of the files held back, those it has: a hold outlives the file it was on.
+        let held: Vec<String> = crate::site::held_list(&conn, crate::site::Mode::Live).ok_or("读不出哪些站点文件不给访客（held_back）：没有拿出去。")?.into_iter().filter(|p| live.binary_search(p).is_ok()).collect();
         // A collection whose definition cannot be read cannot go out as its definition says: said, not dropped.
         if let Some((name, why)) = crate::changes::unread_defs(&conn)?.into_iter().next() {
             return Err(format!("集合“{name}”的定义读不出来（{why}），它的记录没法照定义拿出去：先在后台把它修好再拿。"));
@@ -497,7 +499,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         // Two names that differ only in case are one file on a disk that ignores case (a Mac's, a Windows PC's):
         // wherever the take-out is unpacked, one would overwrite the other.
         let mut seen = std::collections::HashMap::new();
-        for p in published(&conn)? {
+        for p in live {
             if let Some(first) = seen.insert(p.to_lowercase(), p.clone()) {
                 return Err(format!("站点文件“{first}”和“{p}”的名字只差大小写：在不分大小写的磁盘上它们是同一个文件，拿出去会互相覆盖。先把其中一个改个名字。"));
             }
@@ -705,7 +707,7 @@ struct Said<'a> {
     back_end: &'a [String],
     /// The servers the front end was written for that the system answered in their place (`appdata::hosts`).
     hosts: &'a [String],
-    /// Files kept but never served (`site::HELD_BACK`), as site paths.
+    /// Files kept but never served (`site::held_list`), as site paths.
     held_back: &'a [String],
     /// The folders under `site/` with a `200.html` ("" for `site/` itself).
     fallbacks: &'a [String],
@@ -1213,11 +1215,16 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
         "name": name, "title": title, "ends": ends,
         "member_login": crate::members::login_enabled(conn, false), "member_signup": crate::members::signup_enabled(conn, false),
     });
-    for key in ["site_name", "languages", "strings", "import_map", "script_origins", "held_back", "timers", "routines", crate::site::AS_IS] {
+    for key in ["site_name", "languages", "strings", "import_map", "script_origins", "timers", "routines", crate::site::AS_IS] {
         let v = crate::changes::setting(conn, key, false);
         if !v.is_null() {
             out[key] = v;
         }
+    }
+    let held = crate::site::held_list(conn, crate::site::Mode::Live).ok_or("读不出哪些站点文件不给访客（held_back）：没有拿出去。")?;
+    let held: Vec<String> = held.into_iter().filter(|p| crate::site::exists(conn, crate::site::Mode::Live, p)).collect();
+    if !held.is_empty() {
+        out["held_back"] = json!(held);
     }
     // A routine names the admin it works for (`by`, an email) and keeps their words it publishes on (`approval`):
     // nothing of the back office's accounts or talk goes out.

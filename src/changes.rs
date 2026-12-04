@@ -20,7 +20,7 @@ pub enum Target {
 }
 
 /// Site options that are drafted and published like everything else.
-pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("member_signup", "访客自己注册"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务"), ("routines", "例行任务"), ("as_is", "原样包进来的前端"), ("held_back", "不对外提供的文件")];
+pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("member_signup", "访客自己注册"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务"), ("routines", "例行任务"), ("as_is", "原样包进来的前端"), ("held_back", "不对外提供的文件"), ("un_held", "放开给访客的文件")];
 
 impl Target {
     pub fn parse(s: &str) -> Result<Target, String> {
@@ -810,6 +810,9 @@ pub struct Release {
     pub skipped: Vec<String>,
     /// The migrations it applied to the system's own data, each with what it did to the tables.
     pub migrations: Vec<crate::appdata::Change>,
+    /// Files it put live, or took off the list of files held back, that stay held back: only a published un-hold
+    /// opens one (`site::holds_land`).
+    pub held_back: Vec<String>,
 }
 
 /// The scope that covers changes to this object: content needs write, everything else is structure.
@@ -1411,6 +1414,9 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
             }
         }
     }
+    // A file held back stays so, whatever this release put live or took back: only an un-hold opens it.
+    let list_before = items.iter().find(|(t, _)| matches!(t, Target::Setting(k) if k == crate::site::HELD_BACK)).map(|(_, s)| s.published.as_deref());
+    let held_back = crate::site::holds_land(&tx, &live_files, list_before)?;
     let clear = "draft = NULL, draft_actor = NULL, draft_note = NULL, draft_deleted = 0";
     // By id, not by a join to the values: in a release that puts thousands live Postgres takes the table for nearly
     // empty, and a join would read the whole of it for each record.
@@ -1574,7 +1580,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         })?;
     }
     // Without a commit, dropping the transaction rolls everything back, and the migrations with it.
-    Ok(Release { id: release, published, skipped, migrations })
+    Ok(Release { id: release, published, skipped, migrations, held_back })
 }
 
 #[derive(Debug, serde::Serialize)]

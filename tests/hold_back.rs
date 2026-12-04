@@ -1,0 +1,242 @@
+//! A file a wrap held back (a script, data or a note no page reaches) is served only after an un-hold of it is
+//! published by someone who can change the site's settings. Nothing else opens it: not a release of the file
+//! without the list, not a release taken back, not a version restored, not a move, not a discard, not an un-hold
+//! that is only a draft. And what a take-out hands back of it goes beside the site, never in it.
+
+mod common;
+
+use base64::Engine;
+use cms_harness::auth::Actor;
+use cms_harness::Shared;
+use common::*;
+use serde_json::{json, Value};
+use std::io::Write;
+
+const PAGE: &[u8] = b"<h1>Shop</h1>";
+const CONFIG: &[u8] = b"{\"db_password\": \"x\"}";
+const NOTES: &[u8] = b"# deploy with the root password";
+const TOOL: &[u8] = b"require('fs').readFileSync('/etc/secret')";
+/// The three files no page reaches, as a wrap of `PAGE` beside them holds them back.
+const HELD: [&str; 3] = ["config.json", "notes.md", "tool.js"];
+
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in entries {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn wrap_as(app: &Shared, who: &Actor, end: &str, entries: &[(&str, &[u8])]) -> Value {
+    ok(app, who, "wrap_project", json!({ "end": end, "zip_base64": base64::engine::general_purpose::STANDARD.encode(zip_of(entries)), "note": "包进来" }))
+}
+
+/// The page and the three files no page reaches, `config` as the config's bytes.
+fn project(config: &'static [u8]) -> [(&'static str, &'static [u8]); 4] {
+    [("index.html", PAGE), ("config.json", config), ("notes.md", NOTES), ("tool.js", TOOL)]
+}
+
+fn wrap(app: &Shared, config: &'static [u8]) -> Value {
+    wrap_as(app, &builder(), "", &project(config))
+}
+
+fn publish(app: &Shared, targets: &[&str]) -> Value {
+    ok(app, &builder(), "publish", json!({ "targets": targets, "note": "发布" }))
+}
+
+const FILES: [&str; 4] = ["file:index.html", "file:config.json", "file:notes.md", "file:tool.js"];
+
+async fn status(app: &Shared, path: &str) -> u16 {
+    get_with(app, path, None).await.0.as_u16()
+}
+
+async fn assert_held(app: &Shared, folder: &str, when: &str) {
+    for f in HELD {
+        assert_eq!(status(app, &format!("{folder}/{f}")).await, 404, "{folder}/{f} is held back {when}");
+    }
+}
+
+fn undo(app: &Shared, release: i64) -> Value {
+    ok(app, &builder(), "undo_release", json!({ "release_id": release, "note": "撤回" }))
+}
+
+#[tokio::test]
+async fn w1_a_release_of_the_files_without_the_list_keeps_them_held_back() {
+    let app = common::app();
+    wrap(&app, CONFIG);
+    let p = publish(&app, &FILES);
+    assert_eq!(status(&app, "/").await, 200, "the page went live: {p}");
+    assert_held(&app, "", "though the list that names them still waits").await;
+    // A file the pages used, held back by a later wrap that no longer reaches it, is held back once its new bytes go
+    // live, list or not.
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", b"<script src=\"tool.js\"></script>"), ("tool.js", b"1")]);
+    publish_all(&app);
+    assert_eq!(status(&app, "/tool.js").await, 200, "a page loads it");
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE), ("tool.js", b"2")]);
+    publish(&app, &["file:index.html", "file:tool.js"]);
+    assert_eq!(status(&app, "/tool.js").await, 404, "no page loads it any more");
+}
+
+#[tokio::test]
+async fn x1a_a_release_taken_back_while_a_new_draft_waits_leaves_the_file_held_back() {
+    // A new draft of one file waits when the release is taken back, as the chat takes one back (undo, then
+    // publish what was put back).
+    let app = common::app();
+    wrap(&app, CONFIG);
+    let r = publish_all(&app)["release_id"].as_i64().unwrap();
+    assert_held(&app, "", "once published").await;
+    wrap(&app, b"{\"db_password\": \"y\"}");
+    let u = undo(&app, r);
+    assert!(u["left"].to_string().contains("file:config.json"), "{u}");
+    publish(&app, &u["publish_targets"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect::<Vec<_>>());
+    assert_eq!(status(&app, "/config.json").await, 404, "the file left live stays held back");
+}
+
+#[tokio::test]
+async fn x1b_a_release_taken_back_after_the_file_changed_leaves_it_held_back() {
+    // The file was published again since (a release that changed nothing of the list), then the first release
+    // is taken back.
+    let app = common::app();
+    wrap(&app, CONFIG);
+    let r = publish_all(&app)["release_id"].as_i64().unwrap();
+    wrap(&app, b"{\"db_password\": \"y\"}");
+    publish(&app, &["file:config.json"]);
+    let u = undo(&app, r);
+    publish(&app, &u["publish_targets"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect::<Vec<_>>());
+    assert_eq!(status(&app, "/config.json").await, 404, "the file changed since stays held back");
+}
+
+/// A release of the wrap taken back whole, and only the list's part of that published: the files are still live,
+/// and the list is gone.
+fn taken_back_but_the_files(app: &Shared) {
+    wrap(app, CONFIG);
+    let r = publish_all(app)["release_id"].as_i64().unwrap();
+    undo(app, r);
+    publish(app, &["setting:held_back"]);
+    assert_eq!(cms_harness::changes::setting(&app.site().conn(), "held_back", false), Value::Null, "the list is gone");
+}
+
+#[tokio::test]
+async fn x1c_a_release_taken_back_whole_with_only_the_list_published_leaves_the_files_held_back() {
+    let app = common::app();
+    taken_back_but_the_files(&app);
+    assert_held(&app, "", "with the list taken back and the files still live").await;
+}
+
+#[tokio::test]
+async fn a_take_out_puts_what_a_hold_keeps_in_held_back_and_not_in_site() {
+    let app = common::app();
+    taken_back_but_the_files(&app);
+    let dir = std::env::temp_dir().join(format!("hc-hold-back-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    for f in HELD {
+        let (beside, inside) = (dir.join("held-back").join(f).is_file(), dir.join("site").join(f).exists());
+        let _ = (!beside || inside).then(|| std::fs::remove_dir_all(&dir));
+        assert!(beside && !inside, "{f} goes out in held-back/ ({beside}), not in site/ ({inside})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_move_after_a_release_taken_back_keeps_the_files_held_back() {
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    publish_all(&app);
+    wrap_as(&app, &builder(), "shop", &project(CONFIG));
+    let r = publish_all(&app)["release_id"].as_i64().unwrap();
+    undo(&app, r);
+    publish(&app, &["setting:held_back"]);
+    assert_held(&app, "/shop", "in a surface, with the list taken back").await;
+    ok(&app, &builder(), "move_end", json!({ "name": "shop", "to": "store", "new_title": "商店系统", "confirm": "shop", "note": "拆出去" }));
+    assert_held(&app, "/shop", "after the surface moved to another system").await;
+    ok(&app, &builder(), "publish", json!({ "system": "store", "note": "发布" }));
+    assert_held(&app, "/shop", "after a release there").await;
+}
+
+#[tokio::test]
+async fn x1d_a_version_restored_after_a_release_taken_back_stays_held_back() {
+    // Taken back whole and published, then each file's version restored and published.
+    let app = common::app();
+    wrap(&app, CONFIG);
+    let r = publish_all(&app)["release_id"].as_i64().unwrap();
+    undo(&app, r);
+    publish_all(&app);
+    assert_eq!(status(&app, "/config.json").await, 404, "gone");
+    for f in HELD {
+        let target = format!("file:{f}");
+        let versions = ok(&app, &builder(), "list_versions", json!({ "target": target }));
+        let v = versions.as_array().unwrap().iter().find(|v| v["deleted"] == false).unwrap()["id"].as_i64().unwrap();
+        ok(&app, &builder(), "restore_version", json!({ "target": target, "version_id": v, "note": "找回" }));
+    }
+    let p = publish_all(&app);
+    assert_held(&app, "", &format!("restored and published again ({p})")).await;
+}
+
+#[tokio::test]
+async fn x4_an_un_hold_that_is_only_a_draft_opens_nothing_and_a_published_one_opens_only_what_it_names() {
+    let app = common::app();
+    wrap(&app, CONFIG);
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["notes.md", "tool.js"], "note": "还没想好" }));
+    publish(&app, &FILES);
+    assert_held(&app, "", "while the un-hold of config.json is a draft").await;
+    // Published, it opens the file it names and nothing else.
+    publish_all(&app);
+    assert_eq!(status(&app, "/config.json").await, 200, "the un-hold is live");
+    for f in ["notes.md", "tool.js"] {
+        assert_eq!(status(&app, &format!("/{f}")).await, 404, "{f} was not un-held");
+    }
+}
+
+#[tokio::test]
+async fn discarding_the_lists_draft_opens_nothing() {
+    let app = common::app();
+    wrap(&app, CONFIG);
+    ok(&app, &builder(), "discard_draft", json!({ "target": "setting:held_back" }));
+    publish_all(&app);
+    assert_held(&app, "", "after the list's draft was discarded").await;
+}
+
+#[tokio::test]
+async fn x3_an_admin_of_one_surface_publishes_and_takes_back_their_wrap_and_its_files_stay_held_back() {
+    let app = common::app();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    publish_all(&app);
+    let who = cms_harness::auth::admin_actor("shop@test", "builder", Some(vec!["shop".into()]));
+    wrap_as(&app, &who, "shop", &project(CONFIG));
+    let p = ok(&app, &who, "publish", json!({ "note": "我的" }));
+    let r = p["release_id"].as_i64().unwrap();
+    assert_eq!(status(&app, "/shop/").await, 200, "{p}");
+    assert_held(&app, "/shop", "after their own release, which cannot carry the list").await;
+    let theirs = ok(&app, &who, "list_releases", json!({}));
+    assert!(theirs.to_string().contains(&format!("\"id\":{r}")), "they see the release they made: {theirs}");
+    let u = ok(&app, &who, "undo_release", json!({ "release_id": r, "note": "撤回" }));
+    assert!(u["put_back"].to_string().contains("file:shop/config.json"), "{u}");
+    ok(&app, &who, "publish", json!({ "note": "撤回" }));
+    assert_eq!(status(&app, "/shop/").await, 404, "taken back");
+    assert_held(&app, "/shop", "after they took it back").await;
+}
+
+#[tokio::test]
+async fn an_un_hold_published_in_two_releases_opens_the_file_and_a_later_hold_closes_it_for_good() {
+    let app = common::app();
+    wrap(&app, CONFIG);
+    publish_all(&app);
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["notes.md", "tool.js"], "note": "页面要用" }));
+    let p = publish(&app, &["setting:held_back"]);
+    assert_eq!(status(&app, "/config.json").await, 404, "the list alone opens nothing");
+    assert!(p["held_back"].to_string().contains("config.json") && p["held_back_note"].is_string(), "and the answer says so: {p}");
+    publish(&app, &["setting:un_held"]);
+    assert_eq!(status(&app, "/config.json").await, 200, "the un-hold is live");
+    // A wrap that holds it back again: once published, an undo of that release does not open it.
+    wrap(&app, b"{\"db_password\": \"z\"}");
+    let r = publish_all(&app)["release_id"].as_i64().unwrap();
+    assert_eq!(status(&app, "/config.json").await, 404, "held back again");
+    let u = undo(&app, r);
+    publish(&app, &u["publish_targets"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect::<Vec<_>>());
+    assert_eq!(status(&app, "/config.json").await, 404, "the earlier un-hold opens nothing of the new hold");
+}

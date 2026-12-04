@@ -74,6 +74,10 @@ pub(super) fn publish(conn: &Connection, ledger: &Connection, actor: &Actor, a: 
     if !release.migrations.is_empty() {
         out["migrations"] = json!(release.migrations);
     }
+    if !release.held_back.is_empty() {
+        out["held_back"] = json!(release.held_back);
+        out["held_back_note"] = json!("held_back 里的文件上线了，或者从不对外的列表里拿掉了，但访客还是打不开：包进来时它们被留着不对外，只有放开它们的改动发布了才对外。要放开，确认里面没有密码、密钥以后，用 set_site_settings 把它们从 held_back 里去掉，再发布 setting:held_back 和 setting:un_held（要能改网站设置的人来发布）。");
+    }
     Ok(out)
 }
 

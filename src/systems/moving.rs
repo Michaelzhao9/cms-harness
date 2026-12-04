@@ -438,6 +438,10 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
     // sent as they came. Left behind, the other system would serve the one and draw the other as templates.
     move_option(&ss, &ts, crate::site::HELD_BACK, &|doc| part_list(doc, &|p| p.as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
     move_option(&ss, &ts, crate::site::AS_IS, &|doc| part_keys(doc, &|k| k == end_name), put_keys)?;
+    // And what keeps those files held back until an un-hold is published, with the un-holds.
+    for key in [crate::site::HOLDS, crate::site::UN_HELD] {
+        move_option(&ss, &ts, key, &|doc| part_keys(doc, &|p| goes(&end_name, plan.app, p)), put_keys)?;
+    }
     for key in ["member_login", "import_map", "script_origins"] {
         let row: Option<(Option<String>, Option<String>)> = ss.query_row("SELECT published, draft FROM options WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db)?;
         if let Some((p, d)) = row {

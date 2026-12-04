@@ -42,8 +42,17 @@ pub const FALLBACK: &str = "200.html";
 /// `{"<端>": {"routes_itself": bool}}`.
 pub const AS_IS: &str = "as_is";
 /// The setting that lists site files kept but never served (a wrapped front end's files no page reaches, which
-/// often hold passwords or keys): `["shop/config.json", …]`. Taking one off the list makes it public.
+/// often hold passwords or keys): `["shop/config.json", …]`. Taking one off the list un-holds it (`UN_HELD`).
 pub const HELD_BACK: &str = "held_back";
+/// Each file a wrap held back, or the list named once, with the hold it is under: `{"<path>": {"id": n}}`, and
+/// `"waits": true` while the file's live copy is from before the hold (the hold is on from the file's next release).
+/// Never a draft and never in a release, so no release taken back, version restored, draft discarded or file
+/// published without the list loses it: a hold is on until an un-hold of it (`UN_HELD`) is live.
+pub const HOLDS: &str = "holds";
+/// The setting of un-holds, `{"<path>": n}`: each opens its file's hold numbered `n` (`HOLDS`) once it is live.
+/// Drafted when a file is taken off the list (`set_site_settings`), and published only by someone who can change
+/// the settings.
+pub const UN_HELD: &str = "un_held";
 /// What a page depends on when a rule it read by asks the time: such a page is drawn every time.
 pub const CLOCK: &str = "clock";
 /// What a page depends on when its templates read the address's query (`request.query`): such a page is kept for
@@ -522,21 +531,140 @@ pub fn as_is(conn: &Connection, mode: Mode, path: &str) -> Option<(String, Value
     wrapped.get(&end).map(|v| (end, v.clone()))
 }
 
-/// Whether the site file at `path` is kept but not served (`HELD_BACK`).
-pub fn held_back(conn: &Connection, mode: Mode, path: &str) -> bool {
-    crate::changes::setting(conn, HELD_BACK, mode == Mode::Preview).as_array().is_some_and(|l| l.iter().any(|p| p.as_str() == Some(path)))
+/// The site files held back from visitors as `mode` sees them: those the list names (`HELD_BACK`), and each a
+/// hold keeps (`HOLDS`) until an un-hold of it is live (`UN_HELD`). Every way of serving a file or handing it out
+/// asks this. `None` when the marks cannot be read: then every file is held back.
+pub fn held_list(conn: &Connection, mode: Mode) -> Option<std::collections::BTreeSet<String>> {
+    let preview = mode == Mode::Preview;
+    let mut marks: HashMap<String, Value> = HashMap::new();
+    let mut stmt = conn.prepare("SELECT key, published, draft, draft_deleted FROM options WHERE key IN (?1, ?2, ?3)").ok()?;
+    let rows = stmt.query_map([HELD_BACK, HOLDS, UN_HELD], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?))).ok()?;
+    for row in rows {
+        let (key, published, draft, deleting) = row.ok()?;
+        let doc = if !preview { published } else if deleting { None } else { draft.or(published) };
+        if let Some(doc) = doc {
+            marks.insert(key, serde_json::from_str(&doc).ok()?);
+        }
+    }
+    let (none, empty) = (serde_json::Map::new(), vec![]);
+    let mut held: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for p in marks.get(HELD_BACK).filter(|v| !v.is_null()).map_or(Some(&empty), Value::as_array)? {
+        held.insert(p.as_str()?.to_string());
+    }
+    let un = marks.get(UN_HELD).filter(|v| !v.is_null()).map_or(Some(&none), Value::as_object)?;
+    for (p, hold) in marks.get(HOLDS).filter(|v| !v.is_null()).map_or(Some(&none), Value::as_object)? {
+        // A hold that waits is on for what the drafts would put live, not yet for the live copy.
+        if (preview || hold["waits"] != true) && un.get(p) != Some(&hold["id"]) {
+            held.insert(p.clone());
+        }
+    }
+    Some(held)
 }
 
-/// The files held back from visitors (`HELD_BACK`) as `mode` sees them, each with its bytes (`bytes`): for a
+/// Whether the site file at `path` is kept but not served (`held_list`).
+pub fn held_back(conn: &Connection, mode: Mode, path: &str) -> bool {
+    held_list(conn, mode).is_none_or(|l| l.contains(path))
+}
+
+/// The files held back from visitors (`held_list`) as `mode` sees them, each with its bytes (`bytes`): for a
 /// take-out, which hands back every file that came in, these too. `files` is the system's `site-files` folder.
 pub fn held_back_files(conn: &Connection, files: &std::path::Path, mode: Mode) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let list = crate::changes::setting(conn, HELD_BACK, mode == Mode::Preview);
+    let list = held_list(conn, mode).ok_or("读不出哪些站点文件不给访客（held_back）：没有拿出去。")?;
     let mut out = vec![];
-    for path in list.as_array().into_iter().flatten().filter_map(Value::as_str) {
-        let Some(bytes) = bytes(conn, files, mode, path)? else { continue };
-        out.push((path.to_string(), bytes));
+    for path in list {
+        let Some(bytes) = bytes(conn, files, mode, &path)? else { continue };
+        out.push((path, bytes));
     }
     Ok(out)
+}
+
+/// The holds (`HOLDS`) as they are; an error, and nothing written, when they cannot be read.
+pub fn holds(conn: &Connection) -> Result<serde_json::Map<String, Value>, String> {
+    let doc: Option<Option<String>> = conn.query_row("SELECT published FROM options WHERE key = ?1", [HOLDS], |r| r.get(0)).optional().map_err(|e| format!("读取不对外的文件失败：{e}"))?;
+    match doc.flatten().map(|d| serde_json::from_str::<Value>(&d)) {
+        None | Some(Ok(Value::Null)) => Ok(serde_json::Map::new()),
+        Some(Ok(Value::Object(holds))) => Ok(holds),
+        _ => Err("记着哪些文件不对外的那一项读不出来：什么都没有改。".into()),
+    }
+}
+
+/// Writes the holds into their live copy: they are never a draft.
+fn put_holds(conn: &Connection, holds: serde_json::Map<String, Value>) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO options(key, published) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET published = excluded.published",
+        [HOLDS, &Value::Object(holds).to_string()],
+    )
+    .map_err(|e| format!("记下不对外的文件失败：{e}"))?;
+    Ok(())
+}
+
+/// A wrap holds back `paths`: each is under a hold from here on, a new one if it has none that is on. The hold waits
+/// for the file's next release, so what is live now stays as it is until something is published.
+pub fn hold(conn: &Connection, paths: &[String]) -> Result<(), String> {
+    let mut holds = holds(conn)?;
+    let un = crate::changes::setting(conn, UN_HELD, false);
+    let mut changed = false;
+    for p in paths {
+        let (id, un_id) = (holds.get(p).and_then(|h| h["id"].as_i64()), un.get(p).and_then(Value::as_i64));
+        let on = holds.get(p).is_some_and(|h| h["waits"] == true || un_id != id);
+        if !on {
+            // Numbered past any un-hold already live, which then opens nothing of it.
+            holds.insert(p.clone(), json!({ "id": id.max(un_id).unwrap_or(0) + 1, "waits": true }));
+            changed = true;
+        }
+    }
+    if changed {
+        put_holds(conn, holds)?;
+    }
+    Ok(())
+}
+
+/// What a release does to the holds, in its transaction (`tx`) once it has written what it puts live: a hold that
+/// waits is on once its file goes live (`live_files`); a path the list names gets a hold, and a new one when it comes
+/// onto the list while un-held, so that taking the list back later leaves it held. `list_before` is the list's live
+/// copy before the release, when the release changes it. Answers the files it put live or took off the list that
+/// stay held back without the list, which only an un-hold opens.
+pub fn holds_land(tx: &Connection, live_files: &[String], list_before: Option<Option<&str>>) -> Result<Vec<String>, String> {
+    let paths = |doc: &Value| -> Vec<String> { doc.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
+    let after = paths(&crate::changes::setting(tx, HELD_BACK, false));
+    let before = match list_before {
+        Some(doc) => paths(&doc.and_then(|d| serde_json::from_str(d).ok()).unwrap_or(Value::Null)),
+        None => after.clone(),
+    };
+    let un = crate::changes::setting(tx, UN_HELD, false);
+    let mut holds = holds(tx)?;
+    let mut changed = false;
+    for p in live_files {
+        if let Some(h) = holds.get_mut(p).and_then(Value::as_object_mut) {
+            changed |= h.remove("waits").is_some();
+        }
+    }
+    for p in before.iter().chain(&after) {
+        let entered = after.contains(p) && !before.contains(p);
+        let Some(h) = holds.get_mut(p).and_then(Value::as_object_mut) else {
+            // A list from before holds were kept: its paths get one now. One coming onto the list gets one no un-hold
+            // already names.
+            let id = if entered { un.get(p).and_then(Value::as_i64).unwrap_or(0) + 1 } else { 1 };
+            holds.insert(p.clone(), json!({ "id": id }));
+            changed = true;
+            continue;
+        };
+        if !entered {
+            continue;
+        }
+        if h.remove("waits").is_none() && un.get(p).is_some_and(|u| Some(u) == h.get("id")) {
+            h.insert("id".into(), json!(h["id"].as_i64().unwrap_or(0) + 1));
+        }
+        changed = true;
+    }
+    if changed {
+        put_holds(tx, holds)?;
+    }
+    let held = held_list(tx, Mode::Live).unwrap_or_default();
+    let mut still: Vec<String> = live_files.iter().chain(before.iter()).filter(|p| !after.contains(p) && held.contains(*p)).cloned().collect();
+    still.sort();
+    still.dedup();
+    Ok(still)
 }
 
 /// The folder under a system's own (`System::dir`) that keeps the bytes of the site files stored by reference.

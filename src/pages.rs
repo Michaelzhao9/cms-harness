@@ -262,10 +262,11 @@ impl Visit<'_> {
                 }
             }
         }
+        // Detail templates are pages for records, not pages of their own; a function's source is never sent. Nor a
+        // file kept but held back from visitors (`site::held_list`).
+        let held = site::held_list(self.conn, self.mode);
         for name in candidates(rel) {
-            // Detail templates are pages for records, not pages of their own; a function's source is never sent.
-            // Nor a file kept but held back from visitors (`site::HELD_BACK`).
-            if never_served(&name, &|n| site::held_back(self.conn, self.mode, n)) {
+            if never_served(&name, &|n| held.as_ref().is_none_or(|h| h.contains(n))) {
                 continue;
             }
             if let Some(content) = site::stored(self.conn, self.mode, &name)? {

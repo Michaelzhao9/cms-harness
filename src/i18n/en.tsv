@@ -2313,3 +2313,11 @@ AI 助理	AI assistant
 顶边对齐	Tops
 上下居中	Centred up and down
 底边对齐	Bottoms
+读不出哪些站点文件不给访客（held_back）：没有拿出去。	Could not read which site files are held back from visitors (held_back): nothing was taken out.
+读不出哪些站点文件不给访客（held_back）：没有导出。	Could not read which site files are held back from visitors (held_back): nothing was exported.
+读取不对外的文件失败：{}	Could not read the files held back: {}
+记着哪些文件不对外的那一项读不出来：什么都没有改。	The record of which files are held back cannot be read: nothing was changed.
+记下不对外的文件失败：{}	Could not record the files held back: {}
+读不出现在哪些文件不对外：没有改。	Could not read which files are held back now: nothing was changed.
+读不出哪些文件不对外。	Could not read which files are held back.
+held_back 里的文件上线了，或者从不对外的列表里拿掉了，但访客还是打不开：包进来时它们被留着不对外，只有放开它们的改动发布了才对外。要放开，确认里面没有密码、密钥以后，用 set_site_settings 把它们从 held_back 里去掉，再发布 setting:held_back 和 setting:un_held（要能改网站设置的人来发布）。	The files under held_back went live, or came off the list of files held back, but visitors still cannot open them: they were held back when they came in, and only a published un-hold opens one. To open one, make sure nothing in it must stay private, take it off held_back with set_site_settings, then publish setting:held_back and setting:un_held (someone who can change the site's settings publishes them).

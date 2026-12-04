@@ -500,6 +500,25 @@ pub fn mark(conn: &Connection, actor: &crate::auth::Actor, end: &str, wrapped: &
     if held != now && !(now.is_null() && held == json!([])) {
         save(site::HELD_BACK, &held)?;
     }
+    // And each is held from its next release on, list or not, until an un-hold of it is published (`site::HOLDS`).
+    // One of its files a hold keeps and this wrap no longer holds back waits to be un-held, as the list waits
+    // without it; one it holds back again is no longer un-held in the drafts.
+    site::hold(conn, &wrapped.held_back)?;
+    let holds = site::holds(conn)?;
+    let now = crate::changes::setting(conn, site::UN_HELD, true);
+    let mut un = now.as_object().cloned().unwrap_or_default();
+    for (f, _) in &wrapped.files {
+        let Some(h) = holds.get(f) else { continue };
+        if !wrapped.held_back.contains(f) {
+            un.insert(f.clone(), h["id"].clone());
+        } else if un.get(f) == Some(&h["id"]) {
+            un.remove(f);
+        }
+    }
+    let un = Value::Object(un);
+    if un != now && !(now.is_null() && un == json!({})) {
+        save(site::UN_HELD, &un)?;
+    }
     Ok(())
 }
 
@@ -803,9 +822,9 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     if pages > MAX_PAGES {
         notes.push(format!("这个端有 {pages} 个页面，只检查了前 {MAX_PAGES} 个。"));
     }
-    // Kept, but not served until taken off `held_back`.
-    let held = crate::changes::setting(conn, site::HELD_BACK, true);
-    let unreached: Vec<Value> = held.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|h| mine.iter().any(|m| m == h)).take(MAX_LISTED).map(|h| json!({ "path": h, "public": false })).collect();
+    // Kept, but not served until an un-hold of it is published.
+    let held = site::held_list(conn, Mode::Preview);
+    let unreached: Vec<Value> = mine.iter().filter(|m| held.as_ref().is_none_or(|h| h.contains(m.as_str()))).take(MAX_LISTED).map(|h| json!({ "path": h, "public": false })).collect();
     if !unreached.is_empty() {
         notes.push("unreached 里的文件存着、拿出去时会带上，但访客打不开（held_back）。哪个其实是页面要用的，确认里面没有密码、密钥以后，用 set_site_settings 把它从 held_back 里去掉。".into());
     }

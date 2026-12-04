@@ -335,8 +335,12 @@ pub(super) fn get_site_settings(conn: &Connection) -> Result<Value, String> {
         let status = if changes::has_setting(conn, k)? { changes::target_status(conn, &target)? } else { "unset" };
         Ok(json!({ "value": changes::setting(conn, k, true), "status": status }))
     };
+    // What is held back is the list and every file a hold keeps until its un-hold goes live: all of them, so that a
+    // list written from it un-holds only what it leaves out.
+    let mut held_back = get(crate::site::HELD_BACK)?;
+    held_back["value"] = json!(crate::site::held_list(conn, crate::site::Mode::Preview).ok_or("读不出哪些文件不对外。")?);
     Ok(json!({ "name": get("site_name")?, "languages": get("languages")?, "strings": get("strings")?,
-        "import_map": get("import_map")?, "script_origins": get("script_origins")?, "held_back": get(crate::site::HELD_BACK)?,
+        "import_map": get("import_map")?, "script_origins": get("script_origins")?, "held_back": held_back,
         "as_is": get(crate::site::AS_IS)?,
         "note": "status 是 unset 的没有设过，用的是默认值（value 为 null 时就是默认）。as_is 是原样包进来的前端（wrap_project）：键是端的名字，空名字是网站本身；它们的页面照原样发出去，不当模板读。" }))
 }
@@ -403,8 +407,11 @@ pub(super) fn set_site_settings(conn: &Connection, actor: &Actor, a: SetSiteSett
         }
     }
     if let Some(h) = a.held_back {
-        match h.unwrap_or(Value::Null) {
-            Value::Null => writes.push((crate::site::HELD_BACK, None)),
+        let kept = match h.unwrap_or(Value::Null) {
+            Value::Null => {
+                writes.push((crate::site::HELD_BACK, None));
+                vec![]
+            }
             Value::Array(items) => {
                 let mut list = vec![];
                 for p in items {
@@ -415,8 +422,27 @@ pub(super) fn set_site_settings(conn: &Connection, actor: &Actor, a: SetSiteSett
                 list.sort();
                 list.dedup();
                 writes.push((crate::site::HELD_BACK, Some(json!(list).to_string())));
+                list
             }
             _ => return Err("held_back 要是一组站点文件路径，比如 [\"shop/config.json\"]。".into()),
+        };
+        // A file taken off the list is un-held (`site::UN_HELD`), a draft like the list: it opens the file's hold once
+        // published, and nothing else does. One put back on the list is no longer un-held.
+        let held = crate::site::held_list(conn, crate::site::Mode::Preview).ok_or("读不出现在哪些文件不对外：没有改。")?;
+        let holds = crate::site::holds(conn)?;
+        let now = changes::setting(conn, crate::site::UN_HELD, true);
+        let mut un = now.as_object().cloned().unwrap_or_default();
+        for p in held.iter().filter(|p| !kept.contains(*p)) {
+            // A path on a list from before holds were kept gets hold 1 when the list goes live (`site::holds_land`).
+            un.insert(p.clone(), holds.get(p).map_or(json!(1), |h| h["id"].clone()));
+        }
+        for p in &kept {
+            if holds.get(p).is_some_and(|h| un.get(p) == Some(&h["id"])) {
+                un.remove(p);
+            }
+        }
+        if Value::Object(un.clone()) != now && !(now.is_null() && un.is_empty()) {
+            writes.push((crate::site::UN_HELD, Some(Value::Object(un).to_string())));
         }
     }
     // Drafts like everything else: the live site changes only when a person publishes.

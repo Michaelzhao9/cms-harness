@@ -2285,12 +2285,11 @@ fn surface(conn: &Connection, end: &str) -> Result<(Vec<String>, Vec<String>), S
         .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
         .map_err(|e| format!("读取站点文件失败：{e}"))?;
     // What serving never answers (the back end's files, functions, files held back) is none of the site's.
-    let held = crate::changes::setting(conn, crate::site::HELD_BACK, true);
-    let held: HashSet<&str> = held.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let held = crate::site::held_list(conn, crate::site::Mode::Preview);
     let mine: Vec<String> = all
         .into_iter()
         .filter(|p| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|r| r.starts_with('/')) })
-        .filter(|p| !crate::pages::never_served(p, &|n| held.contains(n)))
+        .filter(|p| !crate::pages::never_served(p, &|n| held.as_ref().is_none_or(|h| h.contains(n))))
         .collect();
     let pages = mine.iter().filter(|p| p.ends_with(".html")).cloned().collect();
     Ok((mine, pages))
