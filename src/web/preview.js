@@ -1561,8 +1561,9 @@
   function placed(el, src, x, y, sx, sy, w, h) {
     el.style.visibility = "";
     scrollTo(sx, sy);
-    const r = el.getBoundingClientRect();
-    const dx = fix(x - (r.left + scrollX), true), dy = fix(y - (r.top + scrollY), true);
+    // From where it is drawn now: a copy has the place of what it was copied from (a new element has none).
+    const r = el.getBoundingClientRect(), t = getT(el);
+    const dx = fix(t[0] + x - (r.left + scrollX), true), dy = fix(t[1] + y - (r.top + scrollY), true);
     setProp(src, "translate", `${dx}px ${dy}px`);
     // Drawn to a size: it is that size from the start.
     if (w && h) {

@@ -1852,8 +1852,9 @@ pub fn element_range(src: &str, tag: &Tag) -> Option<(usize, usize)> {
     None
 }
 
-/// Removes (`copy` false) or duplicates right after itself (`copy` true) the element at position `n`.
-/// Returns the new source, and how the positions after it move: (first moved position, shift).
+/// Removes (`copy` false) or duplicates right after itself (`copy` true) the element at position `n`; a copy looks
+/// as its original under ids of its own (`own_looks`). Returns the new source, and how the positions after it move:
+/// (first moved position, shift).
 pub fn restructure(src: &str, n: usize, copy: bool) -> Result<(String, usize, isize), String> {
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
@@ -1864,10 +1865,47 @@ pub fn restructure(src: &str, n: usize, copy: bool) -> Result<(String, usize, is
     let inside = all.iter().filter(|t| t.start >= start && t.start < end).count();
     if copy {
         let out = format!("{}{}{}", &src[..end], &src[start..end], &src[end..]);
-        Ok((out, n + inside, inside as isize))
+        Ok((own_looks(&out, n + inside, inside), n + inside, inside as isize))
     } else {
         Ok((format!("{}{}", &src[..start], &src[end..]), n, -(inside as isize)))
     }
+}
+
+/// The copy made at positions `from..from + count` of `src`, with an id of its own wherever it repeats a
+/// `data-hc-style` id and what earlier publishes wrote for that id written for the new one too: it looks as its
+/// original does, and a publish of its own edits leaves the original as it is.
+fn own_looks(src: &str, from: usize, count: usize) -> String {
+    let all = tags(src);
+    let taken: std::collections::HashSet<String> = all.iter().flat_map(|t| attrs(src, t)).filter(|a| a.name == STYLED).map(|a| a.value).collect();
+    // (where the attribute stands, the id, the copy's own)
+    let mut fresh: Vec<((usize, usize), String, String)> = vec![];
+    for tag in all.iter().skip(from.saturating_sub(1)).take(count) {
+        // Only an id this program wrote: one written some other way is left as it is, as `bake` leaves it.
+        let Some(a) = attrs(src, tag).into_iter().find(|a| a.name == STYLED && !a.value.is_empty() && a.value.bytes().all(|b| b.is_ascii_hexdigit())) else { continue };
+        let new = (1..).map(|i| id(&format!("{}~{i}", a.value))).find(|c| !taken.contains(c) && !fresh.iter().any(|f| &f.2 == c)).expect("an id is free");
+        fresh.push((a.range, a.value, new));
+    }
+    if fresh.is_empty() {
+        return src.to_string();
+    }
+    let mut out = src.to_string();
+    for ((a, b), _, new) in fresh.iter().rev() {
+        out.replace_range(*a..*b, &format!(" {STYLED}=\"{new}\""));
+    }
+    let (mut w, _) = written(&out);
+    let again: Vec<_> = w
+        .iter()
+        .filter_map(|((page, el, tier), props)| {
+            let (base, sub) = split_key(el);
+            let (.., new) = fresh.iter().find(|f| f.1 == base)?;
+            Some(((page.clone(), sub.map_or(new.clone(), |sub| format!("{new} {sub}")), tier.clone()), props.clone()))
+        })
+        .collect();
+    if again.is_empty() {
+        return out;
+    }
+    w.extend(again);
+    put_written(&out, &w, true)
 }
 
 /// Moves the element at position `n` before the element just before it (`earlier`) or after the one just after
@@ -2939,6 +2977,40 @@ mod tests {
         let cleared = set_style(&doc, "a.html#1", "p||", None, "all", "color", None).unwrap();
         assert_eq!(cleared, json!({ "els": {} }));
         assert!(set_style(&doc, "a.html#1", "p||", None, "all", "position", None).is_err());
+    }
+
+    #[test]
+    fn a_copy_looks_as_its_original_under_ids_of_its_own() {
+        let src = "<!doctype html><html><head><title>t</title></head><body><div class=\"k\"><h3>甲</h3></div><p>乙</p></body></html>";
+        let fp = |src: &str, n: usize| fingerprint(src, &tags(src)[n - 1]);
+        // Published moved: the div, and the heading in it on one page alone.
+        let doc = set_style(&json!({}), "a.html#5", &fp(src, 5), None, "all", "translate", Some("40px 10px")).unwrap();
+        let doc = set_style(&doc, "a.html#6", &fp(src, 6), Some("/about/"), "all", "color", Some("#ff0000")).unwrap();
+        let published = bake(&doc, "a.html", src, true).unwrap();
+        let (div, h3) = (id("a.html#5"), id("a.html#6"));
+        let mark = |s: &str, n: usize| attrs(s, &tags(s)[n - 1]).into_iter().find(|a| a.name == STYLED).map(|a| a.value).unwrap();
+        let n = tags(&published).iter().position(|t| t.name == "div").unwrap() + 1;
+        let (copied, from, by) = restructure(&published, n, true).unwrap();
+        assert_eq!((from, by), (n + 2, 2));
+        // The original keeps its ids; the copy's are its own, and what was written for the original's is written
+        // for them too.
+        assert_eq!((mark(&copied, n), mark(&copied, n + 1)), (div.clone(), h3.clone()));
+        let (div2, h32) = (mark(&copied, from), mark(&copied, from + 1));
+        assert!(div2 != div && h32 != h3 && div2 != h32, "{copied}");
+        let w = written(&copied).0;
+        let at = |page: &str, el: &str| w.get(&(page.to_string(), el.to_string(), "all".to_string())).cloned();
+        assert!(at("", &div).is_some() && at("", &div2) == at("", &div));
+        assert!(at("/about", &h3).is_some() && at("/about", &h32) == at("/about", &h3));
+        assert!(crate::site::check_file("a.html", &copied).is_ok());
+        // The copy moved and published: its rule changes, the original's stays.
+        let doc = set_style(&json!({}), &format!("a.html#{from}"), &fp(&copied, from), None, "all", "translate", Some("0px 120px")).unwrap();
+        let out = bake(&doc, "a.html", &copied, true).unwrap();
+        let w = written(&out).0;
+        let translate = |el: &str| w[&(String::new(), el.to_string(), "all".to_string())]["translate"].clone();
+        assert_eq!((translate(&div), translate(&div2)), (json!("40px 10px"), json!("0px 120px")));
+        // A copy with nothing written for it is the bytes again.
+        let (plain, ..) = restructure(src, 5, true).unwrap();
+        assert!(plain.contains("<div class=\"k\"><h3>甲</h3></div><div class=\"k\"><h3>甲</h3></div>"), "{plain}");
     }
 
     #[test]
