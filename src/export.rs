@@ -45,11 +45,29 @@ fn untrapped(page: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-async fn get(app: &Shared, path: &str) -> Result<(StatusCode, Vec<u8>), String> {
-    get_on(app, path, None).await
+/// What an address answered with: bytes made in memory, or a file beside the database (where, and its length), which
+/// is copied to its place a piece at a time and never read whole (`put`).
+enum Got {
+    Bytes(Vec<u8>),
+    File(PathBuf, u64),
 }
 
-async fn get_on(app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusCode, Vec<u8>), String> {
+impl Got {
+    /// Its bytes, a file read whole: for what is read as text (a page, a script, the sitemap).
+    fn bytes(self, path: &str) -> Result<Vec<u8>, String> {
+        match self {
+            Got::Bytes(bytes) => Ok(bytes),
+            Got::File(at, _) => std::fs::read(&at).map_err(|e| format!("读取 {path} 失败：{e}")),
+        }
+    }
+}
+
+async fn get(app: &Shared, path: &str) -> Result<(StatusCode, Vec<u8>), String> {
+    let (status, got) = get_on(app, path, None).await?;
+    Ok((status, got.bytes(path)?))
+}
+
+async fn get_on(app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusCode, Got), String> {
     let uri = crate::routes::encode(path);
     let mut req = Request::get(uri.as_str());
     if let Some(h) = host {
@@ -62,12 +80,12 @@ async fn get_on(app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusC
         Err(never) => match never {},
     };
     let status = resp.status();
-    // A file beside the database may be of any size: it is read from there.
-    if let Some(bytes) = crate::pages::read_on_disk(&resp) {
-        return Ok((status, bytes.map_err(|e| format!("读取 {path} 失败：{e}"))?));
+    // A file beside the database may be of any size: it is copied from there.
+    if let Some((at, len)) = crate::pages::on_disk(&resp) {
+        return Ok((status, Got::File(at.to_path_buf(), len)));
     }
     let body = axum::body::to_bytes(resp.into_body(), 64 << 20).await.map_err(|e| format!("读取 {path} 失败：{e}"))?;
-    Ok((status, body.to_vec()))
+    Ok((status, Got::Bytes(body.to_vec())))
 }
 
 /// Where the pages and files of a site are drawn from: the server's own router, which is exactly what a visitor
@@ -79,7 +97,7 @@ enum Source<'a> {
 }
 
 impl Source<'_> {
-    async fn get(&self, app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusCode, Vec<u8>), String> {
+    async fn get(&self, app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusCode, Got), String> {
         let Source::Copy(sys) = self else { return get_on(app, path, host).await };
         let resp = {
             // On a reader, as the live site draws a page.
@@ -93,12 +111,12 @@ impl Source<'_> {
             v.respond()
         };
         let status = resp.status();
-        // A file beside the database is read from there, whatever its size; the rest is built in memory.
-        if let Some(bytes) = crate::pages::read_on_disk(&resp) {
-            return Ok((status, bytes.map_err(|e| format!("读取 {path} 失败：{e}"))?));
+        // A file beside the database is copied from there, whatever its size; the rest is built in memory.
+        if let Some((at, len)) = crate::pages::on_disk(&resp) {
+            return Ok((status, Got::File(at.to_path_buf(), len)));
         }
         let body = axum::body::to_bytes(resp.into_body(), 64 << 20).await.map(|b| b.to_vec()).unwrap_or_default();
-        Ok((status, body))
+        Ok((status, Got::Bytes(body)))
     }
 }
 
@@ -118,14 +136,37 @@ fn published(conn: &crate::db::Connection) -> Result<Vec<String>, String> {
 }
 
 fn write(to: &Path, bytes: &[u8]) -> Result<(), String> {
-    // Every file goes inside the folder asked for: an address with a `..` in it never climbs out.
+    ready(to)?;
+    std::fs::write(to, bytes).map_err(|e| format!("写入 {} 失败：{e}", to.display()))
+}
+
+/// Every file goes inside the folder asked for: an address with a `..` in it never climbs out. Its folder is made.
+fn ready(to: &Path) -> Result<(), String> {
     if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return Err(format!("不写到输出文件夹外面：{}", to.display()));
     }
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
     }
-    std::fs::write(to, bytes).map_err(|e| format!("写入 {} 失败：{e}", to.display()))
+    Ok(())
+}
+
+/// `got` at `to`: its bytes written, or a file beside the database copied there a piece at a time (a copy, never a
+/// link to the stored file), and refused if it is not as long as its row says.
+fn put(to: &Path, got: &Got) -> Result<(), String> {
+    let (at, len) = match got {
+        Got::Bytes(bytes) => return write(to, bytes),
+        Got::File(at, len) => (at, *len),
+    };
+    ready(to)?;
+    let failed = |e: std::io::Error| format!("复制 {} 到 {} 失败：{e}", at.display(), to.display());
+    let from = std::fs::File::open(at).map_err(failed)?;
+    let copied = std::io::copy(&mut std::io::Read::take(from, len + 1), &mut std::fs::File::create(to).map_err(failed)?).map_err(failed)?;
+    if copied != len {
+        let _ = std::fs::remove_file(to);
+        return Err(format!("{} 的内容不完整：应有 {len} 字节，有 {copied} 字节。", at.display()));
+    }
+    Ok(())
 }
 
 /// Writes system `sys`'s live site into `dir`. A system other than `site` is answered at its 端 alone: what of it
@@ -196,6 +237,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             summary.skipped.push(format!("{to}（{}）", status.as_u16()));
             continue;
         }
+        let body = body.bytes(path)?;
         let text = String::from_utf8_lossy(&body);
         if text.contains("<form") || text.contains("/account/") {
             summary.need_server.push(to.clone());
@@ -221,23 +263,23 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             }
         };
         let body = match take_out && !names.is_empty() && !is_transpiled(rel) && (crate::site::is_script(rel) || rel.ends_with(".html")) {
-            true => built(&String::from_utf8_lossy(&body), &names).into_owned().into_bytes(),
+            true => Got::Bytes(built(&String::from_utf8_lossy(&body.bytes(&path)?), &names).into_owned().into_bytes()),
             false => body,
         };
         // Hand edits made on a wrapped front end's page in the preview are the site's: the one stylesheet the
         // live site adds to the page, at the same place (`pages::Visit::page`).
         let body = match take_out && rel.ends_with(".html") {
-            true => with_hand_edits(&sys.conn(), rel, body),
+            true => Got::Bytes(with_hand_edits(&sys.conn(), rel, body.bytes(&path)?)),
             false => body,
         };
         for root in &roots {
-            write(&under(root, rel)?, &body)?;
+            put(&under(root, rel)?, &body)?;
         }
         summary.files += 1;
     }
     for path in transpiled {
         let Some(source) = stored(&sys.conn(), &sys.site_files(), path)? else { continue };
-        let body = crate::pages::transpiled(path, &String::from_utf8_lossy(&source))?;
+        let body = crate::pages::transpiled(path, &String::from_utf8_lossy(&source.bytes(path)?))?;
         let body = built(&body, &names).into_owned();
         for root in &roots {
             write(&under(root, &format!("{path}.js"))?, body.as_bytes())?;
@@ -251,11 +293,12 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             // As it came: its own `200.html` (copied with its files), or the home page of one that routes itself.
             Some((_, said)) => match files.contains(&fallback) || said["routes_itself"] != true {
                 true => None,
-                false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?,
+                false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?.map(|got| got.bytes(&fallback)).transpose()?,
             },
             // What the live site answers at an address with no file there: its `200.html`, when it has one.
             None => {
                 let (status, body) = src.get(app, &format!("/{surface}__export_missing__"), None).await?;
+                let body = body.bytes(&fallback)?;
                 (status == StatusCode::OK).then(|| built(&untrapped(&String::from_utf8_lossy(&body)), &names).into_owned().into_bytes())
             }
         };
@@ -269,7 +312,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
     if site {
         // The site's own 404 page, for hosts that serve 404.html.
         let (_, body) = src.get(app, "/__export_missing__", None).await?;
-        let page = built(&untrapped(&String::from_utf8_lossy(&body)), &names).into_owned();
+        let page = built(&untrapped(&String::from_utf8_lossy(&body.bytes("404.html")?)), &names).into_owned();
         for root in &roots {
             write(&root.join("404.html"), page.as_bytes())?;
         }
@@ -307,10 +350,14 @@ fn is_transpiled(path: &str) -> bool {
     [".jsx", ".ts", ".tsx"].iter().any(|e| path.ends_with(e))
 }
 
-/// The live site file at `path` as it is stored: a binary decoded, or read from `files` (the system's
-/// `site-files`). `None` when there is none.
-fn stored(conn: &crate::db::Connection, files: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
-    crate::site::bytes(conn, files, crate::site::Mode::Live, path)
+/// The live site file at `path` as it is stored: a binary decoded, or the file in `files` (the system's
+/// `site-files`) that holds it, to be copied from there. `None` when there is none.
+fn stored(conn: &crate::db::Connection, files: &Path, path: &str) -> Result<Option<Got>, String> {
+    match crate::site::stored(conn, crate::site::Mode::Live, path)? {
+        Some(crate::site::Stored::Blob(b)) => Ok(Some(Got::File(crate::site::blob_path(files, &b.blob), b.size))),
+        Some(text) => text.bytes(path, files).map(|bytes| Some(Got::Bytes(bytes))),
+        None => Ok(None),
+    }
 }
 
 /// `text` with every quoted address whose file name is one of `names` (scripts a take-out writes built beside
@@ -1077,8 +1124,8 @@ fn templates(conn: &crate::db::Connection, files: &Path, to: &Path) -> Result<us
     let mut n = 0;
     for path in published(conn)?.into_iter().filter(|p| p.ends_with(".html")) {
         let skip = crate::site::is_server_path(&path) || crate::site::held_back(conn, crate::site::Mode::Live, &path) || crate::site::as_is(conn, crate::site::Mode::Live, &path).is_some();
-        if let (false, Some(bytes)) = (skip, stored(conn, files, &path)?) {
-            write(&under(to, &path)?, &bytes)?;
+        if let (false, Some(got)) = (skip, stored(conn, files, &path)?) {
+            put(&under(to, &path)?, &got)?;
             n += 1;
         }
     }
@@ -1262,8 +1309,8 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
 fn back_end(conn: &crate::db::Connection, files: &Path, to: &Path) -> Result<Vec<String>, String> {
     let mut out = vec![];
     for path in published(conn)?.into_iter().filter(|p| (crate::site::is_server_path(p) || crate::func::is_fn_path(p)) && p != crate::appdata::INTERFACE) {
-        let Some(bytes) = stored(conn, files, &path)? else { continue };
-        write(&under(to, &path)?, &bytes)?;
+        let Some(got) = stored(conn, files, &path)? else { continue };
+        put(&under(to, &path)?, &got)?;
         out.push(path);
     }
     Ok(out)

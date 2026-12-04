@@ -826,6 +826,37 @@ async fn a_file_beside_the_database_is_sent_in_parts_as_asked() {
     assert_eq!((s, h[header::CONTENT_RANGE].to_str().unwrap(), b.as_slice()), (StatusCode::PARTIAL_CONTENT, "bytes 0-1/1000", &video[..2]));
 }
 
+/// The program's export copies a file beside the database to its place a piece at a time: its peak memory, read
+/// from the process itself when it ends (not timed), stays far below the file's size, and the copy is whole.
+#[test]
+fn the_program_exports_a_big_file_without_holding_it_in_memory() {
+    let data = std::env::temp_dir().join(format!("hc-export-held-{:016x}", rand::random::<u64>()));
+    let program = env!("CARGO_BIN_EXE_cms-harness");
+    let made = std::process::Command::new(program).args(["admin", "a@localhost"]).env("HC_DATA", &data).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let mut film = vec![7u8; 128 << 20];
+    film[..8].copy_from_slice(&rand::random::<u64>().to_le_bytes());
+    let hash = BlobHash::of(&film);
+    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&data, "site"), &hash);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, &film).unwrap();
+    let db = cms_harness::db::Connection::open(data.join("systems/site/data.db")).unwrap();
+    db.execute("INSERT INTO site_files(path, published) VALUES ('film.mp4', ?1)", [json!({ "blob": hash, "size": film.len() }).to_string()]).unwrap();
+    drop(db);
+    let out = data.join("out");
+    #[allow(clippy::zombie_processes)] // reaped by `wait4` below, which gives its figures
+    let child = std::process::Command::new(program).arg("export").arg(&out).env("HC_DATA", &data).stdout(std::process::Stdio::null()).spawn().unwrap();
+    // The child's own figures, waited for here and not through `Child::wait`.
+    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    assert_eq!(unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) }, child.id() as i32);
+    let peak = if cfg!(target_os = "macos") { usage.ru_maxrss as u64 } else { usage.ru_maxrss as u64 * 1024 };
+    println!("export of a {} MB file: peak memory {} MB", film.len() >> 20, peak >> 20);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status}");
+    assert!(std::fs::read(out.join("film.mp4")).unwrap() == film, "the copy is whole");
+    assert!(peak < 80 << 20, "peak memory {} MB for a {} MB file", peak >> 20, film.len() >> 20);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_beside_the_database_bigger_than_a_page_is_exported_whole() {
     let app = open_app();
@@ -837,8 +868,22 @@ async fn a_file_beside_the_database_bigger_than_a_page_is_exported_whole() {
     let dir = std::env::temp_dir().join(format!("hc-export-big-{:016x}", rand::random::<u64>()));
     cms_harness::export::export(&app, &app.site(), &dir).await.unwrap();
     assert!(std::fs::read(dir.join("film.mp4")).unwrap() == film, "the exported film is the stored one");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&app.data_dir);
+    // A take-out copies it from where it is stored.
+    let out = std::env::temp_dir().join(format!("hc-take-out-big-{:016x}", rand::random::<u64>()));
+    cms_harness::export::take_out(&app, &app.site(), &out).await.unwrap();
+    let copies: Vec<PathBuf> = walk(&out).into_iter().filter(|p| p.ends_with("film.mp4")).collect();
+    assert!(!copies.is_empty() && copies.iter().all(|p| std::fs::read(p).unwrap() == film), "{copies:?}");
+    // Stored bytes shorter than their row says: the take-out stops and says so, and leaves no short copy.
+    let stored = reference(&row(&app, "film.mp4").unwrap().0.unwrap());
+    let at = cms_harness::site::blob_path(&app.site().site_files(), &stored.blob);
+    std::fs::OpenOptions::new().write(true).open(&at).unwrap().set_len(1000).unwrap();
+    let again = std::env::temp_dir().join(format!("hc-take-out-short-{:016x}", rand::random::<u64>()));
+    let said = cms_harness::export::take_out(&app, &app.site(), &again).await.err().unwrap_or_default();
+    assert!(said.contains("内容不完整"), "{said}");
+    assert!(walk(&again).iter().all(|p| !p.ends_with("film.mp4")), "a short copy was left");
+    for d in [&dir, &out, &again, &app.data_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 #[test]

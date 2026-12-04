@@ -463,3 +463,50 @@ async fn how_long_a_write_waits_behind_a_wrap() {
     let _ = std::fs::remove_dir_all(&app.data_dir);
     let _ = std::path::Path::new(&db).parent().map(std::fs::remove_dir_all);
 }
+
+/// What exporting and taking out a site with one file of 512 MB beside the database holds in memory: the resident
+/// size of this process, looked at every 20 ms while each runs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn exporting_a_large_file() {
+    let app = pooled_app();
+    open_floor(&app);
+    {
+        let film = noise(512 << 20);
+        cms_harness::changes::stage_file(&app.site().conn(), &builder(), "film.mp4", cms_harness::site::Put::Bytes(&film), "x").unwrap();
+    }
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<video src=\"/film.mp4\"></video>", "note": "x" }));
+    changes_publish(&app, &builder());
+    let rss = || -> u64 {
+        let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) << 10
+    };
+    let watch = |done: std::sync::Arc<std::sync::atomic::AtomicBool>| {
+        std::thread::spawn(move || {
+            let mut most = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                most = most.max(rss());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            most
+        })
+    };
+    println!("before: {} MB resident", rss() >> 20);
+    for take_out in [false, true] {
+        let dir = std::env::temp_dir().join(format!("hc-bench-export-{:016x}", rand::random::<u64>()));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peak = watch(done.clone());
+        let t = Instant::now();
+        match take_out {
+            true => drop(cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap()),
+            false => drop(cms_harness::export::export(&app, &app.site(), &dir).await.unwrap()),
+        }
+        let took = t.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        println!("{}: {:.2} s, at most {} MB resident while it ran", if take_out { "take-out" } else { "export" }, took.as_secs_f64(), peak.join().unwrap() >> 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let db: String = app.site().conn().query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)).unwrap();
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+    let _ = std::path::Path::new(&db).parent().map(std::fs::remove_dir_all);
+}
