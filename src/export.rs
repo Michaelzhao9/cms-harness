@@ -575,8 +575,8 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
             continue;
         }
         let answer = match crate::appdata::find(&routes, method, &address) {
-            Some((r, _)) => format!("原来由 `back-end/routes.json` 的 `{} {}` 接住：{}", r.method, r.path, route_does(r, &back_end)),
-            None => "原来就没有东西接它：`back-end/routes.json` 里没有这个地址。".into(),
+            Some((r, _)) => format!("原来由 `back-end/_server/routes.json` 的 `{} {}` 接住：{}", r.method, r.path, route_does(r, &back_end)),
+            None => "原来就没有东西接它：`back-end/_server/routes.json` 里没有这个地址。".into(),
         };
         let at = a["host"].as_str().map(|h| format!("前端是向 `{h}` 请求它的。")).unwrap_or_default();
         let guess = if a["method_is"] == "guess" { "方法是猜的，打开文件确认一下。" } else { "" };
@@ -650,7 +650,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     Ok(TakenOut { tables: tables.unwrap_or(0), collections: defs.len(), people: n_people, calls: own.len() + unasked.len(), harness: harness.len(), pending, site })
 }
 
-/// What route `r` of `back-end/routes.json` does, for `INTERFACE.md`: the function it runs and where that function's
+/// What route `r` of `back-end/_server/routes.json` does, for `INTERFACE.md`: the function it runs and where that function's
 /// code is (`back`: the files under `back-end/`), or the signal it streams.
 fn route_does(r: &crate::appdata::Route, back: &[String]) -> String {
     let code = |f: &str| match back.iter().find(|p| p.strip_prefix("_server/_fn/").and_then(|p| p.rsplit_once('.')).is_some_and(|(stem, _)| stem == f)) {
@@ -800,13 +800,20 @@ fn readme(s: &Said) -> String {
         }
         out += "```\n\n";
     }
-    if s.site.uploads > 0 {
+    // What the harness's uploads need on any host, the site's address or a wrapped 端's own: one block for both.
+    let uploads = (s.site.uploads > 0).then(|| {
         let inline: Vec<&str> = UPLOADS.iter().filter(|(_, kind)| *kind != crate::media::DOWNLOAD && *kind != "application/pdf").map(|(ext, _)| *ext).collect();
         let types: Vec<String> = UPLOADS.iter().filter(|(_, kind)| *kind != crate::media::DOWNLOAD).map(|(ext, kind)| format!("{kind} {ext};")).collect();
-        out += &format!(
-            "上传的文件（`site{url}`）原来由 harness 这样发：图片、声音和视频照它们的类型；PDF 和别的文件（SVG、文字、表格、压缩包等等）只当下载发（`Content-Disposition: attachment`，PDF 以外的类型都是 `application/octet-stream`）；每个都带 `X-Content-Type-Options: nosniff`。所以访客传上来的文件不会被当成这个网站的页面打开、跑里面的脚本。放到别的服务器上要照样发（`standalone/server.mjs` 就是这样做的），nginx 这样写：\n\n```nginx\nlocation {url} {{\n    types {{ {} }}\n    default_type application/octet-stream;\n    add_header X-Content-Type-Options nosniff;\n    add_header Content-Disposition attachment;\n    location ~* \\.({})$ {{ add_header X-Content-Type-Options nosniff; }}\n}}\n```\n\n",
+        format!(
+            "location {url} {{\n    root /<拿出来的文件夹>/site;\n    types {{ {} }}\n    default_type application/octet-stream;\n    add_header X-Content-Type-Options nosniff;\n    add_header Content-Disposition attachment;\n    location ~* \\.({})$ {{ add_header X-Content-Type-Options nosniff; }}\n}}\n",
             types.join(" "),
             inline.join("|"),
+            url = s.site_upload_url()
+        )
+    });
+    if let Some(block) = &uploads {
+        out += &format!(
+            "上传的文件（`site{url}`）原来由 harness 这样发：图片、声音和视频照它们的类型；PDF 和别的文件（SVG、文字、表格、压缩包等等）只当下载发（`Content-Disposition: attachment`，PDF 以外的类型都是 `application/octet-stream`）；每个都带 `X-Content-Type-Options: nosniff`。所以访客传上来的文件不会被当成这个网站的页面打开、跑里面的脚本。放到别的服务器上要照样发（`standalone/server.mjs` 就是这样做的），nginx 这样写：\n\n```nginx\n{block}```\n\n",
             url = s.site_upload_url()
         );
     }
@@ -818,14 +825,16 @@ fn readme(s: &Said) -> String {
         );
         for (i, w) in s.wrapped.iter().enumerate() {
             let fallback = if s.fallbacks.iter().any(|f| f.trim_end_matches('/') == w) { "/200.html" } else { "=404" };
-            out += &format!("server {{ listen {}; root /<拿出来的文件夹>/site/{w}; location / {{ try_files $uri $uri.html $uri/index.html {fallback}; }} }}\n", 8081 + i);
+            let up: String = uploads.iter().flat_map(|b| b.lines()).map(|l| format!("\n    {l}")).collect();
+            let close = if up.is_empty() { " }" } else { "\n}" };
+            out += &format!("server {{ listen {}; root /<拿出来的文件夹>/site/{w}; location / {{ try_files $uri $uri.html $uri/index.html {fallback}; }}{up}{close}\n", 8081 + i);
         }
         out += "```\n\n";
     }
     if !s.hosts.is_empty() {
         let list: Vec<String> = s.hosts.iter().map(|h| format!("`{h}`")).collect();
         out += &format!(
-            "## 前端原来写给的服务器\n\n前端的脚本里写着向 {} 请求。在 harness 里，这些地址由这个系统替那台服务器回答（`back-end/server.json` 的 `hosts`），发给浏览器的脚本、页面里的脚本和 JSON 文件里，这个地址被拿掉了；拿出来的文件和当初放进来时一样，照样写着它。你的后端要在这个地址上回答 `INTERFACE.md` 里列的地址，或者把文件里的这个地址换成你的后端的地址。\n\n",
+            "## 前端原来写给的服务器\n\n前端的脚本里写着向 {} 请求。在 harness 里，这些地址由这个系统替那台服务器回答（`back-end/_server/server.json` 的 `hosts`），发给浏览器的脚本、页面里的脚本和 JSON 文件里，这个地址被拿掉了；拿出来的文件和当初放进来时一样，照样写着它。你的后端要在这个地址上回答 `INTERFACE.md` 里列的地址，或者把文件里的这个地址换成你的后端的地址。\n\n",
             list.join("、")
         );
     }

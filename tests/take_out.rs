@@ -1037,12 +1037,23 @@ async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_
     ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "title": "店", "zip_base64": zip_of(&[("index.html", page), ("assets/app.js", script)]), "note": "t" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<a href=\"/shop/\">店</a>", "note": "t" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "shop/_fn/hi.js", "content": "export default () => ({ end: 'shop' })", "note": "t" }));
+    // What its script asks the back end for, and a picture a visitor sent: the harness left both at the root.
+    for (path, content) in [
+        ("_server/routes.json", r#"[{"method":"GET","path":"/api/stock","fn":"stock"}]"#),
+        ("_server/_fn/stock.js", "export default () => ({ stock: 3 })"),
+        ("_server/interface.md", "- GET /api/stock：库存\n"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
     publish_all(&app);
+    let svg = cms_harness::media::store_file(&app.site(), "a.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
     let dir = out("wrapped-end");
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     assert_eq!(std::fs::read(dir.join("site/shop/index.html")).unwrap(), page, "its files go out byte for byte");
     let readme = read(&dir, "README.md");
     assert!(readme.contains("root /") && readme.contains("site/shop;"), "the README's lines for a static host put it at the root of its own address: {readme}");
+    let block = &readme[readme.find("root /<拿出来的文件夹>/site/shop;").unwrap()..];
+    assert!(block[..block.find("\n}").unwrap()].contains("location /uploads/ {"), "its own address answers the uploads too: {readme}");
 
     let server = Standalone::start(&dir);
     let shop = server.ends.iter().find(|(n, _)| n == "shop").unwrap_or_else(|| panic!("{:?}", server.ends)).1;
@@ -1051,6 +1062,9 @@ async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_
     let (s, js) = exchange(shop, "GET", "/assets/app.js", "");
     assert_eq!((s, js.as_bytes()), (200, script));
     assert_eq!(exchange(shop, "GET", "/_fn/hi", ""), (200, "{\"end\":\"shop\"}".into()), "on its own address, `/_fn/<name>` is its own function");
+    assert_eq!(exchange(shop, "GET", "/api/stock", ""), (200, "{\"stock\":3}".into()), "and the routes answer as its script writes them");
+    let picture = exchange_raw(shop, "GET", &svg, b"");
+    assert_eq!((picture.0, header(&picture, "content-disposition")), (200, Some(&b"attachment"[..])), "and the uploads, as the harness sent them");
     let moved = exchange_raw(server.port, "GET", "/shop/assets/app.js", b"");
     assert_eq!((moved.0, header(&moved, "location")), (302, Some(format!("http://localhost:{shop}/assets/app.js").as_bytes())), "on the site's own address, it says where it is");
     drop(server);
