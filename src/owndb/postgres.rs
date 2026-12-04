@@ -641,8 +641,12 @@ impl Driver for Postgres {
         }
     }
 
-    fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
-        let (rows, _) = self.run("SELECT id, run, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC' AS at FROM _hc_commits WHERE at < now() - interval '1 minute' ORDER BY at LIMIT 1000", &[], Want::All)?;
+    fn unsettled(&mut self, harness: &str) -> Result<Vec<Value>, Fail> {
+        let (rows, _) = self.run(
+            "SELECT id, run, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC' AS at FROM _hc_commits WHERE at < now() - interval '1 minute' AND (id LIKE ? OR id NOT LIKE '%.%') ORDER BY at LIMIT 1000",
+            &[crate::owndb::mine(harness)],
+            Want::All,
+        )?;
         Ok(rows.as_array().cloned().unwrap_or_default())
     }
 

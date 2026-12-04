@@ -69,6 +69,9 @@ pub struct System {
     settle_at: Mutex<Option<std::time::Instant>>,
     /// The second look `settle_soon` asks for, once the rows of that moment are old enough to be looked at.
     settle_again: Mutex<Option<std::time::Instant>>,
+    /// The environment it is in, as its ledger names it (`App::harness_id`): what the commits it notes in its own
+    /// database begin with, so that another environment on the same database leaves them alone (`appdata::settle`).
+    pub harness: std::sync::OnceLock<String>,
 }
 
 impl System {
@@ -209,6 +212,7 @@ impl System {
             asked: Mutex::default(),
             settle_at: Mutex::new(None),
             settle_again: Mutex::new(None),
+            harness: Default::default(),
         }
     }
 

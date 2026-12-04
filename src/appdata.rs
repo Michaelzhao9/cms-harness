@@ -1427,7 +1427,13 @@ impl<'a> Own<'a> {
     /// `draft`: a chain of trials' copy, the one the run before this one wrote to. `lock_first`: the run is not run
     /// again if what it read is changed under it.
     pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, lock_first: bool) -> Own<'a> {
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false, lock_first, id: format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()) }
+        // Begun with the environment's name: another environment's look leaves it alone (`settle`). Thirty-two
+        // characters, as MySQL's table has held since before names (`VARCHAR(32)`): eight, a dot, 92 random bits.
+        let id = match sys.harness.get().filter(|h| !h.is_empty()) {
+            Some(named) => format!("{named}.{:023x}", rand::random::<u128>() >> 36),
+            None => format!("{:032x}", rand::random::<u128>()),
+        };
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false, lock_first, id }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1674,7 +1680,7 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     }
     // A thousand at a time, the oldest first, while the time lasts.
     loop {
-        let rows = app.unsettled().map_err(|e| e.said)?;
+        let rows = app.unsettled(sys.harness.get().map_or("", String::as_str)).map_err(|e| e.said)?;
         if rows.is_empty() {
             return Ok((found, false));
         }

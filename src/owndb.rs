@@ -147,6 +147,12 @@ pub struct Dialect {
     pub overriding: &'static str,
 }
 
+/// For `Driver::unsettled`, as a `LIKE` pattern: the ids of commits environment `harness` noted (`App::harness_id`;
+/// hex, no `%` or `_` in it). An unnamed one matches none, leaving it those from before names.
+pub fn mine(harness: &str) -> Value {
+    Value::from(if harness.is_empty() { String::new() } else { format!("{harness}.%") })
+}
+
 /// What the harness asks of a system's own database. Values cross as JSON: integers, floats, text, booleans and
 /// null each way; whatever else a column holds (a decimal, a time, JSON) comes back as its text.
 pub trait Driver: Send {
@@ -178,8 +184,10 @@ pub trait Driver: Send {
     }
     /// The rows of commits `ticket` wrote over a minute ago, the oldest first, at most a thousand: each with its
     /// `id`, `run` and `at`, as text. Those of runs without the harness's data to keep (`run` null, MySQL's) were only
-    /// to be asked after at once: older than a minute they are removed here instead.
-    fn unsettled(&mut self) -> Result<Vec<Value>, Fail> {
+    /// to be asked after at once: older than a minute they are removed here instead. Only those of environment
+    /// `harness` (an `id` that begins with it and a dot), and those from before environments had names (an `id`
+    /// without a dot): another environment's on the same database are its own to look at.
+    fn unsettled(&mut self, _harness: &str) -> Result<Vec<Value>, Fail> {
         Ok(vec![])
     }
     /// Several statements without parameters: a migration, or the harness's own bookkeeping.

@@ -70,6 +70,8 @@ fn on(kind: &Kind) -> cms_harness::Shared {
     let sleep = kind.sleep;
     let fns = [
         ("count", "export default function (req) { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); if (req.query.w) sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); return { qty: r.qty } }".to_string()),
+        // The same, with three seconds: for a test where it waits for another run's lock as it should.
+        ("patient", "export default function (req) { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); if (req.query.w) sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); return { qty: r.qty } }".to_string()),
         ("slow", format!("export default function (req) {{ sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); sql.one('{sleep}'); return {{ ok: true }} }}")),
         ("bulk", "export default function (req) { return sql.many('INSERT INTO notes(text) VALUES (?)', JSON.parse(req.query.rows)) }".to_string()),
         ("both", "export default function () { sql.run(\"INSERT INTO notes(text) VALUES ('kept')\"); db.create('posts', { title: 'not kept' }); return { ok: true } }".to_string()),
@@ -94,7 +96,7 @@ fn on(kind: &Kind) -> cms_harness::Shared {
         ok(&app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
     }
     ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
-    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": if *name == "hold" { 3000 } else { 500 } })).collect();
+    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": if ["hold", "patient"].contains(name) { 3000 } else { 500 } })).collect();
     write_routes(&app, "site", &serde_json::to_string(&routes).unwrap());
     let published = publish_all(&app);
     assert!(published.to_string().contains("备份那个数据库是它的主人的事"), "{}: the builder is told the harness took no copy: {published}", kind.name);
@@ -656,8 +658,9 @@ async fn a_wrong_password_in_a_run_done_again_is_counted_once() {
         let a = app.clone();
         let bumping = tokio::spawn(async move { get(&a, "/api/loginbump", None).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        // Another run changes the row between its read and its write: it is run again from the start.
-        assert_eq!(get(&app, "/api/count?w=1", None).await.0.as_u16(), 200, "{}", kind.name);
+        // Another run changes the row between its read and its write: it is run again from the start. On MySQL
+        // the other waits for the first's shared lock on the row, a third of a second: past a usual run's time.
+        assert_eq!(get(&app, "/api/patient?w=1", None).await.0.as_u16(), 200, "{}", kind.name);
         let (status, _, body) = bumping.await.unwrap();
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
         assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 3, "{}", kind.name);
@@ -828,6 +831,34 @@ async fn a_lost_commit_of_a_run_with_only_its_own_half_is_found_out_later_and_ke
         assert_eq!(to_check().len(), 2, "{}", kind.name);
         let (left, _) = db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap();
         assert_eq!(left[0]["n"], 0, "{}", kind.name);
+    }
+}
+
+/// Two environments on one database (a staging beside the live one, a standby promoted while the old one runs on):
+/// each looks only at the commits it noted, and another's are left for it, however old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_environment_s_commits_on_the_same_database_are_left_alone() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let me = app.harness_id.clone();
+        assert_eq!(me.len(), 8, "{}: {me}", kind.name);
+        assert_eq!(get(&app, "/api/both", None).await.0.as_u16(), 200, "{}", kind.name);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let (ours, _) = db.run("SELECT id FROM _hc_commits", &[], Want::All).unwrap();
+        assert!(ours[0]["id"].as_str().unwrap().starts_with(&format!("{me}.")), "{}: {ours}", kind.name);
+        // Another's: a run whose harness half is not here (it is there), and one without the harness's data.
+        db.batch("INSERT INTO _hc_commits(id, run) VALUES ('01234567.lost', 'POST /api/theirs'), ('01234567.none', NULL)").unwrap();
+        db.batch(match kind.name {
+            "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
+            _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
+        })
+        .unwrap();
+        assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), (0, false), "{}", kind.name);
+        let (left, _) = db.run("SELECT id FROM _hc_commits ORDER BY id", &[], Want::All).unwrap();
+        assert_eq!(left, json!([{ "id": "01234567.lost" }, { "id": "01234567.none" }]), "{}", kind.name);
+        let site = app.site();
+        assert_eq!(site.read().query_row("SELECT count(*) FROM runs_to_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{}", kind.name);
     }
 }
 

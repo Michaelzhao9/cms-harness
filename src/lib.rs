@@ -98,6 +98,9 @@ pub struct App {
     /// the back office's assistant's, and nothing of that one's is in it.
     pub assistant: assistant::Store,
     model: RwLock<Option<Arc<dyn llm::Model>>>,
+    /// This environment's own name, made once and kept in its ledger: a copy of the ledger (a restore) has it too.
+    /// What tells its notes in a system's own database from another environment's there (`System::harness`).
+    pub harness_id: String,
     /// The chat model the server's environment sets (`LLM_*`), set once at startup; Settings shows it read-only.
     pub env_model: OnceLock<llm::Settings>,
     /// `HC_ADMIN_ORIGIN` from the environment, set once at startup: `Some(origin)` forces separate addresses, `None`
@@ -134,6 +137,14 @@ impl std::ops::Deref for App {
     }
 }
 
+/// The environment's own name in `ledger` (`App::harness_id`), made the first time. Empty when it can be neither
+/// read nor made: its notes in a system's own database are then taken for any environment's, as before there were
+/// names.
+fn harness_id(ledger: &db::Connection) -> String {
+    let _ = ledger.execute("INSERT OR IGNORE INTO site_settings(key, value) VALUES ('harness_id', lower(hex(randomblob(4))))", []);
+    ledger.query_row("SELECT value FROM site_settings WHERE key = 'harness_id'", [], |r| r.get::<_, String>(0)).unwrap_or_default()
+}
+
 impl App {
     /// The admin's own origin when separate addresses is on: the environment's, else the one saved in Settings →
     /// Address.
@@ -168,7 +179,10 @@ impl App {
             eprintln!("没能把系统 site 记进系统列表：{e}");
         }
         let site = Arc::new(System::new("site", data_dir.clone(), data_dir.clone(), site));
+        let harness_id = harness_id(&ledger);
+        let _ = site.harness.set(harness_id.clone());
         Arc::new(App {
+            harness_id,
             ledger: System::new("ledger", data_dir.clone(), data_dir.clone(), ledger),
             systems: RwLock::new(BTreeMap::from([(site.name.clone(), site.clone())])),
             site,
@@ -219,6 +233,7 @@ impl App {
 
     /// Holds `system` from now on (`systems::create`, `systems::open_all`).
     pub(crate) fn add_system(&self, system: Arc<System>) {
+        let _ = system.harness.set(self.harness_id.clone());
         self.systems.write().unwrap_or_else(|e| e.into_inner()).insert(system.name.clone(), system);
     }
 
