@@ -223,7 +223,7 @@ pub fn run_env(site: &crate::System, call: &Call, missing: &str) -> Outcome {
     // It calls a service (Outside services) first: on a reader while it waits, at the writer once it writes.
     if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
         let reader = site.read();
-        let upgrade = || (!reader.is_writer()).then(|| site.conn());
+        let upgrade = |until| if reader.is_writer() { Some(None) } else { site.conn_until(until).map(Some) };
         out = func::run_reading(&reader, site, name, source, call, &site.on_reader(&upgrade, true));
     }
     func::record(&site.conn(), call, &out);

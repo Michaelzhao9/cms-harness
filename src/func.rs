@@ -435,6 +435,10 @@ pub struct Call {
     /// streams and sockets open in a preview of the same system (`listen_preview`), so the front end's live
     /// updates are seen to work before anything is published. Never read from a request: only the kernel sets it.
     pub frame: bool,
+    /// At the writer, a run that finds what it read of its own database changed by another run before it wrote
+    /// (`appdata::Own::stale`) is stopped, to be run again from the start (`Again::AtWriter`): its caller does so,
+    /// once (`calls::run_live`). Never read from a request.
+    pub rerun: bool,
 }
 
 /// One file of a multipart request (`req.files`): the field it came in, the name and type the sender gave, and
@@ -644,8 +648,9 @@ pub enum Again {
 }
 
 /// Where a run on a reader gets the writer when it goes on to write after calling a service: the writer, or
-/// `None` when the connection it is on is the writer already.
-pub type Upgrade<'a> = dyn Fn() -> Option<crate::Writer<'a>> + 'a;
+/// `Some(None)` when the connection it is on is the writer already; given a time, waited for until then at most,
+/// and `None` when it did not come by then.
+pub type Upgrade<'a> = dyn Fn(Option<Instant>) -> Option<Option<crate::Writer<'a>>> + 'a;
 
 /// What a run on a reader needs of the server it runs on.
 pub struct OnReader<'a> {
@@ -1528,7 +1533,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // The system's own database (`appdata::Own`): a connection of the run's own, taken at its first `sql` and held
     // to its end, what the run writes there kept or undone with the rest of it. A preview's trial uses the drafts'
     // version of it (`appdata::draft`); in a chain of trials, the one the run before this one wrote to.
-    let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()));
+    let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()), reading.is_none());
     // Room for what the request brought, several times over (as text, parsed, as bytes), besides the run's own.
     let memory = MEMORY + 6 * (call.bytes.len() + call.files.iter().map(|f| f.bytes.len()).sum::<usize>());
     // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
@@ -1567,15 +1572,25 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                                 again = Again::AtWriter;
                                 return halt(&mut stopped, &clock, "这次运行要写数据，换到写入的连接上重新运行。".to_string());
                             }
-                            // Waiting for its turn at the writer is not running, as before a run starts.
+                            // Waiting for its turn at the writer is not running, as before a run starts. Its own
+                            // database's locks are let go of first, when it has written nothing there; when it has,
+                            // a run at the writer may be waiting for that write: then it waits no longer than its
+                            // time, and the wait is on its clock.
+                            own.pause();
+                            let holds = own.wrote();
                             let waited = Instant::now();
-                            let taken = match writer.get_or_init(on.writer) {
+                            let Some(got) = (on.writer)(holds.then(|| clock.deadline())) else {
+                                return halt(&mut stopped, &clock, too_long());
+                            };
+                            let taken = match writer.get_or_init(|| got) {
                                 Some(w) => w.savepoint("hc_fn").map(Some),
                                 // The connection it is on is the writer. A deadline left on it from before a wait
                                 // for a service is past by now, and is not what this wait is counted by.
                                 None => conn.stop_at(None).map(|()| None),
                             };
-                            clock.wait(waited.elapsed());
+                            if !holds {
+                                clock.wait(waited.elapsed());
+                            }
                             match taken {
                                 Ok(s) => moved = s,
                                 Err(e) => return halt(&mut stopped, &clock, db(e)),
@@ -1596,7 +1611,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                         let out = own.sql(at, &args, clock.deadline());
                         // It read its own tables without their write lock, and another run wrote them before it came
                         // to write: run again from the start, the lock taken first, where nothing was sent outside.
-                        if own.stale() && asked == 0 && reading.is_some_and(|on| !on.at_once) {
+                        if own.stale() && asked == 0 && reading.map_or(call.rerun, |on| !on.at_once) {
                             wrote = true;
                             again = Again::AtWriter;
                             return halt(&mut stopped, &clock, "这次运行读过的数据被别的运行改了，换到写入的连接上重新运行。".to_string());
@@ -1673,6 +1688,8 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             Err(format!("一次运行最多调 {MAX_SERVICE_CALLS} 次外部服务。"))
                         } else {
                             asked += 1;
+                            // No run waits for its own database's locks while it waits for the service.
+                            own.pause();
                             let waited = Instant::now();
                             let a: Value = serde_json::from_str(&args).unwrap_or_default();
                             // Reading the service is SQL on the run's clock, which a wait before may have moved on.
@@ -1842,7 +1859,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         Err(e) if keep => {
             whole.rollback();
             drop(moved.take());
-            out = failed(format!("系统自己的数据没有存下来，这次运行的改动全部撤回了：{e}"), std::mem::take(&mut out.logs));
+            out = failed(format!("系统自己的数据库没有确认提交，这次运行的其余改动都撤回了：{e}"), std::mem::take(&mut out.logs));
             out.ms = started.elapsed().as_millis() as u64;
             return out;
         }

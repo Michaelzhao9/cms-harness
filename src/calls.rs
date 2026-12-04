@@ -177,12 +177,20 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     let Some(room) = Room::take(&app) else { return said(503, BUSY) };
     tokio::task::spawn_blocking(move || {
         let (_turn, _room) = (turn, room);
-        let ran = {
-            let conn = app.conn();
-            let to_run = who.ready(&conn, call.clone());
-            respond_as(&app, &conn, Mode::Live, to_run, &call.path, None)
+        let at_writer = |call: Call| {
+            let ran = {
+                let conn = app.conn();
+                let to_run = who.ready(&conn, call.clone());
+                respond_as(&app, &conn, Mode::Live, to_run, &call.path, None)
+            };
+            func::tidy();
+            ran
         };
-        func::tidy();
+        let mut ran = at_writer(Call { rerun: true, ..call.clone() });
+        // What it read of its own database was changed by another run before it wrote: once more, from the start.
+        if matches!(ran, Ran::Writes) {
+            ran = at_writer(call.clone());
+        }
         match ran {
             Ran::Answered(resp, _) => resp,
             // A run that calls a service (Outside services) stays on a reader while it waits, and moves to the
@@ -204,7 +212,7 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
 fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said> {
     let ran = {
         let reader = app.read();
-        let upgrade = || (!reader.is_writer()).then(|| app.conn());
+        let upgrade = |until| if reader.is_writer() { Some(None) } else { app.conn_until(until).map(Some) };
         let on = app.on_reader(&upgrade, at_once);
         respond_as(app, &reader, Mode::Live, who.ready(&reader, call.clone()), &call.path, Some(&on))
     };

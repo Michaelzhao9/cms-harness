@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 /// A back end over table `stock`: one item to count, notes, and the functions the tests call.
 fn back_end(app: &cms_harness::Shared) {
+    back_end_and(app, &[]);
+}
+
+/// `back_end`, with `more` functions besides.
+fn back_end_and(app: &cms_harness::Shared, more: &[(&str, &str)]) {
     let b = builder();
     ok(app, &b, "write_site_file", json!({ "path": "_server/migrations/001-stock.sql", "content": "CREATE TABLE stock(id INTEGER PRIMARY KEY, qty INTEGER NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE);", "note": "t" }));
     let fns = [
@@ -18,7 +23,8 @@ fn back_end(app: &cms_harness::Shared) {
         ("bulk", "export default function (req) { return sql.many('INSERT INTO notes(text) VALUES (?)', JSON.parse(req.query.rows)) }"),
         ("both", "export default function () { sql.run(\"INSERT INTO notes(text) VALUES ('kept')\"); db.create('posts', { title: 'not kept' }); return { ok: true } }"),
     ];
-    for (name, content) in fns {
+    let fns: Vec<(&str, &str)> = fns.iter().chain(more).copied().collect();
+    for &(name, content) in &fns {
         ok(app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
     }
     ok(app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
@@ -152,4 +158,64 @@ fn a_database_that_cannot_be_reached_is_said_without_its_address() {
             assert!(!said.contains(secret), "{said}");
         }
     }
+}
+
+/// A service on this machine, registered as `out`: `/v1/slow` answers after 1.5 s, anything else at once.
+async fn service(app: &cms_harness::Shared) {
+    std::env::set_var("HC_FETCH_ALLOW_PRIVATE", "1");
+    let answer = |req: axum::extract::Request| async move {
+        if req.uri().path() == "/v1/slow" {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        axum::response::Response::builder().header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap()
+    };
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, axum::Router::new().fallback(answer)).await.unwrap() });
+    let form = cms_harness::services::Form { name: "out".into(), base, auth: "none".into(), ..Default::default() };
+    cms_harness::services::save(&app.conn(), &app.data_dir, &form).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_waiting_for_a_service_holds_no_lock_on_its_own_tables() {
+    let app = pooled_app();
+    service(&app).await;
+    back_end_and(&app, &[("svc", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); services.call('out', '/slow'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); return { qty: r.qty } }")]);
+    let a = app.clone();
+    let waiting = tokio::spawn(async move { get(&a, "/api/svc", None).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // While it waits for the service, a run that writes the same tables goes on.
+    let started = Instant::now();
+    let (status, _, body) = get(&app, "/api/note?t=a", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert!(started.elapsed() < Duration::from_millis(400), "it waited: {:?}", started.elapsed());
+    let (status, _, body) = waiting.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_holding_a_write_on_its_own_tables_waits_for_the_writer_no_longer_than_its_time() {
+    let app = pooled_app();
+    service(&app).await;
+    back_end_and(&app, &[("svcw", "export default function () { services.call('out', '/fast'); sql.run(\"INSERT INTO notes(text) VALUES ('w')\"); db.create('posts', { title: 'p' }); return { ok: true } }")]);
+    // The harness's writer is held for two seconds; a run holding a write on its own tables comes to wait for it.
+    let site = app.site();
+    let (held, hold) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        let _w = site.conn();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(2000));
+    });
+    hold.recv().unwrap();
+    let a = app.clone();
+    let waiting = tokio::spawn(async move { get(&a, "/api/svcw", None).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // It gave up at its time, letting its own tables go: another run writes them.
+    let (status, _, body) = get(&app, "/api/note?t=b", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let (status, _, _) = waiting.await.unwrap();
+    assert_eq!(status.as_u16(), 500);
+    holder.await.unwrap();
+    assert_eq!(rows(&app, "SELECT text FROM notes"), json!([{ "text": "b" }]));
 }

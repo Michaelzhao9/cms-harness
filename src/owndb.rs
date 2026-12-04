@@ -17,7 +17,7 @@ pub use sqlite::{path_of as sqlite_path, Sqlite};
 
 use serde_json::Value;
 use std::sync::{Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How a run's transaction begins.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,7 +29,13 @@ pub enum Begin {
     Write,
     /// The database refuses every write in it.
     ReadOnly,
+    /// A trial's, never kept: on a server, what it reads takes no lock that live runs would wait for.
+    Trial,
 }
+
+/// How long ending a run's transaction may take on a server (a commit, a rollback): the run's own time is over by
+/// then, and the writer of the harness's database may be held meanwhile.
+pub const SETTLE: Duration = Duration::from_secs(5);
 
 /// What a statement's failure means for the run it is part of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,10 +148,20 @@ impl Pool {
         Ok(conn)
     }
 
+    /// A new connection, every idle one dropped: one taken was found dead, and those idle beside it likely are too
+    /// (the server restarted).
+    pub fn renew(&self) -> Result<Box<dyn Driver>, String> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let conn = (self.open)()?;
+        *self.out.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Ok(conn)
+    }
+
     /// A connection comes back. One left in a transaction is ended first; one that cannot be is closed.
     pub fn give(&self, mut conn: Box<dyn Driver>) {
-        conn.stop_at(None);
+        conn.stop_at(Some(Instant::now() + SETTLE));
         conn.rollback();
+        conn.stop_at(None);
         if !conn.in_transaction() {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < IDLE {

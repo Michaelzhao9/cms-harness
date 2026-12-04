@@ -170,9 +170,10 @@ pub fn without_record(file: &Path) -> Result<(), String> {
 }
 
 /// System `name`'s own data as a preview's trial run reads and writes it: with the migrations still in the drafts
-/// applied, and nothing of it kept. On SQLite a throwaway copy of the file; on a server a transaction that applies
-/// them and is undone when the guard is dropped (Postgres changes a table inside a transaction). MySQL changes a
-/// table for good at once: a trial there runs on the tables as published, and is refused while a migration waits.
+/// applied, and nothing of it kept. On SQLite a throwaway copy of the file. On a server the live database, in a
+/// transaction undone when the guard is dropped: a trial there runs on the tables as published, and is refused while
+/// a migration waits (on MySQL a change of a table cannot be undone; on Postgres it would lock the live table, every
+/// live run waiting, until the trial ended).
 // ponytail: the SQLite copy is made whole for each trial that asks; keep one draft copy per system when its data
 // grows large.
 pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String> {
@@ -197,16 +198,17 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
     let pending = pending(&mut *app, all, false, &mut vec![]);
     let mut guard = Draft { conn: Some(app), file: made };
     let pending = pending?;
+    let on_server = guard.file.is_none();
     let app = guard.conn();
-    if !pending.is_empty() && !app.transactional_ddl() {
+    if !pending.is_empty() && on_server {
         let names: Vec<&str> = pending.iter().map(|(n, _)| n.as_str()).collect();
         return Err(format!(
-            "草稿里还有没发布的迁移（{}）。这个系统的数据在 {} 里，那里建表、改表会立刻生效、撤不回来，所以试运行不能先做迁移再撤回：先发布迁移，再试运行。",
+            "草稿里还有没发布的迁移（{}）。这个系统的数据在 {} 里，试运行就在线上的数据库上做：在那里改表，线上的运行都要等着（MySQL 上还撤不回来），所以试运行不先做迁移：先发布迁移，再试运行。",
             names.join("、"),
             app.kind()
         ));
     }
-    app.begin(Begin::Write).map_err(|e| e.said)?;
+    app.begin(if on_server { Begin::Trial } else { Begin::Write }).map_err(|e| e.said)?;
     for (name, text) in &pending {
         app.migrate(text).map_err(|e| format!("草稿里的迁移 {name} 做不成：{}", e.said))?;
         app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run).map_err(|e| e.said)?;
@@ -237,6 +239,7 @@ impl Draft {
 impl Drop for Draft {
     fn drop(&mut self) {
         if let Some(mut c) = self.conn.take() {
+            c.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
             c.rollback();
         }
         for f in self.file.iter().flat_map(|f| [f.clone(), f.with_extension("db-wal"), f.with_extension("db-shm")]) {
@@ -1138,12 +1141,28 @@ pub struct Own<'a> {
     ended: Option<String>,
     /// It read without the write lock and another run wrote before it came to write (`Ends::Stale`).
     stale: bool,
+    /// The run holds the harness's writer: its transaction here takes the write lock first, whatever the function
+    /// was last seen to do, so a run done again here after `stale` never finds what it read changed again.
+    at_writer: bool,
 }
 
 impl<'a> Own<'a> {
-    /// `draft`: a chain of trials' copy, the one the run before this one wrote to.
-    pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>) -> Own<'a> {
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false }
+    /// `draft`: a chain of trials' copy, the one the run before this one wrote to. `at_writer`: the run holds the
+    /// harness's writer.
+    pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, at_writer: bool) -> Own<'a> {
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false, at_writer }
+    }
+
+    /// Before a wait the run's clock does not count (a service, the harness's writer): a transaction that has
+    /// written nothing is ended and its connection given back, so no run waits for its locks meanwhile. The next
+    /// `sql` begins another.
+    pub fn pause(&mut self) {
+        if self.wrote || self.ended.is_some() {
+            return;
+        }
+        if let Some((pool, app)) = self.lent.take() {
+            pool.give(app);
+        }
     }
 
     /// It wrote to its own database.
@@ -1180,8 +1199,16 @@ impl<'a> Own<'a> {
             let mut app = pool.take().map_err(Fail::run)?;
             // Waiting for the write lock is on the run's clock.
             app.stop_at(Some(deadline));
-            let how = if self.sys.own_reads(self.func) { Begin::Read } else { Begin::Write };
-            if let Err(e) = app.begin(how) {
+            let how = if self.at_writer || !self.sys.own_reads(self.func) { Begin::Write } else { Begin::Read };
+            let mut began = app.begin(how);
+            // A connection the server dropped while it was idle (a restart) fails at once: a new one is tried.
+            if began.is_err() && app.in_transaction() {
+                pool.give(app);
+                app = pool.renew().map_err(Fail::run)?;
+                app.stop_at(Some(deadline));
+                began = app.begin(how);
+            }
+            if let Err(e) = began {
                 pool.give(app);
                 return Err(e);
             }
@@ -1240,13 +1267,19 @@ impl<'a> Own<'a> {
                 let ended = if keep { app.batch("RELEASE SAVEPOINT hc_run") } else { app.batch("ROLLBACK TO SAVEPOINT hc_run").and_then(|()| app.batch("RELEASE SAVEPOINT hc_run")) };
                 done = ended.map(|()| false).map_err(|e| e.said);
             }
-            return (done, Some(d));
+            // A server's draft is the live database: its locks are not held on into the next run of a chain.
+            return (done, d.file.is_some().then_some(d));
         }
         let Some((pool, mut app)) = self.lent.take() else { return (Ok(false), None) };
         // Committed whenever it is to be kept, wrote or not as far as is known here: on a server a statement may
-        // write where it seems only to read (a function called in a query).
+        // write where it seems only to read (a function called in a query). Not waited for past `SETTLE`.
+        app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
         let done = match keep {
-            true => app.commit().map(|()| self.wrote).map_err(|e| e.said),
+            true => app.commit().map(|()| self.wrote).map_err(|e| match app.in_transaction() {
+                // The connection went before the database said: what was written may have been kept.
+                true => format!("{}（提交时数据库没有回答，写进系统自己数据库的改动可能已经存下了）", e.said),
+                false => e.said,
+            }),
             false => Ok(false),
         };
         self.sys.own_learn(self.func, self.wrote || self.stale);

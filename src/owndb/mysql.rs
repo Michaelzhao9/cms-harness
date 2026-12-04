@@ -80,7 +80,13 @@ impl Mysql {
             eprintln!("system {name}: its MySQL address is not one the driver reads: {e}");
             failed("地址的写法 MySQL 读不懂")
         })?;
-        let opts: mysql::Opts = mysql::OptsBuilder::from_opts(opts).tcp_connect_timeout(Some(Duration::from_secs(10))).into();
+        // A server that stops answering (gone without closing, a network that drops everything) is given up after
+        // a minute of silence: `KILL QUERY` goes over a connection of its own, which that server would not answer
+        // either. A statement it takes longer to answer (a migration of a large table) is cut off with it.
+        // ponytail: one limit for every statement; a connection of its own without it for migrations if they
+        // need longer.
+        let silent = Some(Duration::from_secs(60));
+        let opts: mysql::Opts = mysql::OptsBuilder::from_opts(opts).tcp_connect_timeout(Some(Duration::from_secs(10))).read_timeout(silent).write_timeout(silent).into();
         let conn = mysql::Conn::new(opts.clone()).map_err(|e| {
             eprintln!("system {name}: connecting to its MySQL database: {e}");
             failed(match &e {
@@ -215,7 +221,10 @@ impl Driver for Mysql {
     fn begin(&mut self, how: Begin) -> Result<(), Fail> {
         self.rollback();
         let start = if how == Begin::ReadOnly { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" };
-        let done = self.timed(|c| each(c, &format!("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; {start}")));
+        // A live run reads with shared locks, so that one that writes what it read loses no other run's update (a
+        // deadlock instead, run again); a trial keeps nothing, and its reads lock nothing live runs would wait for.
+        let level = if how == Begin::Trial { "REPEATABLE READ" } else { "SERIALIZABLE" };
+        let done = self.timed(|c| each(c, &format!("SET TRANSACTION ISOLATION LEVEL {level}; {start}")));
         done.map_err(|e| self.fail(e))?;
         self.open = true;
         Ok(())

@@ -75,12 +75,17 @@ fn on(kind: &Kind) -> cms_harness::Shared {
         ("both", "export default function () { sql.run(\"INSERT INTO notes(text) VALUES ('kept')\"); db.create('posts', { title: 'not kept' }); return { ok: true } }".to_string()),
         ("kinds", "export default function (req) { const v = JSON.parse(req.query.v); sql.run(`INSERT INTO kinds VALUES (${v.map(() => '?').join(', ')})`, v); return sql.one('SELECT * FROM kinds') }".to_string()),
         ("span", "export default function () { return sql.one('SELECT span FROM odd') }".to_string()),
+        // Reads, waits, writes what it read plus one, and writes the harness's data too: it runs at the writer.
+        ("bump", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{sleep}'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); db.create('posts', {{ title: 'b' }}); return {{ qty: r.qty }} }}")),
+        // Reads, then takes a second.
+        ("hold", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{}'); return r }}", sleep.replace("0.3", "1"))),
+        ("add", "export default function (req) { sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); return sql('SELECT text FROM notes ORDER BY text') }".to_string()),
     ];
     for (name, content) in &fns {
         ok(&app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
     }
     ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
-    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name })).collect();
+    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": if *name == "hold" { 3000 } else { 500 } })).collect();
     write_routes(&app, "site", &serde_json::to_string(&routes).unwrap());
     let published = publish_all(&app);
     assert!(published.to_string().contains("备份那个数据库是它的主人的事"), "{}: the builder is told the harness took no copy: {published}", kind.name);
@@ -203,18 +208,16 @@ async fn when_the_harness_s_commit_fails_after_the_own_database_s_what_was_kept_
 }
 
 #[tokio::test]
-async fn a_trial_with_drafted_migrations_keeps_nothing_or_says_why_it_cannot_run() {
+async fn a_trial_with_drafted_migrations_is_refused_on_a_server() {
     for kind in kinds() {
         let _one = ONE.lock().await;
         let app = on(&kind);
         let b = builder();
         ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/003-drafted.sql", "content": "CREATE TABLE drafted(x INTEGER); INSERT INTO drafted VALUES (1);", "note": "t" }));
         ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/drafted.js", "content": "export default () => { sql.run('INSERT INTO drafted VALUES (2)'); return sql('SELECT x FROM drafted ORDER BY x') }", "note": "t" }));
+        // Changing a table on the live database would lock it (Postgres) or keep the change (MySQL).
         let tried = ok(&app, &b, "run_function", json!({ "path": "/_server/_fn/drafted" }));
-        match kind.name {
-            "MySQL" => assert!(tried.to_string().contains("MySQL"), "{tried}"),
-            _ => assert_eq!(tried["body"], json!([{ "x": 1 }, { "x": 2 }]), "{}: {tried}", kind.name),
-        }
+        assert!(tried.to_string().contains("先发布迁移"), "{}: {tried}", kind.name);
         // The live data has neither the drafted table nor its rows.
         let tables = ok(&app, &b, "app_data", json!({}))["tables"].to_string();
         assert!(!tables.contains("drafted"), "{}: {tables}", kind.name);
@@ -276,4 +279,90 @@ async fn a_sqlite_file_the_environment_names_holds_the_tables_in_place_of_app_db
     assert_eq!(file.query_row("SELECT text FROM notes", [], |r| r.get::<_, String>(0)).unwrap(), "here");
     assert!(!cms_harness::appdata::path(&app.data_dir, "site").exists(), "no app.db is made beside it");
     let _ = std::fs::remove_file(&elsewhere);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_at_the_writer_that_finds_what_it_read_changed_runs_again() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        // Learnt as one that writes the harness's data: it runs at the writer from now on.
+        assert_eq!(get(&app, "/api/bump", None).await.0.as_u16(), 200, "{}", kind.name);
+        let a = app.clone();
+        let bumping = tokio::spawn(async move { get(&a, "/api/bump", None).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Another run changes the row between its read and its write.
+        let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        let (status, _, body) = bumping.await.unwrap();
+        assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
+        assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 3, "{}", kind.name);
+    }
+}
+
+#[tokio::test]
+async fn a_commit_the_database_does_not_answer_is_not_waited_for_without_end() {
+    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        // A check the database makes as it commits, ten seconds long: as a commit waiting for a standby that is gone.
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        db.batch("CREATE FUNCTION slow_check() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$; CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_check();").unwrap();
+        drop(db);
+        let started = Instant::now();
+        let (status, _, _) = get(&app, "/api/add?t=late", None).await;
+        assert_eq!(status.as_u16(), 500);
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes")[0]["n"], 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trials_on_a_server_hold_no_lock_live_runs_wait_for() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let b = builder();
+        // A trial that read the row and is still going: a live run writes it without waiting.
+        let trial = tokio::task::spawn_blocking({
+            let app = app.clone();
+            move || ok(&app, &builder(), "run_function", json!({ "path": "/api/hold" }))
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        assert!(started.elapsed() < Duration::from_millis(400), "{}: {:?}", kind.name, started.elapsed());
+        assert_eq!(trial.await.unwrap()["status"], 200, "{}", kind.name);
+        // Each step of a visit starts from the live data: the one before it ended with its locks.
+        let out = ok(&app, &b, "try_requests", json!({ "requests": [{ "path": "/api/add?t=one" }, { "path": "/api/add?t=two" }] }));
+        assert_eq!(out["answers"][1]["body"], json!([{ "text": "two" }]), "{}: {out}", kind.name);
+        assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes")[0]["n"], 0, "{}", kind.name);
+    }
+}
+
+#[tokio::test]
+async fn a_connection_the_server_closed_while_idle_is_replaced() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        assert_eq!(get(&app, "/api/count", None).await.0.as_u16(), 200, "{}", kind.name);
+        // The server ends every other connection to the database, as a restart does.
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let others = match kind.name {
+            "Postgres" => "SELECT pid AS id FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            _ => "SELECT id FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID()",
+        };
+        let (ids, _) = db.run(others, &[], Want::All).unwrap();
+        for id in ids.as_array().unwrap() {
+            let id = &id["id"];
+            let _ = db.batch(&match kind.name {
+                "Postgres" => format!("SELECT pg_terminate_backend({id})"),
+                _ => format!("KILL {id}"),
+            });
+        }
+        drop(db);
+        let (status, _, body) = get(&app, "/api/count", None).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
+    }
 }

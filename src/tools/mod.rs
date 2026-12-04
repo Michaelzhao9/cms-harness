@@ -613,6 +613,8 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             let a: AppData = parse(name, args)?;
             let pool = sys.own_pool(conn)?;
             let mut live = pool.take()?;
+            // A query of the builder's, on a database that may be a server's: not waited for without end.
+            live.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(10)));
             let looked = (|| {
                 // As it will be once the drafted migrations are done: a copy that goes when this call ends.
                 let mut copy = if a.drafted == Some(true) { Some(crate::appdata::draft(&sys.home, &sys.name, conn)?) } else { None };

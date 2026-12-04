@@ -107,6 +107,9 @@ impl System {
         let writes = self.cache.writes();
         if own.checked != Some(writes) {
             let mut app = pool.take()?;
+            // Every run of the system waits for this: not past half a minute, for a server that stopped answering.
+            // A migration found here that takes longer is undone, and tried again by the next run.
+            app.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(30)));
             let done = crate::appdata::migrate(conn, &mut *app, || crate::appdata::backup(&self.home, &self.name));
             pool.give(app);
             done?;
@@ -263,6 +266,21 @@ impl System {
     pub fn conn(&self) -> Writer<'_> {
         cache::would_wait();
         Writer(self.conn.lock().unwrap_or_else(|e| e.into_inner()), &self.cache)
+    }
+
+    /// The writer, waited for until `until` at most (none: as long as it takes).
+    // ponytail: asks again every 2 ms; a lock that waits with a limit if many runs wait this way.
+    pub fn conn_until(&self, until: Option<std::time::Instant>) -> Option<Writer<'_>> {
+        let Some(until) = until else { return Some(self.conn()) };
+        cache::would_wait();
+        loop {
+            match self.conn.try_lock() {
+                Ok(held) => return Some(Writer(held, &self.cache)),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Some(Writer(e.into_inner(), &self.cache)),
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(2)),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        }
     }
 
     /// A connection for a request that only reads: one of the readers, which wait neither for the writer nor for
