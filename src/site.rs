@@ -28,6 +28,13 @@ pub const SERVER_DIR: &str = "_server";
 pub fn is_server_path(path: &str) -> bool {
     path.strip_prefix(SERVER_DIR).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
+
+/// Whether the server keeps a site file for itself: its back end (`SERVER_DIR`: routes, forms, migrations, the
+/// lens) and its functions' source. Never sent to a visitor, and never something a wrapped project brings or takes
+/// away.
+pub fn kept_by_server(path: &str) -> bool {
+    is_server_path(path) || crate::func::is_fn_path(path)
+}
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// A binary file's decoded size: enough for fonts, images and short clips.
 pub const MAX_BINARY_BYTES: usize = 5 << 20;
@@ -527,9 +534,9 @@ pub enum Stored {
     Blob(Blob),
 }
 
-/// A reference to a site file's bytes: their SHA-256 and their length.
+/// A reference to a site file's bytes: their SHA-256 and their length. A field a later release adds is read past,
+/// so going back to this release keeps reading its rows.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Blob {
     pub blob: BlobHash,
     pub size: u64,
@@ -597,10 +604,20 @@ impl Stored {
             Stored::Text(t) if is_binary(path) => decode_binary(&t).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。")),
             Stored::Text(t) => Ok(t.into_bytes()),
             Stored::Blob(b) => {
-                let bytes = std::fs::read(blob_path(files, &b.blob)).map_err(|e| format!("站点文件“{path}”的内容读不出来（{FILES_DIR}/{}）：{e}", b.blob))?;
+                use std::io::Read;
+                let unread = |e: std::io::Error| format!("站点文件“{path}”的内容读不出来（{FILES_DIR}/{}）：{e}", b.blob);
+                let short = |len: u64| format!("站点文件“{path}”的内容不完整：应有 {} 字节，只有 {len} 字节。", b.size);
+                // The length is the file's own, looked at before a byte is read: a wrong file is not read whole.
+                let file = std::fs::File::open(blob_path(files, &b.blob)).map_err(unread)?;
+                let len = file.metadata().map_err(unread)?.len();
+                if len != b.size {
+                    return Err(short(len));
+                }
+                let mut bytes = Vec::with_capacity(len as usize);
+                file.take(len + 1).read_to_end(&mut bytes).map_err(unread)?;
                 match bytes.len() as u64 == b.size {
                     true => Ok(bytes),
-                    false => Err(format!("站点文件“{path}”的内容不完整：应有 {} 字节，只有 {} 字节。", b.size, bytes.len())),
+                    false => Err(short(bytes.len() as u64)),
                 }
             }
         }
@@ -1802,6 +1819,7 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
 
     let mut problems = vec![];
     let mut files: Vec<(String, String)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
     for (i, name, size) in entries {
         let path = strip.as_deref().and_then(|t| name.strip_prefix(t)).unwrap_or(&name).to_string();
@@ -1838,7 +1856,7 @@ pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
             };
             text
         };
-        if files.iter().any(|(p, _)| *p == path) {
+        if !seen.insert(path.clone()) {
             problems.push(format!("“{path}”在压缩包里出现了不止一次。"));
             continue;
         }

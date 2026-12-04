@@ -82,7 +82,7 @@ fn exists(app: &App, sys: &crate::System, conn: &Connection, path: &str) -> bool
         // A member's file is kept apart from the media library's.
         Some(name) if name.starts_with("m/") => crate::media::read_member_file(sys, conn, &name[2..]).is_some(),
         Some(name) => crate::media::read(sys, name).is_some(),
-        None => crate::pages::draft(app, sys, conn, path).0 != 404,
+        None => crate::pages::draft_status(app, sys, conn, path) != 404,
     }
 }
 

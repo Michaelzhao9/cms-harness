@@ -28,9 +28,7 @@ pub fn draft(app: &App, sys: &crate::System, conn: &Connection, path: &str) -> (
 /// signed up.
 pub fn draft_as(app: &App, sys: &crate::System, conn: &Connection, path: &str, query: &[(String, String)], member: Option<Value>) -> (u16, Vec<u8>) {
     use futures_util::FutureExt;
-    let v = Visit { app, sys, conn, writes: sys.cache.writes(), mode: Mode::Preview, base: "", path, query, if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
-        admin_url: "/admin".into(), host: String::new(), accept_language: String::new(), site: Default::default() };
-    let resp = v.respond();
+    let resp = preview(app, sys, conn, path, query, member);
     let status = resp.status().as_u16();
     // A file beside the database is read from there; every other site response is built in memory, so its body is
     // ready at once.
@@ -41,11 +39,25 @@ pub fn draft_as(app: &App, sys: &crate::System, conn: &Connection, path: &str, q
     (status, body)
 }
 
+/// The status the preview answers `path` with. A file beside the database is not read for it, however large.
+pub fn draft_status(app: &App, sys: &crate::System, conn: &Connection, path: &str) -> u16 {
+    preview(app, sys, conn, path, &[], None).status().as_u16()
+}
+
+fn preview(app: &App, sys: &crate::System, conn: &Connection, path: &str, query: &[(String, String)], member: Option<Value>) -> Response {
+    let v = Visit { app, sys, conn, writes: sys.cache.writes(), mode: Mode::Preview, base: "", path, query, if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
+        admin_url: "/admin".into(), host: String::new(), accept_language: String::new(), site: Default::default() };
+    v.respond()
+}
+
 /// The answer for a server route that is not there (`/admin/static/x`, `/_hc/y`): a few bytes. Not the site's own
 /// 404 page, which would be drawn and kept once for every address someone makes up.
 fn unserved() -> Response {
     (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], "没有这个页面。").into_response()
 }
+
+/// The stored bytes found missing or short while serving, each said once in the log.
+static LOST: std::sync::Mutex<std::collections::BTreeSet<site::BlobHash>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Server routes the site never answers for.
 fn reserved(rel: &str) -> bool {
@@ -56,7 +68,7 @@ fn reserved(rel: &str) -> bool {
 /// record's detail template, a function's source, the back end's files, a file held back from visitors (`held`).
 /// What recognizing a site reads as the site's files goes by this too.
 pub(crate) fn never_served(name: &str, held: &dyn Fn(&str) -> bool) -> bool {
-    reserved(name) || site::check_path(name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(name) || site::is_server_path(name) || held(name)
+    reserved(name) || site::check_path(name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || site::kept_by_server(name) || held(name)
 }
 
 /// One request: which mode, which file or built-in template.
@@ -425,12 +437,19 @@ impl Visit<'_> {
                     return Ok(not_modified(etag));
                 }
                 let at = site::blob_path(&self.sys.site_files(), &b.blob);
-                let unread = |e: String| format!("站点文件“{name}”的内容读不出来（{}/{}）：{e}", site::FILES_DIR, b.blob);
-                let file = std::fs::File::open(&at).map_err(|e| unread(e.to_string()))?;
-                let len = file.metadata().map_err(|e| unread(e.to_string()))?.len();
-                if len != b.size {
-                    return Err(unread(format!("应有 {} 字节，只有 {len} 字节", b.size)));
-                }
+                let file = std::fs::File::open(&at).and_then(|f| f.metadata().map(|m| (f, m.len())));
+                let (file, len) = match file {
+                    Ok((f, len)) if len == b.size => (f, len),
+                    // Usually an `<img>`: a few bytes for the visitor, and one line in the log for these bytes, not
+                    // one for every request.
+                    found => {
+                        let why = found.map_or_else(|e| e.to_string(), |(_, len)| format!("应有 {} 字节，只有 {len} 字节", b.size));
+                        if LOST.lock().unwrap_or_else(|e| e.into_inner()).insert(b.blob.clone()) {
+                            eprintln!("站点文件“{name}”的内容读不出来（{}/{}）：{why}", site::FILES_DIR, b.blob);
+                        }
+                        return Ok(unserved());
+                    }
+                };
                 let headers = [(header::CONTENT_TYPE, site::content_type(name).to_string()), (header::ETAG, etag), (header::ACCEPT_RANGES, "bytes".into()), (header::CONTENT_LENGTH, len.to_string())];
                 let mut resp = self.finish((headers, streamed(file, 0, len)).into_response(), None);
                 resp.extensions_mut().insert(OnDisk(at, len));

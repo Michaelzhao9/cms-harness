@@ -392,7 +392,7 @@ fn one_systems_sweep_leaves_another_systems_bytes_alone() {
     assert_ne!(site.site_files(), staff.site_files(), "no two systems share a folder");
     let bytes = picture(3000, 12);
     let (hash, here) = blob(&site.site_files(), &bytes, 40);
-    cms_harness::blobs::adopt(&site.site_files(), &staff.site_files(), &hash).unwrap();
+    cms_harness::blobs::place(&staff.site_files(), vec![cms_harness::blobs::adopt(&site.site_files(), &staff.site_files(), &hash).unwrap()]).unwrap();
     let there = cms_harness::site::blob_path(&staff.site_files(), &hash);
     // Moved: new to the system it went to, which names it.
     assert!(std::fs::metadata(&there).unwrap().modified().unwrap().elapsed().unwrap() < DAY);
@@ -541,4 +541,177 @@ async fn a_file_beside_the_database_bigger_than_a_page_is_exported_whole() {
     assert!(std::fs::read(dir.join("film.mp4")).unwrap() == film, "the exported film is the stored one");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&app.data_dir);
+}
+
+#[test]
+fn a_reference_with_a_field_a_later_release_adds_is_still_read() {
+    let app = open_app();
+    let sys = app.site();
+    let png = picture(1200, 21);
+    let b = cms_harness::blobs::put(&sys.site_files(), &png).unwrap();
+    let later = json!({ "blob": b.blob.as_str(), "size": png.len(), "made_by": "a later release" }).to_string();
+    assert_eq!(cms_harness::site::Stored::parse("a.png", &later).unwrap(), cms_harness::site::Stored::Blob(b));
+    sys.conn().execute("INSERT INTO site_files(path, published) VALUES ('a.png', ?1)", [&later]).unwrap();
+    assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Live, "a.png").unwrap().unwrap(), png);
+}
+
+/// The names and bytes of an archive's entries.
+fn entries(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut f = zip.by_index(i).unwrap();
+            let mut d = vec![];
+            f.read_to_end(&mut d).unwrap();
+            (f.name().unwrap().to_string(), d)
+        })
+        .collect()
+}
+
+#[test]
+fn a_backup_holds_the_bytes_its_rows_name_checked_and_names_the_file_whose_bytes_are_wrong() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let sys = app.site();
+    let (png, old) = (picture(3000, 22), picture(3100, 23));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": base64::engine::general_purpose::STANDARD.encode(&old), "note": "x" }));
+    publish_all(&app);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": base64::engine::general_purpose::STANDARD.encode(&png), "note": "x" }));
+    let (orphan, _) = blob(&sys.site_files(), b"named by nothing", 0);
+    let backup = || {
+        let mut out = std::io::Cursor::new(Vec::new());
+        cms_harness::backup::export(&app.ledger().conn(), &sys.conn(), &app.data_dir, &mut out).map(|_| out.into_inner())
+    };
+    let names: Vec<String> = entries(&backup().unwrap()).into_iter().map(|(n, _)| n).filter(|n| n.starts_with("site-files/")).collect();
+    let entry = |h: &BlobHash| format!("site-files/{}/{h}", &h.as_str()[..2]);
+    // The draft's bytes and the live copy's (a version names them too); not what nothing names.
+    assert_eq!(names, { let mut n = vec![entry(&BlobHash::of(&png)), entry(&BlobHash::of(&old))]; n.sort(); n });
+    assert!(!names.contains(&entry(&orphan)));
+
+    // Bytes that are not what their name says, or are gone, stop the backup and are named.
+    let at = cms_harness::site::blob_path(&sys.site_files(), &BlobHash::of(&png));
+    std::fs::write(&at, picture(3000, 99)).unwrap();
+    let e = backup().unwrap_err();
+    assert!(e.contains("a.png") && e.contains("对不上"), "{e}");
+    std::fs::remove_file(&at).unwrap();
+    let e = backup().unwrap_err();
+    assert!(e.contains("a.png") && e.contains("读不出来"), "{e}");
+    std::fs::write(&at, &png).unwrap();
+
+    // A restore takes no file already there on trust: a short one under the name is written again whole.
+    let archive = backup().unwrap();
+    let there = std::env::temp_dir().join(format!("hc-writer-trust-{}", rand::random::<u64>()));
+    let short = cms_harness::site::blob_path(&cms_harness::site::files_dir(&there, "site"), &BlobHash::of(&png));
+    std::fs::create_dir_all(short.parent().unwrap()).unwrap();
+    std::fs::write(&short, &png[..10]).unwrap();
+    cms_harness::backup::unpack(&archive, &there, None).unwrap();
+    assert_eq!(std::fs::read(&short).unwrap(), png);
+    let _ = std::fs::remove_dir_all(&there);
+
+    // Bytes only an earlier version names, gone: nobody can put them back, so they stop no backup after; the rest
+    // is in.
+    publish_all(&app);
+    std::fs::remove_file(cms_harness::site::blob_path(&sys.site_files(), &BlobHash::of(&old))).unwrap();
+    let names: Vec<String> = entries(&backup().unwrap()).into_iter().map(|(n, _)| n).filter(|n| n.starts_with("site-files/")).collect();
+    assert_eq!(names, [entry(&BlobHash::of(&png))]);
+
+    // Bytes already broken here do not stop the restore of a good archive (the copy it takes first leaves them
+    // out), and the restore brings them back.
+    std::fs::write(&at, b"broken").unwrap();
+    assert!(backup().is_err());
+    cms_harness::backup::restore_live(&app, &archive).unwrap();
+    assert_eq!(std::fs::read(&at).unwrap(), png);
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}
+
+#[test]
+fn another_systems_bytes_go_into_its_backup_and_come_back_where_its_rows_look() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "shop", "title": "店", "note": "x" }));
+    let png = picture(3300, 41);
+    ok(&app, &builder(), "set_end", json!({ "system": "shop", "name": "b", "title": "乙", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "system": "shop", "path": "b/logo.png", "content": base64::engine::general_purpose::STANDARD.encode(&png), "note": "x" }));
+    let mut out = std::io::Cursor::new(Vec::new());
+    cms_harness::backup::export_system(&app, &app.system("shop").unwrap(), &mut out).unwrap();
+    let archive = out.into_inner();
+    let h = BlobHash::of(&png);
+    let at = format!("systems/shop/site-files/{}/{h}", &h.as_str()[..2]);
+    assert!(entries(&archive).iter().any(|(n, b)| *n == at && *b == png), "{at}");
+    // That system alone, into another data folder: its bytes are in its own folder there.
+    let there = std::env::temp_dir().join(format!("hc-writer-shop-{}", rand::random::<u64>()));
+    cms_harness::backup::unpack(&archive, &there, Some("shop")).unwrap();
+    assert_eq!(std::fs::read(cms_harness::site::blob_path(&cms_harness::site::files_dir(&there, "shop"), &h)).unwrap(), png);
+    let _ = std::fs::remove_dir_all(&there);
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}
+
+#[test]
+fn bytes_get_their_name_only_once_they_are_on_the_disk_whole() {
+    let app = open_app();
+    let files = app.site().site_files();
+    let mut w = cms_harness::blobs::Writer::new(&files).unwrap();
+    w.write_all(b"half of it").unwrap();
+    let written = w.finish().unwrap();
+    let at = cms_harness::site::blob_path(&files, &written.blob.blob);
+    // Written, checked and not yet placed: nothing is under the name. Dropped, nothing is left at all.
+    assert!(!at.exists());
+    drop(written);
+    assert_eq!(std::fs::read_dir(files.join(".tmp")).unwrap().count(), 0);
+    let mut w = cms_harness::blobs::Writer::new(&files).unwrap();
+    w.write_all(b"half of it").unwrap();
+    let placed = cms_harness::blobs::place(&files, vec![w.finish().unwrap()]).unwrap();
+    assert_eq!((std::fs::read(&at).unwrap(), placed[0].size), (b"half of it".to_vec(), 10));
+    assert_eq!(std::fs::read_dir(files.join(".tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn wrapping_again_with_replace_takes_away_only_what_a_wrap_brings() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>one</h1>"), ("about.html", b"<h1>about</h1>")])));
+    // Built here since: a route, the admin's forms, a migration, a function, the lens.
+    write_routes(&app, "site", r#"[{"method": "GET", "path": "/api/note", "fn": "note"}]"#);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/001-p.sql", "content": "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT);", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/forms.json", "content": r#"[{"table": "p", "title": "P", "title_column": "name", "fields": [{"column": "name", "label": "名", "kind": "text"}]}]"#, "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/note.js", "content": "export default function () { return { hi: 1 } }", "note": "x" }));
+    publish_all(&app);
+
+    let mut again = wrap_args(&zip_of(&[("index.html", b"<h1>two</h1>")]));
+    again["replace"] = json!(true);
+    ok(&app, &builder(), "wrap_project", again);
+    let deleting = |p: &str| app.site().conn().query_row("SELECT draft_deleted FROM site_files WHERE path = ?1", [p], |r| r.get::<_, bool>(0)).unwrap();
+    assert!(deleting("about.html"), "a served file the new zip does not have goes");
+    for kept in ["_server/routes.json", "_server/interface.md", "_server/migrations/001-p.sql", "_server/forms.json", "_server/_fn/note.js"] {
+        assert!(!deleting(kept), "{kept} is the server's own");
+    }
+
+    // On a surface of its own the same: its functions stay, its pages the zip no longer has go.
+    let mut surface = wrap_args(&zip_of(&[("index.html", b"<h1>b</h1>"), ("old.html", b"<h1>old</h1>")]));
+    surface["end"] = json!("b");
+    surface["title"] = json!("乙");
+    ok(&app, &builder(), "wrap_project", surface.clone());
+    ok(&app, &builder(), "write_site_file", json!({ "path": "b/_fn/hello.js", "content": "export default function () { return { hi: 1 } }", "note": "x" }));
+    publish_all(&app);
+    surface["zip_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(zip_of(&[("index.html", b"<h1>b again</h1>")])));
+    surface["replace"] = json!(true);
+    ok(&app, &builder(), "wrap_project", surface);
+    assert!(deleting("b/old.html") && !deleting("b/_fn/hello.js"));
+}
+
+#[tokio::test]
+async fn undoing_a_release_whose_earlier_bytes_are_gone_leaves_that_file_and_takes_back_the_rest() {
+    let app = open_app();
+    let (old, new) = (picture(2000, 31), picture(2100, 32));
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": b64(&old), "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.html", "content": "<h1>old</h1>", "note": "x" }));
+    publish_all(&app);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": b64(&new), "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.html", "content": "<h1>new</h1>", "note": "x" }));
+    let release = publish_all(&app)["release_id"].as_i64().unwrap();
+    std::fs::remove_file(cms_harness::site::blob_path(&app.site().site_files(), &BlobHash::of(&old))).unwrap();
+    let (back, left) = cms_harness::changes::undo(&app.site().conn(), &builder(), release, "撤回").unwrap();
+    assert_eq!((back, left), (vec!["file:a.html".to_string()], vec!["file:a.png".to_string()]));
 }

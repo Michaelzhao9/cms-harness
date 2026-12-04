@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime};
 
 /// The first release that reads a site file stored by reference. Once an environment can no longer go back below
 /// it (its upgrade floor, `upgrade::State`), a binary's bytes are written beside the database.
+/// This holds only while every release numbered 0.6.2 or higher is cut from a tree that has the reader, so no
+/// hotfix at or above 0.6.2 may be cut from the old `main` without it.
 pub const FIRST_READER: &str = "0.6.2";
 /// The environment setting that has them written there all the same: `HC_SITE_FILES=disk`.
 pub const SETTING: &str = "HC_SITE_FILES";
@@ -47,10 +49,9 @@ fn failed(p: &Path, e: std::io::Error) -> String {
     format!("写入“{}”失败：{e}", p.display())
 }
 
-/// Bytes on their way into a `site-files` folder: written to a file of their own there while their hash is taken,
-/// then put under it (`finish`). Dropped before that, they leave nothing.
+/// Bytes on their way into a `site-files` folder: written to a file of their own there while their hash is taken
+/// (`finish`), then put under it (`place`). Dropped before that, they leave nothing.
 pub struct Writer {
-    files: PathBuf,
     tmp: Option<PathBuf>,
     file: std::io::BufWriter<std::fs::File>,
     sha: sha2::Sha256,
@@ -63,7 +64,7 @@ impl Writer {
         crate::store::private_dir(&dir).map_err(|e| failed(&dir, e))?;
         let tmp = dir.join(format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()));
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| failed(&tmp, e))?;
-        Ok(Writer { files: files.to_path_buf(), tmp: Some(tmp), file: std::io::BufWriter::with_capacity(256 << 10, file), sha: Default::default(), size: 0 })
+        Ok(Writer { tmp: Some(tmp), file: std::io::BufWriter::with_capacity(256 << 10, file), sha: Default::default(), size: 0 })
     }
 
     /// How many bytes were written.
@@ -71,19 +72,18 @@ impl Writer {
         self.size
     }
 
-    /// Puts the bytes under their hash, as a new file over any copy already there: its time is now, so no sweep
-    /// (another process's either) takes it before the row that names it is written. Not yet flushed to the disk:
-    /// `sync` does that, before any row names it.
-    pub fn finish(self) -> Result<Blob, String> {
-        self.put(None)
+    /// The bytes written, checked by nothing but their own hash, and not yet under their name: `place` puts them
+    /// there.
+    pub fn finish(self) -> Result<Written, String> {
+        self.done(None)
     }
 
-    /// `finish`, when the bytes must be `expected`; when they are not, nothing is put.
-    pub fn finish_checked(self, expected: &BlobHash) -> Result<Blob, String> {
-        self.put(Some(expected))
+    /// `finish`, when the bytes must be `expected`; when they are not, nothing is kept.
+    pub fn finish_checked(self, expected: &BlobHash) -> Result<Written, String> {
+        self.done(Some(expected))
     }
 
-    fn put(mut self, expected: Option<&BlobHash>) -> Result<Blob, String> {
+    fn done(mut self, expected: Option<&BlobHash>) -> Result<Written, String> {
         use sha2::Digest;
         let tmp = self.tmp.clone().unwrap_or_default();
         self.file.flush().map_err(|e| failed(&tmp, e))?;
@@ -91,14 +91,53 @@ impl Writer {
         if expected.is_some_and(|e| *e != hash) {
             return Err(format!("内容和它的名字对不上：应是 {}，算出来是 {hash}。", expected.map(BlobHash::as_str).unwrap_or_default()));
         }
-        let to = blob_path(&self.files, &hash);
+        Ok(Written { tmp: self.tmp.take(), blob: Blob { blob: hash, size: self.size } })
+    }
+}
+
+/// Bytes in a `site-files` folder under a name of their own, checked, waiting for `place` to put them under their
+/// hash. Dropped before that, they leave nothing.
+pub struct Written {
+    tmp: Option<PathBuf>,
+    pub blob: Blob,
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Puts bytes under their names, as every writer does: each flushed to the disk under its own name first, then
+/// renamed, then the folders that hold the names flushed, all before a row names any of them. A power cut leaves a
+/// temporary file (swept after a day), never a name holding less than its bytes. Many at once: a disk flushes what
+/// it has already written fast, one at a time it does not. Each is a new file over any copy already there, with
+/// the time now, so no sweep (another process's either) takes it before its row is written.
+pub fn place(files: &Path, written: Vec<Written>) -> Result<Vec<Blob>, String> {
+    if written.is_empty() {
+        return Ok(vec![]);
+    }
+    let synced = |p: &Path| std::fs::File::open(p).and_then(|f| f.sync_all()).map_err(|e| format!("把“{}”写到磁盘上失败：{e}", p.display()));
+    for w in &written {
+        synced(w.tmp.as_deref().unwrap_or(files))?;
+    }
+    let mut dirs: BTreeSet<PathBuf> = files.parent().into_iter().map(Path::to_path_buf).chain([files.to_path_buf()]).collect();
+    let mut out = Vec::with_capacity(written.len());
+    for mut w in written {
+        let to = blob_path(files, &w.blob.blob);
         if let Some(dir) = to.parent() {
             crate::store::private_dir(dir).map_err(|e| failed(dir, e))?;
+            dirs.insert(dir.to_path_buf());
         }
+        let tmp = w.tmp.clone().unwrap_or_default();
         std::fs::rename(&tmp, &to).map_err(|e| failed(&to, e))?;
-        self.tmp = None;
-        Ok(Blob { blob: hash, size: self.size })
+        w.tmp = None;
+        out.push(w.blob.clone());
     }
+    dirs.iter().try_for_each(|d| synced(d))?;
+    Ok(out)
 }
 
 impl Write for Writer {
@@ -123,49 +162,32 @@ impl Drop for Writer {
     }
 }
 
-/// Flushes the blobs named to the disk, with the folders that hold their names: called before a row that names
-/// them commits, so after a power cut no row names bytes that are not there. Called once for many: a disk syncs
-/// what it has already written fast, one at a time it does not.
-pub fn sync(files: &Path, blobs: &[&BlobHash]) -> Result<(), String> {
-    let synced = |p: &Path| std::fs::File::open(p).and_then(|f| f.sync_all()).map_err(|e| format!("把“{}”写到磁盘上失败：{e}", p.display()));
-    let mut dirs: BTreeSet<PathBuf> = files.parent().into_iter().map(Path::to_path_buf).chain([files.to_path_buf()]).collect();
-    for h in blobs {
-        let p = blob_path(files, h);
-        synced(&p)?;
-        dirs.extend(p.parent().map(Path::to_path_buf));
-    }
-    dirs.iter().try_for_each(|d| synced(d))
-}
-
 /// Bytes put and flushed at once: a file written by itself.
 pub fn put(files: &Path, bytes: &[u8]) -> Result<Blob, String> {
     let mut w = Writer::new(files)?;
     w.write_all(bytes).map_err(|e| failed(files, e))?;
-    let blob = w.finish()?;
-    sync(files, &[&blob.blob])?;
-    Ok(blob)
+    place(files, vec![w.finish()?])?.pop().ok_or_else(|| "没有放进去".into())
 }
 
-/// Bytes a row of another folder names, put here too: linked where both are on one disk, else copied, and then
-/// put as a new name with the time now, as `Writer::finish` does.
-pub fn adopt(from: &Path, files: &Path, hash: &BlobHash) -> Result<(), String> {
+/// Bytes a row of another folder names, made ready to be put here too (`place`): linked where both are on one
+/// disk, else copied, and made new (a link shares the time of the file it links), as `Writer::finish` makes them.
+pub fn adopt(from: &Path, files: &Path, hash: &BlobHash) -> Result<Written, String> {
     let src = blob_path(from, hash);
     let dir = files.join(TMP);
     crate::store::private_dir(&dir).map_err(|e| failed(&dir, e))?;
-    let tmp = dir.join(format!("{:016x}", rand::random::<u64>()));
-    let made = std::fs::hard_link(&src, &tmp).or_else(|_| std::fs::copy(&src, &tmp).map(drop)).and_then(|_| {
-        // A link shares the time of the file it links: made new, here and there alike.
-        std::fs::File::options().append(true).open(&tmp)?.set_modified(SystemTime::now())
-    });
-    let to = blob_path(files, hash);
-    let put = made.map_err(|e| failed(&tmp, e)).and_then(|_| {
-        to.parent().map_or(Ok(()), |d| crate::store::private_dir(d).map_err(|e| failed(d, e)))?;
-        std::fs::rename(&tmp, &to).map_err(|e| failed(&to, e))
-    });
-    if put.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    put
+    // Owned at once: a copy that fails half-way is removed with it.
+    let mut w = Written { tmp: Some(dir.join(format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()))), blob: Blob { blob: hash.clone(), size: 0 } };
+    let tmp = w.tmp.clone().unwrap_or_default();
+    std::fs::hard_link(&src, &tmp)
+        .or_else(|_| std::fs::copy(&src, &tmp).map(drop))
+        .and_then(|_| {
+            let f = std::fs::File::options().append(true).open(&tmp)?;
+            f.set_modified(SystemTime::now())?;
+            w.blob.size = f.metadata()?.len();
+            Ok(())
+        })
+        .map_err(|e| failed(&tmp, e))?;
+    Ok(w)
 }
 
 /// How many bytes may still be written where `dir` is, leaving max(2 GiB, 5%) of its disk free.
@@ -282,7 +304,7 @@ pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usi
 }
 
 /// Every blob a row of `conn` names: a file's live copy and draft, each version's copy and the one before it.
-fn named(conn: &Connection) -> Result<HashSet<BlobHash>, String> {
+pub(crate) fn named(conn: &Connection) -> Result<HashSet<BlobHash>, String> {
     // A reference is short; a binary's base64 is long and is not read (`octet_length` reads no text).
     const SQL: &str = "SELECT published FROM site_files WHERE octet_length(published) < 512 AND published LIKE '{%'
         UNION ALL SELECT draft FROM site_files WHERE octet_length(draft) < 512 AND draft LIKE '{%'

@@ -458,7 +458,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
 
     let mut texts: Vec<(String, String)> = vec![];
     let mut binaries: Vec<(String, site::Stored)> = vec![];
-    let mut put: Vec<site::BlobHash> = vec![];
+    let mut put: Vec<crate::blobs::Written> = vec![];
     for (i, path, size) in wanted {
         let lied = || refused(format!("“{path}”的长度和压缩包里写的 {size} 字节不一样：压缩包坏了，或者不可信。"));
         // A way of packing this server does not read (an encrypted file, another compression) leaves that file out.
@@ -479,9 +479,9 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
                 if w.size() != size {
                     return Err(lied());
                 }
-                let blob = w.finish()?;
-                put.push(blob.blob.clone());
-                binaries.push((path, site::Stored::Blob(blob)));
+                let written = w.finish()?;
+                binaries.push((path, site::Stored::Blob(written.blob.clone())));
+                put.push(written);
             }
             (binary, _) => {
                 let mut data = Vec::with_capacity(size.min(MAX_TEXT_ON_DISK) as usize);
@@ -502,9 +502,9 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
             }
         }
     }
-    // On the disk before a row names any of them (`blobs::sync`), all at once.
+    // Under their names and on the disk before a row names any of them (`blobs::place`), all at once.
     if let Some(dir) = files {
-        crate::blobs::sync(dir, &put.iter().collect::<Vec<_>>())?;
+        crate::blobs::place(dir, put)?;
     }
 
     let base = if end.is_empty() { String::new() } else { format!("/{end}") };
@@ -544,7 +544,8 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         }
     }
     // Kept, and handed back on take-out, but not served: such files often hold passwords or keys.
-    let held_back: Vec<String> = unused.iter().map(|p| stored(end, p)).filter(|p| files.iter().any(|(f, _)| f == p)).collect();
+    let kept: HashSet<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
+    let held_back: Vec<String> = unused.iter().map(|p| stored(end, p)).filter(|p| kept.contains(p.as_str())).collect();
 
     let mut notes: Vec<String> = vec![];
     let built = BUILT.contains(&root.trim_end_matches('/').rsplit('/').next().unwrap_or_default());
@@ -613,7 +614,8 @@ pub fn mark(conn: &Connection, actor: &crate::auth::Actor, end: &str, wrapped: &
     }
     // What this wrap brings decides afresh about its own files; the rest of the list stays.
     let now = crate::changes::setting(conn, site::HELD_BACK, true);
-    let mut held: Vec<String> = now.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| !wrapped.files.iter().any(|(f, _)| f == p)).map(String::from).collect();
+    let brought: HashSet<&str> = wrapped.files.iter().map(|(f, _)| f.as_str()).collect();
+    let mut held: Vec<String> = now.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| !brought.contains(p)).map(String::from).collect();
     held.extend(wrapped.held_back.iter().cloned());
     held.sort();
     let held = json!(held);

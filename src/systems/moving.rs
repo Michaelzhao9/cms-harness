@@ -501,7 +501,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
     })?;
     // The bytes the files that go are stored by (`site::Stored::Blob`), in any of their versions too.
-    let mut blobs: BTreeSet<crate::site::BlobHash> = BTreeSet::new();
+    let mut blobs: BTreeMap<crate::site::BlobHash, u64> = BTreeMap::new();
     let mut vargs = vec![];
     let versions = rows(s, &format!("SELECT substr(target, 6), doc, prev FROM versions WHERE target IN (SELECT 'file:' || path FROM site_files WHERE {})", in_folders(&plan.folders, &mut vargs)), vargs, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
@@ -513,7 +513,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
         }
         for json in [p, d].iter().flatten() {
             if let Ok(crate::site::Stored::Blob(b)) = crate::site::Stored::parse(&path, json) {
-                blobs.insert(b.blob);
+                blobs.insert(b.blob, b.size);
             }
         }
     }
@@ -547,27 +547,32 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
     }
     // Linked where the two folders are on one disk, copied where not: the bytes never change under their name. Put
     // as a new name even where the target has them already, so its sweep leaves them until its rows name them
-    // (`blobs::adopt`), and on the disk before those rows are written.
+    // (`blobs::adopt`), and flushed to the disk before they get their name and before those rows are written. Bytes
+    // that are not there whole (missing, or not the length their row says) are not taken as theirs: the file is
+    // as broken there as it was here.
     let mut adopted = vec![];
-    for hash in &blobs {
-        let dst = crate::site::blob_path(&target.site_files(), hash);
-        if !crate::site::blob_path(&from.site_files(), hash).is_file() {
+    for (hash, size) in &blobs {
+        if std::fs::metadata(crate::site::blob_path(&from.site_files(), hash)).map(|m| m.len()).ok() != Some(*size) {
             continue;
         }
-        let new = !dst.exists();
-        if let Err(e) = crate::blobs::adopt(&from.site_files(), &target.site_files(), hash) {
-            for f in &made {
-                let _ = std::fs::remove_file(f);
-            }
-            return Err(format!("复制站点文件的内容 {hash} 失败：{e}"));
+        if !crate::site::blob_path(&target.site_files(), hash).exists() {
+            made.push(crate::site::blob_path(&target.site_files(), hash));
         }
-        adopted.push(hash);
-        if new {
-            made.push(dst);
+        match crate::blobs::adopt(&from.site_files(), &target.site_files(), hash) {
+            Ok(w) => adopted.push(w),
+            Err(e) => {
+                for f in made.iter().filter(|f| !f.starts_with(target.site_files())) {
+                    let _ = std::fs::remove_file(f);
+                }
+                return Err(format!("复制站点文件的内容 {hash} 失败：{e}"));
+            }
         }
     }
-    if !adopted.is_empty() {
-        crate::blobs::sync(&target.site_files(), &adopted)?;
+    if let Err(e) = crate::blobs::place(&target.site_files(), adopted) {
+        for f in &made {
+            let _ = std::fs::remove_file(f);
+        }
+        return Err(e);
     }
     Ok(made)
 }

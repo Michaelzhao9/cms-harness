@@ -387,7 +387,9 @@ fn class(method: &str, path: &str) -> Class {
         Class::Other
     } else if method == "GET" && path.rsplit('/').next().is_none_or(|last| !last.contains('.') || last.ends_with(".html")) {
         Class::Page
-    } else if matches!(method, "GET" | "HEAD") && (crate::site::BINARY_EXTENSIONS.contains(&path.rsplit_once('.').map_or("", |(_, e)| e)) || [".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".map", ".svg", ".webmanifest"].iter().any(|e| path.ends_with(e))) {
+    // A file of the site is what serving sends as bytes (`site::is_binary`, its extension in any case) or one of the
+    // texts a page pulls in.
+    } else if matches!(method, "GET" | "HEAD") && (crate::site::is_binary(&path.to_ascii_lowercase()) || [".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".map", ".svg", ".webmanifest"].iter().any(|e| path.ends_with(e))) {
         Class::Asset
     } else {
         Class::Other
@@ -657,10 +659,10 @@ impl Shield {
         true
     }
 
-    /// Whether a request for `path` counts towards `missed` when nothing is there: pages, and files of kinds no
-    /// page pulls in (`/backup.zip`). Not the stylesheets, scripts and images of a page (one page with broken
-    /// images would shut its own visitor out), not the content API or a function (an app asking for a record that
-    /// is gone is no scanner), not the admin's paths.
+    /// Whether a request for `path` counts towards `missed` when nothing is there: pages, and texts no page pulls
+    /// in (`/backup.sql`). Not a file of the site, whatever its kind (one page with broken images would shut its
+    /// own visitor out), not the content API or a function (an app asking for a record that is gone is no scanner),
+    /// not the admin's paths.
     pub fn counts_misses(method: &str, path: &str) -> bool {
         let program = path.starts_with("/api/") || path.split('/').any(|seg| seg == crate::func::DIR);
         matches!(class(method, path), Class::Page | Class::Other) && !program

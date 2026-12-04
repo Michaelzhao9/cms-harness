@@ -265,3 +265,57 @@ async fn many_pictures_against_the_page_budget() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every publish and every dry run of the review page draws each live page (`site::check_live`), inside the
+/// release's transaction: what that costs as a site grows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn publishing_a_site_of_many_pages() {
+    for n in [1_000usize, 5_000, 20_000, 100_000] {
+        let app = pooled_app();
+        let sys = app.site();
+        let who = builder();
+        {
+            let conn = sys.conn();
+            let tx = conn.unchecked_transaction().unwrap();
+            let put = |path: &str, text: &str| {
+                tx.execute("INSERT INTO site_files(path, draft, draft_actor, draft_note) VALUES (?1, ?2, 'builder', 'bench')", [path, &json!(text).to_string()]).unwrap();
+            };
+            put("layout.html", "<!doctype html><title>{% block title %}{% endblock %}</title><nav>{% for i in [1, 2, 3, 4, 5] %}<a href=\"/p/{{ i }}\">{{ i }}</a>{% endfor %}</nav>{% block main %}{% endblock %}");
+            for i in 0..n {
+                put(&format!("p/{i}.html"), &format!("{{% extends 'layout.html' %}}{{% block title %}}Page {i}{{% endblock %}}{{% block main %}}<h1>Page {i}</h1><p>{}</p>{{% endblock %}}", "Text of the page. ".repeat(380)));
+            }
+            tx.commit().unwrap();
+        }
+        let t = Instant::now();
+        let pending = ok(&app, &who, "list_pending", json!({})).to_string().len();
+        println!("{n:>6} pages: list_pending, all waiting {:>7.2} s, answer {:>6.2} MB", t.elapsed().as_secs_f64(), pending as f64 / 1e6);
+        let t = Instant::now();
+        changes_publish(&app, &who);
+        let first = t.elapsed();
+        let t = Instant::now();
+        let files = ok(&app, &who, "list_site_files", json!({})).to_string().len();
+        println!("{n:>6} pages: list_site_files {:>7.2} s, answer {:>6.2} MB", t.elapsed().as_secs_f64(), files as f64 / 1e6);
+        ok(&app, &who, "write_site_file", json!({ "path": "p/0.html", "content": "{% extends 'layout.html' %}{% block main %}<h1>again</h1>{% endblock %}", "note": "bench" }));
+        let t = Instant::now();
+        cms_harness::changes::dry_run_publish(&sys.conn(), &app.ledger().conn(), &who, None).unwrap();
+        let dry = t.elapsed();
+        let t = Instant::now();
+        changes_publish(&app, &who);
+        let one = t.elapsed();
+        let t = Instant::now();
+        let mut problems = vec![];
+        cms_harness::site::check_live(&sys.read(), &mut problems).unwrap();
+        let check = t.elapsed();
+        assert!(problems.is_empty(), "{problems:?}");
+        println!("{n:>6} pages: first publish {:>8.2} s | dry run of one change {:>7.2} s | publish of one change {:>7.2} s | check_live alone {:>7.2} s", first.as_secs_f64(), dry.as_secs_f64(), one.as_secs_f64(), check.as_secs_f64());
+        // The system's database is in a folder of its own (`pooled_app`): a 100,000-page one is 1.6 GB.
+        let db: String = sys.conn().query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)).unwrap();
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+        let _ = std::path::Path::new(&db).parent().map(std::fs::remove_dir_all);
+    }
+}
+
+fn changes_publish(app: &cms_harness::Shared, who: &cms_harness::auth::Actor) {
+    cms_harness::changes::publish(&app.site().conn(), &app.ledger().conn(), who, None, "bench").unwrap();
+}

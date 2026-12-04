@@ -1662,6 +1662,12 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
     save_draft(conn, actor, target, &doc, note)
 }
 
+/// Whether a file's stored form `json` names bytes that are not in its system's folder whole.
+fn bytes_gone(conn: &Connection, path: &str, json: &str) -> bool {
+    let Ok(crate::site::Stored::Blob(b)) = crate::site::Stored::parse(path, json) else { return false };
+    conn.system().is_some_and(|(home, name)| std::fs::metadata(crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob)).map(|m| m.len()).ok() != Some(b.size))
+}
+
 /// Undoing a release: what each object it changed was before it, back in the draft, so that publishing undoes the
 /// release. An object it created is marked for deletion; one it deleted comes back. An object changed again since
 /// (its live copy is no longer what the release put live), or with a change of its own waiting, is left as it is.
@@ -1696,7 +1702,13 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
             (Target::File(path), Some(live), Some(doc)) => crate::site::same_content(path, live, doc),
             _ => live == doc,
         };
-        if waiting || stays || !same {
+        // A file whose bytes from before are no longer there whole is left as it is, like one changed since: the
+        // rest of the release still goes back.
+        let gone = match (&target, &prev) {
+            (Target::File(path), Some(prev)) => bytes_gone(&tx, path, prev),
+            _ => false,
+        };
+        if waiting || stays || !same || gone {
             left.push(name);
             continue;
         }

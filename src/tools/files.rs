@@ -455,7 +455,9 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
             .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND draft_deleted = 0")
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
             .map_err(fail)?;
-        for path in live.into_iter().filter(|p| !paths.contains(p)) {
+        // What the server keeps for itself (its back end, functions) stays when the bundle does not bring it.
+        let brought: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        for path in live.into_iter().filter(|p| !brought.contains(p.as_str()) && !crate::site::kept_by_server(p)) {
             changes::mark_deleted_in(&tx, actor, &Target::File(path), note)?;
             deleted += 1;
         }
@@ -475,7 +477,7 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
 pub(super) fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
     let data: String = zip_base64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    // Sent in one request: what a proxy in front lets through (nginx's 64 MB). A larger one comes in parts.
+    // Sent in one request: what the proxy in front lets through (`blobs::MAX_ONE_REQUEST`). A larger one comes in parts.
     if data.len() > crate::blobs::MAX_ONE_REQUEST / 3 * 4 + 8 {
         return Err(format!("压缩包太大：一次请求最多 {} MB，更大的分段传（/api/v1/uploads）。", crate::blobs::MAX_ONE_REQUEST >> 20));
     }
@@ -513,15 +515,17 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     let canvas = follow_hand_edits(conn, texts, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let ends = crate::ends::load(conn, true);
-    // What this surface holds that the project no longer has; what was written here to serve it (functions) stays.
     let mut gone: Vec<String> = vec![];
     if a.replace {
+        // What this surface holds that the project no longer has. What the server keeps for itself (its back end,
+        // the lens, functions) is no project's, whatever the surface: it stays.
+        let brought: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
         let now: Vec<String> = conn
             .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
             .map_err(fail)?;
         let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
-        gone = now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p) && p != crate::recognize::LENS).collect();
+        gone = now.into_iter().filter(|p| mine(p) && !brought.contains(p.as_str()) && !crate::site::kept_by_server(p)).collect();
     }
     // What a person made on the canvas, published or not, is in the files themselves: the project's copy has none of it.
     let lost = made_by_hand(conn, &wrapped.files, &gone)?;

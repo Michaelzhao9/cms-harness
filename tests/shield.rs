@@ -339,8 +339,13 @@ fn requests_shaped_like_an_attack_are_refused_and_three_shut_the_client_out() {
 #[test]
 fn asking_for_one_missing_address_after_another_is_a_scan() {
     let (s, t) = (Shield::default(), Instant::now());
-    assert!(Shield::counts_misses("GET", "/old-page") && Shield::counts_misses("GET", "/backup.zip"));
+    assert!(Shield::counts_misses("GET", "/old-page") && Shield::counts_misses("GET", "/backup.sql") && Shield::counts_misses("GET", "/notes.txt"));
     assert!(!Shield::counts_misses("GET", "/img/gone.png") && !Shield::counts_misses("GET", "/api/v1/content/news/9") && !Shield::counts_misses("GET", "/admin/x"));
+    // Any kind of file serving sends as bytes, its extension in any case, is a file of the site: every extension
+    // that is not a text one, a scanner's guesses at archives and configs included.
+    for file in ["/gallery/IMG_0001.JPG", "/docs/Guide.PDF", "/audio/a.mp3", "/backup.zip", "/site.tar.gz", "/db.bak", "/config.yml", "/web.config"] {
+        assert!(!Shield::counts_misses("GET", file), "{file}");
+    }
     get(&s, "1.1.1.1", "/a", CHROME, t);
     for i in 0..30 {
         assert!(!s.missed("1.1.1.1", t), "miss {i}: a dead link now and then is no scan");
@@ -556,4 +561,13 @@ fn a_zip_sent_in_parts_through_the_key_api_is_not_taken_for_a_flood() {
     assert_eq!(s.check("203.0.113.9", None, "POST", "/api/v1/ends/wrap?upload=x", "", None, false, now), Verdict::Pass);
     // The site's pages are still open to the one who sent them.
     assert_eq!(get(&s, "203.0.113.9", "/", CHROME, now), Verdict::Pass);
+}
+
+#[test]
+fn a_gallery_of_pictures_in_capitals_is_counted_as_the_sites_files() {
+    let (s, t) = (Shield::default(), Instant::now());
+    // Five pages of 50 pictures in a minute, each revalidated: over a page's 240, well under a file's 2,400.
+    for i in 0..300 {
+        assert_eq!(get(&s, "3.3.3.3", &format!("/gallery/IMG_{i:04}.JPG"), CHROME, t), Verdict::Pass, "picture {i}");
+    }
 }
