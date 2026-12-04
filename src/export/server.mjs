@@ -860,8 +860,17 @@ function scriptOf(acorn, walk, file, text) {
   return made;
 }
 
-// A file's text, as the engine takes it: TypeScript with its types taken out.
-const source = (file) => (file.endsWith('.ts') ? stripTypeScriptTypes(fs.readFileSync(file, 'utf8')) : fs.readFileSync(file, 'utf8'));
+// A file's text, as the engine takes it: TypeScript with its types taken out. Read again once the file changed (its
+// time or its size), else kept: a look at the file costs a tenth of reading it.
+const SOURCES = new Map();
+function source(file) {
+  const { mtimeMs, size } = fs.statSync(file);
+  const kept = SOURCES.get(file);
+  if (kept?.mtimeMs === mtimeMs && kept.size === size) return kept.text;
+  const text = fs.readFileSync(file, 'utf8');
+  SOURCES.set(file, { mtimeMs, size, text: file.endsWith('.ts') ? stripTypeScriptTypes(text) : text });
+  return SOURCES.get(file).text;
+}
 // Node's own parser, for `scriptOf`; null in a Node that no longer has it where this looks.
 let parser = null;
 
