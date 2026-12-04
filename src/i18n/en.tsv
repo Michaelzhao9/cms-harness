@@ -131,6 +131,7 @@ cms-harness admin 邮箱	cms-harness admin your-email
 不用文件	No file
 或者上传新文件：	Or upload a new file:
 未选	None
+（不在选项里）	 (not among the options)
 线上是	Live:
 ，草稿是	; draft:
 ，发布后才会更新。	. It updates when published.

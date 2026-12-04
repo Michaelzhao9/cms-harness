@@ -296,3 +296,43 @@ async fn a_form_says_which_columns_the_list_shows_and_which_fields_are_read_only
     let (status, _, page) = get_with(&app, "/admin/d/products", Some(&s.0)).await;
     assert!(status == StatusCode::OK && page.contains("名称"), "{status}");
 }
+
+#[tokio::test]
+async fn a_yes_no_nobody_set_can_be_set_to_no_and_a_value_with_no_option_is_shown_as_it_is() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-things.sql", "note": "t", "content": "CREATE TABLE things(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, checked INTEGER);" }));
+    let forms = |options: &str| {
+        format!(
+            r#"[{{"table": "things", "title": "东西", "title_column": "name", "fields": [
+              {{"column": "name", "label": "名称", "kind": "text"}},
+              {{"column": "kind", "label": "种类", "kind": "choice", "options": {options}}},
+              {{"column": "checked", "label": "查过", "kind": "yes_no"}}
+            ]}}]"#
+        )
+    };
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": forms(r#"["鼓", "镲"]"#), "note": "t" }));
+    ok(&app, &b, "publish", json!({ "note": "发布" }));
+    // A row as a function would leave it: its yes/no never set. Then the form loses the option the row has.
+    ok(&app, &b, "app_rows", json!({ "table": "things", "action": "add", "values": { "name": "军鼓", "kind": "鼓" } }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": forms(r#"["镲", "锣"]"#), "note": "t" }));
+    ok(&app, &b, "publish", json!({ "note": "发布" }));
+    let get = || ok(&app, &b, "app_rows", json!({ "table": "things", "action": "get", "key": 1 }));
+    assert_eq!((get()["kind"].as_str(), get()["checked"].is_null()), (Some("鼓"), true), "{}", get());
+
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/d/things/1", Some(&s.0)).await;
+    // The value the select has no option for is there, chosen, and said to be outside the options: not 未选.
+    assert!(page.contains("<option value=\"鼓\" selected>鼓（不在选项里）</option>"), "the row's own value is shown: {page}");
+    // Neither yes nor no: a list of three, no box that reads as 否.
+    assert!(page.contains("<select class=\"in\" id=\"f-checked\" name=\"v.checked\">") && page.contains("<option value=\"0\">否</option>") && !page.contains("type=\"checkbox\" id=\"f-checked\""), "three ways, not a box: {page}");
+    // 否 chosen is a change, and is written; the select left alone is not.
+    let (status, _, body) = post_form(&app, "/admin/d/things/1", Some(&s), &[("seen", &seen(&page)), ("changed", r#"["v.checked"]"#), ("v.name", "军鼓"), ("v.kind", "鼓"), ("v.checked", "0")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!((get()["kind"].as_str(), get()["checked"].as_i64()), (Some("鼓"), Some(0)), "{}", get());
+    // Set, it is a box again; and a new row's is a box from the start.
+    let (_, _, page) = get_with(&app, "/admin/d/things/1", Some(&s.0)).await;
+    assert!(page.contains("type=\"checkbox\" id=\"f-checked\"") && !page.contains("未设置"), "{page}");
+    let (_, _, new) = get_with(&app, "/admin/d/things?new=1", Some(&s.0)).await;
+    assert!(new.contains("type=\"checkbox\" id=\"f-checked\"") && !new.contains("（不在选项里）"), "{new}");
+}

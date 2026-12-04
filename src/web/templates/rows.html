@@ -70,6 +70,11 @@
 <div class="fd">
 {%- if f.readonly %}
 <span class="lb">{{ f.label }}</span><p class="ro">{{ f.shown|t if f.shown else "—" }}</p>
+{%- elif f.kind == "yes_no" and f.unset and form.key is not none %}
+<label class="lb" for="f-{{ f.column }}">{{ f.label }}</label>
+<select class="in" id="f-{{ f.column }}" name="{{ f.name }}">
+<option value="">{{ "未设置"|t }}</option><option value="1">{{ "是"|t }}</option><option value="0">{{ "否"|t }}</option>
+</select>
 {%- elif f.kind == "yes_no" %}
 <label class="check"><input type="hidden" name="{{ f.name }}" value="0"><input type="checkbox" id="f-{{ f.column }}" name="{{ f.name }}" value="1"{% if f.checked %} checked{% endif %}>{{ f.label }}</label>
 {%- else %}
@@ -87,6 +92,7 @@
 {%- elif f.kind == "choice" or f.kind == "link" %}
 <select class="in" id="f-{{ f.column }}" name="{{ f.name }}">
 <option value="">{{ "未选"|t }}</option>
+{% if f.other %}<option value="{{ f.value }}" selected>{{ f.value }}{{ "（不在选项里）"|t }}</option>{% endif %}
 {% for o in f.options %}<option value="{{ o.value }}"{% if o.value == f.value %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
 </select>
 {%- elif f.kind == "picture" or f.kind == "file" %}

@@ -323,7 +323,11 @@ fn fields(form: &Form, row: &Value, typed: Option<&Typed>, links: &Links) -> Vec
             };
             // What a field nobody changes by hand reads as, a link by the name of what it points at.
             let named: HashMap<String, String> = links.get(&f.column).into_iter().flatten().cloned().collect();
-            json!({ "name": name, "column": f.column, "label": f.label, "kind": f.kind, "value": value, "checked": value == "1", "options": options, "thumb": thumb(f, &row[&f.column]),
+            // A yes/no nobody set is neither: a box would show it as 否 and could never say 否 (ticked and unticked, it is
+            // where it began, so not a change). And a value a select has no option for is shown as it is, not as 未选.
+            let unset = f.kind == "yes_no" && value.is_empty();
+            let other = matches!(f.kind.as_str(), "choice" | "link") && !value.is_empty() && !options.iter().any(|o| o["value"] == value.as_str());
+            json!({ "name": name, "column": f.column, "label": f.label, "kind": f.kind, "value": value, "checked": value == "1", "unset": unset, "other": other, "options": options, "thumb": thumb(f, &row[&f.column]),
                 "readonly": f.readonly, "required": f.required, "shown": show(f, &row[&f.column], &named), "holds": holds(&f.kind, &value),
                 // A one-line input drops line breaks from what it is given.
                 "lines": value.contains(['\n', '\r']) })
