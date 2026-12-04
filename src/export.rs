@@ -413,7 +413,8 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     }
     let name = dir.file_name().ok_or_else(|| format!("{} 不是一个文件夹的名字。", dir.display()))?.to_string_lossy().into_owned();
     let part = dir.with_file_name(format!(".{name}-{:016x}.part", rand::random::<u64>()));
-    sweep(part.parent().unwrap_or(Path::new(".")), &name, &app.data_dir);
+    // A bare name (the command line's own target) has "" for its folder: the one it runs in.
+    sweep(part.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")), &name, &app.data_dir);
     // Account names and password hashes go in it: the owner's alone, as every copy of a database the harness makes
     // (`store::private_file`). What is made inside it is reached through it, and the rename keeps it.
     if let Some(parent) = part.parent() {
@@ -1201,7 +1202,7 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
             "strings": "页面上的文字的翻译。", "import_map": "页面加载脚本模块用的 import map（已经写进 site/ 里画出来的页面了；原样包进来的前端的页面里没有）。",
             "script_origins": "页面允许从哪些别的网站加载脚本。", "held_back": "放在网站里、但不给访客的文件（多是包进前端时没有页面用到的，常常写着密码或密钥）：在 held-back/ 里，不在 site/ 里。",
             "timers": "定时任务：每隔 every_minutes 分钟调用一次 path 这个函数（代码在 back-end/ 里）；有 at 的，在 at 这个钟点跑，every_minutes 是 1440 的整数倍（每几天一次），时区是 UTC 往东 tz_offset_minutes 分钟。要你的后端照样定时去调用它，见 HOST-API.md。",
-            "routines": "例行任务：harness 的 AI 助手定时照着 instruction 去做的事（替哪个后台账号做没有拿出来）。拿出去以后没有人做了。",
+            "routines": "例行任务：harness 的 AI 助手定时照着 instruction 去做的事（替哪个后台账号做、管理员让它直接发布时说的原话，都没有拿出来）。拿出去以后没有人做了。",
             "notes": "给 harness 的 AI 助手看的站点说明。",
             "hooks": format!("Webhook：有 events 里的事时，harness 发消息到 host 这台服务器（kind 是哪一种去处，custom 是自定义的地址）。完整的地址和签名用的字是密钥，没有拿出来。事件：{}。发什么、怎么发见 INTERFACE.md 的“Webhook”一节。", crate::hooks::EVENTS.map(|(k, name)| format!("{k} {name}")).join("，")),
             "services": "函数调用的外部服务：name 是函数里用的名字，base 是它的地址，auth 是怎么带密钥（param 是带密钥的参数或头的名字），note 是备注，has_key 是原来有没有密钥。密钥没有拿出来：用你自己的。",
@@ -1218,9 +1219,11 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
             out[key] = v;
         }
     }
-    // A routine names the admin it works for (`by`, an email): nothing of the back office's accounts goes out.
+    // A routine names the admin it works for (`by`, an email) and keeps their words it publishes on (`approval`):
+    // nothing of the back office's accounts or talk goes out.
     for r in out.get_mut("routines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
         r.remove("by");
+        r.remove("approval");
     }
     let notes: Option<String> = conn.query_row("SELECT published FROM notes WHERE id = 1", [], |r| r.get(0)).ok().flatten();
     if let Some(v) = notes.and_then(|n| serde_json::from_str::<Value>(&n).ok()).filter(|v| !v.is_null()) {

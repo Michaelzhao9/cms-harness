@@ -264,7 +264,7 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/_jobs/tick.js", "content": "export default () => ({ ticked: 'tick-code' })", "note": "t" }));
     ok(&app, &b, "set_timer", json!({ "name": "tick", "path": "/_fn/_jobs/tick", "every_minutes": 10, "note": "t" }));
     cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
-    ok(&app, &b, "set_routine", json!({ "name": "summary", "instruction": "汇总订单", "every_minutes": 1440, "at": "08:00", "note": "t" }));
+    ok(&app, &b, "set_routine", json!({ "name": "summary", "instruction": "汇总订单", "every_minutes": 1440, "at": "08:00", "publish": "direct", "approval": "做完直接发布就行", "note": "t" }));
     let routes = r#"[{"method":"GET","path":"/api/products","fn":"products"}]"#;
     ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "- GET /api/products：全部产品\n", "note": "t" }));
@@ -284,6 +284,7 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
     let system: Value = serde_json::from_str(&read(&dir, "system.json")).unwrap();
     assert_eq!(system["routines"][0]["instruction"], "汇总订单", "{system}");
     assert!(!system.to_string().contains("builder@test"), "no admin's account goes out, not even as whom a routine works for");
+    assert!(!system.to_string().contains("做完直接发布"), "nor an admin's own words a routine publishes on: {system}");
     let office = system["ends"].as_array().unwrap().iter().find(|e| e["name"] == "office").unwrap_or_else(|| panic!("{system}"));
     assert_eq!(office["enter"], "members");
     assert_eq!(system["member_login"], true);
@@ -1367,4 +1368,25 @@ async fn a_page_that_came_in_as_it_was_goes_out_with_its_hand_edits_and_their_pi
     let picture = out_page.split("src=\"/uploads/").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| panic!("{out_page}"));
     assert!(dir.join("site/uploads").join(picture).is_file(), "and the picture it names: {picture}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The command line's own target is a bare name in the folder it runs in: what a stopped take-out left beside it is
+/// swept there too.
+#[tokio::test]
+async fn what_a_stopped_take_out_left_beside_a_relative_target_is_swept() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    publish_all(&app);
+    // In the folder the tests run in (the package's): a name of its own, taken away below.
+    let name = format!("hc-take-out-relative-{:016x}", rand::random::<u64>());
+    let dir = std::path::PathBuf::from(&name);
+    let left = std::path::PathBuf::from(format!(".{name}-0123456789abcdef.part"));
+    std::fs::create_dir_all(left.join("site")).unwrap();
+    std::fs::File::open(&left).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600)).unwrap();
+    let done = cms_harness::export::take_out(&app, &app.site(), &dir).await;
+    let swept = !left.exists();
+    let _ = std::fs::remove_dir_all(&left);
+    let _ = std::fs::remove_dir_all(&dir);
+    done.unwrap();
+    assert!(swept, "swept beside a relative target");
 }
