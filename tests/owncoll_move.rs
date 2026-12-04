@@ -1,5 +1,5 @@
 //! A system's content moved into its own database (`owncoll::moved`), on SQLite: moved in and back, written to by a
-//! visitor and written to by another program.
+//! visitor, written to by another program, and stopped between the two commits of a write.
 mod common;
 
 use cms_harness::access::{self, Refusal, Submitter};
@@ -162,5 +162,54 @@ fn a_move_that_stopped_half_way_is_done_again_and_one_changed_since_is_refused()
     let e = moved::move_in(&sys).unwrap_err();
     assert!(e.contains("之后又被改过"), "{e}");
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE stars = 9"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child of `a_stop_between_the_two_commits_is_caught_up_at_start`: one member's record, stopped by
+/// `HC_TEST_OWNCOLL_CRASH` right after the system's database committed it.
+#[test]
+#[ignore]
+fn child_writes_one_record() {
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let app = open(Path::new(&dir));
+    let member: i64 = app.conn().query_row("SELECT id FROM members", [], |r| r.get(0)).unwrap();
+    let _ = access::submit(&app.conn(), "notes", &json!({"title": "半路", "stars": 1, "pic": format!("/uploads/m/{PIC}")}), &Submitter::Member(member));
+    unreachable!("stopped between the two commits");
+}
+
+#[test]
+fn a_stop_between_the_two_commits_is_caught_up_at_start() {
+    let dir = dir();
+    {
+        let (app, _) = site(&dir);
+        moved::move_in(&app.system("site").unwrap()).unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_writes_one_record", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", &dir)
+        .env("HC_TEST_OWNCOLL_CRASH", "between")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the child was to stop: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unreachable"), "it stopped inside the write: {}", String::from_utf8_lossy(&out.stderr));
+    // The system's database has it; data.db does not.
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title = '半路'"), 1);
+    let app = open(&dir);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') = '半路'"), 0);
+    // The next start copies it in: the record, what it carries, the member's file it holds, and the log looked at.
+    systems::starting(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let id: i64 = app.conn().query_row("SELECT id FROM records WHERE json_extract(published, '$.title') = '半路'", [], |r| r.get(0)).unwrap();
+    let (owner, submitted): (Option<i64>, Option<String>) = app.conn().query_row("SELECT owner, submitted_at FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let there: (Option<i64>, Option<String>) = app_db(&dir).query_row("SELECT _owner, _submitted_at FROM notes WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((owner, submitted.clone()), there);
+    assert!(owner.is_some() && submitted.is_some());
+    assert_eq!(count(&app.conn(), &format!("SELECT count(*) FROM file_uses WHERE record = {id} AND name = '{PIC}'")), 1);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    assert_eq!(setting(&app, "own_seen").unwrap(), count(&app_db(&dir), "SELECT max(n) FROM _hc_changes").to_string());
+    // Started again: nothing more to do.
+    systems::starting(&app);
+    assert_eq!(both(&app, &dir), (here.clone(), here));
     let _ = std::fs::remove_dir_all(&dir);
 }

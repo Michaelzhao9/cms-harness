@@ -743,6 +743,11 @@ fn next_look(now: std::time::Instant, next: std::time::Duration, asked: Option<s
 pub fn starting(app: &App) {
     for sys in app.systems() {
         crate::appdata::sweep(&sys.home, &sys.name);
+        // Content in the system's own database: what it has that data.db lacks (a stop between the two commits,
+        // another program's writes) is copied in before anything is served.
+        if let Err(e) = crate::owncoll::moved::catch_up(&sys) {
+            eprintln!("{} system {}: {e}", crate::appdata::utc_now(), sys.name);
+        }
         sys.settle_soon();
     }
 }
