@@ -61,9 +61,8 @@
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; `sql(…)` runs
 //   the first statement of its text and ignores what follows a `;`; a run has `setTimeout` and `clearTimeout`
-//   (ended with it), which the harness has not; a name imported from another file is the value it had once that file
-//   ran (an exported `let` changed later is not followed). On the site's port `/<端>/…` is sent to
-//   `http://<host>:<its port>/`: behind a proxy that opens one port, have the proxy send each 端's address to its port.
+//   (ended with it), which the harness has not. On the site's port `/<端>/…` is sent to `http://<host>:<its port>/`:
+//   behind a proxy that opens one port, have the proxy send each 端's address to its port.
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -831,9 +830,11 @@ async function serve() {
 // A function file as a script a context can run again and again (`vm.Script`, compiled once): its imports and
 // exports turned into calls on `__hc` (the prelude's `evaluate`), found by Node's own parser (acorn, reached with
 // `--expose-internals`). Kept by the file's text, so an edited file is made again.
-// ponytail: an imported name is the value it had once its file ran (a module that changes an exported `let` later is
-// not followed); every text kept until 500 are, then all let go.
+// ponytail: every text kept until 500 are, then all let go.
 const SCRIPTS = new Map();
+// The names a pattern binds (`a`, `{ a, b: [c] }`, `...d`).
+const names = (p) => (p.type === 'Identifier' ? [p.name] : p.type === 'ObjectPattern' ? p.properties.flatMap((q) => names(q.type === 'RestElement' ? q.argument : q.value))
+  : p.type === 'ArrayPattern' ? p.elements.filter(Boolean).flatMap(names) : p.type === 'RestElement' ? names(p.argument) : p.type === 'AssignmentPattern' ? names(p.left) : []);
 function scriptOf(acorn, walk, file, text) {
   const kept = SCRIPTS.get(text);
   if (kept) return kept;
@@ -843,18 +844,20 @@ function scriptOf(acorn, walk, file, text) {
   } catch (e) {
     throw new SyntaxError(`${path.relative(ROOT, file)}：${e.message}`);
   }
-  const specs = [], edits = [], top = [], own = [], stars = [];
+  const specs = [], edits = [], top = [], own = [], stars = [], imports = new Map();
   const dep = (source) => (specs.includes(source.value) ? specs.indexOf(source.value) : specs.push(source.value) - 1);
   const key = (n) => JSON.stringify(n.type === 'Literal' ? n.value : n.name);
   const get = (i, name) => `__hc.get(${i}, ${name})`;
   // A statement taken out, its lines kept: a line number in an error is the file's own.
   const blank = (n) => edits.push([n.start, n.end, text.slice(n.start, n.end).replace(/[^\n]/g, '')]);
-  const names = (p) => (p.type === 'Identifier' ? [p.name] : p.type === 'ObjectPattern' ? p.properties.flatMap((q) => names(q.type === 'RestElement' ? q.argument : q.value))
-    : p.type === 'ArrayPattern' ? p.elements.filter(Boolean).flatMap(names) : p.type === 'RestElement' ? names(p.argument) : p.type === 'AssignmentPattern' ? names(p.left) : []);
   for (const n of ast.body) {
     if (n.type === 'ImportDeclaration') {
       const i = dep(n.source);
-      for (const s of n.specifiers) top.push(`const ${s.local.name} = ${s.type === 'ImportNamespaceSpecifier' ? `__hc.ns(${i})` : get(i, s.type === 'ImportDefaultSpecifier' ? '"default"' : key(s.imported))};`);
+      for (const s of n.specifiers) {
+        const from = s.type === 'ImportNamespaceSpecifier' ? `__hc.ns(${i})` : get(i, s.type === 'ImportDefaultSpecifier' ? '"default"' : key(s.imported));
+        top.push(`const ${s.local.name} = ${from};`);
+        if (s.type !== 'ImportNamespaceSpecifier') imports.set(s.local.name, from);
+      }
       blank(n);
     } else if (n.type === 'ExportAllDeclaration') {
       const i = dep(n.source);
@@ -869,7 +872,7 @@ function scriptOf(acorn, walk, file, text) {
       const i = n.source ? dep(n.source) : -1;
       for (const s of n.specifiers) {
         if (i >= 0) top.push(`${get(i, key(s.local))};`);
-        own.push(`get [${key(s.exported)}]() { return ${i >= 0 ? get(i, key(s.local)) : s.local.name}; }`);
+        own.push(`get [${key(s.exported)}]() { return ${i >= 0 ? get(i, key(s.local)) : imports.get(s.local.name) ?? s.local.name}; }`);
       }
       blank(n);
     } else if (n.type === 'ExportDefaultDeclaration') {
@@ -884,6 +887,18 @@ function scriptOf(acorn, walk, file, text) {
     }
   }
   if (text.includes('import.meta')) walk.simple(ast, { MetaProperty: (m) => m.meta.name === 'import' && edits.push([m.start, m.end, '__hc.meta']) });
+  // An imported name follows the binding of the file it comes from, as a module's does: each reading of it, where
+  // the name is not one the function declares itself, asks that file's exports again. (Its `const` stays, so that
+  // writing to it fails as writing to an import does.)
+  if (imports.size) {
+    walk.ancestor(ast, {
+      Identifier(id, _, up) {
+        const from = imports.get(id.name), parent = up[up.length - 2];
+        if (!from || parent.type === 'UpdateExpression' || up.some((scope) => declares(walk, scope).has(id.name))) return;
+        edits.push([id.start, id.end, parent.type === 'Property' && parent.shorthand ? `${id.name}: ${from}` : from]);
+      },
+    });
+  }
   let body = text;
   for (const [a, b, s] of edits.sort((x, y) => y[0] - x[0] || y[1] - x[1])) body = body.slice(0, a) + s + body.slice(b);
   const source = `(async function (__hc) {'use strict';${top.join('')}${body}\n;return __hc.done({ ${own.join(', ')} }, [${stars}]);\n})`;
@@ -891,6 +906,37 @@ function scriptOf(acorn, walk, file, text) {
   const made = { specs, script: new vm.Script(source, { filename: file }) };
   SCRIPTS.set(text, made);
   return made;
+}
+
+// The names a part of a script declares for itself, for `scriptOf`: a function's parameters, its `var`s and its own
+// name; a block's `let`, `const`, classes and functions; a loop's head; a `catch`'s parameter; a class's name.
+const SCOPES = new WeakMap();
+function declares(walk, n) {
+  if (SCOPES.has(n)) return SCOPES.get(n);
+  const declared = (d) => d.declarations.flatMap((x) => names(x.id));
+  const lexical = (list) => list.flatMap((s) => (s.type === 'VariableDeclaration' && s.kind !== 'var' ? declared(s) : (s.type === 'FunctionDeclaration' || s.type === 'ClassDeclaration') && s.id ? [s.id.name] : []));
+  const vars = (body) => {
+    const out = [];
+    walk.recursive(body, null, { Function() {}, VariableDeclaration(d, st, c) {
+      if (d.kind === 'var') out.push(...declared(d));
+      for (const x of d.declarations) if (x.init) c(x.init, st, 'Expression');
+    } });
+    return out;
+  };
+  const head = (d) => (d?.type === 'VariableDeclaration' ? declared(d) : []);
+  const found = new Set(
+    n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression'
+      ? [...n.params.flatMap(names), ...(n.type === 'FunctionExpression' && n.id ? [n.id.name] : []), ...(n.type === 'ArrowFunctionExpression' ? [] : ['arguments']), ...vars(n.body)]
+      : n.type === 'BlockStatement' || n.type === 'StaticBlock' ? lexical(n.body)
+      : n.type === 'SwitchStatement' ? lexical(n.cases.flatMap((c) => c.consequent))
+      : n.type === 'ForStatement' ? head(n.init)
+      : n.type === 'ForInStatement' || n.type === 'ForOfStatement' ? head(n.left)
+      : n.type === 'CatchClause' ? (n.param ? names(n.param) : [])
+      : (n.type === 'ClassDeclaration' || n.type === 'ClassExpression') && n.id ? [n.id.name]
+      : [],
+  );
+  SCOPES.set(n, found);
+  return found;
 }
 
 // A file's text, as the engine takes it: TypeScript with its types taken out. Read again once the file changed (its

@@ -980,6 +980,11 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("_fn/make.js", "export default (req) => db.create(req.body.c, req.body.data)"),
         // A module's own state: the harness makes the file afresh for every run.
         ("_fn/counter.js", "let n = 0;\nexport default () => ++n;"),
+        // An imported name follows the binding of the file it comes from (a module's live binding), where it is not
+        // a name of the function's own.
+        ("_fn/_live.js", "export let n = 0;\nexport const up = () => { n += 1; };\nexport default n;"),
+        ("_fn/shadow.js", "import { n, up } from './_live.js';\nfunction f() { var n = 3; return n; }\nconst g = function n() { return typeof n; };\nclass C { m() { return n; } static s = () => n; }\nconst h = ({ n = 4 } = {}) => n;\nlet caught;\ntry { throw 8; } catch (n) { caught = n; }\nlet looped;\nfor (const n of [9]) looped = n;\nconst label = () => { n: for (;;) { break n; } return n; };\nexport default () => {\n  up();\n  let wrote;\n  try { n = 5; } catch (e) { wrote = e.constructor.name; }\n  return { f: f(), g: g(), m: new C().m(), s: C.s(), h: h(), caught, looped, label: label(), wrote, obj: { n }, tpl: `${n}` };\n};"),
+        ("_fn/live.js", "import first, { n, up } from './_live.js';\nimport * as all from './_live.js';\nexport default () => {\n  up();\n  const own = ((n) => n)(5);\n  { const n = 7; if (n !== 7) throw new Error('n'); }\n  return { n, kind: typeof n, own, first, all: all.n, later: (() => { up(); return n; })() };\n};"),
         ("_fn/undef.js", "export default () => reply(200, 'x', { headers: { 'Content-Type': 'text/plain', 'X-A': undefined } })"),
         ("_fn/size.js", "export default (req) => [req.raw.length, req.body.length]"),
         ("_fn/raw.js", "export default (req) => ({ body: req.body, raw: req.raw, bytes: [...req.bytes()] })"),
@@ -1031,6 +1036,8 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("POST", "/api/pay".into(), "{}", true),
         ("GET", "/_fn/counter".into(), "", true),
         ("GET", "/_fn/counter".into(), "", true),
+        ("GET", "/_fn/live".into(), "", true),
+        ("GET", "/_fn/shadow".into(), "", true),
         ("GET", "/_fn/undef".into(), "", true),
         // A function takes a body of up to 20 MB, and has room for it; any other address answers as it would without
         // one.
@@ -1266,6 +1273,8 @@ async fn a_run_past_its_memory_ends_no_other_run_in_the_standalone_back_end() {
     let b = builder();
     let files = [
         ("index.html", "<h1>店</h1>"),
+        // Past its memory long before its time, however busy the machine is.
+        ("_server/server.json", r#"{"run": {"time_ms": 30000}}"#),
         ("_fn/hog.js", "export default () => { const a = []; while (true) a.push({ n: a.length, s: 'x'.repeat(64) + a.length }); }"),
         ("_fn/ok.js", "export default () => 'ok'"),
     ];
