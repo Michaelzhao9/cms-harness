@@ -80,7 +80,7 @@ fn unreached(texts: &[(String, String)], end: &str, hosts: &Hosts, budget: usize
     let at: HashMap<&str, usize> = texts.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
     // An address can only reach a file of its own last name: the rest are not kept, nor resolved.
     let wanted: HashSet<String> = texts.iter().filter(|(p, _)| left(p)).map(|(p, _)| base(p)).collect();
-    let mut written: Vec<Option<(Vec<String>, Vec<String>)>> = vec![None; texts.len()];
+    let mut written: Vec<Option<Written>> = vec![None; texts.len()];
     let mut reached: Vec<bool> = texts.iter().map(|(p, _)| !left(p)).collect();
     // The folders of the pages that reached each file: a string in a script is read against them as well as its own.
     let mut pages: Vec<BTreeSet<String>> = vec![BTreeSet::new(); texts.len()];
@@ -89,7 +89,8 @@ fn unreached(texts: &[(String, String)], end: &str, hosts: &Hosts, budget: usize
     let mut work = 0usize;
     'reach: while let Some((i, from)) = todo.pop() {
         let path = texts[i].0.as_str();
-        let (addrs, own) = written[i].get_or_insert_with(|| addresses(path, &texts[i].1, &wanted, end, hosts)).clone();
+        let (addrs, modules, own) = written[i].get_or_insert_with(|| addresses(path, &texts[i].1, &wanted, end, hosts)).clone();
+        let mine = own.clone();
         // A page reads against its base and hands it on; a style, against its own folder; a script or data, against
         // its own folder and the pages' that reached it, which it hands on.
         let (bases, passed) = match ext(path) {
@@ -97,11 +98,13 @@ fn unreached(texts: &[(String, String)], end: &str, hosts: &Hosts, budget: usize
             "css" => (own, vec![]),
             _ => (own.into_iter().chain(from.iter().cloned()).collect(), from),
         };
-        work += addrs.len() * bases.len();
+        work += addrs.len() * bases.len() + modules.len();
         if work > budget {
             break;
         }
-        for n in addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a, end, hosts))) {
+        // What an `import` or `require(` takes is read against the script's own folder only, as a browser or Node does.
+        let read = addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a, end, hosts)));
+        for n in read.chain(modules.iter().flat_map(|a| mine.iter().filter_map(move |b| resolve(b, a, end, hosts)))) {
             let Some(&j) = at.get(n.as_str()) else { continue };
             if !left(&texts[j].0) || PROJECT_FILES.contains(&base(&texts[j].0).as_str()) {
                 continue;
@@ -187,8 +190,11 @@ const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster"
 /// scripts; in a style, its `url(…)`s; in a script, data or a manifest, its strings. Never an attribute of words
 /// (`alt`, `title`, `content`), a text, nor a comment. And the folder it reads them against itself: a page's own or
 /// its `<base>` (none for one on another host, so it reaches nothing), any other file's own.
-fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts: &Hosts) -> (Vec<String>, Vec<String>) {
+fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts: &Hosts) -> Written {
     let mut out: Vec<String> = vec![];
+    let mut modules: Vec<String> = vec![];
+    // In a page, what an import takes is read against the page like the rest.
+    let both = |(m, rest): (Vec<String>, Vec<String>)| m.into_iter().chain(rest);
     let own = folder(path).to_string();
     let mut base = Some(own);
     match ext(path) {
@@ -206,14 +212,14 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
                         "srcset" => out.extend(value.split(',').filter_map(|c| c.split_whitespace().next()).map(String::from)),
                         "style" => out.extend(urls(&value)),
                         n if FOLLOWED.contains(&n) => out.push(value),
-                        n if handler(n) => out.extend(strings(INLINE, &value)),
+                        n if handler(n) => out.extend(both(strings(INLINE, &value))),
                         _ => {}
                     }
                 }
                 let body = |close: &str| &text[tag.open_end..lower[tag.open_end..].find(close).map_or(text.len(), |e| tag.open_end + e)];
                 match tag.name.as_str() {
                     "style" => out.extend(urls(body("</style"))),
-                    "script" if runs(attrs(text, tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(strings(INLINE, body("</script"))),
+                    "script" if runs(attrs(text, tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(both(strings(INLINE, body("</script")))),
                     "script" => out.extend(json_strings(body("</script"))),
                     _ => {}
                 }
@@ -221,7 +227,11 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
         }
         "css" => out.extend(urls(text)),
         "json" | "webmanifest" => out.extend(json_strings(text)),
-        _ if is_script(path) => out.extend(strings(path, text)),
+        _ if is_script(path) => {
+            let (m, rest) = strings(path, text);
+            modules = m;
+            out.extend(rest);
+        }
         _ => {}
     }
     // The last name as the server reads it: after `?…`/`#…` are left off and the escapes undone.
@@ -230,11 +240,17 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
         let a = percent_encoding::percent_decode_str(a.rsplit(['/', '\\']).next().unwrap_or("")).decode_utf8_lossy().into_owned();
         a.rsplit('/').next().unwrap_or("").trim().to_string()
     };
-    out.retain(|a| wanted.contains(&last(a)));
-    out.sort();
-    out.dedup();
-    (out, base.into_iter().collect())
+    for list in [&mut out, &mut modules] {
+        list.retain(|a| wanted.contains(&last(a)));
+        list.sort();
+        list.dedup();
+    }
+    (out, modules, base.into_iter().collect())
 }
+
+/// What a file makes a browser ask for (`addresses`): the addresses read against its folder and the pages', those an
+/// `import` or `require(` takes (read against its own folder only), and the folder it reads them against itself.
+type Written = (Vec<String>, Vec<String>, Vec<String>);
 
 /// What each `url(…)` of a style names, its comments left out.
 fn urls(css: &str) -> Vec<String> {
@@ -259,25 +275,62 @@ fn urls(css: &str) -> Vec<String> {
 }
 
 /// Every string of a script as it reads when run (`\/` is `/`), read by the parser that checked it on the way in.
-fn strings(path: &str, js: &str) -> Vec<String> {
-    use oxc::ast::ast::{StringLiteral, TemplateLiteral};
+fn strings(path: &str, js: &str) -> (Vec<String>, Vec<String>) {
+    use oxc::ast::ast::{Argument, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, ImportDeclaration, ImportExpression, StringLiteral, TemplateLiteral};
     use oxc::ast_visit::{walk, Visit};
-    struct Seen(Vec<String>);
-    impl<'a> Visit<'a> for Seen {
-        fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
-            self.0.extend(it.value.as_str().map(String::from));
-        }
-        fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
-            self.0.extend(it.quasis.iter().filter_map(|q| q.value.cooked.and_then(|c| c.as_str()).map(String::from)));
-            walk::walk_template_literal(self, it);
+    /// Where each string an import takes begins, and the strings: those, and the rest.
+    #[derive(Default)]
+    struct Seen(HashSet<u32>, Vec<String>, Vec<String>);
+    impl Seen {
+        fn take(&mut self, at: u32, text: Vec<String>) {
+            if self.0.contains(&at) { self.1.extend(text) } else { self.2.extend(text) }
         }
     }
-    let mut seen = Seen(vec![]);
+    impl<'a> Visit<'a> for Seen {
+        fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+            self.take(it.span.start, it.value.as_str().map(String::from).into_iter().collect());
+        }
+        fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+            self.take(it.span.start, it.quasis.iter().filter_map(|q| q.value.cooked.and_then(|c| c.as_str()).map(String::from)).collect());
+            walk::walk_template_literal(self, it);
+        }
+        fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+            self.0.insert(it.source.span.start);
+            walk::walk_import_declaration(self, it);
+        }
+        fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+            self.0.insert(it.source.span.start);
+            walk::walk_export_all_declaration(self, it);
+        }
+        fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
+            self.0.insert(it.source.span.start);
+            walk::walk_export_from_declaration(self, it);
+        }
+        fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+            match &it.source {
+                Expression::StringLiteral(s) => self.0.insert(s.span.start),
+                Expression::TemplateLiteral(t) => self.0.insert(t.span.start),
+                _ => false,
+            };
+            walk::walk_import_expression(self, it);
+        }
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            if matches!(&it.callee, Expression::Identifier(id) if id.name == "require") {
+                match it.arguments.first() {
+                    Some(Argument::StringLiteral(s)) => self.0.insert(s.span.start),
+                    Some(Argument::TemplateLiteral(t)) => self.0.insert(t.span.start),
+                    _ => false,
+                };
+            }
+            walk::walk_call_expression(self, it);
+        }
+    }
+    let mut seen = Seen::default();
     if let Some(kind) = site::source_type(path) {
         let allocator = oxc::allocator::Allocator::default();
         seen.visit_program(&oxc::parser::Parser::new(&allocator, js, kind).parse().program);
     }
-    seen.0
+    (seen.1, seen.2)
 }
 
 /// Every string of a JSON text (an import map, a manifest, data a script reads), keys and values.
@@ -1928,6 +1981,22 @@ mod tests {
         assert!(!cut && open.is_empty(), "within the limit everything is reached");
         let (held, cut) = unreached(&files, "", &Hosts::default(), 500);
         assert!(cut && !held.is_empty(), "past the limit, what is left is held back and the wrap says so");
+    }
+
+    #[test]
+    fn what_an_import_or_require_takes_is_read_against_the_script_s_folder_only() {
+        let files = [
+            ("index.html", r#"<script type="module" src="js/main.js"></script>"#),
+            ("js/main.js", r#"import { API } from "./config.js"; export * from "./more.js"; const t = await import(`./lazy.js`);"#),
+            ("js/config.js", r#"export const API = "/api";"#),
+            ("js/more.js", ""),
+            ("js/lazy.js", ""),
+            ("config.js", r#"module.exports = { db: require("./secrets.json") };"#),
+            ("secrets.json", r#"{"password": "x"}"#),
+            ("more.js", ""),
+            ("lazy.js", ""),
+        ];
+        assert_eq!(held(&files), ["config.js", "lazy.js", "more.js", "secrets.json"]);
     }
 
     #[test]
