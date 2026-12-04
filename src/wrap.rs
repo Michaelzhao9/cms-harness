@@ -26,6 +26,29 @@ const MAX_PROBLEMS: usize = 60;
 const MAX_PAGES: usize = 40;
 /// A string in a script longer than this is not an address.
 const MAX_LITERAL: usize = 300;
+/// What finding what the pages reach may cost: addresses read against a folder, and page folders handed on to a file
+/// they reach. Past it nothing more is reached (held back, the person can un-hold), and the wrap says so. An ordinary
+/// site (2,000 pages, 20 scripts) is far below it.
+const MAX_REACH_WORK: usize = 5_000_000;
+
+/// The hosts this system answers on, as `host[:port]` (`web::address::host_key`): the site's (`site`), where a
+/// surface's files are under its folder, and the surface's own (`end`), whose root is its folder. An absolute address
+/// to one of them is read as one from that root; to any other host it reaches nothing.
+#[derive(Default)]
+pub struct Hosts {
+    pub site: Vec<String>,
+    pub end: Vec<String>,
+}
+
+impl Hosts {
+    /// The site's host from its address (`App::origin`) with its `www.` twin (sent on to it), and the surface `end`'s
+    /// own subdomain (sent to its folder when surfaces are not on subdomains).
+    pub fn of(app: &App, end: &str) -> Hosts {
+        let site = crate::web::address::host_key(&app.origin);
+        let end = if end.is_empty() { vec![] } else { vec![crate::web::address::host_key(&crate::ends::origin_of(app, end))] };
+        Hosts { site: vec![format!("www.{site}"), site], end }
+    }
+}
 
 /// A project ready to be staged: its files as they will be stored (paths already inside the surface's folder, each
 /// as it came), what was found in them, whether it routes itself, and the files no page reaches, which are kept
@@ -51,7 +74,7 @@ const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig
 /// never `functions/index.js`, and `my-config.json` is not `config.json`. Only said: they go in like every other file.
 // ponytail: a file a script names only in pieces (`./pages/${name}.js`), or one only an import map's key or a
 // `.md` page links to, is listed too; read those if projects that load their own files that way turn up.
-fn unreached(texts: &[(String, String)], end: &str) -> HashSet<String> {
+fn unreached(texts: &[(String, String)], end: &str, hosts: &Hosts, budget: usize) -> (HashSet<String>, bool) {
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let left = |p: &str| is_script(p) || matches!(ext(p), "json" | "md");
     let at: HashMap<&str, usize> = texts.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
@@ -63,9 +86,10 @@ fn unreached(texts: &[(String, String)], end: &str) -> HashSet<String> {
     let mut pages: Vec<BTreeSet<String>> = vec![BTreeSet::new(); texts.len()];
     let mut todo: Vec<(usize, Vec<String>)> =
         (0..texts.len()).filter(|&i| matches!(ext(&texts[i].0), "html" | "css" | "svg" | "xml" | "webmanifest")).map(|i| (i, vec![])).collect();
-    while let Some((i, from)) = todo.pop() {
+    let mut work = 0usize;
+    'reach: while let Some((i, from)) = todo.pop() {
         let path = texts[i].0.as_str();
-        let (addrs, own) = written[i].get_or_insert_with(|| addresses(path, &texts[i].1, &wanted, end)).clone();
+        let (addrs, own) = written[i].get_or_insert_with(|| addresses(path, &texts[i].1, &wanted, end, hosts)).clone();
         // A page reads against its base and hands it on; a style, against its own folder; a script or data, against
         // its own folder and the pages' that reached it, which it hands on.
         let (bases, passed) = match ext(path) {
@@ -73,10 +97,18 @@ fn unreached(texts: &[(String, String)], end: &str) -> HashSet<String> {
             "css" => (own, vec![]),
             _ => (own.into_iter().chain(from.iter().cloned()).collect(), from),
         };
-        for n in addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a, end))) {
+        work += addrs.len() * bases.len();
+        if work > budget {
+            break;
+        }
+        for n in addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a, end, hosts))) {
             let Some(&j) = at.get(n.as_str()) else { continue };
             if !left(&texts[j].0) || PROJECT_FILES.contains(&base(&texts[j].0).as_str()) {
                 continue;
+            }
+            work += passed.len();
+            if work > budget {
+                break 'reach;
             }
             // Read again only against the folders it was not read against yet.
             let new: Vec<String> = passed.iter().filter(|d| pages[j].insert((*d).clone())).cloned().collect();
@@ -86,7 +118,7 @@ fn unreached(texts: &[(String, String)], end: &str) -> HashSet<String> {
             }
         }
     }
-    texts.iter().zip(reached).filter(|((p, _), r)| left(p) && !r).map(|((p, _), _)| p.clone()).collect()
+    (texts.iter().zip(reached).filter(|((p, _), r)| left(p) && !r).map(|((p, _), _)| p.clone()).collect(), work > budget)
 }
 
 /// The folder of the served path `path`: up to its last `/`, that included; `""` for the root.
@@ -99,14 +131,30 @@ fn folder(path: &str) -> &str {
 /// rest from `base`, `.` and `..` (escaped or not) undone, `?…` and `#…` left off, escapes undone; `None` for another
 /// host (`//host/x`), anything with a scheme (`https:`, `data:`), or a `..` above the project's root, which reach no
 /// file of it.
-fn resolve(base: &str, addr: &str, end: &str) -> Option<String> {
+fn resolve(base: &str, addr: &str, end: &str, hosts: &Hosts) -> Option<String> {
     let addr: String = addr.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).map(|c| if c == '\\' { '/' } else { c }).collect();
     let addr = addr.split(['?', '#']).next().unwrap_or("");
+    // With a host: one this system answers on is an address from its root there (`hosts`); any other, nothing.
+    let web = ["http://", "https://"].iter().find_map(|s| addr.get(..s.len()).filter(|h| h.eq_ignore_ascii_case(s)).map(|_| &addr[s.len()..]));
+    let (addr, on_site) = match addr.strip_prefix("//").or(web) {
+        Some(rest) => {
+            let (host, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+            let host = crate::web::address::host_key(host);
+            match (hosts.site.contains(&host), hosts.end.contains(&host)) {
+                (true, _) => (path, true),
+                (_, true) => (path, false),
+                _ => return None,
+            }
+        }
+        None => (addr, false),
+    };
     let scheme = addr.split_once(':').is_some_and(|(s, _)| s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)));
-    if addr.starts_with("//") || scheme {
+    if scheme {
         return None;
     }
     let full = match addr.strip_prefix('/') {
+        // On the site's host a surface's files are under its folder and nowhere else.
+        Some(rest) if on_site && !end.is_empty() => rest.strip_prefix(end).and_then(|r| r.strip_prefix('/'))?.to_string(),
         Some(rest) if !end.is_empty() => rest.strip_prefix(end).and_then(|r| r.strip_prefix('/')).unwrap_or(rest).to_string(),
         Some(rest) => rest.to_string(),
         None => format!("{base}{addr}"),
@@ -139,7 +187,7 @@ const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster"
 /// scripts; in a style, its `url(…)`s; in a script, data or a manifest, its strings. Never an attribute of words
 /// (`alt`, `title`, `content`), a text, nor a comment. And the folder it reads them against itself: a page's own or
 /// its `<base>` (none for one on another host, so it reaches nothing), any other file's own.
-fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str) -> (Vec<String>, Vec<String>) {
+fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts: &Hosts) -> (Vec<String>, Vec<String>) {
     let mut out: Vec<String> = vec![];
     let own = folder(path).to_string();
     let mut base = Some(own);
@@ -149,7 +197,7 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str) -> (Ve
             let lower = text.to_ascii_lowercase();
             let tags = tags(text);
             if let Some(a) = tags.iter().filter(|t| t.name == "base").find_map(|t| attrs(text, t).into_iter().find(|a| a.name == "href")) {
-                base = base.and_then(|own| resolve(&own, &crate::attach::unescape(&a.value), end)).map(|b| folder(&b).to_string());
+                base = base.and_then(|own| resolve(&own, &crate::attach::unescape(&a.value), end, hosts)).map(|b| folder(&b).to_string());
             }
             for tag in &tags {
                 for a in attrs(text, tag) {
@@ -538,7 +586,7 @@ pub(crate) fn inline_sources(html: &str) -> Vec<String> {
 
 /// Reads a zip of a project and makes it ready for the surface `end` (empty: the site itself): picks what to serve
 /// and leaves out what cannot be stored. What goes in goes in as it came, byte for byte.
-pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
+pub fn prepare(end: &str, bytes: &[u8], hosts: &Hosts) -> Result<Wrapped, String> {
     let bad_zip = |e: zip::result::ZipError| format!("压缩包读不出来：{e}。请上传 zip 格式的压缩包。");
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad_zip)?;
     let mut entries: Vec<(usize, String, u64)> = vec![];
@@ -602,7 +650,8 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
 
     let base = if end.is_empty() { String::new() } else { format!("/{end}") };
     // Nothing is changed: what the files ask of a back end, and whether the project routes itself, is only read.
-    let mut unused: Vec<String> = unreached(&texts, end).into_iter().collect();
+    let (unused, cut) = unreached(&texts, end, hosts, MAX_REACH_WORK);
+    let mut unused: Vec<String> = unused.into_iter().collect();
     unused.sort();
     let (mut calls, mut inline, mut routes) = (0usize, 0usize, false);
     for (path, text) in &texts {
@@ -646,6 +695,9 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
     }
     if !unused.is_empty() {
         notes.push("没有页面用到的脚本、数据和说明文件（unreached 里列的，比如 server.js、config.json、package.json）也原样存进来了，拿出去时会带上，但访客打不开：它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
+    }
+    if cut {
+        notes.push("这个项目的页面和脚本互相用到的太多，找它们用到哪些文件时读到上限就停了：还没读到的文件也算没有页面用到（列在 unreached 里），访客打不开。哪个其实是页面要用的，确认以后用 set_site_settings 把它从 held_back 里去掉。".into());
     }
     if routes_itself && !base.is_empty() {
         notes.push("这个项目自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。".into());
@@ -1754,7 +1806,7 @@ mod tests {
             assert!(urls(&css).iter().map(String::len).sum::<usize>() <= css.len(), "{n} openers");
             let page = format!("<style>{css}</style>");
             let wanted = HashSet::from([css[4..].to_string()]);
-            assert!(addresses("a.html", &page, &wanted, "").0.iter().map(String::len).sum::<usize>() <= page.len(), "{n} openers in a page");
+            assert!(addresses("a.html", &page, &wanted, "", &Hosts::default()).0.iter().map(String::len).sum::<usize>() <= page.len(), "{n} openers in a page");
         }
         assert_eq!(urls("a { b: url( 'x.png' ) } /* url(y.png) */ c { d: URL(z.svg) } e { f: url(\"w x.png\") }"), ["x.png", "z.svg", "w"]);
     }
@@ -1762,7 +1814,7 @@ mod tests {
     /// The files of `files` (path, text) no page reaches, sorted.
     fn held(files: &[(&str, &str)]) -> Vec<String> {
         let texts: Vec<(String, String)> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
-        let mut out: Vec<String> = unreached(&texts, "").into_iter().collect();
+        let mut out: Vec<String> = unreached(&texts, "", &Hosts::default(), MAX_REACH_WORK).0.into_iter().collect();
         out.sort();
         out
     }
@@ -1829,9 +1881,53 @@ mod tests {
             .iter()
             .map(|(p, t)| (p.to_string(), t.to_string()))
             .collect();
-        let mut out: Vec<String> = unreached(&texts, "shop").into_iter().collect();
+        let mut out: Vec<String> = unreached(&texts, "shop", &Hosts::default(), MAX_REACH_WORK).0.into_iter().collect();
         out.sort();
         assert_eq!(out, ["shop/app.js"]);
+    }
+
+    /// `held` for a project wrapped into `end` of a system that answers on `mysite.com`, its `www.`, and
+    /// `shop.mysite.com` for surface `shop`.
+    fn held_at(end: &str, files: &[(&str, &str)]) -> Vec<String> {
+        let hosts = Hosts { site: vec!["www.mysite.com".into(), "mysite.com".into()], end: if end.is_empty() { vec![] } else { vec![format!("{end}.mysite.com")] } };
+        let texts: Vec<(String, String)> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
+        let (out, cut) = unreached(&texts, end, &hosts, MAX_REACH_WORK);
+        assert!(!cut);
+        let mut out: Vec<String> = out.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_project_built_for_the_surface_s_folder_reaches_its_files_under_a_base_of_that_folder() {
+        assert_eq!(held_at("shop", &[("index.html", r#"<base href="/shop/"><script src="app.js"></script>"#), ("app.js", ""), ("shop/app.js", "")]), ["shop/app.js"]);
+    }
+
+    #[test]
+    fn an_absolute_address_on_the_site_s_own_host_reaches_its_file_and_another_host_s_does_not() {
+        let page = r#"<script src="https://www.mysite.com/wp-content/x.js"></script><script src="//MySite.com:443/wp-includes/y.js"></script>
+<script src="https://other.example/z.js"></script><a href="https://mysite.com.evil.example/n.json">n</a>"#;
+        let files = [("index.html", page), ("wp-content/x.js", ""), ("wp-includes/y.js", ""), ("z.js", ""), ("n.json", "{}")];
+        assert_eq!(held_at("", &files), ["n.json", "z.js"]);
+        assert_eq!(held_at("", &[("index.html", r#"<base href="https://mysite.com/blog/"><script src="a.js"></script>"#), ("blog/a.js", ""), ("a.js", "")]), ["a.js"]);
+    }
+
+    #[test]
+    fn in_a_surface_the_site_s_host_reaches_only_under_its_folder_and_its_own_host_from_its_root() {
+        let page = r#"<script src="https://mysite.com/shop/app.js"></script><script src="https://mysite.com/lib.js"></script><script src="https://shop.mysite.com/s.js"></script>"#;
+        assert_eq!(held_at("shop", &[("index.html", page), ("app.js", ""), ("lib.js", ""), ("s.js", "")]), ["lib.js"]);
+    }
+
+    #[test]
+    fn finding_what_is_reached_stops_at_its_cost_and_says_so() {
+        // 300 pages in 300 folders share one script naming 300 files: each folder is handed to each file.
+        let mut files: Vec<(String, String)> = (0..300).map(|k| (format!("p{k}/index.html"), r#"<script src="/s.js"></script>"#.to_string())).collect();
+        files.push(("s.js".into(), (0..300).map(|k| format!("fetch(\"/b{k}.js\");")).collect()));
+        files.extend((0..300).map(|k| (format!("b{k}.js"), String::new())));
+        let (open, cut) = unreached(&files, "", &Hosts::default(), MAX_REACH_WORK);
+        assert!(!cut && open.is_empty(), "within the limit everything is reached");
+        let (held, cut) = unreached(&files, "", &Hosts::default(), 500);
+        assert!(cut && !held.is_empty(), "past the limit, what is left is held back and the wrap says so");
     }
 
     #[test]

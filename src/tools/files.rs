@@ -485,7 +485,7 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     if !end.is_empty() {
         crate::ends::taken_elsewhere(app, &sys.name, end)?;
     }
-    let wrapped = crate::wrap::prepare(end, &zip_bytes(&a.zip_base64)?)?;
+    let wrapped = crate::wrap::prepare(end, &zip_bytes(&a.zip_base64)?, &crate::wrap::Hosts::of(app, end))?;
     if wrapped.files.is_empty() {
         return Err(format!("这个项目里没有一个文件能放进来：{}", wrapped.report["skipped"]));
     }

@@ -83,7 +83,7 @@ fn where_a_wrap_spends_its_time() {
     let b64 = base64::engine::general_purpose::STANDARD.encode(&zip);
     println!("{:<48} {:>9.0} ms", "base64 of the zip (HTTP route)", ms(t));
     let t = Instant::now();
-    let w = cms_harness::wrap::prepare("", &zip).unwrap();
+    let w = cms_harness::wrap::prepare("", &zip, &Default::default()).unwrap();
     println!("{:<48} {:>9.0} ms  ({} files)", "wrap::prepare (unzip, base64, checks)", ms(t), w.files.len());
 
     let app = pooled_app();
