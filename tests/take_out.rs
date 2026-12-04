@@ -656,6 +656,8 @@ fn header<'a>(a: &'a Answer, name: &str) -> Option<&'a [u8]> {
 fn exchange_raw(port: u16, method: &str, path: &str, body: &[u8]) -> Answer {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // A server that stopped answering fails the test here instead of holding it for good.
+    s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
     write!(s, "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
     s.write_all(body).unwrap();
     let mut out = vec![];
@@ -679,10 +681,10 @@ fn exchange(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
 }
 
 /// The same asked of the harness.
-async fn in_harness(app: &cms_harness::Shared, method: &str, path: &str, body: &str) -> Answer {
+async fn in_harness(app: &cms_harness::Shared, method: &str, path: &str, body: &[u8]) -> Answer {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+    let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_vec())).unwrap();
     let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
     let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec())).collect();
@@ -931,10 +933,11 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     ok(&app, &b, "create_collection", json!({ "name": "shop", "title": "店", "single": true, "public_read": true, "fields": [{ "name": "name", "title": "名字", "type": "text" }], "note": "t" }));
     let files = [
         ("index.html", "<h1>店</h1>"),
-        ("_server/routes.json", r#"[{"method":"POST","path":"/api/pay","fn":"pay"},{"method":"GET","path":"/api/a","fn":"a"},{"method":"GET","path":"/api/echo/:id","fn":"echo"}]"#),
+        // The last route as a hand may write it: the harness reads past the spaces and the `.js`.
+        ("_server/routes.json", r#"[{"method":"POST","path":"/api/pay","fn":"pay"},{"method":"GET","path":"/api/a","fn":"a"},{"method":"GET","path":"/api/echo/:id","fn":"echo"},{"method":" get ","path":" /api/trim ","fn":" echo.js "}]"#),
         ("_server/_fn/echo.js", "export default (req) => ({ id: req.params.id })"),
         ("_server/_fn/pay.js", "export default () => { db.create('orders', { item: 'pay' }); return { paid: true }; }"),
-        ("_server/interface.md", "- POST /api/pay：付款\n- GET /api/a：二\n- GET /api/echo/:id：回声\n"),
+        ("_server/interface.md", "- POST /api/pay：付款\n- GET /api/a：二\n- GET /api/echo/:id：回声\n- GET /api/trim：回声\n"),
         ("_server/_fn/_shared.js", "export const three = () => 3;"),
         ("_fn/_lib.js", "export const two = () => 2;"),
         ("_server/_fn/a.js", "import { two } from '../../_fn/_lib.js';\nexport default () => ({ two: two() });"),
@@ -950,6 +953,11 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("_fn/all.js", "export default () => db.query('orders', { sort: 'id', limit: 100 }).items.map((o) => [o.id, o.item, o.note, o.qty])"),
         ("_fn/cycle.js", "export default () => { const a = db.create('orders', { item: 'x' }); db.delete('orders', a); return [a, db.create('orders', { item: 'y' })]; }"),
         ("_fn/make.js", "export default (req) => db.create(req.body.c, req.body.data)"),
+        // A module's own state: the harness makes the file afresh for every run.
+        ("_fn/counter.js", "let n = 0;\nexport default () => ++n;"),
+        ("_fn/undef.js", "export default () => reply(200, 'x', { headers: { 'Content-Type': 'text/plain', 'X-A': undefined } })"),
+        ("_fn/size.js", "export default (req) => [req.raw.length, req.body]"),
+        ("_fn/raw.js", "export default (req) => ({ body: req.body, raw: req.raw, bytes: [...req.bytes()] })"),
     ];
     for (path, content) in files {
         ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
@@ -963,6 +971,8 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     let dir = out("same-shape");
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
 
+    let big = "x".repeat(5 << 20);
+    let past = "x".repeat((1 << 20) + 1);
     // (method, address, body, whether the whole answer is compared: else only its status, as for a refusal)
     let asks: Vec<(&str, String, &str, bool)> = vec![
         ("GET", "/_fn/pay".into(), "", false),
@@ -981,6 +991,7 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("GET", "/api/a".into(), "", true),
         // A route takes its parts as data, decoded, a slash in them included.
         ("GET", "/api/echo/a%2Fb".into(), "", true),
+        ("GET", "/api/trim".into(), "", true),
         ("GET", "/office/_fn/b".into(), "", true),
         ("GET", "/_fn/str".into(), "", true),
         ("GET", "/_fn/hello".into(), "", true),
@@ -992,16 +1003,35 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("GET", "/_fn/cycle".into(), "", true),
         ("POST", "/_fn/make".into(), r#"{"c":"shop","data":{"name":"二"}}"#, true),
         ("POST", "/api/pay".into(), "{}", true),
+        ("GET", "/_fn/counter".into(), "", true),
+        ("GET", "/_fn/counter".into(), "", true),
+        ("GET", "/_fn/undef".into(), "", true),
+        // A function takes a body of up to 20 MB; any other address answers as it would without one.
+        ("POST", "/_fn/size".into(), &big, true),
+        ("POST", "/nothing".into(), &past, false),
+        ("POST", "/".into(), &past, false),
         ("GET", svg.clone(), "", true),
         // The same file reached another way never comes as a page of the site.
         ("GET", svg.replacen("/uploads/", "/uploads%2F", 1), "", false),
         ("GET", svg.replacen("/uploads/", "/UPLOADS/", 1), "", false),
-        ("GET", svg.replacen("/uploads/", "/x/..%2Fuploads/", 1), "", false),
+        // `ſ` is `s` to a Mac's disk.
+        ("GET", svg.replacen("/uploads/", "/upload%C5%BF/", 1), "", false),
         ("GET", "/_fn/all".into(), "", true),
+        // Last, as the harness's shield stops answering a client after a few of these: out of the folder, encoded
+        // once or twice, refused before anything looks at the address.
+        ("GET", "/_fn/..%2F..%2Fheld-back%2Fshop%2Fserver/x".into(), "", false),
+        ("GET", "/_fn/%2e%2e%2F%2e%2e%2Fheld-back/x".into(), "", false),
+        ("GET", "/_fn/%252e%252e%252f_server/x".into(), "", false),
+        ("GET", "/api/echo/..%2Fx".into(), "", false),
+        ("GET", svg.replacen("/uploads/", "/x/..%2Fuploads/", 1), "", false),
     ];
+    // A body that is not UTF-8 is no text: `req.body` is null and `req.raw` empty, its bytes as they came. Asked
+    // before the asks above, which end with what the shield stops answering after.
+    let (odd, bom) = (&[0xff, 0xfe, b'a'][..], "\u{feff}{}".as_bytes());
+    let raw = [in_harness(&app, "POST", "/_fn/raw", odd).await, in_harness(&app, "POST", "/_fn/raw", bom).await];
     let mut harness = vec![];
     for (method, path, body, _) in &asks {
-        harness.push(in_harness(&app, method, path, body).await);
+        harness.push(in_harness(&app, method, path, body.as_bytes()).await);
     }
     let said = |a: &Answer| format!("{} {:?} {}", a.0, a.1.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v))).collect::<Vec<_>>(), String::from_utf8_lossy(&a.2));
     let at = |path: &str| harness[asks.iter().position(|a| a.1 == path).unwrap()].clone();
@@ -1009,6 +1039,11 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     for refused in ["/_fn/pay", "/_fn/_jobs/tick", "/_fn/_lib", "/_server/_fn/pay", "/%2F_server/_fn/pay", "/_fn/%2F_jobs%2Ftick", "/_SERVER/_fn/pay"] {
         assert_eq!(at(refused).0, 404, "{refused}: {}", said(&at(refused)));
     }
+    for refused in ["/_fn/..%2F..%2Fheld-back%2Fshop%2Fserver/x", "/_fn/%2e%2e%2F%2e%2e%2Fheld-back/x", "/_fn/%252e%252e%252f_server/x", "/api/echo/..%2Fx"] {
+        assert_eq!(at(refused).0, 403, "{refused}: {}", said(&at(refused)));
+    }
+    let counted: Vec<_> = asks.iter().zip(&harness).filter(|(a, _)| a.1 == "/_fn/counter").map(|(_, h)| h.2.clone()).collect();
+    assert_eq!(counted, [b"1".to_vec(), b"1".to_vec()], "a module is made afresh for every run");
     assert_eq!(serde_json::from_slice::<Value>(&at("/api/a").2).unwrap(), json!({ "two": 2 }));
     assert_eq!(serde_json::from_slice::<Value>(&at("/office/_fn/b").2).unwrap(), json!({ "three": 3 }));
     assert_eq!(header(&at("/_fn/csv"), "content-disposition"), Some("attachment; filename=\"订单.csv\"".as_bytes()));
@@ -1030,11 +1065,6 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         let n = exchange_raw(server.port, method, path, body.as_bytes());
         let both = format!("{method} {path}\n  harness: {}\n  node:    {}", said(h), said(&n));
         assert!(!header(&n, "content-type").is_some_and(|t| t.starts_with(b"image/svg")), "{both}");
-        // The harness's shield refuses an address with `..` before anything looks at it (403); the shield stayed
-        // behind, and the README says so.
-        if path.contains("..") {
-            continue;
-        }
         assert_eq!(n.0, h.0, "{both}");
         if !whole {
             continue;
@@ -1047,6 +1077,11 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
             false => assert_eq!(n.2, h.2, "{both}"),
         }
     }
+    for (body, h) in [odd, bom].into_iter().zip(&raw) {
+        let n = exchange_raw(server.port, "POST", "/_fn/raw", body);
+        assert_eq!((n.0, serde_json::from_slice::<Value>(&n.2).ok()), (h.0, serde_json::from_slice::<Value>(&h.2).ok()), "harness: {}\nnode: {}", said(h), said(&n));
+    }
+    assert_eq!(serde_json::from_slice::<Value>(&raw[0].2).unwrap()["body"], Value::Null, "{}", said(&raw[0]));
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1089,7 +1124,7 @@ async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_
     assert_eq!((s, js.as_bytes()), (200, script));
     assert_eq!(exchange(shop, "GET", "/_fn/hi", ""), (200, "{\"end\":\"shop\"}".into()), "on its own address, `/_fn/<name>` is its own function");
     assert_eq!(exchange(shop, "GET", "/api/stock", ""), (200, "{\"stock\":3}".into()), "and the routes answer as its script writes them");
-    assert_eq!(exchange(shop, "GET", "/%2F..%2Foffice/_fn/b", "").0, 404, "another 端's function is not reached from here");
+    assert_eq!(exchange(shop, "GET", "/%2F..%2Foffice/_fn/b", "").0, 403, "another 端's function is not reached from here");
     let picture = exchange_raw(shop, "GET", &svg, b"");
     assert_eq!((picture.0, header(&picture, "content-disposition")), (200, Some(&b"attachment"[..])), "and the uploads, as the harness sent them");
     let moved = exchange_raw(server.port, "GET", "/shop/assets/app.js", b"");
@@ -1109,8 +1144,12 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     let files = [
         ("index.html", "<h1>店</h1>"),
         ("_server/server.json", r#"{"max_body_mb": 1, "run": {"time_ms": 1500}}"#),
-        ("_server/routes.json", r#"[{"method":"GET","path":"/api/quick","fn":"quick","time_ms":300}]"#),
-        ("_server/interface.md", "- GET /api/quick：快的\n"),
+        ("_server/routes.json", r#"[{"method":"GET","path":"/api/quick","fn":"quick","time_ms":300},{"method":"GET","path":"/api/spin","fn":"spin","time_ms":300}]"#),
+        ("_server/interface.md", "- GET /api/quick：快的\n- GET /api/spin：转圈\n"),
+        // A loop that never waits, as a visitor's input can make one: `?n=1` never reaches 0.
+        ("_server/_fn/spin.js", "export default (req) => { db.create('orders', { item: 'spin' }); let n = Number(req.query.n); while (n !== 0) n -= 2; return 'spun'; }"),
+        ("_fn/hog.js", "export default () => { db.create('orders', { item: 'hog' }); const a = []; while (true) a.push({ n: a.length, s: 'x'.repeat(64) + a.length }); }"),
+        ("_fn/long.js", "export default () => { db.create('orders', { item: 'long' }); let s = 'x'; while (true) s = s + s + s.length; }"),
         ("_server/_fn/quick.js", "export default async () => { db.create('orders', { item: 'quick' }); await new Promise((r) => setTimeout(r, 900)); return 'quick'; }"),
         ("_fn/slow.js", "export default async () => { await new Promise((r) => setTimeout(r, 900)); db.create('orders', { item: 'slow' }); return 'slow'; }"),
         ("_fn/hang.js", "export default () => { db.create('orders', { item: 'hang' }); return new Promise(() => {}); }"),
@@ -1137,10 +1176,16 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "and what comes after it is answered");
     assert_eq!(exchange(server.port, "GET", "/_fn/late", "").0, 500);
     assert_eq!(exchange(server.port, "GET", "/_fn/loose", ""), (200, "\"ok\"".to_string()), "a rejection nobody awaits does not end the process");
+    let started = std::time::Instant::now();
+    assert_eq!(exchange(server.port, "GET", "/api/spin?n=1", "").0, 500, "a run that never waits is stopped at its time too");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(exchange(server.port, "GET", "/api/spin?n=4", ""), (200, "\"spun\"".to_string()), "and the next run has the database");
+    assert_eq!(exchange(server.port, "GET", "/_fn/hog", "").0, 500, "a run that fills its memory is stopped");
+    assert_eq!(exchange(server.port, "GET", "/_fn/long", "").0, 500, "a text that grows past it too");
     std::thread::sleep(std::time::Duration::from_millis(2000));
     let (s, items) = exchange(server.port, "GET", "/_fn/count", "");
-    assert_eq!((s, serde_json::from_str::<Value>(&items).unwrap()), (200, json!(["slow"])), "what a stopped run wrote, before or after, is not kept");
-    assert_eq!(exchange_raw(server.port, "POST", "/nothing-here", &vec![b'x'; 2 << 20]).0, 413, "a body over the limit is refused before routing");
+    assert_eq!((s, serde_json::from_str::<Value>(&items).unwrap()), (200, json!(["spin", "slow"])), "what a stopped run wrote, before or after, is not kept");
+    assert_eq!(exchange_raw(server.port, "POST", "/_fn/count", &vec![b'x'; 2 << 20]).0, 413, "a body over the limit is refused before it runs");
     assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "still up");
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
@@ -1167,7 +1212,7 @@ async fn nothing_of_a_held_back_file_is_printed_into_the_documents() {
     }
     if has_node("nothing_of_a_held_back_file_is_printed_into_the_documents") {
         let server = Standalone::start(&dir);
-        assert_eq!(exchange(server.port, "GET", "/_fn/..%2F..%2Fheld-back%2Fshop%2Fserver/x", "").0, 404, "nor run by the back end");
+        assert_eq!(exchange(server.port, "GET", "/_fn/..%2F..%2Fheld-back%2Fshop%2Fserver/x", "").0, 403, "nor run by the back end");
         drop(server);
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -1368,6 +1413,160 @@ async fn a_page_that_came_in_as_it_was_goes_out_with_its_hand_edits_and_their_pi
     let picture = out_page.split("src=\"/uploads/").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| panic!("{out_page}"));
     assert!(dir.join("site/uploads").join(picture).is_file(), "and the picture it names: {picture}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a function writes is checked in Node as the harness checks it: a value the harness takes is kept the same
+/// in both, one it refuses fails the run in both. Rich text with markup, which the harness cleans and Node has
+/// nothing to clean with, is refused in Node: never kept as sent.
+#[tokio::test]
+async fn the_standalone_back_end_checks_what_a_function_writes_as_the_harness_does() {
+    if !has_node("the_standalone_back_end_checks_what_a_function_writes_as_the_harness_does") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "tags", "title": "标签", "fields": [{ "name": "name", "title": "名", "type": "text" }], "note": "t" }));
+    let fields = json!([
+        { "name": "t", "title": "文", "type": "text" },
+        { "name": "r", "title": "富", "type": "richtext" },
+        { "name": "n", "title": "数", "type": "number" },
+        { "name": "b", "title": "是", "type": "boolean" },
+        { "name": "d", "title": "日", "type": "date" },
+        { "name": "s", "title": "选", "type": "select", "options": ["a", "b"] },
+        { "name": "ms", "title": "多选", "type": "select", "options": ["a", "b"], "multiple": true },
+        { "name": "m", "title": "图", "type": "media" },
+        { "name": "mm", "title": "多图", "type": "media", "multiple": true },
+        { "name": "rel", "title": "标签", "type": "relation", "target": "tags" },
+        { "name": "k", "title": "默认", "type": "text", "default": "本来" },
+    ]);
+    ok(&app, &b, "create_collection", json!({ "name": "things", "title": "东西", "fields": fields, "note": "t" }));
+    let needs = json!([{ "name": "x", "title": "必", "type": "text", "required": true }, { "name": "y", "title": "必有默认", "type": "select", "options": ["a"], "required": true, "default": "a" }]);
+    ok(&app, &b, "create_collection", json!({ "name": "needs", "title": "必填", "fields": needs, "note": "t" }));
+    let put = "export default (req) => { const id = db.create(req.body.c, req.body.data); const o = db.get(req.body.c, id); for (const k of Object.keys(o)) if (k === 'id' || k.startsWith('_')) delete o[k]; return o; }";
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/put.js", "content": put, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/edit.js", "content": "export default (req) => { db.update('things', req.body.id, req.body.data); const o = db.get('things', req.body.id); return [o.t, o.r, o.s]; }", "note": "t" }));
+    let tag = ok(&app, &b, "create_record", json!({ "collection": "tags", "data": { "name": "鼓" }, "note": "t" }))["id"].as_i64().unwrap();
+    let old = ok(&app, &b, "create_record", json!({ "collection": "things", "data": { "t": "旧", "r": "<p>旧的</p>", "s": "a" }, "note": "t" }))["id"].as_i64().unwrap();
+    publish_all(&app);
+    let pic = cms_harness::media::store_file(&app.site(), "a.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+    let dir = out("values");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+
+    // (what is written, what the harness answers: 200 and the same in Node, 500 in both, or 0: rich text the harness
+    // cleaned, refused in Node)
+    let wide = "😀".repeat(100_000);
+    let thing = |data: Value| json!({ "c": "things", "data": data });
+    let rows: Vec<(&str, Value, u16)> = vec![
+        ("put", thing(json!({ "t": "  前后有空格  ", "n": 3.5, "b": false, "d": "2024-02-29", "s": "a", "ms": ["a", "b"] })), 200),
+        ("put", thing(json!({ "t": wide, "d": "2025-02-28T23:59:59Z" })), 200),
+        ("put", thing(json!({ "r": "plain 中文" })), 200),
+        ("put", thing(json!({ "r": "  lead and trail  " })), 200),
+        ("put", thing(json!({ "r": "a\tb\nc\u{c}d\u{1}e" })), 200),
+        ("put", thing(json!({ "r": "\"双\" '单' \u{feff}bom 行\u{2028}分" })), 200),
+        ("put", thing(json!({ "r": "", "k": "给了" })), 200),
+        ("put", thing(json!({ "r": null })), 200),
+        ("put", thing(json!({ "m": pic, "mm": [pic, pic], "rel": tag })), 200),
+        ("put", thing(json!({ "m": format!("{pic}?w=640") })), 200),
+        ("put", thing(json!({ "m": "https://example.com/a.png" })), 200),
+        ("put", thing(json!({ "t": 3 })), 500),
+        ("put", thing(json!({ "t": "a\u{0}b" })), 500),
+        ("put", thing(json!({ "t": format!("{wide}x") })), 500),
+        ("put", thing(json!({ "r": 5 })), 500),
+        ("put", thing(json!({ "n": "3" })), 500),
+        ("put", thing(json!({ "b": 1 })), 500),
+        ("put", thing(json!({ "d": "2025-02-30" })), 500),
+        ("put", thing(json!({ "d": "2025-2-28" })), 500),
+        ("put", thing(json!({ "d": "2025-02-28T24:00:00Z" })), 500),
+        ("put", thing(json!({ "d": "2025-02-28 10:00:00Z" })), 500),
+        ("put", thing(json!({ "s": "c" })), 500),
+        ("put", thing(json!({ "ms": ["a", "a"] })), 500),
+        ("put", thing(json!({ "ms": "a" })), 500),
+        ("put", thing(json!({ "m": "/uploads/0123456789abcdef0123456789abcdef.svg" })), 500),
+        ("put", thing(json!({ "m": "/uploads/../x.svg" })), 500),
+        ("put", thing(json!({ "m": "/elsewhere/a.svg" })), 500),
+        ("put", thing(json!({ "rel": 0 })), 500),
+        ("put", thing(json!({ "rel": 999_999 })), 500),
+        ("put", thing(json!({ "rel": tag.to_string() })), 500),
+        ("put", thing(json!({ "nope": 1 })), 500),
+        ("put", json!({ "c": "needs", "data": {} }), 500),
+        ("put", json!({ "c": "needs", "data": { "x": "" } }), 500),
+        ("put", json!({ "c": "needs", "data": { "x": "有" } }), 200),
+        ("put", thing(json!({ "r": "<p>hi</p>" })), 0),
+        ("put", thing(json!({ "r": "a & b" })), 0),
+        ("put", thing(json!({ "r": "1 > 0" })), 0),
+        ("put", thing(json!({ "r": "x<script>alert(1)</script>" })), 0),
+        ("put", thing(json!({ "r": "a\r\nb" })), 0),
+        ("put", thing(json!({ "r": "不\u{a0}断" })), 0),
+        // What a record already holds is not refused when another field changes.
+        ("edit", json!({ "id": old, "data": { "t": "新" } }), 200),
+        ("edit", json!({ "id": old, "data": { "s": "z" } }), 500),
+        ("edit", json!({ "id": old, "data": { "r": "<b>x</b>" } }), 0),
+    ];
+    let mut harness = vec![];
+    for (f, body, _) in &rows {
+        harness.push(in_harness(&app, "POST", &format!("/_fn/{f}"), body.to_string().as_bytes()).await);
+    }
+    let server = Standalone::start(&dir);
+    for ((f, body, want), h) in rows.iter().zip(&harness) {
+        let n = exchange_raw(server.port, "POST", &format!("/_fn/{f}"), body.to_string().as_bytes());
+        let (hv, nv) = (serde_json::from_slice::<Value>(&h.2).ok(), serde_json::from_slice::<Value>(&n.2).ok());
+        let both = format!("{f} {}\n  harness: {} {hv:?}\n  node:    {} {nv:?}", body.to_string().chars().take(200).collect::<String>(), h.0, n.0);
+        match want {
+            0 => {
+                assert_eq!(h.0, 200, "{both}");
+                assert_eq!(n.0, 500, "{both}");
+            }
+            _ => {
+                assert_eq!((h.0, n.0), (*want, *want), "{both}");
+                assert_eq!(nv, hv, "{both}");
+            }
+        }
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A port it cannot listen on ends it, and it says which: never half up, with the site answering and an end not.
+#[tokio::test]
+async fn the_standalone_back_end_ends_when_it_cannot_listen_and_says_where() {
+    use std::io::Read;
+    if !has_node("the_standalone_back_end_ends_when_it_cannot_listen_and_says_where") {
+        return;
+    }
+    let app = app();
+    ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "title": "店", "zip_base64": zip_of(&[("index.html", b"<h1>shop</h1>")]), "note": "t" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("taken-port");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let mut child = std::process::Command::new("node")
+        .arg(dir.join("standalone/server.mjs"))
+        .arg(port.to_string())
+        .current_dir(std::env::temp_dir())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ended = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = child.kill();
+    let mut said = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    let _ = child.wait();
+    drop(taken);
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(ended.is_some_and(|s| !s.success()), "it ends, as a failure: {ended:?} {said}");
+    assert!(said.contains(&format!(":{port}")), "and says which address: {said}");
 }
 
 /// The command line's own target is a bare name in the folder it runs in: what a stopped take-out left beside it is

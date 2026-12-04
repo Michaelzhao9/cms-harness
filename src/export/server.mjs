@@ -17,15 +17,21 @@
 //   and a module (a name, or a folder below `_fn`, beginning with `_`) have none of their own.
 // - One run is one transaction over both files, undone when the run throws, replies with a status of 400 or more,
 //   gives an answer that cannot be sent (checked as the harness checks it), or runs past its time. Runs go one at a
-//   time.
+//   time, each in a worker thread of its own (a few are started ahead), so a function file is loaded afresh for every
+//   run, as in the harness.
 //
 // Its guards, at the top of the file: what `back-end/_server/server.json` says, else the harness's own defaults.
-// - `TIME_MS` (a route's `time_ms` for its function): a run still going then is undone and answered 500, and what
-//   it does after is refused. A run that loops without ever waiting cannot be stopped: it holds the one thread, and
-//   every request after it waits until the server is restarted. A run's memory is not limited (the harness gives
-//   one 32 MB).
-// - `MAX_BODY`: a larger request body is answered 413, before anything else is looked at.
-// - A failure nobody waits for (a rejected promise no one awaits) is logged; it does not end the server.
+// - `TIME_MS` (a route's `time_ms` for its function): a run still going then is stopped, whatever it is doing (a
+//   loop that never waits included), undone and answered 500.
+// - `MEMORY_MB`: a run's script gets the harness's 32 MB (one more in a worker started ahead), and six times its
+//   request body more, as in the harness; one that needs more is stopped and answered 500.
+//   Byte buffers (`ArrayBuffer`, `Buffer`) are kept outside that limit in Node: only the time limit stops them.
+// - `MAX_BODY`: a function takes a request body up to it; a larger one is answered 413. Elsewhere a body is read to
+//   its end and dropped, as the harness does not look at it.
+// - An address that climbs out of its folder (`../`, encoded once or twice) is refused (403), as the harness's
+//   shield refuses it.
+// - A failure nobody waits for (a rejected promise no one awaits) is logged; it does not end the run.
+// - A port it cannot listen on ends it, saying which.
 //
 // What it does not do (each throws, or is said below):
 // - Members: no sign-in, no `members.*`, every 端 open to anyone (`INTERFACE.md` says who the harness let in): it
@@ -34,25 +40,28 @@
 // - `signal` is dropped (there are no event streams or sockets here: their routes answer 501), `notify` is logged.
 // - `files.*`, `waits.*`, `ai.*`, `secrets.*`, `services.*`, `qr.svg`: the services and secrets stayed with the
 //   harness (`system.json` names them).
-// - Timers and routines do not run. Data-call limits are not enforced. The harness's shield (limits per client, refusing
-//   requests shaped like an attack, crawlers taking pages in bulk) stayed with the harness.
+// - Timers and routines do not run. Data-call limits are not enforced. The rest of the harness's shield (limits per
+//   client, refusing other requests shaped like an attack, crawlers taking pages in bulk) stayed with the harness.
 // - `db.*`: filters `eq ne gt gte lt lte in null contains`, `sort`, `limit`, `offset`, `total`; no `search`, no
-//   `aggregate`, no access rules (`RULES.md`), no slugs for new records, no check of the values written (type,
-//   options, relations, picture paths) and no cleaning of rich text: what a function writes is kept as sent, a
-//   `<script>` in rich text included. No uniqueness checks, and a filter or sort on a field without an index is not
-//   refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as
-//   in the harness.
+//   `aggregate`, no access rules (`RULES.md`), no slugs for new records. What a function writes is checked as the
+//   harness checks it (type, options, dates, required fields, defaults, relations, picture paths and that the file
+//   is there); a unique field is held by its UNIQUE index in `data/collections.db`. Rich text is kept only as plain
+//   text: one with markup (`<`, `>`, `&`, a carriage return, a no-break space) fails the run, as there is nothing
+//   here to clean it with as the harness does. A filter or sort on a field without an index is not refused
+//   (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as in the
+//   harness.
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; `sql(…)` runs
 //   the first statement of its text and ignores what follows a `;`; a function's script also sees Node's globals.
+//   On the site's port `/<端>/…` is sent to `http://<host>:<its port>/`: behind a proxy that opens one port, have
+//   the proxy send each 端's address to its port.
 // - TypeScript functions need Node 22.18 or later (it strips the types).
 
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { DatabaseSync } from 'node:sqlite';
+import { Worker, isMainThread, parentPort } from 'node:worker_threads';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -67,6 +76,7 @@ const SYSTEM = readJson(path.join(ROOT, 'system.json'), {});
 // The guards: how long one run may take (the harness's default is 500 ms), and the largest request body (20 MB;
 // `max_body_mb` may raise it to 512).
 const TIME_MS = Number(SETTINGS.run?.time_ms) > 0 ? Number(SETTINGS.run.time_ms) : 500;
+const MEMORY_MB = 32;
 const MAX_BODY = Math.round((Number(SETTINGS.max_body_mb) > 0 ? Math.min(Number(SETTINGS.max_body_mb), 512) : 20) * 1048576);
 // What the harness sends an upload as, by its extension (filled in by the take-out).
 const UPLOADS = {};
@@ -82,31 +92,26 @@ const DEFAULTS = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'stri
 const isFile = (f) => { try { return fs.statSync(f).isFile(); } catch { return false; } };
 const isDir = (f) => { try { return fs.statSync(f).isDirectory(); } catch { return false; } };
 
-// One connection: the system's own tables in `main`, the collections attached as `content`.
-const appDb = path.join(ROOT, 'data', 'app.db');
-const db = new DatabaseSync(fs.existsSync(appDb) ? appDb : ':memory:');
-const contentDb = path.join(ROOT, 'data', 'collections.db');
-if (fs.existsSync(contentDb)) db.exec(`ATTACH DATABASE '${contentDb.replaceAll("'", "''")}' AS content`);
+// The routes as the harness reads them: method, path and function name trimmed, `.js` after the name dropped.
+const trimmed = (v) => (typeof v === 'string' ? v.trim() : '');
+const routes = readJson(path.join(BACK, '_server', 'routes.json'), []).map((r) => ({
+  ...r, method: (typeof r.method === 'string' ? r.method : 'GET').trim().toUpperCase(), path: trimmed(r.path), fn: trimmed(r.fn).replace(/(\.js)+$/, ''),
+}));
+// In a run's worker: one connection, the system's own tables in `main`, the collections attached as `content`;
+// the collections' definitions.
+let db, defs;
 // Every integer read exactly, then given as a number: one past 2^53 as the nearest, as the harness's engine gives it.
 const prep = (text) => { const st = db.prepare(text); st.setReadBigInts(true); return st; };
 const num = (v) => (typeof v === 'bigint' ? Number(v) : v);
-const defs = new Map();
-try {
-  for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
-} catch {}
-const routes = readJson(path.join(BACK, '_server', 'routes.json'), []);
 
 const q = (name) => `"${String(name).replaceAll('"', '""')}"`;
 const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const unsupported = (what) => () => { throw new Error(`standalone/server.mjs 不提供 ${what}：见这个文件的开头。`); };
 
-// The run making a call. One that is over (stopped at its time, or a promise of it waking later) is refused: what it
-// does then would land in another run's transaction.
-const runs = new AsyncLocalStorage();
+// A call after the run's answer is decided (a promise of it waking later) is refused: it would not be undone.
+let over = false;
 function live() {
-  const run = runs.getStore();
-  if (!run || run.over) throw new Error('这次运行已经结束了：它后来做的事都不算。');
-  return run;
+  if (over) throw new Error('这次运行已经结束了：它后来做的事都不算。');
 }
 
 // A value as SQLite takes it: true and false as 1 and 0, a list or an object as its JSON.
@@ -211,17 +216,79 @@ function where(d, filter, args) {
   }
   return parts.length ? `WHERE ${parts.join(' AND ')}` : '';
 }
-function columns(d, data, old) {
-  const out = {};
-  for (const [k, v] of Object.entries(data ?? {})) {
-    if (!d.fields.some((f) => f.name === k)) throw new Error(`集合“${d.name}”没有字段“${k}”。`);
-    out[k] = param(v);
-  }
-  for (const f of d.fields) {
-    const v = f.name in out ? out[f.name] : old?.[f.name];
-    if (f.required && (v === null || v === undefined || v === '')) throw new Error(`“${f.title || f.name}”必须填写。`);
+// One value checked as the harness checks it (`schema::check_value`). Rich text only as plain text, which the
+// harness keeps as it is; `kept`, a value the record already holds, is not refused for its markup.
+const MAX_TEXT = 100_000, MAX_RICHTEXT = 1_000_000, MAX_ITEMS = 1000;
+const chars = (s) => { let n = 0; for (const _ of s) n++; return n; };
+function validDate(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(T(\d{2}):(\d{2}):(\d{2})Z)?$/.exec(s);
+  if (!m) return false;
+  const y = Number(m[1]), leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][Number(m[2]) - 1];
+  return Boolean(days) && Number(m[3]) >= 1 && Number(m[3]) <= days && (!m[4] || (Number(m[5]) < 24 && Number(m[6]) < 60 && Number(m[7]) < 60));
+}
+function checked(f, value, kept) {
+  if (value === null) return null;
+  const bad = (v, why) => new Error(`字段“${f.name}”的值 ${String(JSON.stringify(v)).slice(0, 50)} 不合法：${why}`);
+  const one = (v) => {
+    const s = typeof v === 'string' ? v : null;
+    if (s?.includes('\0')) throw bad(v, '文字里不能有空字符（U+0000），请去掉它。');
+    const is = {
+      text: s !== null && chars(s) <= MAX_TEXT,
+      richtext: s !== null && chars(s) <= MAX_RICHTEXT && (kept || !/[<>&\r\u00a0]/.test(s)),
+      number: typeof v === 'number' && Number.isFinite(v),
+      boolean: typeof v === 'boolean',
+      date: s !== null && validDate(s),
+      select: s !== null && (f.options ?? []).includes(s),
+      media: s !== null && ((s.startsWith('/uploads/') && !s.includes('..')) || s.startsWith('http://') || s.startsWith('https://')),
+      relation: Number.isInteger(v) && v > 0,
+    }[f.type];
+    if (is === false) throw bad(v, f.type === 'richtext' && s !== null ? '富文本里有标记（<、>、&、回车、不换行空格）：harness 会清理它，standalone/server.mjs 没有清理的办法，只收纯文字。' : `不是“${f.type}”字段能存的值（HOST-API.md 说每种字段收什么）。`);
+    return v;
+  };
+  if (!f.multiple) return one(value);
+  if (!Array.isArray(value)) throw bad(value, '多值字段必须是数组。');
+  if (value.length > MAX_ITEMS) throw bad(value, `数组有 ${value.length} 个元素，超过上限 ${MAX_ITEMS}。`);
+  const out = [];
+  for (const it of value) {
+    one(it);
+    if (f.type !== 'media' && out.includes(it)) throw bad(value, `数组里有重复的元素 ${JSON.stringify(it)}。`);
+    out.push(it);
   }
   return out;
+}
+const empty = (v) => v === null || v === '' || (Array.isArray(v) && !v.length);
+// What `given` makes of a record (`old`, the record as it is, for an update), checked as the harness checks a
+// function's write (`schema::normalize`, the defaults, the picture files, the relations): the columns to write.
+function columns(d, given, old) {
+  // What a script passes reaches the harness as JSON: `undefined` left out, `NaN` as null.
+  const data = given === undefined ? null : JSON.parse(JSON.stringify(given));
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) throw new Error('要写入的内容必须是 JSON 对象：请传入形如 {"字段名": 值} 的对象。');
+  for (const k of Object.keys(data)) if (!d.fields.some((f) => f.name === k)) throw new Error(`集合“${d.name}”没有字段“${k}”。`);
+  const out = {}, doc = {};
+  for (const f of d.fields) {
+    const v = f.name in data ? checked(f, data[f.name]) : old ? checked(f, old[f.name], true) : undefined;
+    const none = f.default === undefined || f.default === null;
+    if (f.required && (v === undefined ? none : empty(v))) throw new Error(`字段“${f.name}”是必填的：请提供一个非空的值。`);
+    if (f.name in data) out[f.name] = v;
+    else if (!old && !none) out[f.name] = checked(f, f.default);
+    doc[f.name] = f.name in out ? out[f.name] : v;
+  }
+  for (const f of d.fields) {
+    for (const p of [data[f.name]].flat()) {
+      if (f.type !== 'media' || typeof p !== 'string' || !p.startsWith(UPLOAD_URL)) continue;
+      // A width asked for after the name (`?w=640`) is still that file; `m/` is a member's own.
+      const name = p.slice(UPLOAD_URL.length).split(/[?#]/)[0];
+      const [dir, own] = name.startsWith('m/') ? [path.join(ROOT, 'data', 'member-files'), name.slice(2)] : [path.join(SITE, ...UPLOAD_URL.split('/').filter(Boolean)), name];
+      const m = /^[0-9a-f]{32}\.(.+)$/.exec(own);
+      if (!m || !Object.hasOwn(UPLOADS, m[1]) || !isFile(path.join(dir, own))) throw new Error(`字段“${f.name}”里的 ${p} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。`);
+    }
+    for (const id of [doc[f.name]].flat()) {
+      if (f.type !== 'relation' || id === null || id === undefined) continue;
+      if (!defs.has(f.target) || !prep(`SELECT 1 FROM content.${q(f.target)} WHERE id = ?`).get(id)) throw new Error(`“${f.title}”选的内容不存在。`);
+    }
+  }
+  return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, param(v)]));
 }
 const count = (collection, filter = '', args = []) => num(prep(`SELECT count(*) AS n FROM content.${q(collection)} ${filter}`).get(...args).n);
 const dbApi = Object.freeze({
@@ -254,7 +321,6 @@ const dbApi = Object.freeze({
     if (d.single && (list.length > 1 || count(collection) > 0)) throw new Error(`集合“${collection}”是单例集合，只能有一条记录：已经有了就用 db.update 改它。`);
     const one = (item) => {
       const cols = columns(d, item);
-      for (const f of d.fields) if (!(f.name in cols) && f.default !== undefined && f.default !== null) cols[f.name] = param(f.default);
       // The harness numbers every collection's records as one, never giving a number twice (`_ids`).
       const id = num(prep('UPDATE content._ids SET next = next + 1 RETURNING next - 1 AS id').get().id);
       const names = ['id', ...Object.keys(cols), '_owner', '_version', '_submitted_at', '_updated_at'];
@@ -269,7 +335,7 @@ const dbApi = Object.freeze({
     const old = prep(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id));
     if (!old) throw new Error(`集合“${collection}”里没有线上的记录 ${id}。`);
     if (opts?.version !== undefined && opts?.version !== null && Number(opts.version) !== Number(old._version)) throw new Error(`记录 ${id} 已经被别人改过了（现在是第 ${old._version} 版）：重新读一次再改。`);
-    const cols = columns(d, data, old);
+    const cols = columns(d, data, record(d, old));
     const sets = [...Object.keys(cols).map((c) => `${q(c)} = ?`), '_version = _version + 1', '_updated_at = ?'];
     prep(`UPDATE content.${q(collection)} SET ${sets.join(', ')} WHERE id = ?`).run(...Object.values(cols), now(), Number(id));
     return Number(id);
@@ -284,42 +350,42 @@ const dbApi = Object.freeze({
 
 // The host API, as globals, before any function file is loaded (HOST-API.md).
 const replies = new WeakSet();
-Object.assign(globalThis, {
-  db: dbApi,
-  sql,
-  reply: (status, body, options) => { const r = { status, body, headers: options?.headers ?? null }; replies.add(r); return r; },
-  signal: () => null,
-  notify: (text) => console.log(`[notify] ${text}`),
-  members: new Proxy({}, { get: (_, name) => unsupported(`members.${String(name)}`) }),
-  files: Object.freeze({ text: unsupported('files.text'), save: unsupported('files.save') }),
-  waits: Object.freeze({ set: unsupported('waits.set'), stop: unsupported('waits.stop'), get: unsupported('waits.get') }),
-  ai: Object.freeze({ say: unsupported('ai.say'), decide: unsupported('ai.decide'), stop: unsupported('ai.stop'), reset: unsupported('ai.reset') }),
-  secrets: Object.freeze({ get: unsupported('secrets.get'), set: unsupported('secrets.set') }),
-  services: Object.freeze({ call: unsupported('services.call'), hmac: unsupported('services.hmac'), sign: unsupported('services.sign'), verify: unsupported('services.verify') }),
-  qr: Object.freeze({ svg: unsupported('qr.svg') }),
-});
-Object.defineProperty(globalThis, 'crypto', {
-  configurable: true,
-  value: Object.freeze({
-    randomUUID: () => crypto.randomUUID(),
-    random: (n) => crypto.randomBytes(n).toString('hex'),
-    sha256: (text) => crypto.createHash('sha256').update(String(text)).digest('hex'),
-    hmac: (key, text) => crypto.createHmac('sha256', String(key)).update(String(text)).digest('hex'),
-    equal: (a, b) => {
-      const h = (s) => crypto.createHash('sha256').update(String(s)).digest();
-      return crypto.timingSafeEqual(h(a), h(b));
-    },
-  }),
-});
-process.on('unhandledRejection', (e) => console.error('一个没有人等的 Promise 失败了：', e));
-process.on('uncaughtException', (e) => console.error('出错了：', e));
+function host() {
+  Object.assign(globalThis, {
+    db: dbApi,
+    sql,
+    reply: (status, body, options) => { const r = { status, body, headers: options?.headers ?? null }; replies.add(r); return r; },
+    signal: () => null,
+    notify: (text) => console.log(`[notify] ${text}`),
+    members: new Proxy({}, { get: (_, name) => unsupported(`members.${String(name)}`) }),
+    files: Object.freeze({ text: unsupported('files.text'), save: unsupported('files.save') }),
+    waits: Object.freeze({ set: unsupported('waits.set'), stop: unsupported('waits.stop'), get: unsupported('waits.get') }),
+    ai: Object.freeze({ say: unsupported('ai.say'), decide: unsupported('ai.decide'), stop: unsupported('ai.stop'), reset: unsupported('ai.reset') }),
+    secrets: Object.freeze({ get: unsupported('secrets.get'), set: unsupported('secrets.set') }),
+    services: Object.freeze({ call: unsupported('services.call'), hmac: unsupported('services.hmac'), sign: unsupported('services.sign'), verify: unsupported('services.verify') }),
+    qr: Object.freeze({ svg: unsupported('qr.svg') }),
+  });
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: Object.freeze({
+      randomUUID: () => crypto.randomUUID(),
+      random: (n) => crypto.randomBytes(n).toString('hex'),
+      sha256: (text) => crypto.createHash('sha256').update(String(text)).digest('hex'),
+      hmac: (key, text) => crypto.createHmac('sha256', String(key)).update(String(text)).digest('hex'),
+      equal: (a, b) => {
+        const h = (s) => crypto.createHash('sha256').update(String(s)).digest();
+        return crypto.timingSafeEqual(h(a), h(b));
+      },
+    }),
+  });
+}
 
 const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
 // A route of routes.json that answers `method` at `address`, as the front end asked it.
 function route(method, address) {
   const asked = address.split('/').filter(Boolean);
   for (const r of routes) {
-    const m = (r.method || 'GET').toUpperCase();
+    const m = r.method;
     if (!(m === '*' || m === method || (method === 'HEAD' && m === 'GET'))) continue;
     const pattern = r.path.split('/').filter(Boolean), found = {};
     let ok = true;
@@ -346,11 +412,10 @@ function fnFile(segs) {
   }
   return null;
 }
-// A route's function as the harness reads it: `"fn": "a.js"` is `a`, in the back end's folder.
-const bare = (name) => String(name).trim().replace(/\.js$/, '');
+// A route's function, in the back end's folder.
 function code(name) {
   for (const ext of EXTS) {
-    const file = path.join(BACK, '_server', '_fn', bare(name) + ext);
+    const file = path.join(BACK, '_server', '_fn', name + ext);
     if (isFile(file)) return file;
   }
   throw new Error(`back-end/_server/_fn/ 里没有函数 ${name}。`);
@@ -370,6 +435,8 @@ function answerOf(out) {
   if (given !== null && given !== undefined && (typeof given !== 'object' || Array.isArray(given))) throw new Error('reply 的第三个参数是 { headers: { "Content-Type": "text/plain" } }。');
   const headers = {};
   for (const [raw, value] of Object.entries(given ?? {})) {
+    // Left out, as on its way to the harness as JSON.
+    if (value === undefined) continue;
     const name = raw.toLowerCase();
     if (FRAMING.includes(name)) throw new Error(`reply 不能设 ${name}：回答怎么在连接上分段是服务器的事。`);
     if (!TOKEN.test(name)) throw new Error(`“${name}”不是一个能用的头名字。`);
@@ -405,27 +472,86 @@ function answerOf(out) {
   return { status, headers, bytes };
 }
 
-async function call(file, req, timeMs) {
-  const run = { over: false };
+// A worker for one run, started ahead: it opens the databases, then waits for its run. Starting one takes tens of
+// milliseconds, so a few wait ready; each still runs one function file once, so the file is made afresh every run.
+// ponytail: 4 kept ready, for about 100 runs a second (README.md); a warm worker running many runs would be faster,
+// and would keep a function file's state from one run to the next, which the harness never does.
+const SPARES = 4;
+// Room for a request body of up to 1/6 MB with them (below); a run with a larger body starts a worker of its own.
+const SPARE_MB = MEMORY_MB + 1;
+const spares = [];
+function worker(memory) {
+  const w = new Worker(new URL(import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: memory } });
+  w.on('error', (e) => console.error('一次运行出错了：', e));
+  return { w, ready: new Promise((done) => w.once('message', done)), gone: new Promise((done) => w.once('exit', done)) };
+}
+const fill = () => { while (spares.length < SPARES) spares.push(worker(SPARE_MB)); };
+
+// One run, in a worker of its own: `answered`, its answer, or null when it failed or was stopped (at its time, or
+// past its memory); `gone`, when the worker is gone, and its transaction with it: the next run starts after that.
+function call(file, req, bytes, timeMs) {
+  // The harness's room for a run: its own, and the request's body six times over (as text, parsed, as bytes).
+  const memory = MEMORY_MB + Math.ceil((6 * bytes.length) / 1048576);
+  const { w, ready, gone } = memory <= SPARE_MB && spares.length ? spares.shift() : worker(memory);
+  // Who decides first: the run finishing (1) or its time running out (2). Neither undoes the other.
+  const turn = new Int32Array(new SharedArrayBuffer(4));
   let timer;
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const out = await runs.run(run, async () => {
-      const handler = (await import(pathToFileURL(file).href)).default;
-      if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
-      const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error(`运行超过了 ${timeMs} 毫秒。`)), timeMs); });
-      return Promise.race([handler(req), late]);
+  const answered = new Promise((done) => {
+    ready.then(() => {
+      w.on('message', (m) => {
+        done(m);
+        w.terminate();
+      });
+      w.postMessage({ file, req, bytes, turn });
+      timer = setTimeout(() => {
+        if (Atomics.compareExchange(turn, 0, 0, 2) !== 0) return;
+        console.error(`${path.relative(ROOT, file)}：运行超过了 ${timeMs} 毫秒，停下了。`);
+        w.terminate();
+      }, timeMs);
     });
-    const answer = answerOf(out);
-    db.exec(answer.status >= 400 ? 'ROLLBACK' : 'COMMIT');
-    return answer;
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  } finally {
-    run.over = true;
+    gone.then(() => done(null));
+  });
+  // The next worker is started once this run is over, not while it runs.
+  gone.then(() => {
     clearTimeout(timer);
+    fill();
+  });
+  return { answered, gone };
+}
+
+// The worker's side of `call`.
+async function runOne() {
+  // node:sqlite says once per thread that it is new; a line in the log for every run says nothing.
+  const warn = process.emitWarning;
+  process.emitWarning = () => {};
+  const { DatabaseSync } = await import('node:sqlite');
+  process.emitWarning = warn;
+  const appDb = path.join(ROOT, 'data', 'app.db'), contentDb = path.join(ROOT, 'data', 'collections.db');
+  db = new DatabaseSync(fs.existsSync(appDb) ? appDb : ':memory:');
+  db.exec('PRAGMA busy_timeout = 5000');
+  if (fs.existsSync(contentDb)) db.exec(`ATTACH DATABASE '${contentDb.replaceAll("'", "''")}' AS content`);
+  defs = new Map();
+  try {
+    for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
+  } catch {}
+  host();
+  process.on('unhandledRejection', (e) => console.error('一个没有人等的 Promise 失败了：', e));
+  const run = new Promise((done) => parentPort.once('message', done));
+  parentPort.postMessage('ready');
+  const { file, req, bytes, turn } = await run;
+  db.exec('BEGIN IMMEDIATE');
+  let answer = null;
+  try {
+    const handler = (await import(pathToFileURL(file).href)).default;
+    if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
+    answer = answerOf(await handler({ ...req, bytes: () => new Uint8Array(bytes) }));
+  } catch (e) {
+    console.error(e);
   }
+  if (Atomics.compareExchange(turn, 0, 0, 1) !== 0) return;
+  over = true;
+  db.exec(answer && answer.status < 400 ? 'COMMIT' : 'ROLLBACK');
+  parentPort.postMessage(answer);
 }
 
 function send(res, status, body, headers = {}) {
@@ -442,12 +568,13 @@ function serveFile(res, file, status = 200) {
   res.end(fs.readFileSync(file));
 }
 // `site/` (or a wrapped 端's folder, at the root of its own port) as a plain static host serves it.
-// The uploads are answered by `upload` alone: reached any other way (`%2F`, other case on a disk that ignores it,
-// `..`), they are not files of the site.
-const UPLOADED = path.join(SITE, 'uploads').toLowerCase() + path.sep;
+// The uploads are answered by `upload` alone: reached any other way (`%2F`, another case or `ſ` for `s` on a disk
+// that ignores them, `..`), they are not files of the site. The disk says where a name lands.
+const real = (p) => { try { return fs.realpathSync.native(p); } catch { return p; } };
+const UPLOADED = path.join(real(SITE), 'uploads').toLowerCase() + path.sep;
 function staticFile(res, address, end) {
   const root = path.join(SITE, end);
-  const inside = (p) => (p.startsWith(root + path.sep) || p === root) && !p.toLowerCase().startsWith(UPLOADED);
+  const inside = (p) => (p.startsWith(root + path.sep) || p === root) && !real(p).toLowerCase().startsWith(UPLOADED);
   const rel = decode(address).replace(/^\/+/, '');
   const tries = rel === '' || rel.endsWith('/') ? [rel + 'index.html'] : [rel, rel + '.html', rel + '/index.html'];
   for (const t of tries) {
@@ -465,7 +592,7 @@ function staticFile(res, address, end) {
 // An upload as the harness sent it: only a name it gave (`<32 hex>.<extension>`), and never as a page.
 function upload(res, name) {
   const m = /^[0-9a-f]{32}\.([a-z0-9]+)$/.exec(name);
-  const kind = m && UPLOADS[m[1]];
+  const kind = m && Object.hasOwn(UPLOADS, m[1]) && UPLOADS[m[1]];
   const file = path.join(SITE, ...UPLOAD_URL.split('/').filter(Boolean), name);
   if (!kind || !isFile(file)) return send(res, 404, { error: '文件不存在：请检查 /uploads/ 后面的文件名。' });
   const headers = { 'content-type': kind, 'cache-control': 'public, max-age=31536000, immutable', 'x-content-type-options': 'nosniff' };
@@ -474,26 +601,36 @@ function upload(res, name) {
   res.end(fs.readFileSync(file));
 }
 
+// Runs, one at a time; the pages and files do not wait for them.
 let line = Promise.resolve();
 const PORTS = new Map();
-// The site (`end` ''), or a wrapped 端 at the root of its own port. A body over `MAX_BODY` is refused before anything
-// else, and never kept whole.
+// The site (`end` ''), or a wrapped 端 at the root of its own port.
 const handler = (end) => (req, res) => {
   for (const [name, value] of Object.entries(DEFAULTS)) res.setHeader(name, value);
-  const chunks = [];
-  let size = 0, over = Number(req.headers['content-length']) > MAX_BODY;
-  req.on('data', (c) => {
-    size += c.length;
-    over ||= size > MAX_BODY;
-    if (!over) chunks.push(c);
-  });
-  req.on('end', () => {
-    if (over) return send(res, 413, { error: `请求体太大：最多 ${MAX_BODY / 1048576} MB。` });
-    line = line.then(() => answer(req, res, Buffer.concat(chunks), end)).catch((e) => { console.error(e); if (!res.headersSent) send(res, 500, { error: FAILED }); });
-  });
+  answer(req, res, end).catch((e) => { console.error(e); if (!res.headersSent) send(res, 500, { error: FAILED }); });
 };
 
-async function answer(req, res, bytes, end) {
+// The request body, up to `max` bytes; null when it is larger: what comes past that is read and dropped, never kept.
+function body(req, max) {
+  return new Promise((done, fail) => {
+    const chunks = [];
+    let size = 0, over = Number(req.headers['content-length']) > max;
+    req.on('data', (c) => {
+      size += c.length;
+      over ||= size > max;
+      if (!over) chunks.push(c);
+    });
+    req.on('end', () => done(over ? null : Buffer.concat(chunks)));
+    req.on('error', fail);
+  });
+}
+
+// `%xx` decoded where it is one, as the harness's shield decodes an address (anything else kept as it is).
+const loose = (s) => s.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+
+async function answer(req, res, end) {
+  // The harness's shield refuses an address that climbs out of its folder before anything looks at it.
+  if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) return send(res, 403, '已拒绝访问。\nAccess refused.');
   const url = new URL(req.url, 'http://localhost');
   const segs = url.pathname.split('/').filter(Boolean);
   // A route takes the parts of its address as data, decoded, as the harness does (`/api/x/a%2Fb` gives `a/b`).
@@ -502,7 +639,15 @@ async function answer(req, res, bytes, end) {
   // backslash or a NUL, or is `.` or `..`, would step out of their rules: refused (the harness refuses a `%` in a
   // file's name, so none of these reached anything there).
   const parts = segs.map((s) => { try { return decodeURIComponent(s); } catch { return null; } });
-  if (!routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..')) return send(res, 404, '没有这个页面。');
+  const strange = !routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..');
+  // The back end's folder is reached through its routes only.
+  const hidden = parts[0]?.toLowerCase() === '_server';
+  const own = end ? [end, ...parts] : parts;
+  const file = routed || strange || hidden ? null : fnFile(own);
+  const found = hidden ? null : routed ?? (file ? { file, params: {} } : null);
+  // Only a function's address takes the body, as in the harness: anywhere else it is read to its end and dropped.
+  const bytes = await body(req, found ? MAX_BODY : 0);
+  if (strange || hidden) return send(res, 404, '没有这个页面。');
   const reading = req.method === 'GET' || req.method === 'HEAD';
   if (!end && reading && WRAPPED.includes(segs[0]) && segs[1] !== '_fn') {
     const host = String(req.headers.host || 'localhost').replace(/:\d+$/, '');
@@ -510,47 +655,53 @@ async function answer(req, res, bytes, end) {
     return res.end();
   }
   if (reading && url.pathname.startsWith(UPLOAD_URL)) return upload(res, url.pathname.slice(UPLOAD_URL.length));
-  // The back end's folder is reached through its routes only.
-  if (parts[0]?.toLowerCase() === '_server') return send(res, 404, '没有这个页面。');
-  const own = end ? [end, ...parts] : parts;
-  const file = routed ? null : fnFile(own);
-  const found = routed ?? (file ? { file, params: {} } : null);
   if (!found) {
     if (own.includes('_fn')) return send(res, 404, { error: '没有这个功能。' });
     if (reading) return staticFile(res, url.pathname, end);
     return send(res, 405, { error: 'Method not allowed' });
   }
   if (found.route?.stream || found.route?.socket) return send(res, 501, { error: 'standalone/server.mjs 不提供事件流和 WebSocket：见这个文件的开头。' });
+  if (!bytes) return send(res, 413, { error: `请求体太大：最多 ${MAX_BODY / 1048576} MB。` });
   const type = String(req.headers['content-type'] || '').toLowerCase();
-  const text = bytes.toString('utf8');
-  let body = null;
+  // A body that is not UTF-8 is no text: `req.body` null, `req.raw` empty (HOST-API.md).
+  let text = null;
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch {}
+  let parsed = null;
   if (text) {
-    if (type.startsWith('application/x-www-form-urlencoded')) body = Object.fromEntries(new URLSearchParams(text));
-    else if (type.includes('json') || !type) { try { body = JSON.parse(text); } catch { body = null; } }
-    else body = text;
+    if (type.startsWith('application/x-www-form-urlencoded')) parsed = Object.fromEntries(new URLSearchParams(text));
+    else if (type.includes('json') || !type) { try { parsed = JSON.parse(text); } catch { parsed = null; } }
+    else parsed = text;
   }
   const headers = {};
   for (const [name, value] of Object.entries(req.headers)) headers[name] = Array.isArray(value) ? value.join(', ') : value;
   const cookies = Object.fromEntries(String(req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter(([n]) => n).map(([n, ...v]) => [n, v.join('=')]));
   const run = {
     // Called through a route, `req.path` is the function's own address, as the harness gave it (HOST-API.md).
-    method: req.method, path: found.route ? `/_server/_fn/${bare(found.route.fn)}` : `/${(end ? [end, ...segs] : segs).join('/')}`, query: Object.fromEntries(url.searchParams), body, member: null, headers, cookies, files: [], raw: text,
-    ip: req.socket.remoteAddress, timer: false, assistant: false, params: found.params, wait: null, turn: null, bytes: () => new Uint8Array(bytes),
+    method: req.method, path: found.route ? `/_server/_fn/${found.route.fn}` : `/${(end ? [end, ...segs] : segs).join('/')}`, query: Object.fromEntries(url.searchParams), body: parsed, member: null, headers, cookies, files: [], raw: text ?? '',
+    ip: req.socket.remoteAddress, timer: false, assistant: false, params: found.params, wait: null, turn: null,
   };
-  let out;
-  try {
-    out = await call(found.file ?? code(found.route.fn), run, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS);
-  } catch (e) {
-    console.error(e);
-    return send(res, 500, { error: FAILED });
-  }
+  const target = found.file ?? code(found.route.fn);
+  const job = line.then(() => call(target, run, bytes, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS));
+  line = job.then((j) => j.gone, () => null);
+  const out = await (await job).answered;
+  if (!out) return send(res, 500, { error: FAILED });
   res.writeHead(out.status, { 'cache-control': 'no-store', ...out.headers });
   res.end(req.method === 'HEAD' ? undefined : out.bytes);
 }
 
-const ends = ['', ...WRAPPED];
-const servers = ends.map((end) => http.createServer(handler(end)));
-await Promise.all(servers.map((s, i) => new Promise((done) => s.listen(PORT === 0 ? 0 : PORT + i, HOST, done))));
-ends.forEach((end, i) => PORTS.set(end, servers[i].address().port));
-for (const end of WRAPPED) console.log(`${end}: http://localhost:${PORTS.get(end)}`);
-console.log(`http://localhost:${PORTS.get('')}`);
+if (isMainThread) {
+  const ends = ['', ...WRAPPED];
+  const servers = ends.map((end) => http.createServer(handler(end)));
+  try {
+    await Promise.all(servers.map((s, i) => new Promise((done, fail) => s.once('error', fail).listen(PORT === 0 ? 0 : PORT + i, HOST, done))));
+  } catch (e) {
+    console.error(`没能在 ${HOST}:${e.port ?? PORT} 上听：${e.code === 'EADDRINUSE' ? '这个端口已经有别的程序在用了，换一个端口（node standalone/server.mjs <端口>）。' : e.message}`);
+    process.exit(1);
+  }
+  ends.forEach((end, i) => PORTS.set(end, servers[i].address().port));
+  fill();
+  for (const end of WRAPPED) console.log(`${end}: http://localhost:${PORTS.get(end)}`);
+  console.log(`http://localhost:${PORTS.get('')}`);
+} else {
+  await runOne();
+}
