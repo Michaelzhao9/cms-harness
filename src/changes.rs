@@ -1664,7 +1664,7 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
 }
 
 /// Whether a file's stored form `json` names bytes that are not in its system's folder whole.
-fn bytes_gone(conn: &Connection, path: &str, json: &str) -> bool {
+pub(crate) fn bytes_gone(conn: &Connection, path: &str, json: &str) -> bool {
     let Ok(crate::site::Stored::Blob(b)) = crate::site::Stored::parse(path, json) else { return false };
     conn.system().is_some_and(|(home, name)| std::fs::metadata(crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob)).map(|m| m.len()).ok() != Some(b.size))
 }

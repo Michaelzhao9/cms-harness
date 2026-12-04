@@ -88,9 +88,15 @@ fn write_with(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out:
         for p in parts {
             let db = dbs.iter().find(|(n, _)| *n == db_entry(p.name)).map(|(_, db)| db).ok_or_else(|| format!("写备份失败：系统“{}”的数据库没有复制下来。", p.name))?;
             let copied = Connection::open(db.to_str().unwrap_or_default()).map_err(|e| format!("读取复制的数据库失败：{e}"))?;
-            let mut hashes: Vec<crate::site::BlobHash> = crate::blobs::named(&copied)?.into_iter().collect();
-            hashes.sort();
-            files.push(Named { at: files_entry(p.name), system: p.name, dir: p.files.clone(), hashes, db: db.clone() });
+            // Each once, with a file that names it, a live copy or draft first.
+            let mut by: std::collections::BTreeMap<crate::site::BlobHash, (String, bool)> = Default::default();
+            for n in crate::blobs::namers(&copied)? {
+                let had = by.entry(n.blob.blob).or_insert((n.path.clone(), n.current));
+                if n.current && !had.1 {
+                    *had = (n.path, true);
+                }
+            }
+            files.push(Named { at: files_entry(p.name), system: p.name, dir: p.files.clone(), hashes: by.into_iter().map(|(h, (path, current))| (h, path, current)).collect() });
         }
         let systems: Vec<serde_json::Value> = parts.iter().map(|p| serde_json::json!({ "name": p.name, "title": p.title })).collect();
         write_zip(&dbs, 2, &uploads, &files, systems, out, as_is)
@@ -211,13 +217,13 @@ fn own(system: &crate::System) -> crate::db::Result<Option<Connection>> {
 /// The archive: `backup.json` (`format` 1 is one database as `harness.db`, 2 the ledger and the systems, with the
 /// systems' names and titles), the databases under their names, then the uploads, each folder under its name, then
 /// the bytes of site files stored by reference (`files`), each folder under its name.
-/// One system's bytes of site files an archive holds: those its copied database (`db`) names (`blobs::named`).
+/// One system's bytes of site files an archive holds: those its copied database names (`blobs::namers`), each with
+/// a site file that names it and whether that file's live copy or draft does.
 struct Named<'a> {
     at: String,
     system: &'a str,
     dir: PathBuf,
-    hashes: Vec<crate::site::BlobHash>,
-    db: PathBuf,
+    hashes: Vec<(crate::site::BlobHash, String, bool)>,
 }
 
 /// A writer that takes the SHA-256 of what goes through it.
@@ -234,22 +240,6 @@ impl<W: Write> Write for Hashing<W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.0.flush()
     }
-}
-
-/// Which site file of the copied database `db` names `hash`, and whether its live copy or draft does (else only
-/// an earlier version): asked when its bytes are not right.
-fn named_by(db: &Path, hash: &crate::site::BlobHash) -> (String, bool) {
-    let like = format!("%{hash}%");
-    Connection::open(db.to_str().unwrap_or_default())
-        .and_then(|c| {
-            c.query_row(
-                "SELECT path, 1 FROM site_files WHERE published LIKE ?1 OR draft LIKE ?1
-                 UNION ALL SELECT substr(target, 6), 0 FROM versions WHERE target LIKE 'file:%' AND (doc LIKE ?1 OR prev LIKE ?1) ORDER BY 2 DESC LIMIT 1",
-                [&like],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == 1)),
-            )
-        })
-        .unwrap_or_default()
 }
 
 fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf)], files: &[Named], systems: Vec<serde_json::Value>, out: impl Write + Seek, as_is: bool) -> Result<(), String> {
@@ -281,10 +271,10 @@ fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf
     // Each is read whole into the archive and its hash checked as it goes: bytes that a file's live copy or draft
     // names and that are missing, or are not what their name says, stop the backup and are named, rather than
     // giving an archive that restores a file with nothing behind it, or one no clean machine accepts. Bytes only an
-    // earlier version names are left out and said in the log: nobody can put them back, and they must not stop
-    // every backup after. So are any in the copy a restore takes first (`as_is`).
+    // earlier version or a hand edit names are left out and said in the log: nobody can put them back, and they
+    // must not stop every backup after. So are any in the copy a restore takes first (`as_is`).
     for f in files {
-        for hash in &f.hashes {
+        for (hash, by, current) in &f.hashes {
             use sha2::Digest;
             let name = format!("{}{}/{hash}", f.at, &hash.as_str()[..2]);
             // (why, whether its entry was begun)
@@ -301,9 +291,8 @@ fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf
                 }
             };
             let Err((why, begun)) = packed else { continue };
-            let (by, current) = named_by(&f.db, hash);
             let said = format!("系统“{}”的站点文件“{by}”的内容（{}/{}/{hash}）{why}", f.system, crate::site::FILES_DIR, &hash.as_str()[..2]);
-            if current && !as_is {
+            if *current && !as_is {
                 return Err(format!("备份没有写成：{said}。重新上传这个文件，或者删掉它并发布，再备份。"));
             }
             if begun {

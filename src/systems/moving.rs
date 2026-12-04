@@ -500,21 +500,17 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
     let files = rows(s, &format!("SELECT path, published, draft FROM site_files WHERE {}", in_folders(&plan.folders, &mut fargs)), fargs, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
     })?;
-    // The bytes the files that go are stored by (`site::Stored::Blob`), in any of their versions too.
-    let mut blobs: BTreeMap<crate::site::BlobHash, u64> = BTreeMap::new();
+    // The bytes the files that go are stored by, in any of their versions too: what names them (`blobs::namers`).
+    let moved: std::collections::HashSet<&str> = files.iter().map(|(p, _, _)| p.as_str()).collect();
+    let blobs: BTreeMap<crate::site::BlobHash, u64> =
+        crate::blobs::namers(s)?.into_iter().filter(|n| moved.contains(n.path.as_str())).map(|n| (n.blob.blob, n.blob.size)).collect();
     let mut vargs = vec![];
     let versions = rows(s, &format!("SELECT substr(target, 6), doc, prev FROM versions WHERE target IN (SELECT 'file:' || path FROM site_files WHERE {})", in_folders(&plan.folders, &mut vargs)), vargs, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
     })?;
-    for (path, p, d) in files.into_iter().chain(versions) {
+    for (path, p, d) in files.iter().cloned().chain(versions) {
         if !crate::site::is_binary(&path) {
             texts.extend([p, d]);
-            continue;
-        }
-        for json in [p, d].iter().flatten() {
-            if let Ok(crate::site::Stored::Blob(b)) = crate::site::Stored::parse(&path, json) {
-                blobs.insert(b.blob, b.size);
-            }
         }
     }
     let old = from.upload_url();

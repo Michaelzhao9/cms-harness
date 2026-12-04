@@ -243,9 +243,8 @@ pub fn sweep(sys: &crate::System) -> Result<usize, String> {
 /// Removes from `files` (a system's `site-files`) each blob that no row of `conn`, that system's database, names
 /// and whose file is older than `grace`, and what was left over on its way in. Answers how many blobs went.
 ///
-/// What names a blob: a file's `published` and `draft`, and every version's `doc` and `prev`. No other system's
-/// rows: no two systems share a folder (`site::files_dir`); a blob moved to another system is a name of that
-/// system's own, which this one never removes. A command beside the server (a restore) puts each blob it is about
+/// What names a blob: `NAMERS`. No other system's rows: no two systems share a folder (`site::files_dir`); a blob
+/// moved to another system is a name of that system's own, which this one never removes. A command beside the server (a restore) puts each blob it is about
 /// to name as a new file with the time now (`Writer::finish`, `adopt`), so a blob older than `grace` is never one
 /// a row is about to name: an old one the restore names is written again first, and the sweep looks at the time of
 /// what it takes once more after taking it aside.
@@ -303,23 +302,48 @@ pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usi
     Ok(gone)
 }
 
-/// Every blob a row of `conn` names: a file's live copy and draft, each version's copy and the one before it.
-pub(crate) fn named(conn: &Connection) -> Result<HashSet<BlobHash>, String> {
-    // A reference is short; a binary's base64 is long and is not read (`octet_length` reads no text).
-    const SQL: &str = "SELECT published FROM site_files WHERE octet_length(published) < 512 AND published LIKE '{%'
-        UNION ALL SELECT draft FROM site_files WHERE octet_length(draft) < 512 AND draft LIKE '{%'
-        UNION ALL SELECT doc FROM versions WHERE target LIKE 'file:%' AND octet_length(doc) < 512 AND doc LIKE '{%'
-        UNION ALL SELECT prev FROM versions WHERE target LIKE 'file:%' AND octet_length(prev) < 512 AND prev LIKE '{%'";
+/// Every row of a system's database that names bytes beside it, and nothing else does: a site file's live copy and
+/// draft, each version of a file (the copy it put live and the one before it), and each hand edit's drafts of a
+/// file (the one it replaced, and the one it had left once taken back). The sweep keeps what they name, a backup
+/// packs it, a move carries it. Each table of a system's database was checked for others (come-whole notes, stage
+/// B round 3); a new place that keeps a site file's stored form is added here.
+/// (the file, its stored form, whether it is the file's live copy or draft.) A reference is short; a binary's
+/// base64 is long and is not read (`octet_length` reads no text). A later release may add fields to a reference
+/// (`Blob`): it stays far below the bound.
+const NAMERS: &str = "SELECT path, published, 1 FROM site_files WHERE octet_length(published) < 4096 AND published LIKE '{%'
+    UNION ALL SELECT path, draft, 1 FROM site_files WHERE octet_length(draft) < 4096 AND draft LIKE '{%'
+    UNION ALL SELECT substr(target, 6), doc, 0 FROM versions WHERE target LIKE 'file:%' AND octet_length(doc) < 4096 AND doc LIKE '{%'
+    UNION ALL SELECT substr(target, 6), prev, 0 FROM versions WHERE target LIKE 'file:%' AND octet_length(prev) < 4096 AND prev LIKE '{%'
+    UNION ALL SELECT substr(s.value ->> '$.target', 6), d.value, 0
+      FROM hand_edits, json_each(CASE WHEN json_valid(states) THEN states ELSE '[]' END) s, json_each(json_array(s.value ->> '$.draft', s.value ->> '$.left[0]')) d
+      WHERE s.value ->> '$.target' LIKE 'file:%' AND octet_length(d.value) < 4096 AND d.value LIKE '{%'";
+
+/// One row that names bytes (`NAMERS`): which, the site file it is of, and whether it is that file's live copy or
+/// draft (else an earlier version, or a hand edit's).
+pub(crate) struct Namer {
+    pub blob: Blob,
+    pub path: String,
+    pub current: bool,
+}
+
+/// Every row of `conn` that names bytes (`NAMERS`).
+pub(crate) fn namers(conn: &Connection) -> Result<Vec<Namer>, String> {
     let fail = |e: crate::db::Error| format!("读取站点文件的引用失败：{e}");
-    let mut stmt = conn.prepare(SQL).map_err(fail)?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(fail)?;
-    let mut out = HashSet::new();
-    for json in rows {
-        if let Ok(b) = serde_json::from_str::<Blob>(&json.map_err(fail)?) {
-            out.insert(b.blob);
+    let mut stmt = conn.prepare(NAMERS).map_err(fail)?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? == 1))).map_err(fail)?;
+    let mut out = vec![];
+    for row in rows {
+        let (path, json, current) = row.map_err(fail)?;
+        if let Ok(blob) = serde_json::from_str::<Blob>(&json) {
+            out.push(Namer { blob, path, current });
         }
     }
     Ok(out)
+}
+
+/// Every blob a row of `conn` names (`NAMERS`).
+pub(crate) fn named(conn: &Connection) -> Result<HashSet<BlobHash>, String> {
+    Ok(namers(conn)?.into_iter().map(|n| n.blob.blob).collect())
 }
 
 /// The largest zip sent in one request: what the proxy in front lets through (the servers' nginx is set to

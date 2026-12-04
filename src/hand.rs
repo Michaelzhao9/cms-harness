@@ -270,6 +270,8 @@ fn can_undo(conn: &Connection, entries: &[Entry]) -> Result<Vec<bool>, String> {
                 None => Some(print_now(conn, &s.target)?),
             };
             ok &= now.as_deref() == Some(s.after.as_str());
+            // Bytes the draft it would put back names, gone: nothing to put back.
+            ok &= s.deleting || !s.draft.as_deref().is_some_and(|d| Target::parse(&s.target).is_ok_and(|t| gone(conn, &t, d).is_some()));
         }
         for s in &e.states {
             then.insert(&s.target, ok.then(|| print(s.draft.as_deref(), s.deleting)));
@@ -442,9 +444,6 @@ fn plan(conn: &Connection, id: i64) -> Result<(Vec<Entry>, Vec<State>), String> 
     let at = entries.iter().position(|e| e.id == id).ok_or(GONE)?;
     // Oldest first: the positions go from `at` towards the newest.
     let going = going(&entries, at);
-    if going.iter().any(|i| !flags[*i]) {
-        return Err("这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了：可以在「发布」里放弃这个文件的草稿，或者在对话里说要改回什么。".into());
-    }
     // Each draft goes back to what the oldest entry involved found.
     let mut back: Vec<State> = vec![];
     for i in &going {
@@ -453,6 +452,12 @@ fn plan(conn: &Connection, id: i64) -> Result<(Vec<Entry>, Vec<State>), String> 
                 back.push(s.clone());
             }
         }
+    }
+    if let Some(path) = back.iter().filter(|s| !s.deleting).find_map(|s| gone(conn, &Target::parse(&s.target).ok()?, s.draft.as_deref()?)) {
+        return Err(gone_said(&path));
+    }
+    if going.iter().any(|i| !flags[*i]) {
+        return Err("这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了：可以在「发布」里放弃这个文件的草稿，或者在对话里说要改回什么。".into());
     }
     Ok((going.into_iter().map(|i| entries[i].clone()).collect(), back))
 }
@@ -469,12 +474,28 @@ pub fn involved(conn: &Connection, id: i64, redo: bool) -> Result<Vec<Entry>, St
     }
 }
 
+/// The file whose draft `doc` names bytes that are not there whole (`changes::bytes_gone`): putting it back would
+/// name nothing.
+fn gone(conn: &Connection, target: &Target, doc: &str) -> Option<String> {
+    match target {
+        Target::File(path) if changes::bytes_gone(conn, path, doc) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn gone_said(path: &str) -> String {
+    format!("“{path}”这一版的内容已经不在了（{}），撤销不了：重新上传这个文件。", crate::site::FILES_DIR)
+}
+
 /// Puts one draft as it was.
 fn put(tx: &Connection, actor: &Actor, target: &str, draft: Option<&str>, deleting: bool, note: &str) -> Result<(), String> {
     let target = Target::parse(target)?;
     match (draft, deleting) {
         (_, true) => changes::mark_deleted_in(tx, actor, &target, note),
         (Some(doc), false) => {
+            if let Some(path) = gone(tx, &target, doc) {
+                return Err(gone_said(&path));
+            }
             let doc = serde_json::from_str(doc).map_err(|e| format!("这处改动存下的旧内容已损坏，没有撤销：{e}"))?;
             changes::save_draft(tx, actor, &target, &doc, note)
         }

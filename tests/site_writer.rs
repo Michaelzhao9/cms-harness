@@ -824,3 +824,56 @@ fn a_data_folder_made_by_a_release_that_reads_references_writes_them_from_the_st
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// What a hand edit's entry keeps of the draft it replaced: for a picture beside the database, a reference.
+fn replaced_by_hand(app: &Shared, path: &str, first: &[u8], second: &[u8]) -> i64 {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    ok(app, &builder(), "write_site_file", json!({ "path": path, "content": b64(first), "note": "x" }));
+    // The assistant replaces the draft before it is published, keeping what it was in its entry (`chat::run_tool`).
+    let sys = app.site();
+    let conn = sys.conn();
+    let target = cms_harness::changes::Target::File(path.into());
+    let before = cms_harness::hand::before(&conn, std::slice::from_ref(&target)).unwrap();
+    cms_harness::changes::stage_file(&conn, &builder(), path, b64(second).as_str(), "chat").unwrap();
+    cms_harness::hand::record(&conn, &builder(), before, &json!({ "kind": "write" })).unwrap().unwrap()
+}
+
+#[test]
+fn bytes_only_a_hand_edit_names_are_kept_by_the_sweep_packed_by_a_backup_and_put_back_by_undo() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let sys = app.site();
+    let (first, second) = (picture(3000, 51), picture(3100, 52));
+    let id = replaced_by_hand(&app, "a.png", &first, &second);
+    // Only the entry names the first picture now, and it is long past the grace.
+    let at = cms_harness::site::blob_path(&sys.site_files(), &BlobHash::of(&first));
+    aged(&at, 40 * DAY);
+    assert_eq!(cms_harness::blobs::sweep_now(&sys.read(), &sys.site_files(), cms_harness::blobs::GRACE).unwrap(), 0);
+    assert!(at.exists());
+    let mut out = std::io::Cursor::new(Vec::new());
+    cms_harness::backup::export(&app.ledger().conn(), &sys.conn(), &app.data_dir, &mut out).unwrap();
+    let h = BlobHash::of(&first);
+    assert!(entries(&out.into_inner()).iter().any(|(n, b)| *n == format!("site-files/{}/{h}", &h.as_str()[..2]) && *b == first));
+    cms_harness::hand::undo(&sys.conn(), &builder(), id, "撤销").unwrap();
+    assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Preview, "a.png").unwrap().unwrap(), first);
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}
+
+#[test]
+fn a_hand_edit_whose_earlier_bytes_are_gone_is_not_taken_back_and_stops_no_backup() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let sys = app.site();
+    let (first, second) = (picture(3000, 53), picture(3100, 54));
+    let id = replaced_by_hand(&app, "a.png", &first, &second);
+    std::fs::remove_file(cms_harness::site::blob_path(&sys.site_files(), &BlobHash::of(&first))).unwrap();
+    let shown = cms_harness::hand::list(&sys.conn()).unwrap();
+    assert!(shown.iter().all(|s| !s.undo), "nothing to put back");
+    let e = cms_harness::hand::undo(&sys.conn(), &builder(), id, "撤销").unwrap_err();
+    assert!(e.contains("a.png") && e.contains("不在了"), "{e}");
+    assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Preview, "a.png").unwrap().unwrap(), second);
+    // A backup leaves out what only the entry names and is gone: nobody can put it back.
+    let mut out = std::io::Cursor::new(Vec::new());
+    cms_harness::backup::export(&app.ledger().conn(), &sys.conn(), &app.data_dir, &mut out).unwrap();
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}
