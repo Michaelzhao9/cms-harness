@@ -384,8 +384,9 @@ struct Call {
 }
 
 /// System `sys` taken out of the harness into `dir`, to live on its own: what `README.md` (written by `readme`)
-/// lists. Nothing of the harness goes with it: no ledger, no accounts of the back office, no keys, no function
-/// code. Whoever takes it gives it a back end of their own that answers what `INTERFACE.md` lists. Written in a
+/// lists, its functions' code with it. Nothing of the harness goes with it: no ledger, no accounts of the back office,
+/// no keys. Whoever takes it runs `standalone/server.mjs` or a back end of their own that answers what `INTERFACE.md`
+/// lists. Written in a
 /// folder beside `dir` and put in its place when all of it is there: a take-out that fails half-way leaves nothing
 /// that looks done.
 pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<TakenOut, String> {
@@ -580,17 +581,17 @@ fn doors(ends: &[crate::ends::End]) -> String {
     if ends.is_empty() {
         return String::new();
     }
-    let mut out = String::from("## 谁能进哪个端\n\n原来 harness 在每个端的门口替它的页面和函数把关，页面自己不查。拿出去以后，这件事要你的后端（或者放页面的服务器）来做。`site/` 里每个端的文件都在，包括只有会员能进的：它们是按门开着、没有人登录的样子拿出来的。\n\n- 网站本身（`site/` 里不在下面这些文件夹里的）：谁都能进。\n");
+    let mut out = String::from("## 谁能进哪个端\n\n原来 harness 在每个端的门口替它的页面、文件和函数把关，页面自己不查。拿出去以后，这件事要你的后端（或者放页面的服务器）来做。`site/` 里每个端的文件都在，包括只有会员能进的：它们是按门开着、没有人登录的样子拿出来的。\n\n- 网站本身（`site/` 里不在下面这些文件夹里的）：谁都能进。\n");
     for e in ends {
         let accounts = match e.accounts.as_deref() {
             None => "用它自己的账号".to_string(),
-            Some("") => "用网站本身的账号".to_string(),
+            Some("") => "用 `end` 为空的那份账号（网站本身的，或者整个系统共用的）".to_string(),
             Some(other) => format!("用端 `{other}` 的账号"),
         };
         let signup = if e.signup { "，访客能自己注册" } else { "" };
         out += &format!("- `{}`（{}，`site/{}/`）：进门条件 `{}`；{accounts}{signup}。\n", e.name, e.title, e.name, e.enter);
     }
-    out + "\n进门条件：`public` 谁都能进；`members` 登录了的会员都能进；别的是对登录的会员的一个条件（`member.<名字>` 是这个人在 `data/people.json` 里的 `attributes`，`member.id`、`member.email`、`member.name` 是他的编号、账号和名字）。没登录的人来到不是 `public` 的端，原来回答 303 跳到 `/account/login?next=<原来的地址>` 去登录（这个登录页也是 harness 的，要换掉）；登录了但条件不满足的，回答 403。账号属于哪个端，见 `data/people.json` 里每个人的 `end`。\n\n"
+    out + "\n进门条件：`public` 谁都能进；`members` 登录了的会员都能进；别的是对登录的会员的一个条件（`member.<名字>` 是这个人在 `data/people.json` 里的 `attributes`，`member.id`、`member.email`、`member.name`、`member.end`、`member.tags` 是他的编号、账号、名字、端和标签）。没登录（或者登录的是别的端的账号）的人来到不是 `public` 的端，页面和文件原来回答 303 跳到 `/account/login?next=<原来的地址>` 去登录（这个登录页也是 harness 的，要换掉），函数回答 401；登录了但条件不满足的，回答 403。账号属于哪个端，见 `data/people.json` 里每个人的 `end`。\n\n"
 }
 
 /// What `README.md` says, besides what every take-out has.
@@ -636,23 +637,24 @@ fn readme(s: &Said) -> String {
     };
     let held = match s.held_back.is_empty() {
         true => String::new(),
-        false => "- `held-back/`：和前端一起放进来、但没有页面用到、harness 从来没有给过访客的文件，见下面的“没有对外提供过的文件”。\n".into(),
+        false => "- `held-back/`：放在网站里、但 harness 不给访客的文件，见下面的“没有对外提供过的文件”。\n".into(),
     };
     let mut out = format!(
-        "# {name}\n\n从 harness 里拿出来的系统，可以完全独立运行。拿出来的是它线上的样子。\n\n\
-- `site/`：前端，就是访客看到的样子。放到任何能放网站的地方就能打开，见下面的“放到别的服务器上”。\n\
-  - 页面是拿出来的那一刻画好的样子，按一个没有登录的访客、不带查询参数画的：之后新加的记录没有页面，列表、翻页、搜索结果和会员看到的页面都停在那一刻。要让它们跟着数据变，用 `templates/` 里的源文件重新画（`TEMPLATES.md`）。\n\
-  - 其他文件（脚本、样式、图片）和放进来时一样。网站原来要先转译再发出去的脚本（`.ts`、`.tsx`、`.jsx`）原样在那里，转译好的放在旁边，名字后面加 `.js`（`app.tsx` 旁边是 `app.tsx.js`），页面和脚本里指向它的地方已经改成指向转译好的。\n\
-  - 每个端在 `site/<端>/` 里，只有会员能进的端也在：它们是按门开着的样子拿出来的，要放在能把门的服务器后面，见 `INTERFACE.md` 的“谁能进哪个端”。原样包进来的前端（`system.json` 的 `as_is`）就是放进来时的样子，是照放在一个域名的根上做的。\n\
-  - 上传的图片和文件在记录和页面里写着的地址上（`{}`）。页面里带 `?w=` 的图片地址原来由 harness 缩小到那个宽度；放到别的服务器上，问号后面会被忽略，给的是原图。\n\
+        "# {name}\n\n从 harness 里拿出来的系统，不用 harness 也能运行：它要的后端见 `INTERFACE.md`。拿出来的是它线上的样子。\n\n\
+- `site/`：前端，就是访客看到的样子。放到能放网站的地方就能打开，服务器要做的见下面的“放到别的服务器上”。\n\
+  - 页面是拿出来的那一刻画好的样子，按一个没有登录的访客、不带查询参数画的：之后新加的记录没有页面，列表停在那一刻；靠查询参数的（翻页、搜索结果）只有不带参数的那一页；会员看到的样子没有画。要让它们跟着数据变，用 `templates/` 里的源文件重新画（`TEMPLATES.md`）。\n\
+  - 其他文件（脚本、样式、图片）和放进来时一样。网站原来要先转译再发出去的脚本（`.ts`、`.tsx`、`.jsx`）原样在那里，转译好的放在旁边，名字后面加 `.js`（`app.tsx` 旁边是 `app.tsx.js`）；页面和脚本里用引号写着、以这个文件名结尾的地址（`\"./app.tsx\"`、`'/app.tsx?v=2'`）已经改成指向转译好的，拼出来的地址没有改。\n\
+  - 每个端在 `site/<端>/` 里，只有会员能进的端也在：它们是按门开着的样子拿出来的，要放在能把门的服务器后面，见 `INTERFACE.md` 的“谁能进哪个端”。\n\
+  - 原样包进来的前端（`system.json` 的 `as_is`）的文件就是放进来时的样子，在预览里手动调过样式的页面多一个 `<style data-hc-canvas>`。它里面以 `/` 开头、指向它自己文件的地址没有改：放在 `/<端>/` 下面时，原来是 harness 发它的时候替它把这些地址改到 `/<端>/` 下面；拿出来的要放在一个域名的根上，或者自己改这些地址。\n\
+  - 上传的图片和文件在记录和页面里写着的地址上（`{}`）。页面里带 `?w=` 的图片地址原来由 harness 给一份不超过那个宽度的小图（`TEMPLATES.md`）；拿出来的只有原图，只看文件的服务器（`standalone/server.mjs` 也是）不管问号后面，给的是原图。\n\
 - `templates/`：页面的源文件（{templates} 个），和放进来时一样：页面、记录页（`_item.html`）、`200.html`、页面引进来的部分。写法和每个函数见 `TEMPLATES.md`。\n\
 {held}\
 {tables}\
-- `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是字段的定义，`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
-- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的地址。\n\
+- `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是集合的定义（字段、谁能看谁能改、记录页的地址），`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
+- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的 `_slug`。\n\
 {repeats}\
 - `data/schema.json`：集合定义的 JSON Schema。谁能看、谁能加、谁能改的规则的写法见 `RULES.md`；集合原来怎么查、怎么校验、怎么生成地址，见 `CONTENT-API.md`。\n\
-- `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
+- `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`，`_members` 是人员）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
 - `data/people.json`：这个系统的人员（{people} 个账号），说明见下面。\n\
 - `data/member-files.json`、`data/member-files/`：会员自己上传的文件（{member_files} 个）。`data/member-files.json` 的 `files` 里每个文件有：`name`（在 `data/member-files/` 里的文件名）、`address`（记录里指向它的地址）、`owner`（上传它的会员的 `id`）、`bytes`、`created`、`records`（线上引用它的记录的 `id`）。它们不在 `site/` 里：原来只有几种人打得开（见 `INTERFACE.md`），放到公开的网站上就谁都能看了。\n\
 - `system.json`：这个系统的样子：端和它们的门、会员登录、语言、import map、定时任务、Webhook、外部服务、函数用的密钥的名字等等，`about` 逐项说明。\n\
@@ -663,7 +665,7 @@ fn readme(s: &Said) -> String {
         let what = match f.as_str() {
             "routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`），哪些是事件流（`stream`）和 WebSocket（`socket`）。",
             "forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
-            "server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是请求最大多少，`run` 是函数一次能跑多久、能读写几次数据。",
+            "server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是函数收的请求最大多少 MB，`run` 是函数一次能跑多久（`time_ms`）、能做几次数据调用（`calls`）。",
             _ if f.starts_with("migrations/") || crate::func::is_fn_path(f) => continue,
             _ => "这个系统放在后端文件夹里的文件，原样。",
         };
@@ -674,28 +676,28 @@ fn readme(s: &Said) -> String {
     }
     let fns: Vec<String> = s.back_end.iter().filter(|f| crate::func::is_fn_path(f)).map(|f| format!("`back-end/{f}`")).collect();
     if !fns.is_empty() {
-        out += &format!("  - 函数的代码（{} 个文件）：{}。`back-end/_fn/` 里的由 `routes.json` 里的地址调用，`back-end/<端>/_fn/` 里的在 `/<端>/_fn/<名字>` 这个地址上回答；名字以 `_` 开头的是别的函数引进来的模块。它们用的 `db`、`sql`、`reply` 等等由运行它们的程序提供，见 `HOST-API.md`。\n", fns.len(), fns.join("、"));
+        out += &format!("  - 函数的代码（{} 个文件）：{}。`back-end/_fn/` 里的有两种：`routes.json` 里的地址调用的（原来在后端文件夹的 `_fn/` 里），和网站自己在 `/_fn/<名字>` 上回答的；别的 `back-end/<文件夹>/_fn/<名字>` 在 `/<文件夹>/_fn/<名字>` 上回答。名字（或者 `_fn` 下面的文件夹名）以 `_` 开头的是模块，没有地址：别的函数引进来用，定时任务、`waits` 和 `ai` 的 `then` 也可以调用它。它们用的 `db`、`sql`、`reply` 等等由运行它们的程序提供，见 `HOST-API.md`。\n", fns.len(), fns.join("、"));
     }
     out += &format!(
         "- `HOST-API.md`：函数的运行环境：每个函数能用的对象和调用、一次运行就是一个事务、各种上限，换一个程序跑这些函数要照着做到的。\n\
 - `TEMPLATES.md`、`RULES.md`、`CONTENT-API.md`：页面的写法，规则的写法，集合的接口。\n\
 - `INTERFACE.md`：前端要向后端请求的地址，谁能进哪个端，会员怎么登录，Webhook 发什么。标着“harness 服务，需要替换”的 {harness} 个原来由 harness 回答，拿出去以后要你的后端接住；另外 {own} 个是这个系统自己的后端地址。\n\
-- `standalone/server.mjs`：一个参考的后端，只要 Node 22，不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，照 `back-end/routes.json` 用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`。它做不到的，写在文件的开头。\n\
+- `standalone/server.mjs`：一个参考的后端，只要 Node 22.13 或更新，不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，在 `back-end/routes.json` 的地址和函数自己的地址（`/_fn/<名字>`、`/<端>/_fn/<名字>`）上，用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`。它做不到的，写在文件的开头。\n\
 - `README.md`：这个文件。\n\n\
 ## 人员\n\n`data/people.json` 里 `tags` 是这个系统可以给人的标签（角色），`people` 是每个账号，`about` 逐项说明：\n\n\
-- `id`：原来的编号，集合记录里指向某个人的字段存的就是它。\n\
+- `id`：原来的编号，记录的 `_owner` 和 `data/member-files.json` 的 `owner` 存的就是它。\n\
 - `account`：登录用的账号（邮箱，或者一个名字）。登录时 harness 先去掉账号前后的空格、转成小写再找：照样做，不然输入了大写字母的人登录不了。`name`：显示的名字。\n\
 - `tags`：这个人带的标签；`attributes`：给这个人记的其他属性。\n\
 - `status`：`active` 能登录，`disabled` 停用了不能登录。`created`：建账号的时间，`last_login`：最近一次登录。\n\
-- `end`：账号属于哪个端，空的是整个系统的。\n\
+- `end`：账号属于哪个端；空的是网站本身的，或者整个系统共用的那一份。\n\
 - `password_hash`：{HASH}\n\n\
-登录的其他规矩（尝试次数、cookie、跨站检查）见 `INTERFACE.md` 的“会员登录”。\n\n"
+登录的其他规矩（尝试次数、cookie、跨站检查）见 `INTERFACE.md` 的“会员账号”。\n\n"
     );
-    out += "## 放到别的服务器上\n\n`site/` 里的页面是 `<地址>.html` 或 `<地址>/index.html`，大多数放网站的地方不用设置就认得。";
+    out += "## 放到别的服务器上\n\n`site/` 里的页面是 `<地址>.html` 或 `<地址>/index.html`：服务器要在 `/<地址>` 上给 `<地址>.html`，在 `/<地址>/` 上给 `<地址>/index.html`（`standalone/server.mjs` 就是这样做的）。";
     if s.fallbacks.is_empty() {
-        out += "找不到的地址回答 `404.html`。\n\n";
+        out += "找不到的地址回答 `404.html`（有这个文件的话），状态码 404。\n\n";
     } else {
-        out += "有 `200.html` 的地方（单页应用，或者网站自己设了），那里面找不到文件的地址都要回答它的 `200.html`，状态码 200。nginx 这样写：\n\n```nginx\n";
+        out += "有 `200.html` 的地方（单页应用，或者网站自己设了），那里面找不到文件、最后一段不带 `.` 的地址都要回答它的 `200.html`，状态码 200。nginx 这样写（找不到的文件也会拿到它）：\n\n```nginx\n";
         for f in s.fallbacks.iter().rev() {
             out += &format!("location /{f} {{ try_files $uri $uri.html $uri/index.html /{f}200.html; }}\n");
         }
@@ -704,21 +706,21 @@ fn readme(s: &Said) -> String {
     if !s.hosts.is_empty() {
         let list: Vec<String> = s.hosts.iter().map(|h| format!("`{h}`")).collect();
         out += &format!(
-            "## 前端原来写给的服务器\n\n前端的脚本里写着向 {} 请求。在 harness 里，这些地址由这个系统替那台服务器回答（`back-end/server.json` 的 `hosts`），发给浏览器的脚本里这个地址被拿掉了；拿出来的文件和当初放进来时一样，照样写着它。你的后端要在这个地址上回答 `INTERFACE.md` 里列的地址，或者把文件里的这个地址换成你的后端的地址。\n\n",
+            "## 前端原来写给的服务器\n\n前端的脚本里写着向 {} 请求。在 harness 里，这些地址由这个系统替那台服务器回答（`back-end/server.json` 的 `hosts`），发给浏览器的脚本、页面里的脚本和 JSON 文件里，这个地址被拿掉了；拿出来的文件和当初放进来时一样，照样写着它。你的后端要在这个地址上回答 `INTERFACE.md` 里列的地址，或者把文件里的这个地址换成你的后端的地址。\n\n",
             list.join("、")
         );
     }
     if !s.held_back.is_empty() {
         let list: Vec<String> = s.held_back.iter().map(|p| format!("`held-back/{p}`")).collect();
         out += &format!(
-            "## 没有对外提供过的文件\n\n{}：这些文件是和前端一起放进来的，但没有页面用到它们，harness 从来没有把它们给过访客（它们常常写着密码或密钥）。为了把放进来的东西都还给你，它们在 `held-back/` 里，路径和原来在网站里的一样；它们不在 `site/` 里，把 `site/` 放到公开的网站上不会带上它们。\n\n",
+            "## 没有对外提供过的文件\n\n{}：这些文件在网站里，但 harness 不把它们给访客（`system.json` 的 `held_back`）。包进前端时，没有页面用到的文件就这样留下，它们常常写着密码或密钥。为了把放进来的东西都还给你，它们在 `held-back/` 里，路径和原来在网站里的一样；它们不在 `site/` 里，把 `site/` 放到公开的网站上不会带上它们。\n\n",
             list.join("、")
         );
     }
     out += &format!(
         "## 没有拿出来的\n\n\
 - 密钥：函数用的密钥的值、Webhook 的完整地址和签名用的字、外部服务的密钥都不在这里。`system.json` 里只有它们的名字、发到哪台服务器，你要换成自己的。\n\
-- 函数交给服务器去做的事：`waits`（一遍遍去问外部服务）的内容是加密存的，没有拿出来，`system.json` 里只有它们的名字；`ai.*` 是 harness 给会员的 AI 助手，要 harness 的模型，拿出去以后没有了。见 `HOST-API.md`。\n\
+- 函数交给服务器去做的事：`waits`（一遍遍去问外部服务）的内容是加密存的，没有拿出来，`system.json` 里只有它们的名字、谁设的和最近一次问的情况；`ai.*` 是 harness 给会员的 AI 助手，要 harness 的模型，拿出去以后没有了。见 `HOST-API.md`。\n\
 - 还没发布的改动：{} 个改动还没发布，没有拿出来。\n\
 - 版本历史（每次发布前后的样子）和后台改数据表的记录：这是 harness 自己的账。\n\
 - 登录会话、登录失败的记录、函数和定时任务的运行记录、还没发出去的 Webhook 消息：harness 运行时的记录。\n\
@@ -836,15 +838,15 @@ fn fill(doc: &str) -> String {
 }
 
 /// What `password_hash` in `data/people.json` is, said there and in the README.
-const HASH: &str = "密码的 Argon2id 哈希，标准的 PHC 写法（`$argon2id$v=19$m=…,t=…,p=…$盐$哈希`）。原来的密码照样能登录：登录时用任何 Argon2 库拿用户输入的密码去验证它（Node 的 `argon2.verify(hash, password)`，Python argon2-cffi 的 `PasswordHasher().verify(hash, password)`，Rust 的 `argon2` crate 的 `verify_password`）。";
+const HASH: &str = "密码的 Argon2id 哈希，标准的 PHC 写法（`$argon2id$v=19$m=…,t=…,p=…$盐$哈希`）。原来的密码照样能登录：登录时用支持 Argon2id 的库，拿用户输入的密码去验证它。";
 
 /// What each key of a record in `data/collections/<name>.json` is.
 fn record_keys() -> Value {
     json!({
         "definition": "集合的定义：字段（fields，每个有 name、title、type）、谁能看谁能改、记录页的地址。",
         "records": "线上的每一条记录：字段的值放在字段名下面；以 _ 开头的键是记录本身的信息（字段名不会以 _ 开头）。",
-        "id": "记录原来的编号：别的记录、人员、文件里指向它时存的就是它。",
-        "_owner": "在网站上添加它的会员（data/people.json 里的 id），没有就是 null：“每个会员只看、只改自己的”这类规则看的就是它。",
+        "id": "记录原来的编号：别的记录的关联字段、data/member-files.json 的 records 里存的就是它。",
+        "_owner": "它属于的会员（data/people.json 里的 id）：在网站上添加它的会员，或者后台交给的人；没有就是 null：“每个会员只看、只改自己的”这类规则看的就是它。",
         "_slug": "记录页地址里代表它的那一段，没有就是 null。",
         "_old_slugs": "它以前用过的 _slug：旧地址要跳到现在的地址。",
         "_version": "版本号，线上的内容每改一次加一：改它的人带着读到的版本号来，别人先改了就拒绝。",
@@ -1035,19 +1037,19 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
     let mut out = json!({
         "about": {
             "name": "系统的名字。", "title": "系统的标题。",
-            "ends": "它的端（网站本身之外的，每个是 site/ 里的一个文件夹）：name 是文件夹和网址，title 是标题，enter 是谁能进（public 谁都能，members 登录的会员，别的是对会员的条件），accounts 是用哪个端的账号（没有就是自己的，空的是网站本身的），signup 是访客能不能自己注册，tags 是这个端的人能带的标签。",
-            "member_login": "会员能不能登录。", "member_signup": "访客能不能自己注册账号。",
-            "site_name": "网站的名字。", "languages": "网站的语言：list 里第一个是默认的；有 domain 的语言用自己的域名（site/<域名>/），没有的在网址前加语言代码。",
-            "strings": "页面上的文字的翻译。", "import_map": "页面加载脚本模块用的 import map（已经写进 site/ 的页面里了）。",
-            "script_origins": "页面允许从哪些别的网站加载脚本。", "held_back": "放进来了、但不对访客提供的文件（没有页面用到它们，常常写着密码或密钥）：在 held-back/ 里，不在 site/ 里。",
-            "timers": "定时任务：每隔 every_minutes 分钟（有 at 的，每天在 at 这个时间，时区是 UTC 往东 tz_offset_minutes 分钟）调用一次 path 这个函数（代码在 back-end/ 里）：要你的后端照样定时去调用它，见 HOST-API.md。",
-            "routines": "例行任务：harness 的 AI 助手定时照着 instruction 去做的事。拿出去以后没有人做了。",
+            "ends": "它的端（网站本身之外的，每个是 site/ 里的一个文件夹）：name 是文件夹和网址，title 是标题，enter 是谁能进（public 谁都能，members 登录的会员，别的是对会员的条件），accounts 是用哪个端的账号（没有就是自己的，空的是网站本身的，或者整个系统共用的那一份），signup 是访客能不能自己注册，tags 是这个端的人能带的标签，people_title、tags_title 是后台人员页和标签的叫法。",
+            "member_login": "会员能不能登录。", "member_signup": "访客能不能自己注册网站本身的账号（端的看 ends 里的 signup）。",
+            "site_name": "网站的名字。", "languages": "网站的语言：list 里第一个是默认的，网址前不加东西；别的语言在网址前加 /<语言代码>；有 domain 的语言在自己的域名上不用加（site/<域名>/）。",
+            "strings": "页面上的文字的翻译。", "import_map": "页面加载脚本模块用的 import map（已经写进 site/ 里画出来的页面了；原样包进来的前端的页面里没有）。",
+            "script_origins": "页面允许从哪些别的网站加载脚本。", "held_back": "放在网站里、但不给访客的文件（多是包进前端时没有页面用到的，常常写着密码或密钥）：在 held-back/ 里，不在 site/ 里。",
+            "timers": "定时任务：每隔 every_minutes 分钟调用一次 path 这个函数（代码在 back-end/ 里）；有 at 的，在 at 这个钟点跑，every_minutes 是 1440 的整数倍（每几天一次），时区是 UTC 往东 tz_offset_minutes 分钟。要你的后端照样定时去调用它，见 HOST-API.md。",
+            "routines": "例行任务：harness 的 AI 助手定时照着 instruction 去做的事（替哪个后台账号做没有拿出来）。拿出去以后没有人做了。",
             "notes": "给 harness 的 AI 助手看的站点说明。",
-            "hooks": format!("Webhook：有 events 里的事时，harness 发消息到 host 这台服务器（kind 是哪种机器人）。完整的地址和签名用的字是密钥，没有拿出来。事件：{}。发什么、怎么发见 INTERFACE.md 的“Webhook”一节。", crate::hooks::EVENTS.map(|(k, name)| format!("{k} {name}")).join("，")),
-            "services": "函数调用的外部服务：name 是函数里用的名字，base 是它的地址，auth 是怎么带密钥（param 是带密钥的参数或头的名字），has_key 是原来有没有密钥。密钥没有拿出来：用你自己的。",
-            "secrets": "函数用的密钥的名字。值没有拿出来：用你自己的。",
-            "as_is": "原样包进来的前端，按端（空的名字是网站本身）：site/ 里它的文件就是放进来时的样子，是照放在一个域名的根上做的。routes_itself 是 true 的，自己管网址（单页应用）：它里面找不到文件的地址都要回答它的 200.html，见 README.md。",
-            "waits": "函数用 waits.set 交给服务器、一遍遍去问外部服务的事（HOST-API.md）：key 是名字，set_by 是哪个函数设的，last_at、last_error 是最近一次问的时间和错误。要问什么、带什么密钥是加密存的，没有拿出来：拿出去以后没有人去问了，要你的后端照样做。",
+            "hooks": format!("Webhook：有 events 里的事时，harness 发消息到 host 这台服务器（kind 是哪一种去处，custom 是自定义的地址）。完整的地址和签名用的字是密钥，没有拿出来。事件：{}。发什么、怎么发见 INTERFACE.md 的“Webhook”一节。", crate::hooks::EVENTS.map(|(k, name)| format!("{k} {name}")).join("，")),
+            "services": "函数调用的外部服务：name 是函数里用的名字，base 是它的地址，auth 是怎么带密钥（param 是带密钥的参数或头的名字），note 是备注，has_key 是原来有没有密钥。密钥没有拿出来：用你自己的。",
+            "secrets": "函数用 secrets.set 存的机密的名字。值没有拿出来：用你自己的。",
+            "as_is": "原样包进来的前端，按端（空的名字是网站本身）：site/ 里它的文件就是放进来时的样子，里面以 / 开头、指向它自己文件的地址没有改。routes_itself 是 true 的，自己管网址（单页应用）：它里面找不到文件、最后一段不带 . 的地址都要回答它的 200.html（它自己没有 200.html 的，拿出来时用它的首页做了一个）。两件事都见 README.md。",
+            "waits": "函数用 waits.set 交给服务器、一遍遍去问外部服务的事（HOST-API.md）：key 是名字，set_by 是哪个函数设的，last_at、last_error 是最近一次问的时间和错误。要问什么（spec）是加密存的，没有拿出来：拿出去以后没有人去问了，要你的后端照样做。",
         },
         "name": name, "title": title, "ends": ends,
         "member_login": crate::members::login_enabled(conn, false), "member_signup": crate::members::signup_enabled(conn, false),
@@ -1057,6 +1059,10 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
         if !v.is_null() {
             out[key] = v;
         }
+    }
+    // A routine names the admin it works for (`by`, an email): nothing of the back office's accounts goes out.
+    for r in out["routines"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        r.remove("by");
     }
     let notes: Option<String> = conn.query_row("SELECT published FROM notes WHERE id = 1", [], |r| r.get(0)).ok().flatten();
     if let Some(v) = notes.and_then(|n| serde_json::from_str::<Value>(&n).ok()).filter(|v| !v.is_null()) {
@@ -1147,11 +1153,11 @@ fn people(conn: &crate::db::Connection) -> Result<Value, String> {
     let about = json!({
         "tags": "最外面的 tags 是这个系统可以给人的标签（角色）；每个人的 tags 是他带的标签。",
         "people": "每个账号。",
-        "id": "原来的编号：集合记录里指向某个人的字段（和记录的 _owner）存的就是它。",
+        "id": "原来的编号：记录的 _owner 和 data/member-files.json 的 owner 存的就是它。",
         "account": "登录用的账号：邮箱，或者一个名字。", "name": "显示的名字。",
         "attributes": "给这个人记的其他属性：端的进门条件里的 member.<名字> 读的就是它们。",
         "status": "active 能登录，disabled 停用了，不能登录。", "created": "建账号的时间（UTC）。", "last_login": "最近一次登录的时间（UTC）。",
-        "end": "账号属于哪个端，空的是整个系统的。",
+        "end": "账号属于哪个端；空的是网站本身的，或者整个系统共用的那一份。",
         "password_hash": HASH,
     });
     Ok(json!({ "about": about, "tags": tags, "people": people }))
@@ -1163,25 +1169,25 @@ fn harness_service(address: &str, collections: &[String]) -> Option<String> {
     let seg: Vec<&str> = address.split('/').filter(|s| !s.is_empty()).collect();
     let data = |c: &str| format!("数据在 `data/collections/{c}.json`。");
     Some(match seg.as_slice() {
-        ["api", "v1", "members", "login" | "signup"] => "会员登录 / 注册。`POST` JSON `{email, password}`（注册多一个 `name`）→ `{ok: true, member: {id, email, name, end, …属性}}`，同时种下会话 cookie `hc_member`；不对时是 `{ok: false, error}`，各种状态码见下面“会员账号”一节。账号和密码哈希在 `data/people.json`。".into(),
+        ["api", "v1", "members", "login" | "signup"] => "会员登录 / 注册。`POST` JSON `{email, password}`（注册多一个 `name`）→ `{ok: true, member: {id, email, name, end, tags, …属性}}`，同时种下会话 cookie `hc_member`；不对时是 `{ok: false, error}`，各种状态码见下面“会员账号”一节。账号和密码哈希在 `data/people.json`。".into(),
         ["api", "v1", "members", "logout"] => "会员退出。`POST`（`{everywhere: true}` 退出所有设备）→ `{ok: true}`，清掉 cookie `hc_member`。".into(),
         ["api", "v1", "members", "password"] => "会员改密码。`POST` JSON `{password: 原密码, new_password}` → `{ok: true}`；原密码不对是 401。".into(),
-        ["api", "v1", "members", "me"] => "现在登录的是谁。`GET` → `{ok: true, member: {id, email, name, end, …属性} 或 null}`，凭 cookie `hc_member`。".into(),
-        ["api", "v1", "members", "upload"] => "登录的会员上传一个文件。`POST` multipart，字段名 `file` → 文件的地址。".into(),
+        ["api", "v1", "members", "me"] => "现在登录的是谁。`GET` → `{ok: true, member: {id, email, name, end, tags, …属性} 或 null}`，凭 cookie `hc_member`（或者 `Authorization: Bearer` 带的会话）。".into(),
+        ["api", "v1", "members", "upload"] => "登录的会员上传一个文件。`POST` multipart，字段名 `file` → `{ok: true, result: {path, …}}`，`path` 是文件的地址。".into(),
         ["api", "v1", "members", ..] => "harness 的会员接口。账号在 `data/people.json`。".into(),
         ["api", "v1", "content", c, rest @ ..] => {
             let how = match rest {
-                [] => format!("集合 `{c}` 的记录。`GET` → `{{items: [...], more, cursor}}`（参数 `limit`、`cursor`、字段过滤）；`POST` JSON 一条新记录 → `{{id}}`。"),
-                ["changes", ..] => format!("集合 `{c}` 有什么变了（`GET`，或者 `changes/stream` 一直推送）。"),
+                [] => format!("集合 `{c}` 的记录。`GET` → `{{items: [...], more, cursor}}`（参数 `limit`、`offset`、`sort`、字段过滤；`cursor` 是接着取变化用的）；`POST` JSON 一条新记录 → 201 `{{ok: true, id}}`。"),
+                ["changes", ..] => format!("集合 `{c}` 有什么变了（`GET ?after=<cursor>`，或者 `changes/stream` 一直推送）。"),
                 _ => format!("集合 `{c}` 的一条记录。`GET` 读、`PATCH` JSON 改、`DELETE` 删。"),
             };
             format!("{how}{}", data(c))
         }
         ["api", "v1", "search", ..] => "搜索线上的记录。`GET ?q=…&collection=…&limit=…` → `{items: [...]}`。数据在 `data/collections/`。".into(),
-        ["api", "v1", "media", ..] => "上传图片或文件。`POST` multipart，字段名 `file` → 文件的地址。".into(),
+        ["api", "v1", "media", ..] => "上传图片或文件，要带有写权限的密钥（`Authorization: Bearer`）。`POST` multipart，字段名 `file` → `{ok: true, result: {path, …}}`，`path` 是文件的地址。".into(),
         ["api", "v1", "assistant", ..] => "harness 给会员的 AI 助手。".into(),
         ["api", "v1", ..] => "harness 自己的接口。".into(),
-        ["account", which, ..] => format!("harness 的会员页面 `/account/{which}`（登录、注册、退出）：`GET` 是页面，`POST` 表单字段 `email`、`password`（注册多一个 `name`），成功后跳回原来的页面，种下 cookie `hc_member`。账号在 `data/people.json`。"),
+        ["account", which, ..] => format!("harness 的会员页面 `/account/{which}`（登录、注册、退出）：`GET` 是页面，`POST` 表单字段 `email`、`password`（注册多一个 `name`），成功后跳到表单里的 `next`（没有就回首页），种下 cookie `hc_member`；退出清掉它，回首页。账号在 `data/people.json`。"),
         ["_hc", ..] => "harness 内部用的地址。".into(),
         [c, "new"] if collections.iter().any(|x| x == c) => format!("harness 接收的表单：`POST` 表单字段，在集合 `{c}` 里加一条记录，然后跳回 `next`（没有就回首页）并带上 `?sent=1`。{}", data(c)),
         // Answered below, as the system's own (`whole`).

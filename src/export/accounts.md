@@ -16,7 +16,7 @@
 
 harness 查账号之前，先把输入的账号**去掉首尾空白，再整个转成小写**（都按 Unicode 规则，不只是 A–Z），然后和 `account` 做精确比较。harness 注册和建账号时，存的也是规整后的写法。
 
-**新后端必须在查找之前做同样的规整。** 如果直接拿用户输入的原文去精确匹配，那么输入里有大写字母的人（手机键盘常会把首字母自动大写，例如 `Alice@Example.com`），或者首尾多打了空格的人，都会被当成“账号不存在”，永远登不进去，而且每试一次都记一次失败。
+**新后端必须在查找之前做同样的规整。** 如果直接拿用户输入的原文去精确匹配，那么输入里有大写字母的人（例如 `Alice@Example.com`），或者首尾多打了空格的人，都会被当成“账号不存在”，永远登不进去，而且每试一次都记一次失败。
 
 密码不做任何规整：不去空白、不改大小写，原样验证。
 
@@ -39,7 +39,7 @@ $argon2id$v=19$m=19456,t=2,p=1$<盐>$<哈希>
 
 验证时：
 
-- 照每一条字符串**自己写着的**算法、版本和参数去验，不要写死上面的数字。标准库的验证函数都是这样做的：Node 的 `argon2.verify(hash, password)`，Python argon2-cffi 的 `PasswordHasher().verify(hash, password)`，Rust `argon2` crate 的 `verify_password`。harness 也接受 argon2i、argon2d，以及没写版本号的字符串（没写版本按 0x13 算）。
+- 照每一条字符串**自己写着的**算法、版本和参数去验，不要写死上面的数字。Rust `argon2` crate 的 `verify_password` 就是这样做的。harness 也接受 argon2i、argon2d，以及没写版本号的字符串（没写版本按 0x13 算）。
 - 比较要用恒定时间。
 - 账号不存在时，harness 也拿一条假的哈希照样验一遍，让“账号不存在”和“密码错”花的时间一样；两种情况回答的话也一样。
 
@@ -49,7 +49,7 @@ $argon2id$v=19$m=19456,t=2,p=1$<盐>$<哈希>
 
 会员登录要打开才回答（`system.json` 的 `member_login` 为 `true`）。没打开时，`/api/v1/members/*` 回答 404 和 `{"ok": false, "error": "这个网站没有开放会员登录。"}`；`/account/*` 回答 404（`POST /account/logout` 除外）。
 
-JSON 接口出错时都回答 `{"ok": false, "error": "<一句给人看的话>"}`。
+下面这些 JSON 接口自己出错时回答 `{"ok": false, "error": "<一句给人看的话>"}`。（不认识的 `/api/v1/members/<别的>` 只回答 404；“跨站请求”一节的 403 是纯文字。）
 
 #### `POST /api/v1/members/login`、`POST /api/v1/members/signup`
 
@@ -72,6 +72,7 @@ JSON 接口出错时都回答 `{"ok": false, "error": "<一句给人看的话>"}
     "email": "a@example.com",
     "name": "小周",
     "end": "",
+    "tag": "销售",
     "tags": ["销售"]
   }
 }
@@ -95,7 +96,7 @@ JSON 接口出错时都回答 `{"ok": false, "error": "<一句给人看的话>"}
 | 注册：所有地址合起来一小时内注册太多 | 400 | 现在注册的人太多了，请过一会儿再试。 |
 | 注册：这个端里账号已经有了 | 409 | 这个邮箱已经注册过了，请直接登录。 |
 | 注册：邮箱格式不对，或密码太短 | 400 | 邮箱格式不对。／密码至少 {{members::MIN_PASSWORD}} 个字符。 |
-| 会员登录没打开，或这个端不让自己注册 | 404 | 这个网站没有开放会员登录。 |
+| 会员登录没打开，或这个端不让自己注册 | 404 | 这个网站没有开放会员登录。（网页表单只回答 404，没有这句话） |
 | 数据库出错 | 500 | 读取数据库失败：… |
 
 “请过 5 分钟再试”这句话里的 5 是写死在文字里的，不随限制的设置变。
@@ -130,7 +131,7 @@ JSON 接口出错时都回答 `{"ok": false, "error": "<一句给人看的话>"}
 - `POST /account/login`、`POST /account/signup`：表单（`application/x-www-form-urlencoded`），字段 `email`、`password`、`name`（注册用）、`next`。成功时 303 跳到 `next`（没给或不合格就跳到 `/`），种下 `hc_member`（登录时可能还有 `hc_member_device`）。失败时重新显示这个页面并写出错误，状态码照上表。
 - `POST /account/logout`：删掉这次的会话，清掉 `hc_member`，303 跳到 `/`。
 
-`next` 只接受站内地址：以 `/` 开头、不以 `//` 开头、不含 `\` 和控制字符；别的当作没给。
+`next` 只接受站内地址：去掉首尾空白后以 `/` 开头、不以 `//` 开头、不含 `\` 和控制字符；别的当作没给。
 
 ### 是哪个端的账号
 
@@ -150,14 +151,14 @@ JSON 接口出错时都回答 `{"ok": false, "error": "<一句给人看的话>"}
 
 ### 注册什么时候开放
 
-- 网站本身的账号：`system.json` 的 `member_login` 为 `true`，且 `member_signup` 不是 `false`（默认开）。
+- 网站本身的账号：`system.json` 的 `member_signup` 为 `true`（它已经算上了 `member_login`：登录没打开时它总是 `false`）。
 - 某个端的账号：`member_login` 为 `true`，且这个端在 `system.json` 的 `ends` 里 `signup` 为 `true`（默认关）。
 - 不开放时，注册请求回答 404。
 
 注册按这个顺序检查：
 
 1. 注册速度：同一地址一小时内最多 {{members::MAX_SIGNUPS_PER_HOUR}} 次；所有地址合起来一小时内最多 {{members::MAX_SIGNUPS_ALL_PER_HOUR}} 次。
-2. 邮箱格式（注册只收邮箱）：规整后 `@` 前面不空，`@` 后面有 `.` 且不以 `.` 开头或结尾，整个不超过 254 个字符，中间没有空白。
+2. 邮箱格式（注册只收邮箱）：规整后 `@` 前面不空，`@` 后面有 `.` 且不以 `.` 开头或结尾，整个不超过 254 个字节（UTF-8），中间没有空白。
 3. 密码长度，见“密码规则”。
 4. 以上都过了，才记一次注册（算进第 1 条）。
 5. 这个端里账号已经有了：409。
@@ -177,14 +178,14 @@ harness 没有自助的“忘记密码”，也没有发邮件重设的地址。
 - 不用 cookie 的客户端带 `Authorization: Bearer <令牌>`（以 `hc_` 开头的不算）。
 - 请求里有好几个 `hc_member` 时，用第一个。
 
-cookie 是 HttpOnly 的，前端的脚本读不到它，所以新后端可以给它换个名字；要保持不变的是前端请求的地址和回答。
+cookie 带 `HttpOnly`，系统自己的函数也看不到它（以 `hc_` 开头的 cookie 不给函数看），所以新后端可以给它换个名字；要保持不变的是前端请求的地址和回答。
 
 ### 认得的浏览器（`hc_member_device`）
 
 这是 harness 防一种情况的做法：有人从很多地址大量猜某个账号的密码，把账号的主人也挡在门外。新后端不做也能正常登录，只是遇到这种猜测时主人也要排队。
 
-- 登录成功后，给浏览器留一个令牌（32 个随机字节，64 个十六进制字符）：cookie `hc_member_device=<令牌>; Path=/; HttpOnly; SameSite=Lax`，`Max-Age` 是 {{auth::DEVICE_DAYS}} 天（换算成秒），`Secure`、`Domain` 和会话 cookie 一样。不存 cookie 的客户端在 JSON 回答的 `device` 里拿到它，下次登录作为 `device` 发回来。浏览器带来的令牌还有效时，不再给新的。
-- 服务器只存令牌的 SHA-256、属于哪个会员、错了几次。每个会员只留最新的 {{auth::DEVICES}} 个，{{auth::DEVICE_DAYS}} 天后作废。
+- 登录成功后，给浏览器留一个令牌（32 个随机字节，64 个十六进制字符）：cookie `hc_member_device=<令牌>; Path=/; HttpOnly; SameSite=Lax`，`Max-Age` 是 {{auth::DEVICE_DAYS}} 天（换算成秒），`Secure`、`Domain` 和会话 cookie 一样。不存 cookie 的客户端（带 `"session": "token"` 登录）在 JSON 回答的 `device` 里拿到它，下次登录作为 `device` 发回来。浏览器带来的令牌还有效时，不再给新的。
+- 服务器只存令牌的 SHA-256、属于哪个会员、错了几次和留下的时间。每个会员只留最新的 {{auth::DEVICES}} 个，留下 {{auth::DEVICE_DAYS}} 天后作废。
 - 带着这个会员自己的有效令牌来登录的，不受下面“登录的限制”的约束（不排队，也不算进地址的失败次数），但密码照样要对。每次尝试先给这个令牌记一次错，密码对了清零；一共错满 {{auth::MAX_FAILURES}} 次（不论隔了多久），令牌作废。
 - 改密码、被重设密码、停用、删除、挪到别的端、“退出所有设备”时，这个会员的令牌全部作废。
 
@@ -192,7 +193,7 @@ cookie 是 HttpOnly 的，前端的脚本读不到它，所以新后端可以给
 
 每次登录**在验证密码之前**就先当作一次失败记下（同时来的很多次也都记上），密码对了再把这一次自己的记录删掉。账号不存在也一样记。密码对但账号停用，也算一次失败。正在验证、超过 30 秒还没有结果的（比如服务器中途停了），当作错了一次。
 
-“地址”是请求方的 IP（IPv6 按它的 /64 网段算）。服务器前面有反向代理时（设了环境变量 `HC_TRUST_PROXY=1`，或者请求来自本机），用最后一行 `X-Forwarded-For` 里最后一个地址。
+“地址”是请求方的 IP（IPv6 按它的 /64 网段算）。服务器前面有反向代理时（设了环境变量 `HC_TRUST_PROXY=1`，或者请求来自本机），用最后一行 `X-Forwarded-For` 里最后一个地址。“账号”按规整后的写法算，不分端：两个端里同名的账号共用一套计数。
 
 1. **同一地址试同一账号**：最近 {{auth::PAIR_MINUTES}} 分钟里错了 {{auth::MAX_FAILURES}} 次，这个地址再试这个账号就拒绝（429）。别的地址不受影响。
 2. **同一地址试所有账号合起来**：最近 15 分钟里错了 {{auth::ADDRESS_FAILURES}} 次，这个地址的登录都拒绝（429）。
@@ -205,8 +206,8 @@ cookie 是 HttpOnly 的，前端的脚本读不到它，所以新后端可以给
 
 会员的表单和接口没有 CSRF 令牌，靠两样：
 
-1. **`Origin` 检查。** 所有不是 GET、HEAD、OPTIONS 的请求，只要带了 `Origin` 头，就必须和请求到达的地址完全一样（协议、主机和端口，如 `https://example.com`；在端自己的子域名上，就是那个子域名），否则 403。`Origin: null` 也是 403，除非同时带了 `Sec-Fetch-Site: same-origin`（自己的页面用了 no-referrer 策略时，浏览器会这样发）。没有 `Origin` 头的请求（不是浏览器发的）不拦。
-2. **cookie 是 `SameSite=Lax`**，别的网站发起的 POST 不会带上它。
+1. **`Origin` 检查。** 所有不是 GET、HEAD、OPTIONS 的请求，只要带了 `Origin` 头，就必须和请求到达的地址完全一样（协议、主机和端口，如 `https://example.com`；在端自己的子域名上，就是那个子域名），否则 403。`Origin: null` 也是 403，除非同时带了 `Sec-Fetch-Site: same-origin`。没有 `Origin` 头的请求不拦。
+2. **cookie 是 `SameSite=Lax`。**
 
 ### 函数里的 `members.login` 和网页登录有什么不同
 

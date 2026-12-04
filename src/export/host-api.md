@@ -34,7 +34,7 @@
 
   默认导出不是函数时，运行失败。函数可以是 `async` 的、可以返回 Promise：运行等它完成。返回一个永远不会完成的 Promise，运行失败。
 - **模块**：文件自己的名字，或者从 `_fn` 到它之间的某个文件夹的名字，以 `_` 开头（`_fn/_lib.js`、`shop/_fn/_shared/money.js`）。模块没有网址，只给别的函数文件 import，或者由定时任务、等待、AI 助理调用（第 3.8 节）。
-- 运行环境里只有语言本身（QuickJS 支持的 ECMAScript）和第 2 节的全局对象。**没有**文件、网络、进程和定时器：没有 `setTimeout`、`fetch`、`require`、`process`。全局的 `crypto` 是第 2.7 节的那个，不是 Web Crypto。第 2 节的对象都被冻结（`Object.freeze`），不能改。
+- 运行环境里只有语言本身（QuickJS 支持的 ECMAScript）和第 2 节的全局对象。**没有**文件、网络、进程和定时器：没有 `setTimeout`、`fetch`、`require`、`process`。全局的 `crypto` 是第 2.7 节的那个，不是 Web Crypto。`db`、`sql`、`members`、`files`、`crypto`、`qr`、`services`、`waits`、`ai`、`secrets`、`console` 这几个对象被冻结（`Object.freeze`），不能改。
 
 #### import 的规矩
 
@@ -42,7 +42,7 @@
 - 说明符必须以 `./` 或 `../` 开头，写出扩展名（`.js`、`.mjs`、`.ts`），指向的文件也必须在某个 `_fn` 文件夹里。npm 包、网址、`_fn` 以外的文件都不能 import。
 - 不能绕成一圈（A import B，B 又 import A）。
 - import 的名字，对方必须导出，否则函数装不起来。
-- 一个函数连同它直接、间接 import 的文件，最多 {{func::MAX_MODULES}} 个文件、合起来 {{func::MAX_MODULE_BYTES}} 字节源码（转成 JavaScript 以后算）。
+- 一个函数直接、间接 import 的文件（不算它自己）最多 {{func::MAX_MODULES}} 个、合起来 {{func::MAX_MODULE_BYTES}} 字节源码（转成 JavaScript 以后算）。
 
 ### 1.2 一个请求怎么找到函数
 
@@ -95,12 +95,12 @@
 | `req.files` | multipart 请求里的文件：`[{ field, name, type, size, handle }]`。`field` 是表单字段名，`name` 是文件名，`type` 是发来的类型（没有时是 `application/octet-stream`），`size` 是字节数，`handle` 是它在列表里的序号。用 `files.text`、`files.save` 读（第 2.6 节）。没有文件时是 `[]`。 |
 | `req.headers` | 请求头 `{ 名字: 文字 }`，名字小写；同名的几个用 `", "` 连起来；空值的不给。带 harness API key 的 `Authorization: Bearer hc_…` 不给；`cookie` 头里去掉了 harness 自己的 cookie。 |
 | `req.cookies` | `{ 名字: 值 }`，值去掉两边的引号。harness 自己的 cookie 不给：名字以 `hc_` 或 `hc-` 开头的（不分大小写，带 `__Host-`、`__Secure-` 前缀的也算）。 |
-| `req.ip` | 访客的地址（在反向代理后面时，按服务器的设置从转发头里读）。 |
+| `req.ip` | 访客的地址：IPv4 是地址本身；IPv6 是它所在的 /64 网段的第一个地址。服务器设了信任反向代理、或者请求来自本机时，用 `X-Forwarded-For` 里的最后一个地址。 |
 | `req.member` | 登录的会员，没有时是 `null`。见下面。 |
 | `req.timer` | 定时任务调用时是 `{ name, due }`：`name` 是定时任务的名字，`due` 是这次该跑的时间（UTC，`YYYY-MM-DDTHH:MM:SSZ`）。否则 `null`。 |
 | `req.wait` | 等待有了回答时，见第 2.10 节。否则 `null`。 |
 | `req.turn` | AI 助理说完了时，见第 2.11 节。否则 `null`。 |
-| `req.assistant` | 会员自己的 AI 助理替他调用这个函数时（他同意过）是 `true`，否则 `false`。这种调用的请求体最多 {{func::MAX_BODY}} 字节，写下的历史里注明是助理代办。 |
+| `req.assistant` | 会员自己的 AI 助理替他调用这个函数时是 `true`，否则 `false`。这种调用的请求体最多 {{func::MAX_BODY}} 字节，写下的历史里注明是助理代办。 |
 
 **会员对象**（`req.member`，以及 `members.*` 给的）：会员的属性，再加上
 
@@ -110,13 +110,13 @@
 - `end`：账号属于哪个端，`""` 是整个系统的；
 - `tags`：标签的列表，从属性 `tag` 里读出来（`tag` 是一段文字，标签之间用空白或 `、,，;；+/|\` 隔开）。
 
-属性名都是小写字母开头、只有小写字母数字和下划线的名字，不会是 `id`、`email`、`name`、`password`、`password_hash`、`status`、`end`、`tags`。
+属性名都是小写字母开头、只有小写字母数字和下划线、最长 40 个字符的名字，不会是 `id`、`email`、`name`、`password`、`password_hash`、`status`、`end`、`tags`、`sort`、`limit`、`offset`、`expand`。
 
 **会员是怎么认出来的**（harness 的做法；换环境时照做，或者换成你自己的会话）：
 
 - 会话 token 在 cookie `hc_member` 里，或者在请求头 `Authorization: Bearer <token>` 里（不以 `hc_` 开头的）。`members.login` 给的 token 就是这种会话 token。会话过期、账号停用，都算没登录。会员登录被关掉时，谁也不算登录。
 - 经函数自己的网址调用：会员必须是这个函数所在的端用的账号，否则 `req.member` 是 `null`。
-- 经路由调用：会员必须是发请求的那个页面所在的端用的账号（页面看 `Referer`；没有页面的 app 用请求头 `X-HC-End: <端>` 说明）。两样都没有时，会话的会员不论属于哪个端都算。
+- 经路由调用：会员必须是发请求的那个页面所在的端用的账号。页面依次看：`Referer` 是 `/account/…` 页面时，它的 `next` 参数；请求头 `X-HC-End: <端>`（没有页面的 app 用它说明）；`Referer` 的路径。都没有时，会话的会员不论属于哪个端都算。
 - 环境自己调用（定时任务、等待、AI 助理）时没有会员，也不过端的门。
 
 ### 1.4 返回值变成什么回答
@@ -126,8 +126,8 @@
 - 所有函数的回答都带 `Cache-Control: no-store`（`reply` 可以自己改）。
 - 函数回答 400 以上时，访客收到的是函数自己的状态和回答体；但这次运行写下的一切都撤回（第 3.1 节）。
 - **运行失败**（抛出没接住的异常、超时、超内存、返回的东西不合规矩……）：状态 500，回答体 `{"error":"这个功能出错了，请稍后再试。"}`。函数自己的出错信息只写进函数日志，不给访客。
-- 返回的东西写成 JSON 以后（字节按 base64 算）超过 {{func::MAX_REPLY}} 字节，或者嵌套超过 128 层：运行失败。
-- 函数还没运行，harness 就先回答的：请求体太大，413 `{"error":"请求的内容太大了：最多 … MB。"}`（上限见第 3.3 节）；multipart 读不出来，400；找不到函数，404；端的门，401／403（第 1.2 节）；这个系统同时在跑的运行已经有 {{calls::SHARE}} 个，503 `{"error":"这个系统现在太忙，请稍后再试。"}`。
+- 返回的东西写成 JSON 以后（字节按 base64 算）超过 {{func::MAX_REPLY}} 字节，或者嵌套太深（harness 读它时，连同外面包着它的一两层，最多 127 层）：运行失败。
+- 函数还没运行，harness 就先回答的：请求体太大，413 `{"error":"请求的内容太大了：最多 … MB。"}`（上限见第 3.3 节）；multipart 读不出来，400；找不到函数，404；端的门，401／403（第 1.2 节）；这个系统同时在跑（或在等数据库连接）的请求已经有 {{calls::SHARE}} 个，503 `{"error":"这个系统现在太忙，请稍后再试。"}`。
 
 ---
 
@@ -151,8 +151,8 @@
 共同的规矩：
 
 - 下面的调用都是**同步**的：直接返回结果，不是 Promise（`await` 它也没关系）。
-- 出错时抛出一个 `Error`，`message` 是一句中文说明。脚本可以用 `try/catch` 接住、接着跑：一次失败的写入只撤回它自己，之前写下的都还在。
-- 参数和结果都按 JSON 来回传：`undefined` 变成 `null` 或被省略，`Date` 变成文字，函数被丢掉。
+- 出错时抛出一个 `Error`，`message` 是出错的原因。脚本可以用 `try/catch` 接住、接着跑，之前写下的都还在（例外见第 2.2、3.2 节）。
+- 参数和结果都用 `JSON.stringify`／`JSON.parse` 来回传。
 - **数据调用**：除了 `crypto.*`、`qr.svg`、`services.call`、`reply`、`console.*`，下面每次调用都算一次数据调用（`sql`、`signal`、`files.*`、`services.hmac`、`services.sign`、`services.verify`、`req.bytes()` 都算），一次运行有上限（第 3.3 节）。
 - **写类调用**：`db.create`、`db.update`、`db.delete`、`members.set`、`members.create`、`members.setPassword`、`members.setStatus`、`members.delete`、`members.login`、`members.logout`、`notify`、`waits.set`、`waits.stop`、`ai.say`、`ai.decide`、`ai.stop`、`ai.reset`、`secrets.set`。一次运行调过其中任何一个（调用失败也算），或者用 `sql` 写过数据，之后就不能再 `services.call`（第 3.7 节）。harness 也按它们决定什么时候把一次运行换到写入的连接上重跑（第 3.6 节）。
 
@@ -166,7 +166,7 @@
 
 共同的规矩：
 
-- 函数读写的是**线上**（已发布）的记录，草稿看不到；写下的马上就是线上的，不用发布。每次写入都记进这条记录的历史，署名是 `fn:<函数文件的路径，不带扩展名>`。
+- 函数读写的是**线上**（已发布）的记录，草稿看不到；写下的马上就是线上的，不用发布。每次写入都记进这条记录的历史，署名是 `fn:<函数文件的路径，不带扩展名>`；集合关了历史（`history: false`）时不记。
 - 函数**不受**集合自己的访问规则限制：能读写任何集合的任何记录。谁能做什么，由函数自己判断。
 - 写入照集合的定义检查：定义里没有的字段、类型不对、必填的没填、`unique` 的值重复、关联指向不存在的记录、媒体字段指向不存在的上传文件，都抛错；富文本会被清理。
 - 集合不存在、编号不是整数，抛错。
@@ -177,7 +177,7 @@
 
 `options`（都可以不写）：
 
-- `filter`：`{ 字段: 值 }`（等于），或 `{ 字段: { 运算符: 值, … } }`。运算符：`eq`、`ne`、`gt`、`gte`、`lt`、`lte`；`contains`（只用于 text 字段：含有这段文字）；`in`（1 到 100 个值的数组：等于其中一个）；`null`（`true`：没有值；`false`：有值；文字字段只有空白也算没有值）。几个条件同时成立才算。
+- `filter`：`{ 字段: 值 }`（等于），或 `{ 字段: { 运算符: 值, … } }`。运算符：`eq`、`ne`、`gt`、`gte`、`lt`、`lte`；`contains`（只用于 text 字段：含有这段文字）；`in`（1 到 100 个值的数组：等于其中一个）；`null`（`true`：没有值；`false`：有值；数字、关联、布尔以外的字段，只有空白也算没有值）。几个条件同时成立才算。
   - 只能筛 `id`，和设了 `index` 或 `unique`（或列在集合的 `indexes` 里）的字段。
   - 值的类型要和字段对得上（数字字段给数字，关联字段给整数……），日期和选项的值要合法。
   - 一条记录里有多个值的字段，只能用 `eq`（含有这个值）、`ne`（不含）、`in`（含有其中任何一个）、`null`（一个也没有）。
@@ -240,10 +240,10 @@
 
 - `text` 是**一条**语句，第一个词是 `select`、`with`、`insert`、`update`、`delete`、`replace` 之一（不分大小写）。分号后面（引号外）还有东西，就算两条，抛错。建表、改表结构是迁移的事，不在函数里做。
 - 语句里任何地方出现 `attach `、`detach `、`pragma `、`_hc_migrations`、`load_extension`（不分大小写），都拒绝。`_hc_migrations` 是 harness 记录哪些迁移跑过的表。
-- `params` 是一个数组，按顺序填进语句里的 `?`。值：`null`；`true`／`false` 变成 1／0；整数；小数；文字；数组和对象存成它们的 JSON 文字。
-- 结果里的值：整数、小数、文字、`null`。二进制的列给成文字 `"<N 字节>"`；数据库的其他类型（定点小数、时间、JSON……）给成它的文字。
-- 语句是数据库自己的 SQL（SQLite；或者原来环境变量指定的 Postgres、MySQL），不翻译。Postgres 上 `last_id` 是语句返回的第一行的第一列（要写 `RETURNING id`）。
-- 一条语句出错，只撤回它自己，脚本可以接着跑。但如果出错的原因让这次运行的改动不能保留（和别的运行冲突、事务已经不能用），或者语句自己把整个事务撤回了（比如 `INSERT OR ROLLBACK` 遇到冲突），这次运行就以失败结束，之后的 `sql` 都抛错。
+- `params` 是一个数组，按顺序填进语句里的 `?`。值：`null`；`true`／`false`（SQLite、MySQL 上变成 1／0）；整数；小数；文字；数组和对象存成它们的 JSON 文字。
+- 结果里的值：整数、小数、文字、`null`；Postgres 的布尔列是 `true`／`false`。SQLite 上二进制的列给成文字 `"<N 字节>"`；Postgres、MySQL 上读不了的类型（比如二进制）抛错。数据库的其他类型（定点小数、时间、JSON……）给成它的文字。
+- 语句是数据库自己的 SQL（SQLite；或者原来环境变量指定的 Postgres、MySQL），不翻译，只有 Postgres 上的 `?` 换成 `$1`、`$2`……。Postgres 上 `last_id` 是语句返回的第一行的第一列（要写 `RETURNING id`）。
+- 一条语句出错时抛错，脚本可以接着跑。但下面几种，这次运行就以失败结束，之后的 `sql` 都抛错：在 Postgres 上，数据库执行时报了错的语句（harness 自己先拒绝的不算）；出错的原因让这次运行的改动不能保留（和别的运行冲突、时间用完）；语句自己把整个事务撤回了（比如 `INSERT OR ROLLBACK` 遇到冲突）。
 
 ### 2.3 `members`：账号
 
@@ -256,13 +256,13 @@
 - `members.setPassword(id, password)` → 会员对象（已停用的人是 `null`）。密码至少 {{members::MIN_SET_PASSWORD}} 个字符。这个人所有的会话都结束。
 - `members.setStatus(id, status)` → 会员对象，加上 `status`。`status` 是 `"active"` 或 `"disabled"`；停用马上结束他所有的会话。停用的人 `members.get` 找不到，这个返回值是看到他的办法。
 - `members.delete(id)` → `{ deleted: 编号, email, name }`。永久删掉账号和它的会话。他添加的记录留着，`owner` 还是这个编号，这个编号不会再给别人。
-- `members.set`、`members.setPassword`、`members.setStatus`、`members.delete` 遇到不存在或不是这个端的账号，抛错 `没有编号为 N 的用户。`；编号不是整数，抛错。
-- `members.login(account, password)` → `{ token, member }`：核对账号和密码，开一个会话。`token` 是会话 token（怎么用见第 1.3 节），`member` 是会员对象。它**不设 cookie**：要的话，用 `reply` 的 `Set-Cookie` 自己设（名字不能以 `hc_` 开头），或者把 token 交给前端。
-  - 账号或密码不对，抛错 `邮箱或密码不正确。`；账号停用，抛错 `这个账号已被停用。`；错的次数太多被暂时锁住，或者同一个账号同时在登录的太多，也抛错。
-  - 和网站自己的登录共用同一套次数限制，按 `req.ip` 计。**错的密码照样计数**，即使这次运行后来撤回了（第 3.1 节）。账号和密码的细节见 `INTERFACE.md` 里关于会员账号的部分。
+- `members.set`、`members.setPassword`、`members.setStatus`、`members.delete` 遇到不存在或不是这个端的账号，抛错 `没有编号为 N 的用户。`。这几个和 `members.get`，编号不是整数，都抛错。
+- `members.login(account, password)` → `{ token, member }`：核对账号和密码，开一个会话。`token` 是会话 token（怎么用见第 1.3 节），`member` 是会员对象。它**不设 cookie**：要的话，用 `reply` 的 `Set-Cookie` 自己设（名字不能以 `hc_`、`hc-` 开头），或者把 token 交给前端。
+  - 账号或密码不对，抛错 `邮箱或密码不正确。`；密码对、账号已停用，抛错 `这个账号已被停用。`；错的次数太多被暂时锁住，或者同一个账号同时在登录的太多，也抛错。
+  - 和网站自己的登录共用同一套次数限制，按账号和 `req.ip` 计。**错的密码照样计数**，即使这次运行后来撤回了（第 3.1 节）。账号和密码的细节见 `INTERFACE.md` 里关于会员账号的部分。
 - `members.logout(token)` → `null`：结束这个会话。token 不对也不报错。
 - `members.session(token)` → 这个会话的会员对象；会话不存在、过期、账号停用、不是这个端的账号，都是 `null`。
-- `members.stamp(id)` → 24 个十六进制字符：这个人密码的指纹（他的密码哈希的 SHA-256 的前 12 个字节）。密码一改，指纹就变；用来让函数自己发出去的 token 在改密码以后作废。账号不存在或已停用，是 `null`。
+- `members.stamp(id)` → 24 个十六进制字符：这个人密码的指纹（他的密码哈希的 SHA-256 的前 12 个字节）。密码一改，指纹就变；用来让函数自己发出去的 token 在改密码以后作废。账号不存在或已停用，是 `null`。它不看账号是不是这个端的。
 
 ### 2.4 `signal`：通知连着的前端
 
@@ -273,7 +273,7 @@
 - `name`：1 到 64 个字符，只用字母、数字和 `-`、`_`、`.`、`:`，否则抛错。会先变成文字（`String(name)`）。
 - `data`：任何 JSON 值，写成 JSON 以后最多 {{func::MAX_SIGNAL_BYTES}} 字节，多了抛错（带上编号，让前端自己再来取）。不给是 `null`。
 - `options.event`、`options.id`：事件流里这条事件的名字和 id（第 4.1 节）。去掉两边空白后要不是空的、最多 200 字节、不含换行，否则当没给（不报错）。
-- `options.to`：一个会员编号，或编号的数组：只发给这些会员的连接。数组里不是整数的被丢掉；`[]` 谁也不发。不给（或 `null`）是发给所有连着的人，没登录的也算。
+- `options.to`：一个会员编号，或编号的数组：只发给这些会员的连接。数组里不是整数的被丢掉；`[]`、或者一个不是整数的值，谁也不发。不给（或 `null`）是发给所有连着的人，没登录的也算。
 - 一次运行最多 {{func::MAX_SIGNALS}} 个，多了抛错。
 
 ### 2.5 `reply`：自己定回答
@@ -288,7 +288,7 @@
   - 其他情况：发 `body` 的 JSON，没设 `Content-Type` 时补上 `application/json; charset=utf-8`。
   - 值不是字符串的，用它的 JSON 文字。`Set-Cookie` 可以是字符串数组，一项一个 cookie。
   - 函数设的头盖过默认的（包括 `Cache-Control`）。
-  - **不能设**：`content-length`、`transfer-encoding`、`connection`、`keep-alive`、`upgrade`、`te`、`trailer`、`proxy-connection`。头的名字只能用 HTTP token 字符；值里不能有换行或控制字符。`Set-Cookie` 要写成 `名字=值; 属性…`，名字不能是 harness 自己的（`hc_`、`hc-` 开头，带 `__Host-`、`__Secure-` 前缀的也算）。犯了任何一条：这次运行失败（500），写下的都撤回。
+  - **不能设**：`content-length`、`transfer-encoding`、`connection`、`keep-alive`、`upgrade`、`te`、`trailer`、`proxy-connection`。头的名字只能用 HTTP token 字符；值里不能有控制字符（制表符可以）。`Set-Cookie` 要写成 `名字=值; 属性…`，名字不能是 harness 自己的（`hc_`、`hc-` 开头，带 `__Host-`、`__Secure-` 前缀的也算）。犯了任何一条：这次运行失败（500），写下的都撤回。
 
 ```js
 return reply(302, null, { headers: { Location: "/thanks" } });
@@ -342,7 +342,7 @@ return reply(403, { error: "没有权限" });   // 访客收到 403 和这个回
 - `method`：`GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`HEAD`。不写时，有 `json`、`form` 或 `body` 是 `POST`，否则 `GET`。
 - `query`：`{ 名字: 值 }`，加到网址参数里。
 - `headers`：`{ 名字: 值 }`。不能写 `host`、`content-length`、`transfer-encoding`、`connection`、`upgrade`、`te`、`trailer`、`keep-alive`、`expect`、`cookie` 和 `proxy-` 开头的。
-- 请求体最多给一个：`json`（任何值，发 JSON，`application/json`）、`form`（对象，发 `application/x-www-form-urlencoded`）、`body`（字符串，发 `text/plain; charset=utf-8`）。自己在 `headers` 里写了 `Content-Type` 的，用自己写的。最多 {{services::MAX_SENT}} 字节。
+- 请求体最多给一个：`json`（`null` 以外的任何值，发 JSON，`application/json`）、`form`（对象，发 `application/x-www-form-urlencoded`）、`body`（字符串，发 `text/plain; charset=utf-8`）。自己在 `headers` 里写了 `Content-Type` 的，用自己写的。最多 {{services::MAX_SENT}} 字节。
 - `host`：只用于登记成 `https://*.域名` 的服务，而且必须写：发到这个域名下的哪台主机。
 - `timeout`：等回答最多几秒，1 到 {{services::LONGEST}} 的整数（单位是秒）。不写是 {{services::TIMEOUT}} 毫秒。
 
@@ -361,7 +361,7 @@ return reply(403, { error: "没有权限" });   // 访客收到 403 和这个回
   - `hash`：`sha256`（默认）、`sha1`、`sha512`；
   - `encoding`：`hex`（默认）或 `base64`；
   - `prefix`、`suffix`：加在密钥前后，再用来签；
-  - `chain`：文字的数组。先用密钥依次签它们，每次的结果作下一次的密钥，最后用得到的密钥签 `text`（AWS SigV4、腾讯云 TC3 就是这样派生签名密钥的）。
+  - `chain`：文字的数组。先用密钥依次签它们，每次的结果作下一次的密钥，最后用得到的密钥签 `text`。
   - 服务没填密钥，抛错。
 - `services.sign(name, text, options)` → 用服务登记的 RSA 私钥对 `text` 的签名。`padding`：`pkcs1`（默认）或 `pss`；`hash`：`sha256`（默认）、`sha384`、`sha512`；`encoding`：`base64`（默认）或 `hex`。没登记私钥，抛错。
 - `services.verify(name, text, signature, options)` → `true` 或 `false`：`signature` 是不是对 `text` 的签名，用服务登记的公钥验。`signature` 默认按 base64 读（也认 URL 安全的 base64），`encoding: "hex"` 时按十六进制读，读不出来是 `false`。`padding`、`hash` 同上。没登记公钥，抛错。
@@ -456,7 +456,7 @@ harness 里，集合和系统自己的数据表在两个数据库里：先提交
 - 一条路由可以用 `time_ms` 改它自己的函数的时限（1 到 {{appdata::MAX_TIME_MS}} 毫秒）。路由的盖过系统的，系统的盖过默认的。WebSocket 路由上写的 `time_ms` 不起作用（消息的运行用系统的时限）。
 - **算进时限的**：脚本本身在跑，以及它的数据调用执行的 SQL（到时还没执行完的语句被打断）。
 - **不算的**：把请求读进来、写给脚本；等外部服务的回答；`members.create`、`members.setPassword` 算密码哈希；`members.login` 核对密码；等轮到写入的连接（还没写过系统自己的数据表时）。
-- 超时：脚本在下一步被打断；超时以后再做数据调用，运行直接结束，不再回到脚本。运行失败（500），全部撤回。
+- 超时：脚本在下一步被打断；一次数据调用做完时已经过了时限（包括它的 SQL 被时限打断），运行就此结束，脚本拿不到它的结果。运行失败（500），全部撤回。
 
 ### 3.3 其他上限
 
@@ -467,10 +467,10 @@ harness 里，集合和系统自己的数据表在两个数据库里：先提交
 | `notify` | 每次运行 {{func::MAX_NOTIFY}} 条。 |
 | `signal` | 每次运行 {{func::MAX_SIGNALS}} 个，每个的 `data` 最多 {{func::MAX_SIGNAL_BYTES}} 字节。 |
 | 请求体 | 默认 {{func::BODY}} 字节。系统可以在 `_server/server.json` 里改：`{ "max_body_mb": 50 }`（单位 MB，可以是小数），最多 {{func::MAX_SET_BODY}} 字节。超过的，函数不运行，回答 413。会员的 AI 助理替他调用时 {{func::MAX_BODY}} 字节。 |
-| 返回的东西 | 写成 JSON 后 {{func::MAX_REPLY}} 字节（字节按 base64 算），嵌套最多 128 层。 |
+| 返回的东西 | 写成 JSON 后 {{func::MAX_REPLY}} 字节（字节按 base64 算），不能嵌套太深（第 1.4 节）。 |
 | 内存 | {{func::MEMORY}} 字节，再加上请求体和上传文件合起来字节数的 6 倍。超过，运行失败。 |
 | 栈 | {{func::STACK}} 字节。 |
-| import | {{func::MAX_MODULES}} 个文件、{{func::MAX_MODULE_BYTES}} 字节源码（第 1.1 节）。 |
+| import | {{func::MAX_MODULES}} 个文件（不算函数自己）、{{func::MAX_MODULE_BYTES}} 字节源码（第 1.1 节）。 |
 | `files.text` | {{func::MAX_FILE_TEXT}} 字节。 |
 | `sql` | 一次 {{appdata::MAX_ROWS}} 行；`sql.many` 一次 {{appdata::MAX_MANY}} 组。 |
 | 路由 | {{appdata::MAX_ROUTES}} 条。 |
@@ -497,9 +497,9 @@ harness 怎么同时跑很多次运行：
 
 **重跑**：harness 有时会停下一次运行、扔掉它做过的一切（写下的撤回、signal 不发、日志不记），**从头再跑一遍**，访客只收到最后那一遍的回答。有三种情况：
 
-1. harness 先在只读的连接上跑一个函数（除非已经知道它会写）。它第一次做写类调用（第 2 节开头）时，如果还没调过 `services.call`，就停下，换到写入的连接上从头再跑。
+1. harness 先在只读的连接上跑一个函数（除非已经知道它会写；环境自己调用的运行直接从写入的连接开始）。它第一次做写类调用（第 2 节开头）时，如果还没调过 `services.call`，就停下，换到写入的连接上从头再跑。
 2. 在写入的连接上，它第一次调 `services.call` 时，如果还什么都没写过，就停下，换到只读的连接上从头再跑；这一遍到它第一次写时，直接换到写入的连接上接着跑，不再重来。
-3. 系统自己的数据表：它不带写锁读过，等它要写时，别的运行已经改了这些表（SQLite）；或者数据库报告了串行化冲突、死锁（Postgres、MySQL）。从头再跑一次，先拿写锁。第二次还这样，运行失败（500）。
+3. 系统自己的数据表：它不带写锁读过，等它要写时，别的运行已经改了这些表（SQLite）；或者数据库报告了串行化冲突、死锁（Postgres、MySQL）。从头再跑一次（SQLite 上这次先拿写锁）。在写入的连接上第二次还这样，运行失败（500）。环境自己调用的运行不重跑，直接失败。
 
 **调过 `services.call` 以后，永远不会重跑**（请求不会发两遍）。
 
@@ -521,7 +521,7 @@ harness 怎么同时跑很多次运行：
 - **机密**（`secrets.*`，第 2.12 节）：加密保管，值要重新填。
 - **通知**（`notify`，第 2.9 节）：送到 Webhook。
 - **定时任务**：`system.json` 的 `timers`，每个是 `{ name, path, every_minutes, at, tz_offset_minutes }`。
-  - 服务器每 {{timers::ROUND}} 毫秒看一次有没有到点的。时间点从 `at`（`HH:MM`，所在时区比 UTC 快 `tz_offset_minutes` 分钟；有 `at` 的 `every_minutes` 是 1440 的整数倍）或 UTC 的零点算起，每隔 `every_minutes` 分钟一个。
+  - 服务器每 {{timers::ROUND}} 毫秒看一次有没有到点的。时间点从 1970-01-01 那天算起：有 `at` 时从那天的 `at`（`HH:MM`，所在时区比 UTC 快 `tz_offset_minutes` 分钟；有 `at` 的 `every_minutes` 是 1440 的整数倍），没有时从 UTC 的零点，每隔 `every_minutes` 分钟一个。
   - 到点就运行 `path` 这个函数：`req.method` 是 `"TIMER"`，`req.timer` 是 `{ name, due }`，没有会员，不过端的门，可以是模块。
   - 回答体里有 `again: true` 时，马上再运行一遍，这一轮最多 {{timers::MAX_AGAIN}} 遍；还要再来的，下一轮接着做。
   - 服务器停着时错过的时间点不补：回来以后只跑一次。新加的、或改了时间的定时任务，从它的下一个时间点开始。
@@ -560,7 +560,7 @@ harness 里，搭建系统的人可以**试运行**草稿里的函数，会员�
   - `data:`：`data` 是字符串就原样，别的值（包括 `null`，发的是 `null`）是它的 JSON 文字；去掉其中的 `\r`；多行的文字按 SSE 的规矩分成几行 `data:`。
 - 没有事件时，每 15 秒发一行 SSE 注释（以 `:` 开头），让连接别断。
 - **不补发**：没连着的时候发的事件就没了；服务器不看 `Last-Event-ID`。一条连接落后超过 256 个 signal 时，落下的那些跳过。
-- 连了 {{api::STREAM_LIFE}} 毫秒，服务器断开；浏览器的 `EventSource` 会自己重连。
+- 连了 {{api::STREAM_LIFE}} 毫秒，服务器断开。
 
 ### 4.2 WebSocket（`socket`）
 
@@ -584,6 +584,6 @@ harness 里，搭建系统的人可以**试运行**草稿里的函数，会员�
 
 ### 4.3 两种连接共同的
 
-- **这条连接是谁的**（给 `signal` 的 `to` 用）：打开连接时定下来，之后不变。依次看：harness 的会话 token（cookie `hc_member`，或 `Authorization: Bearer`）、请求带的每个 cookie 的值、网址参数 `token` 和 `access_token`（浏览器的 `EventSource` 和 `WebSocket` 不能加请求头，就放在网址里）；长度在 16 到 200 个字符之间、是一个有效会话（账号没停用）的第一个，它的会员就是这条连接的主人。都不是，这条连接没有主人，只收得到没写 `to` 的 signal。
+- **这条连接是谁的**（给 `signal` 的 `to` 用）：打开连接时定下来，之后不变。依次看：harness 的会话 token（cookie `hc_member`，或 `Authorization: Bearer`）、请求带的别的 cookie 的值（harness 自己的 cookie 除外）、网址参数 `token` 和 `access_token`；长度 16 到 200 字节、是一个有效会话（账号没停用）的第一个，它的会员就是这条连接的主人，不看账号属于哪个端。都不是，这条连接没有主人，只收得到没写 `to` 的 signal。
 - **连接数**：同一个访客地址最多同时开 {{api::MAX_STREAMS_EACH}} 条，整个服务器最多 {{api::MAX_STREAMS}} 条（和 harness 自己的内容事件流合起来算）。超过的回答 429 `{"error":"现在开着的实时连接太多了，过一会儿再连。"}`，带 `Retry-After: 30`。
 - 只有这个系统的函数、并且被保留下来的运行发的 signal 才会送到；试运行发的不会。

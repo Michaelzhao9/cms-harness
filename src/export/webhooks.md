@@ -14,15 +14,15 @@
 | `publish_request` | harness 的助手申请发布 | `request_id`、`targets`、`note`、`by` |
 | `routine` | harness 的例行任务开始做不成（连着做不成只发第一次） | `routine`、`status`、`error` |
 | `upgrade` | harness 有新版本 | `version`、`date`、`security`、`notes` |
-| `test` | 设置页上点“发一条测试”（不能订阅，只发给被测的那个去处，立刻发，只试一次） | 没有键 |
+| `test` | 设置页上点“发送测试”（不能订阅，只发给被测的那个去处，立刻发，只试一次） | 没有键 |
 
 `publish`、`publish_request`、`routine`、`upgrade` 说的是 harness 自己的事（草稿发布、AI 助手、升级），拿出去以后没有了，除非新后端有对应的东西。
 
 各事件的 `text` 和 `data`：
 
-- `submit`：`text` 是 `「<集合的标题>」有一条新提交`，后面每行一个 `<字段标题>：<值>`，最多 8 行（空的字段跳过，每个值最多 120 个字符，富文本取纯文字）。`data.collection` 是集合名，`data.id` 是新记录的编号，`data.record` 是这条记录各字段的值（键是字段名）。
+- `submit`：`text` 是 `「<集合的标题>」有一条新提交`，后面每行一个 `<字段标题>：<值>`，最多 8 行（空的字段跳过，每个值超过 120 个字符的截成 120 个再加 `…`，富文本取纯文字）。`data.collection` 是集合名，`data.id` 是新记录的编号，`data.record` 是这条记录各字段的值（键是字段名）。
 - `member`：`text` 是 `新会员注册：<账号>`。`data` 是新会员的 `id`、`email`（规整后的账号）、`name`、`end`（账号属于哪个端，`""` 是网站本身）。
-- `notify`：`text` 是函数给的文字。`data.function` 是被请求的函数地址，如 `/teacher/_fn/grade`。一次运行最多 {{func::MAX_NOTIFY}} 条，试运行不发。
+- `notify`：`text` 是函数给的文字。`data.function` 是这个函数的路径，如 `/teacher/_fn/grade`（接住自定地址的函数是 `/_server/_fn/<名字>`）。一次运行最多 {{func::MAX_NOTIFY}} 条，试运行不发。
 - `timer`：`text` 是 `定时任务“<名字>”出错了：<原因>`。`data` 是任务名 `timer`、它调用的函数 `path`、原因 `error`。
 - `publish`：`text` 是 `<谁> 发布了 <几> 处修改：<说明>`。`data.published` 是发布了的东西的列表，每项像 `record:12`、`collection:<名字>`、`view:<名字>`、`file:<路径>`、`setting:<名字>`、`notes`；`by` 是谁。
 - `publish_request`：`text` 是 `助手申请发布 <几> 处修改：<说明>`。`data.targets` 是申请发布的东西（写法同上）。
@@ -32,14 +32,14 @@
 
 `text` 的处理：
 
-1. 记下时，里面的 `<` 都换成全角的 `＜`（访客打的字不能变成群里“提醒所有人”）。
+1. 记下时，里面的 `<` 都换成全角的 `＜`。
 2. 超过 {{hooks::MAX_TEXT}} 个字符的，截成 {{hooks::MAX_TEXT}} 个字符再加一个 `…`。
 3. 发的时候，`submit`、`member`、`publish`、`timer` 这几种在后面加一个换行和后台的链接：后台的地址加上 `/admin/c/<集合>`、`/admin/people`、`/admin/releases`、`/admin/timers`。这是 harness 后台的页面；新后端可以换成自己后台的地址，或者不加。
 
 ### 怎么发
 
 - 每条消息是一个 HTTP `POST`，请求头 `Content-Type: application/json`、`User-Agent: cms-harness`，body 是 JSON。
-- 超时 10 秒；不跟随重定向；不走代理；地址解析出的 IP 只要有一个是内网或本机地址，就不发。
+- 超时 10 秒；不跟随重定向；不走代理；地址解析出的 IP 只要有一个不是公网地址（内网、本机等），就不发。
 - 对方的回答最多读约 4 KB，用来判断收没收下。
 
 ### 自定义地址（`kind` 为 `custom`）
@@ -49,7 +49,7 @@
 ```json
 {
   "event": "member",
-  "text": "新会员注册：a@example.com",
+  "text": "新会员注册：a@example.com\nhttps://example.com/admin/people",
   "data": {
     "id": 12,
     "email": "a@example.com",
@@ -82,7 +82,7 @@
 | `kind` | 认法 | body | 签名密钥 | 算收下了 |
 |---|---|---|---|---|
 | `feishu` 飞书 | `feishu.cn`、`larksuite.com` 及其子域 | `msg_type` 为 `"text"`，`content.text` 为标题文字 | 见下 | 2xx，且回答 JSON 的 `code`（没有就看 `StatusCode`）为 0 |
-| `wecom` 企业微信 | `qyapi.weixin.qq.com` | `msgtype` 为 `"text"`，`text.content` 为标题文字，截到 2048 字节以内（不切断字符） | 不用 | 2xx，且 `errcode` 为 0 |
+| `wecom` 企业微信 | `qyapi.weixin.qq.com` | `msgtype` 为 `"text"`，`text.content` 为标题文字，截到 2048 字节以内（不切断字符） | 不用 | 2xx，且 `errcode` 为 0 或 `"0"` |
 | `dingtalk` 钉钉 | `oapi.dingtalk.com` | `msgtype` 为 `"text"`，`text.content` 为标题文字 | 见下 | 2xx，且 `errcode` 为 0 或 `"0"` |
 | `slack` | `hooks.slack.com` | `text` 为标题文字 | 不用 | 2xx |
 | `gchat` Google Chat | `chat.googleapis.com` | `text` 为标题文字 | 不用 | 2xx |
@@ -98,7 +98,7 @@
 只有 `custom`、`feishu`、`dingtalk` 用签名密钥，三家各不相同：
 
 - **飞书**：body 里多两个键：`timestamp` 是当前 Unix 时间（秒）的文字，`sign` 是 Base64(HMAC-SHA256(密钥 = `<秒>` + 换行 + `<签名密钥>`，内容为空))。
-- **钉钉**：body 不变，在地址的查询参数后面追加 `timestamp=<当前 Unix 时间，毫秒>` 和 `sign=<Base64(HMAC-SHA256(密钥 = 签名密钥，内容 = <毫秒> + 换行 + <签名密钥>))>`（按 URL 编码）。
+- **钉钉**：body 不变，在地址的查询参数后面追加 `timestamp=<毫秒>` 和 `sign=<Base64(HMAC-SHA256(密钥 = 签名密钥，内容 = <毫秒> + 换行 + <签名密钥>))>`（按 URL 编码）；`<毫秒>` 是当前 Unix 秒数乘 1000。
 - **自定义**：见上一节。
 
 `teams` 的 body：
@@ -129,7 +129,7 @@
 
 ### 什么时候发、失败了怎么办
 
-- 事情发生时，消息先写进待发队列，和这件事在同一个数据库事务里：事情被撤回，消息也就没有了。
+- 事情发生时，消息先写进待发队列。`submit`、`publish`、`notify` 的消息和这件事在同一个数据库事务里写：事情被撤回，消息也就没有了。
 - 每个去处的队列最多 {{hooks::MAX_WAITING}} 条，满了以后新的消息直接丢掉。
 - 服务器每 {{hooks::ROUND|s}} 秒看一次队列。每个去处每次只发一条，就是它最早的那一条（先进先出）；不同去处同时发。
 - 发之前先把这条的下次发送时间推到 1 分钟后，再发：几台服务器共用一个数据库时只有一台会发它；发到一半服务器停了，1 分钟后再发。
