@@ -224,27 +224,35 @@ function statement(text) {
   if (lower.includes('u&"')) throw new Error('sql 里的名字不能写成 U&"…"（Unicode 转义）：直接写表名和列名。');
   return t;
 }
-// How many values a statement takes, as SQLite counts them (`sqlite3_bind_parameter_count`): `?` the next, `?N` up to
-// N, each `:a`, `@a`, `$a` one of its own; not in quotes or comments. The harness refuses any other count; Node would
-// bind the missing ones as NULL.
-const PARAMS = /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\?(\d*)|([:@$][\p{L}\p{N}_$]+)/gu;
-function wanted(t) {
-  let most = 0;
-  const named = new Set();
+// A statement's values as SQLite numbers them (`sqlite3_bind_parameter_count`, `_name`): `?` the next, `?N` the N-th,
+// each `:a`, `@a`, `$a` the next the first time it comes; not in quotes, comments or a name (`a$b`). The harness binds
+// a list by number whatever the names and refuses any other count; Node would bind the missing ones as NULL, and
+// binds a list only to the values without a `:`, `@` or `$` name, so those go by name.
+const PARAMS = /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|[\p{L}_][\p{L}\p{N}_$]*|\?(\d*)|([:@$][\p{L}\p{N}_$]+)/gu;
+function slots(t) {
+  let count = 0;
+  const names = new Map(), seen = new Set();
   for (const m of t.matchAll(PARAMS)) {
-    if (m[1] !== undefined) most = m[1] ? Math.max(most, Number(m[1])) : most + 1;
-    else if (m[2] && !named.has(m[2])) { named.add(m[2]); most += 1; }
+    if (m[1] === '') count += 1;
+    else if (m[1] !== undefined) count = Math.max(count, Number(m[1]));
+    else if (m[2] && !seen.has(m[2])) {
+      seen.add(m[2]);
+      names.set(++count, m[2]);
+    }
   }
-  return most;
+  return { count, names };
 }
 const MAX_ROWS = 1000, MAX_MANY = 10_000;
 function sqlCall(text, p, want) {
   const t = statement(text), args = params(p);
   const call = (method) => {
     try {
-      const st = prep(t), n = wanted(t);
-      if (n !== args.length) throw new Error(`Wrong number of parameters passed to query. Got ${args.length}, needed ${n}`);
-      return st[method](...args);
+      const st = prep(t), { count, names } = slots(t);
+      if (count !== args.length) throw new Error(`Wrong number of parameters passed to query. Got ${args.length}, needed ${count}`);
+      if (!names.size) return st[method](...args);
+      const named = {}, rest = [];
+      args.forEach((v, i) => (names.has(i + 1) ? (named[names.get(i + 1)] = v) : rest.push(v)));
+      return st[method](named, ...rest);
     } catch (e) {
       // A statement that ended the run's transaction (`INSERT OR ROLLBACK` on a conflict, a trigger's
       // `RAISE(ROLLBACK)`) ends the run, as in the harness: nothing after it is written on its own.
@@ -718,6 +726,21 @@ function code(name) {
 const FRAMING = ['content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-connection'];
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const json = (v) => Buffer.from(ordered(v === undefined ? null : v));
+// Whether JSON goes deeper than the harness reads it (`serde_json`: 127 lists or objects in one another). Deeper,
+// a request's body is null to the function and a run's answer fails, as there.
+function tooDeep(text) {
+  let depth = 0, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (quoted) {
+      if (c === 92) i++;
+      else if (c === 34) quoted = false;
+    } else if (c === 34) quoted = true;
+    else if (c === 91 || c === 123) { if (++depth > 127) return true; }
+    else if (c === 93 || c === 125) depth--;
+  }
+  return false;
+}
 // `out` is what the prelude's `go` sent: a plain value, or a reply with its binary body (`data`) beside it.
 function answerOf({ value, reply: out }, data) {
   if (!out) return { status: 200, headers: { 'content-type': JSON_TYPE }, bytes: json(value) };
@@ -1046,6 +1069,7 @@ async function serve() {
           return finish(null);
         }
         try {
+          if (tooDeep(text)) throw new Error(`${path.relative(ROOT, file)}：返回的内容读不出来（嵌套太深？最多 128 层）`);
           finish(answerOf(JSON.parse(text), data));
         } catch (e) {
           console.error(e);
@@ -1395,7 +1419,7 @@ async function answer(req, res, end) {
   let parsed = null;
   if (text) {
     if (type.startsWith('application/x-www-form-urlencoded')) parsed = Object.fromEntries(new URLSearchParams(text));
-    else if (type.includes('json') || !type) { try { parsed = JSON.parse(text); } catch { parsed = null; } }
+    else if (type.includes('json') || !type) { try { parsed = tooDeep(text) ? null : JSON.parse(text); } catch { parsed = null; } }
     else parsed = text;
   }
   const headers = {};

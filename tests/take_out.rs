@@ -2095,6 +2095,8 @@ const KIT: &[(&str, &str)] = &[
       said(() => sql.many('INSERT INTO nowhere(v) VALUES (?)', [])),
       said(() => sql('SELECT ? AS a, ? AS b', [1])),
       said(() => sql('SELECT 1 AS a', [1])),
+      said(() => sql('SELECT 1 AS a$b, ? AS "?", :x AS x', [1, 2])),
+      said(() => sql('SELECT ?2 AS a, ? AS b, :x AS c, ?2 AS d, @y AS e, :x AS f', [1, 2, 3, 4, 5])),
     ],
     blob: sql.one("SELECT x'0102' AS b, 1 AS a"),
     nums: [1e21, 1e20, 2 ** 64, 2 ** 64 - 2048, 2 ** 63, -(2 ** 63), -(2 ** 63) - 2048, -(2 ** 64), 1e300, 0.1, -0, 2 ** 60, 1e-7, 5e-324, -1.5e-10, 123456.789, 1e-6, 2.5e-6, 9.9e-6, 1e-5, 1e-4, 2 ** 52 + 0.5, 1e15, 1e16, 1e17, -2.5e-6],
@@ -2103,6 +2105,8 @@ const KIT: &[(&str, &str)] = &[
 };"#),
     // The order of keys a function is given: a row, the body, the query, a record.
     ("_fn/kit_keys.js", "export default (req) => [Object.keys(sql.one('SELECT 2 AS b, 1 AS a, 3 AS \"é\", 4 AS B')), Object.keys(req.body), Object.keys(req.query), Object.keys(db.query('jots', { limit: 1 }).items[0] ?? {}), Object.keys(db.get('jots', db.query('jots', { limit: 1 }).items[0].id))]"),
+    // JSON as deep as the harness reads it, in a body and in an answer.
+    ("_fn/kit_deep.js", "export default (req) => {\n  const n = Number(req.query.n ?? 0);\n  let v = 0;\n  for (let i = 0; i < n; i++) v = [v];\n  return n ? v : [req.body === null, Array.isArray(req.body)];\n};"),
     ("_fn/kit_rows.js", "export default () => sql('SELECT v FROM kit_u ORDER BY id').map((r) => r.v)"),
     // What a run's context holds: the harness's globals, name for name, and the four of them JavaScript has not.
     ("_fn/kit_globals.js", "export default async () => {\n  const ticked = await new Promise((r) => queueMicrotask(() => r('micro')));\n  const failed = (f) => { try { f(); return false; } catch { return true; } };\n  return {\n    names: Object.getOwnPropertyNames(globalThis).sort(),\n    atomics: Object.getOwnPropertyNames(Atomics).sort(),\n    ticked,\n    performance: [Object.getOwnPropertyNames(performance).sort(), typeof performance.now(), typeof performance.timeOrigin],\n    b64: [atob('aGk='), atob('aGk'), atob(' aG k= '), btoa('hi'), btoa(1), atob(null).length, atob('AAEC/w==').split('').map((c) => c.charCodeAt(0))],\n    refused: [failed(() => atob('a b=')), failed(() => atob('*')), failed(() => btoa('中')), failed(() => atob()), failed(() => queueMicrotask(1))],\n    hidden: ['atob', 'btoa', 'performance', 'queueMicrotask'].map((k) => Object.getOwnPropertyDescriptor(globalThis, k).enumerable),\n  };\n};"),
@@ -2306,6 +2310,11 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             get("/_fn/kit_rows".into()),
             get("/_fn/kit_globals".into()),
             get("/_fn/kit_said".into()),
+            ("POST", "/_fn/kit_deep".into(), vec![("content-type", "application/json".to_string())], format!("{}{}", "[".repeat(127), "]".repeat(127)).into_bytes()),
+            ("POST", "/_fn/kit_deep".into(), vec![("content-type", "application/json".to_string())], format!("{}{}", "[".repeat(128), "]".repeat(128)).into_bytes()),
+            ("POST", "/_fn/kit_deep".into(), vec![("content-type", "application/json".to_string())], format!("{}{}", "[".repeat(20_000), "]".repeat(20_000)).into_bytes()),
+            get("/_fn/kit_deep?n=126".into()),
+            get("/_fn/kit_deep?n=127".into()),
             ("POST", "/_fn/kit_keys?b=1&a=2&%C3%A9=3".into(), vec![("content-type", "application/json".to_string())], br#"{"b":1,"a":2,"\u00e9":3,"B":4}"#.to_vec()),
         ]);
         // The content API, for each list recognized and for the collection the kit made: after the functions, as
@@ -2384,6 +2393,8 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
         assert_eq!((&types[0][0], &types[1]["p"], &types[1]["big"]), (&json!({ "t": "text", "v": "5" }), &json!("integer"), &json!("real")), "{site}: a whole number is bound as an integer: {types}");
         let rolled: Vec<u16> = asks.iter().zip(&harness).filter(|(a, _)| a.1 == "/_fn/kit_rollback").map(|(_, h)| h.0).collect();
         assert_eq!((rolled, at("/_fn/kit_rows", "GET").2), (vec![500, 500], b"[]".to_vec()), "{site}: a statement that undid the run's writes ends it");
+        let deep: Vec<(u16, String)> = asks.iter().zip(&harness).filter(|(a, _)| a.1 == "/_fn/kit_deep" || a.1.starts_with("/_fn/kit_deep?")).map(|(_, h)| (h.0, String::from_utf8_lossy(&h.2).into_owned())).collect();
+        assert_eq!(deep.iter().map(|d| d.0).collect::<Vec<_>>(), [200, 200, 200, 200, 500], "{site}: JSON as deep as the harness reads it: {deep:?}");
         let refused = String::from_utf8_lossy(&at("/_fn/kit_said", "GET").2).into_owned();
         assert!(refused.contains("一次只能有一条语句") && refused.contains("<2 字节>") && refused.contains("没有运行成功"), "{site}: {refused}");
         assert_eq!(harness.last().unwrap().0, 403, "{site}: out of the folder");
