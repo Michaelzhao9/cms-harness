@@ -275,6 +275,19 @@ fn only_an_address_a_browser_follows_reaches_a_file() {
 }
 
 #[tokio::test]
+async fn a_page_s_index_js_does_not_open_the_functions_code_nor_the_key_it_requires() {
+    let app = common::app();
+    let page: &[u8] = br#"<h1>Shop</h1><script src="index.js"></script>"#;
+    let code: &[u8] = br#"const key = require("./serviceAccountKey.json");"#;
+    wrap_as(&app, &builder(), "", &[("index.html", page), ("functions/index.js", code), ("functions/serviceAccountKey.json", b"{\"private_key\": \"x\"}")]);
+    publish_all(&app);
+    assert_eq!(status(&app, "/").await, 200);
+    for f in ["/functions/index.js", "/functions/serviceAccountKey.json"] {
+        assert_eq!(status(&app, f).await, 404, "{f} is reached by no address a browser follows");
+    }
+}
+
+#[tokio::test]
 async fn an_un_hold_published_before_the_files_opens_no_later_hold_back_of_them() {
     // The un-hold goes live while the file's hold still waits for its first release.
     let app = common::app();

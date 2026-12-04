@@ -10,7 +10,7 @@ use crate::pages::{candidates, saved_map, script_origins};
 use crate::App;
 use crate::db::Connection;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
 /// A wrapped project's text files may be as large as its binaries: built scripts often pass 1 MB.
@@ -44,46 +44,102 @@ fn ext(path: &str) -> &str {
 /// A project's own settings: never for browsers, wherever they lie, and never what makes another file reached.
 const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig.json", "jsconfig.json"];
 
-/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page reaches: whose name no page, style or picture
-/// writes where a browser follows an address (`followed`), nor a file one of those reaches. A project's server code
-/// beside its pages (server.js, api/contact.js) is such a file, and so is its package.json. A name counts whole, as
-/// the last part of an address: `my-config.json` is not `config.json`. Only said: they go in like every other file.
+/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page reaches: whose path no page, style or picture
+/// names where a browser follows an address (`addresses`), nor a file one of those reaches. A project's server code
+/// beside its pages (server.js, api/contact.js) is such a file, and so is its package.json. An address reaches only
+/// the file a browser would ask for (`resolve`), whole: `index.js` on a page at the root is the root's `index.js`,
+/// never `functions/index.js`, and `my-config.json` is not `config.json`. Only said: they go in like every other file.
 // ponytail: a file a script names only in pieces (`./pages/${name}.js`), or one only an import map's key or a
 // `.md` page links to, is listed too; read those if projects that load their own files that way turn up.
 fn unreached(texts: &[(String, String)]) -> HashSet<String> {
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-    let mut left: Vec<usize> = (0..texts.len()).filter(|&i| is_script(&texts[i].0) || matches!(ext(&texts[i].0), "json" | "md")).collect();
-    let mut reached: Vec<usize> = (0..texts.len()).filter(|&i| matches!(ext(&texts[i].0), "html" | "css" | "svg" | "xml" | "webmanifest")).collect();
-    while let Some(i) = reached.pop() {
-        let names = followed(&texts[i].0, &texts[i].1);
-        left.retain(|&j| {
-            let name = base(&texts[j].0);
-            let found = !PROJECT_FILES.contains(&name.as_str()) && names.contains(&name);
-            if found {
-                reached.push(j);
+    let left = |p: &str| is_script(p) || matches!(ext(p), "json" | "md");
+    let at: HashMap<&str, usize> = texts.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
+    // An address can only reach a file of its own last name: the rest are not kept, nor resolved.
+    let wanted: HashSet<String> = texts.iter().filter(|(p, _)| left(p)).map(|(p, _)| base(p)).collect();
+    let mut written: Vec<Option<(Vec<String>, Vec<String>)>> = vec![None; texts.len()];
+    let mut reached: Vec<bool> = texts.iter().map(|(p, _)| !left(p)).collect();
+    // The folders of the pages that reached each file: a string in a script is read against them as well as its own.
+    let mut pages: Vec<BTreeSet<String>> = vec![BTreeSet::new(); texts.len()];
+    let mut todo: Vec<(usize, Vec<String>)> =
+        (0..texts.len()).filter(|&i| matches!(ext(&texts[i].0), "html" | "css" | "svg" | "xml" | "webmanifest")).map(|i| (i, vec![])).collect();
+    while let Some((i, from)) = todo.pop() {
+        let path = texts[i].0.as_str();
+        let (addrs, own) = written[i].get_or_insert_with(|| addresses(path, &texts[i].1, &wanted)).clone();
+        // A page reads against its base and hands it on; a style, against its own folder; a script or data, against
+        // its own folder and the pages' that reached it, which it hands on.
+        let (bases, passed) = match ext(path) {
+            "html" | "svg" | "xml" => (own.clone(), own),
+            "css" => (own, vec![]),
+            _ => (own.into_iter().chain(from.iter().cloned()).collect(), from),
+        };
+        for n in addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a))) {
+            let Some(&j) = at.get(n.as_str()) else { continue };
+            if !left(&texts[j].0) || PROJECT_FILES.contains(&base(&texts[j].0).as_str()) {
+                continue;
             }
-            !found
-        });
+            // Read again only against the folders it was not read against yet.
+            let new: Vec<String> = passed.iter().filter(|d| pages[j].insert((*d).clone())).cloned().collect();
+            if !reached[j] || !new.is_empty() {
+                reached[j] = true;
+                todo.push((j, new));
+            }
+        }
     }
-    left.into_iter().map(|i| texts[i].0.clone()).collect()
+    texts.iter().zip(reached).filter(|((p, _), r)| left(p) && !r).map(|((p, _), _)| p.clone()).collect()
+}
+
+/// The folder of the served path `path`: up to its last `/`, that included; `""` for the root.
+fn folder(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..=i])
+}
+
+/// The served path a browser asks for when a document whose base is the folder `base` names `addr`: `/x` from the
+/// root, the rest from `base`, `.` and `..` (escaped or not) undone, `?…` and `#…` left off, escapes undone; `None`
+/// for another host (`//host/x`) or anything with a scheme (`https:`, `data:`), which reach no file here.
+fn resolve(base: &str, addr: &str) -> Option<String> {
+    let addr: String = addr.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).map(|c| if c == '\\' { '/' } else { c }).collect();
+    let addr = addr.split(['?', '#']).next().unwrap_or("");
+    let scheme = addr.split_once(':').is_some_and(|(s, _)| s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)));
+    if addr.starts_with("//") || scheme {
+        return None;
+    }
+    let full = addr.strip_prefix('/').map_or_else(|| format!("{base}{addr}"), String::from);
+    let mut out: Vec<String> = vec![];
+    for part in full.split('/') {
+        match percent_encoding::percent_decode_str(part).decode_utf8_lossy().as_ref() {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            p => out.push(p.to_string()),
+        }
+    }
+    Some(out.join("/"))
 }
 
 /// The attributes whose value is an address a browser follows.
 const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster", "formaction", "xlink:href"];
 
-/// The names (each the last part of an address, as the browser reads it: escapes undone, without `?…` or `#…`) of
-/// what the file `path` that is reached makes a browser ask for: in a page or picture, the address attributes
-/// (`FOLLOWED`), each `url(…)` of its styles and every string of its scripts; in a style, its `url(…)`s; in a script,
-/// its strings; in data or a manifest, its strings. Never an attribute of words (`alt`, `title`, `content`), a
-/// text, nor a comment.
-fn followed(path: &str, text: &str) -> HashSet<String> {
+/// What the file `path` makes a browser ask for, as written, each kept only when its last name is one of `wanted`:
+/// in a page or picture, the address attributes (`FOLLOWED`), each `url(…)` of its styles and every string of its
+/// scripts; in a style, its `url(…)`s; in a script, data or a manifest, its strings. Never an attribute of words
+/// (`alt`, `title`, `content`), a text, nor a comment. And the folder it reads them against itself: a page's own or
+/// its `<base>` (none for one on another host, so it reaches nothing), any other file's own.
+fn addresses(path: &str, text: &str, wanted: &HashSet<String>) -> (Vec<String>, Vec<String>) {
     let mut out: Vec<String> = vec![];
+    let own = folder(path).to_string();
+    let mut base = Some(own);
     match ext(path) {
         "html" | "svg" | "xml" => {
             // Lowered once: a body is looked for from its tag on, not copied with the rest of the page at each tag.
             let lower = text.to_ascii_lowercase();
-            for tag in tags(text) {
-                for a in attrs(text, &tag) {
+            let tags = tags(text);
+            if let Some(a) = tags.iter().filter(|t| t.name == "base").find_map(|t| attrs(text, t).into_iter().find(|a| a.name == "href")) {
+                base = base.and_then(|own| resolve(&own, &crate::attach::unescape(&a.value))).map(|b| folder(&b).to_string());
+            }
+            for tag in &tags {
+                for a in attrs(text, tag) {
                     let value = crate::attach::unescape(&a.value).into_owned();
                     match a.name.as_str() {
                         "srcset" => out.extend(value.split(',').filter_map(|c| c.split_whitespace().next()).map(String::from)),
@@ -96,7 +152,7 @@ fn followed(path: &str, text: &str) -> HashSet<String> {
                 let body = |close: &str| &text[tag.open_end..lower[tag.open_end..].find(close).map_or(text.len(), |e| tag.open_end + e)];
                 match tag.name.as_str() {
                     "style" => out.extend(urls(body("</style"))),
-                    "script" if runs(attrs(text, &tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(strings(INLINE, body("</script"))),
+                    "script" if runs(attrs(text, tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(strings(INLINE, body("</script"))),
                     "script" => out.extend(json_strings(body("</script"))),
                     _ => {}
                 }
@@ -107,13 +163,14 @@ fn followed(path: &str, text: &str) -> HashSet<String> {
         _ if is_script(path) => out.extend(strings(path, text)),
         _ => {}
     }
-    out.iter()
-        .filter_map(|a| {
-            let a = a.split(['?', '#']).next()?;
-            let a = percent_encoding::percent_decode_str(a).decode_utf8_lossy();
-            a.rsplit('/').next().filter(|n| !n.is_empty()).map(String::from)
-        })
-        .collect()
+    // The last name as the server reads it: after `?…`/`#…` are left off and the escapes undone.
+    let last = |a: &str| {
+        let a = a.split(['?', '#']).next().unwrap_or("");
+        let a = percent_encoding::percent_decode_str(a.rsplit(['/', '\\']).next().unwrap_or("")).decode_utf8_lossy().into_owned();
+        a.rsplit('/').next().unwrap_or("").trim().to_string()
+    };
+    out.retain(|a| wanted.contains(&last(a)));
+    (out, base.into_iter().collect())
 }
 
 /// What each `url(…)` of a style names, its comments left out.
@@ -1681,8 +1738,61 @@ mod tests {
             let css = "url(".repeat(n);
             assert!(urls(&css).iter().map(String::len).sum::<usize>() <= css.len(), "{n} openers");
             let page = format!("<style>{css}</style>");
-            assert!(followed("a.html", &page).iter().map(String::len).sum::<usize>() <= page.len(), "{n} openers in a page");
+            let wanted = HashSet::from([css[4..].to_string()]);
+            assert!(addresses("a.html", &page, &wanted).0.iter().map(String::len).sum::<usize>() <= page.len(), "{n} openers in a page");
         }
         assert_eq!(urls("a { b: url( 'x.png' ) } /* url(y.png) */ c { d: URL(z.svg) } e { f: url(\"w x.png\") }"), ["x.png", "z.svg", "w"]);
+    }
+
+    /// The files of `files` (path, text) no page reaches, sorted.
+    fn held(files: &[(&str, &str)]) -> Vec<String> {
+        let texts: Vec<(String, String)> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
+        let mut out: Vec<String> = unreached(&texts).into_iter().collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_page_s_index_js_is_the_one_beside_it_and_not_the_functions_code_nor_the_key_it_requires() {
+        let files = [
+            ("index.html", r#"<script src="index.js"></script>"#),
+            ("functions/index.js", r#"const key = require("./serviceAccountKey.json");"#),
+            ("functions/serviceAccountKey.json", r#"{"private_key": "x"}"#),
+        ];
+        assert_eq!(held(&files), ["functions/index.js", "functions/serviceAccountKey.json"]);
+    }
+
+    #[test]
+    fn a_page_in_a_folder_reaches_up_with_dots() {
+        assert_eq!(held(&[("docs/index.html", r#"<a href="../data.json">d</a>"#), ("data.json", "{}"), ("docs/data.json", "{}")]), ["docs/data.json"]);
+    }
+
+    #[test]
+    fn an_address_from_the_root_is_read_from_the_root() {
+        assert_eq!(held(&[("docs/index.html", r#"<script src="/app.js"></script>"#), ("app.js", ""), ("docs/app.js", "")]), ["docs/app.js"]);
+    }
+
+    #[test]
+    fn an_address_on_another_host_reaches_nothing() {
+        let page = r#"<script src="https://cdn.example.com/lib.js"></script><script src="//cdn.example.com/x.js"></script>"#;
+        assert_eq!(held(&[("index.html", page), ("lib.js", ""), ("x.js", "")]), ["lib.js", "x.js"]);
+    }
+
+    #[test]
+    fn a_string_in_a_reached_script_is_read_against_the_page_that_reached_it_and_the_script_itself() {
+        let files = [
+            ("app/index.html", r#"<script src="/js/main.js"></script>"#),
+            ("js/main.js", r#"fetch("data.json"); import("./util.js");"#),
+            ("app/data.json", "{}"),
+            ("js/util.js", ""),
+            ("data.json", "{}"),
+        ];
+        assert_eq!(held(&files), ["data.json"]);
+    }
+
+    #[test]
+    fn a_page_under_a_base_reaches_from_that_base() {
+        assert_eq!(held(&[("index.html", r#"<base href="/v2/"><script src="main.js"></script>"#), ("v2/main.js", ""), ("main.js", "")]), ["main.js"]);
+        assert_eq!(held(&[("index.html", r#"<base href="https://cdn.example.com/"><script src="main.js"></script>"#), ("main.js", "")]), ["main.js"]);
     }
 }
