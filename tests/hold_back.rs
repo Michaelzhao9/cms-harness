@@ -311,3 +311,21 @@ async fn a_wrap_drafted_before_holds_were_kept_holds_its_files_back_when_they_ar
     publish(&app, &FILES);
     assert_held(&app, "", "the drafted list names them").await;
 }
+
+#[tokio::test]
+async fn a_hold_moved_in_meets_no_un_hold_the_target_had_of_the_same_path() {
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    publish_all(&app);
+    wrap_as(&app, &builder(), "shop", &project(CONFIG));
+    // The files alone: their holds keep them, not the list.
+    publish(&app, &["file:shop/index.html", "file:shop/config.json", "file:shop/notes.md", "file:shop/tool.js"]);
+    assert_held(&app, "/shop", "before the move").await;
+    ok(&app, &builder(), "create_system", json!({ "name": "store", "title": "商店系统", "note": "建" }));
+    // The target once un-held a file at that path, of a wrap whose drafts were then discarded unpublished: the
+    // un-hold stays live there, naming hold 1.
+    app.system("store").unwrap().conn().execute("INSERT INTO options(key, published) VALUES ('un_held', '{\"shop/config.json\": 1}')", []).unwrap();
+    ok(&app, &builder(), "move_end", json!({ "name": "shop", "to": "store", "confirm": "shop", "note": "拆出去" }));
+    assert_held(&app, "/shop", "after the move into a system with a stale un-hold").await;
+}

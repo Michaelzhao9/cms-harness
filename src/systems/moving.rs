@@ -438,8 +438,11 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
     // sent as they came. Left behind, the other system would serve the one and draw the other as templates.
     move_option(&ss, &ts, crate::site::HELD_BACK, &|doc| part_list(doc, &|p| p.as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
     move_option(&ss, &ts, crate::site::AS_IS, &|doc| part_keys(doc, &|k| k == end_name), put_keys)?;
-    // And what keeps those files held back until an un-hold is published, with the un-holds.
+    // And what keeps those files held back until an un-hold is published, with the un-holds. What the other system
+    // still says of those paths names no file of its own (it has none there) and goes first: an un-hold of its own
+    // could name the same number as a hold that comes in, and open it.
     for key in [crate::site::HOLDS, crate::site::UN_HELD] {
+        drop_keys(&ts, key, &|p| goes(&end_name, plan.app, p))?;
         move_option(&ss, &ts, key, &|doc| part_keys(doc, &|p| goes(&end_name, plan.app, p)), put_keys)?;
     }
     for key in ["member_login", "import_map", "script_origins"] {
@@ -590,6 +593,15 @@ fn put_list(doc: Value, more: &Value) -> Value {
 fn part_keys(doc: &Value, goes: &dyn Fn(&str) -> bool) -> (Value, Value) {
     let (out, kept): (serde_json::Map<String, Value>, serde_json::Map<String, Value>) = doc.as_object().cloned().unwrap_or_default().into_iter().partition(|(k, _)| goes(k));
     (Value::Object(kept), if out.is_empty() { json!([]) } else { Value::Object(out) })
+}
+
+/// Takes out of the option `key`, live and drafted, the entries whose key `goes`; a document that is no object stays.
+fn drop_keys(c: &Connection, key: &str, goes: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    let row: Option<(Option<String>, Option<String>)> = c.query_row("SELECT published, draft FROM options WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db)?;
+    let Some((p, d)) = row else { return Ok(()) };
+    let keep = |j: Option<String>| j.map(|j| serde_json::from_str::<Value>(&j).ok().filter(Value::is_object).map_or(j, |v| part_keys(&v, goes).0.to_string()));
+    c.execute("UPDATE options SET published = ?2, draft = ?3 WHERE key = ?1", crate::db::params![key, keep(p), keep(d)]).map_err(db)?;
+    Ok(())
 }
 
 fn put_keys(mut doc: Value, more: &Value) -> Value {
