@@ -26,6 +26,8 @@
 // - `MEMORY_MB`: a run's script gets the harness's 32 MB (one more in a process started ahead), and six times its
 //   request body more, as in the harness; one that needs more is ended and answered 500. Byte buffers
 //   (`ArrayBuffer`, `Buffer`) are kept outside that limit in Node: only the time limit stops them.
+// - A run's process ends with the server when it can: a run busy in a loop when the server alone was killed
+//   (`kill <pid>`) goes on, holding the database, until it is ended too (Ctrl+C ends both).
 // - `MAX_BODY`: a function takes a request body up to it; a larger one is answered 413. Elsewhere a body is read to
 //   its end and dropped, as the harness does not look at it.
 // - An address that climbs out of its folder (`../`, encoded once or twice) is refused (403), as the harness's

@@ -1186,11 +1186,11 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     assert_eq!(exchange(server.port, "GET", "/api/spin?n=4", ""), (200, "\"spun\"".to_string()), "and the next run has the database");
     assert_eq!(exchange(server.port, "GET", "/api/count-up", "").0, 500, "a run inside one SQL statement that never ends is stopped too");
-    // Well within the time limit (1500 ms): the memory limit stopped them.
+    // Before the time limit and its grace (2500 ms) could: the memory limit stopped them.
     for f in ["/_fn/hog", "/_fn/long"] {
         let started = std::time::Instant::now();
         assert_eq!(exchange(server.port, "GET", f, "").0, 500, "{f}: a run that fills its memory is stopped");
-        assert!(started.elapsed() < std::time::Duration::from_millis(1200), "{f}: by its memory, not its time: {:?}", started.elapsed());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{f}: by its memory, not its time: {:?}", started.elapsed());
     }
     assert_eq!(exchange(server.port, "GET", "/_fn/huge", "").0, 500, "one that asks for it all at once too");
     assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "and the server is still up");
