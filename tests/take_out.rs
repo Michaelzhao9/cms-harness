@@ -1395,6 +1395,84 @@ async fn a_run_process_that_cannot_start_is_tried_a_few_times_and_said_once() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The ways a function in the Node back end could reach its run process (the review of round 5 found five), each
+/// asked: none reaches it now. The context is not a wall against code written to get out (README.md says so), but
+/// none of these needs a trick to be handed something of the process.
+#[tokio::test]
+async fn a_run_reaches_nothing_of_its_process_in_the_standalone_back_end() {
+    if !has_node("a_run_reaches_nothing_of_its_process_in_the_standalone_back_end") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    for (path, content) in [("index.html", "<h1>店</h1>"), ("_fn/_lib.js", "export const x = 1;"), ("_fn/ok.js", "export default () => 'ok'")] {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("reaches-nothing");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    // Written beside the take-out's own: the harness would refuse `import()` (and so would never have such a file).
+    let reached = "const reached = (o) => { try { return typeof o.constructor.constructor('return process')() === 'object'; } catch { return false; } };\n";
+    let probes = [
+        ("esc_hc", "export default () => { try { return reached(__hc.ns('constructor')); } catch { return false; } };"),
+        ("esc_get", "export default () => { try { return reached(__hc.done({}, ['constructor'])); } catch { return false; } };"),
+        ("esc_bytes", "export default (req) => { let got = null; const set = Uint8Array.prototype.set; Uint8Array.prototype.set = function (from) { got = from; return set.apply(this, arguments); }; req.bytes(); return got !== null && reached(got); };"),
+        ("esc_dyn", "export default async () => { try { await import('./_lib.js'); return 'imported'; } catch (e) { return reached(e); } };"),
+        ("esc_stack", "export default () => { let leaked = false, tries = 0;\n  const dive = () => { try { dive(); } catch (e) { if (!leaked && tries < 2000) { tries++; try { crypto.randomUUID(); } catch (e2) { leaked = reached(e2); } } if (!leaked) throw e; } };\n  try { dive(); } catch {}\n  return leaked; };"),
+        ("esc_inspect", "export default () => { Promise.reject({ [Symbol.for('nodejs.util.inspect.custom')](d, o, inspect) { if (reached(inspect)) inspect.constructor('return process')().stderr.write('REACHED THE PROCESS\\n'); return 'x'; } }); return false; };"),
+    ];
+    for (name, code) in probes {
+        std::fs::write(dir.join(format!("back-end/_fn/{name}.js")), format!("{reached}{code}")).unwrap();
+    }
+    let server = Standalone::start(&dir);
+    let mut open = vec![];
+    for (name, _) in probes {
+        let (status, body) = exchange(server.port, "POST", &format!("/_fn/{name}"), "{\"a\":1}");
+        // `import()` is refused as the harness refuses it: before the run (500), or as it runs (an error of its own).
+        if !(body == "false" || (name == "esc_dyn" && status == 500)) {
+            open.push(format!("{name}: {status} {body}"));
+        }
+    }
+    assert_eq!(exchange(server.port, "GET", "/_fn/ok", ""), (200, "\"ok\"".to_string()));
+    if server.said().contains("REACHED THE PROCESS") {
+        open.push("esc_inspect: its inspect function reached the process".into());
+    }
+    assert!(open.is_empty(), "reached the process:\n{}\n{}", open.join("\n"), server.said());
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A run process that says what it should not (here code loaded ahead of it, `--require`, as a run that reached the
+/// process could) is replaced: the server goes on, and so do the runs after it.
+#[tokio::test]
+async fn a_message_the_server_does_not_expect_from_a_run_process_ends_that_process_alone() {
+    if !has_node("a_message_the_server_does_not_expect_from_a_run_process_ends_that_process_alone") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    for (path, content) in [("index.html", "<h1>店</h1>"), ("_fn/ok.js", "export default () => 'ok'"), ("_fn/stray.js", "export default () => 'stray'")] {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("stray-message");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    // Once, by the first process sent `/_fn/stray`: four messages no run sends.
+    let preload = dir.join("stray.cjs");
+    std::fs::write(&preload, "process.on('message', (job) => {\n  if (!String(job?.file).endsWith('stray.js')) return;\n  try { require('node:fs').mkdirSync(__filename + '.once'); } catch { return; }\n  for (const m of [{ out: null }, 'start', { start: 'not this one' }, 42]) process.send(m);\n});\n").unwrap();
+    let options = format!("--experimental-vm-modules --expose-internals --disable-warning=ExperimentalWarning --require={}", preload.display());
+    let server = Standalone::start_with(&dir, Some(&options));
+    let (status, _) = exchange(server.port, "GET", "/_fn/stray", "");
+    assert!(status == 200 || status == 500, "{status}");
+    for _ in 0..3 {
+        assert_eq!(exchange(server.port, "GET", "/_fn/ok", ""), (200, "\"ok\"".to_string()), "{}", server.said());
+    }
+    assert_eq!(exchange(server.port, "GET", "/_fn/stray", ""), (200, "\"stray\"".to_string()), "{}", server.said());
+    assert!(server.said().contains("不该有的消息"), "{}", server.said());
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The harness runs every function in a context of its own: nothing a run leaves behind is there in the next. The
 /// Node back end keeps its processes from one run to the next, and gives the same: each pair is a run that leaves
 /// something and a run that looks for it, asked of both.

@@ -22,6 +22,9 @@
 //   time, in the order they came, to a process of their own (4 more are kept ready). Each has a context of its own
 //   there (`vm`), as in the harness: its own globals and built-ins, its own copy of the function file and of what it
 //   imports, and the harness's globals, name for name (`prelude`; README.md names the few that differ), not Node's.
+//   That keeps honest runs apart, and mistakes, and what a run leaves going; it is no wall against code written to
+//   get out (`vm` is none), as the function code is the owner's own. A run process that sends what the server does
+//   not expect is replaced, and the server goes on.
 //
 // Its guards, at the top of the file: what `back-end/_server/server.json` says, else the harness's own defaults.
 // - `TIME_MS` (a route's `time_ms` for its function): a run still going then is undone and answered 500. One that
@@ -388,11 +391,18 @@ const dbApi = Object.freeze({
 });
 
 // The host API (HOST-API.md), as a run's context has it. This function's text is compiled once and run in every
-// run's context, so it refers to nothing of this file: `host` answers its calls with text and `bytes` gives the
-// request's bytes, the only ways out. Nothing of this process (an object, an error, a function) reaches a run's
-// script, or a run could leave something on it for the next run, as the harness never lets one.
+// run's context, so it refers to nothing of this file: `host` answers its calls with text, `bytes` gives the
+// request's bytes and `clock` the time, the only ways out, held here and never handed to a script. What crosses
+// is text, numbers and copies made in the context: no object, error or function of this process reaches a script
+// in the ordinary course, so a run leaves nothing on one for the next. The context keeps honest runs apart (and
+// mistakes, and what a run leaves going); it is not a wall against code written to get out of it, which `vm` is
+// not: the function code is the owner's own (README.md says so).
 function prelude(host, bytes, clock, origin) {
   'use strict';
+  // Taken before any script can replace them; and a call out that fails out there (the stack running out on the
+  // way) comes back as an error of the run's own.
+  const apply = Reflect.apply, U8 = Uint8Array, setBytes = Uint8Array.prototype.set;
+  const outside = (f, a, b) => { try { return f(a, b); } catch { throw new RangeError('Maximum call stack size exceeded'); } };
   // A run's globals are the harness's, name for name (a test holds the two lists together): what Node's context has
   // beside them is taken away (`Intl`, `WebAssembly`, and `Atomics.waitAsync`, by which a promise of one run could
   // settle in the next run's time), and the harness's that JavaScript has not are made below.
@@ -404,7 +414,7 @@ function prelude(host, bytes, clock, origin) {
   for (const name of Object.getOwnPropertyNames(globalThis)) if (!HARNESS.has(name)) delete globalThis[name];
   delete Atomics.waitAsync;
   const call = (op, ...args) => {
-    const r = JSON.parse(host(op, JSON.stringify(args)));
+    const r = JSON.parse(outside(host, op, JSON.stringify(args)));
     if ('error' in r) throw new Error(r.error);
     return r.ok;
   };
@@ -481,7 +491,7 @@ function prelude(host, bytes, clock, origin) {
       if (typeof fn !== 'function') throw new TypeError('not a function');
       Promise.resolve().then(() => fn());
     },
-    performance: { now: () => clock(), timeOrigin: origin },
+    performance: { now: () => outside(clock), timeOrigin: origin },
   };
   for (const [name, value] of Object.entries(four)) Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable: name === 'performance' });
   return {
@@ -492,22 +502,28 @@ function prelude(host, bytes, clock, origin) {
     },
     // A function file made a script (`scriptOf`): run with the exports of what it imports, in the order it names
     // them, it gives its own.
-    evaluate(fn, deps, specs, url) {
+    evaluate(fn, given, names, url) {
+      // Its own copies of the lists, and only their places: nothing of this process through `__hc`.
+      const deps = [...given], specs = [...names];
+      const at = (i) => {
+        if (!Number.isInteger(i) || i < 0 || i >= deps.length) throw new SyntaxError('__hc 只给这个文件引入的文件。');
+        return deps[i];
+      };
       const get = (i, name) => {
-        if (!(name in deps[i])) throw new SyntaxError(`“${specs[i]}”没有导出“${name}”。`);
+        if (!(name in at(i))) throw new SyntaxError(`“${specs[i]}”没有导出“${name}”。`);
         return deps[i][name];
       };
       const done = (own, stars) => {
-        const out = Object.defineProperties(Object.create(null), Object.getOwnPropertyDescriptors(own));
-        for (const i of stars) for (const k of Object.keys(deps[i])) if (k !== 'default' && !(k in out)) Object.defineProperty(out, k, { enumerable: true, get: () => deps[i][k] });
-        return Object.freeze(out);
+        const made = Object.defineProperties(Object.create(null), Object.getOwnPropertyDescriptors(own));
+        for (const i of stars) for (const k of Object.keys(at(i))) if (k !== 'default' && !(k in made)) Object.defineProperty(made, k, { enumerable: true, get: () => deps[i][k] });
+        return Object.freeze(made);
       };
-      return fn(Object.freeze({ get, ns: (i) => deps[i], meta: Object.freeze({ url }), done }));
+      return fn(Object.freeze({ get, ns: at, meta: Object.freeze({ url }), done }));
     },
     // The run: its request as text, its answer to `done` as text (a reply's binary body beside it), or why it failed.
     go(handler, text, done) {
       const req = JSON.parse(text);
-      req.bytes = () => { const from = bytes(); const out = new Uint8Array(from.length); out.set(from); return out; };
+      req.bytes = () => { const from = outside(bytes), copy = new U8(from.length); apply(setBytes, copy, [from]); return copy; };
       new Promise((ok) => ok(handler(req))).then((r) => {
         if (!(r && typeof r === 'object' && made.has(r))) return done(JSON.stringify({ value: r }), null);
         const body = r.body, bin = body instanceof ArrayBuffer || ArrayBuffer.isView(body);
@@ -715,28 +731,34 @@ function runner(memory) {
     serialization: 'advanced',
   });
   const me = { c, sent: [], ready: false, last: null };
+  // What it says, each for the run it is on (by the run's id). Anything else (a message a run's code sent itself)
+  // is dropped, said, and the process replaced: the run it was on fails, the runs after it go on.
   c.on('message', (m) => {
-    if (m.ready) {
+    const job = me.sent[0];
+    if (m?.ready) {
       me.ready = true;
       unready = 0;
       down = saidDown = null;
       tell(m.ready);
-    } else if (m.broken) {
+    } else if (typeof m?.broken === 'string') {
       me.broken = m.broken;
-    } else if (m === 'start') {
-      const job = me.sent[0];
+    } else if (m === 'bye') {
+      if (writer === me) writer = null;
+    } else if (job && !job.started && m?.start === job.id) {
       job.started = true;
       clearTimeout(job.timer);
       job.timer = null;
       arm(me);
-    } else if (m === 'bye') {
-      if (writer === me) writer = null;
-    } else {
-      const job = me.sent.shift();
+    } else if (job?.started && m?.id === job.id && anAnswer(m.out)) {
+      me.sent.shift();
       clearTimeout(job.timer);
       me.last = job.file;
       job.done(m.out);
       arm(me);
+    } else if (!me.stray) {
+      me.stray = true;
+      console.error(`${job ? path.relative(ROOT, job.file) : '一个运行函数的进程'}：运行的进程发来了一条不该有的消息，丢掉它，换一个进程。`);
+      c.kill('SIGKILL');
     }
   });
   c.on('error', (e) => console.error('一次运行出错了：', e));
@@ -783,6 +805,8 @@ function arm(me) {
     me.c.kill('SIGKILL');
   }, job.started || !me.last ? job.timeMs + GRACE_MS : GRACE_MS);
 }
+// An answer as `answerOf` makes one, or null.
+const anAnswer = (out) => out === null || (typeof out === 'object' && Number.isInteger(out.status) && out.headers !== null && typeof out.headers === 'object' && ArrayBuffer.isView(out.bytes));
 function dispatch(job, to) {
   if (!to) {
     if (!writer) {
@@ -794,7 +818,8 @@ function dispatch(job, to) {
   }
   job.to = to;
   to.sent.push(job);
-  to.c.send({ file: job.file, req: job.req, bytes: job.bytes, timeMs: job.timeMs });
+  job.id ??= crypto.randomUUID();
+  to.c.send({ id: job.id, file: job.file, req: job.req, bytes: job.bytes, timeMs: job.timeMs });
   arm(to);
 }
 
@@ -871,7 +896,7 @@ async function serve() {
   const gc = vm.runInNewContext('gc');
   v8.setFlagsFromString('--no-expose-gc');
   const held = () => v8.getHeapStatistics().used_heap_size > KEEP_MB * 1048576;
-  process.on('unhandledRejection', (e) => console.error('一个没有人等的 Promise 失败了：', e));
+  process.on('unhandledRejection', (e) => console.error('一个没有人等的 Promise 失败了：', worded(e)));
   // The next run's context, made while nothing runs.
   const fresh = () => {
     const run = { timers: new Set(), timed: 0, bytes: null, ctx: vm.createContext(vm.constants.DONT_CONTEXTIFY) };
@@ -888,7 +913,7 @@ async function serve() {
     busy = false;
     take();
   };
-  const runOne = async ({ file, req, bytes, timeMs }) => {
+  const runOne = async ({ id, file, req, bytes, timeMs }) => {
     const run = next;
     const end = performance.now() + timeMs;
     run.bytes = bytes;
@@ -911,7 +936,7 @@ async function serve() {
         sent = null;
         try { db.exec('ROLLBACK'); } catch {}
       }
-      process.send({ out: sent });
+      process.send({ id, out: sent });
       setImmediate(() => after(late));
     };
     const stop = setTimeout(() => {
@@ -936,7 +961,7 @@ async function serve() {
         }
       });
     } catch (e) {
-      if (current === run) console.error(e);
+      if (current === run) console.error(worded(e));
       finish(null);
     }
   };
@@ -945,7 +970,7 @@ async function serve() {
     if (busy || !queue.length) return;
     busy = true;
     const job = queue.shift();
-    process.send('start', () => runOne(job));
+    process.send({ start: job.id }, () => runOne(job));
   };
   process.send({ ready: parser ? 'parser' : vm.SourceTextModule ? 'modules' : 'none' });
   take();
@@ -1011,6 +1036,8 @@ function scriptOf(acorn, walk, file, text) {
     }
   }
   if (text.includes('import.meta')) walk.simple(ast, { MetaProperty: (m) => m.meta.name === 'import' && edits.push([m.start, m.end, '__hc.meta']) });
+  // Refused as the harness refuses the file when it is written: an import while it runs never finds its file there.
+  if (text.includes('import')) walk.simple(ast, { ImportExpression: () => { throw new SyntaxError(lateImport(file)); } });
   // An imported name follows the binding of the file it comes from, as a module's does: each reading of it, where
   // the name is not one the function declares itself, asks that file's exports again. (Its `const` stays, so that
   // writing to it fails as writing to an import does.)
@@ -1079,6 +1106,9 @@ function source(file) {
   SOURCES.set(file, { mtimeMs, size, text: file.endsWith('.ts') ? stripTypeScriptTypes(text) : text });
   return SOURCES.get(file).text;
 }
+// What a run threw, or left failing, as words. Never handed to `console` as it is: `util.inspect` would call the
+// run's own functions on it (`Symbol.for('nodejs.util.inspect.custom')`) with objects of this process.
+const worded = (e) => { try { return String(e?.stack ?? e); } catch { return '（说不出来的错误）'; } };
 // Node's own parser, for `scriptOf`; null in a Node that no longer has it where this looks.
 let parser = null;
 
@@ -1099,7 +1129,9 @@ async function load(run, file, made = new Map(), trail = []) {
 async function loadModules(ctx, file) {
   const made = new Map();
   const module = (f) => {
-    if (!made.has(f)) made.set(f, new vm.SourceTextModule(source(f), { context: ctx, identifier: pathToFileURL(f).href }));
+    // Without a parser to refuse it early, `import(…)` fails as it runs, with an error of the run's own.
+    const late = () => { throw vm.runInContext(`new SyntaxError(${JSON.stringify(lateImport(f))})`, ctx); };
+    if (!made.has(f)) made.set(f, new vm.SourceTextModule(source(f), { context: ctx, identifier: pathToFileURL(f).href, importModuleDynamically: late }));
     return made.get(f);
   };
   const main = module(file);
@@ -1107,6 +1139,7 @@ async function loadModules(ctx, file) {
   await main.evaluate();
   return main.namespace;
 }
+const lateImport = (file) => `函数文件“${path.relative(BACK, file)}”里用了 import(…)：函数只支持写在文件开头的 import … from "./_lib.js"（引入 _fn 文件夹里的函数文件），运行时再 import(…) 是找不到文件的。`;
 // The file an import names, read against the file that imports it, as the harness reads it (`func::resolve`).
 function imported(from, spec) {
   const to = path.resolve(path.dirname(from), spec);
