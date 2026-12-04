@@ -288,6 +288,17 @@ async fn a_page_s_index_js_does_not_open_the_functions_code_nor_the_key_it_requi
 }
 
 #[tokio::test]
+async fn a_build_for_the_surface_s_address_reaches_its_entry_script() {
+    let app = common::app();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    let page: &[u8] = br#"<h1>Shop</h1><script type="module" src="/shop/assets/app.js"></script>"#;
+    wrap_as(&app, &builder(), "shop", &[("index.html", page), ("assets/app.js", b"console.log(1)"), ("config.json", CONFIG)]);
+    publish_all(&app);
+    assert_eq!(status(&app, "/shop/assets/app.js").await, 200, "the page's entry script");
+    assert_eq!(status(&app, "/shop/config.json").await, 404, "no page reaches it");
+}
+
+#[tokio::test]
 async fn an_un_hold_published_before_the_files_opens_no_later_hold_back_of_them() {
     // The un-hold goes live while the file's hold still waits for its first release.
     let app = common::app();
