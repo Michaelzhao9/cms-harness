@@ -28,7 +28,15 @@ if (!CHROME) { console.log('no Chrome'); process.exit(2); }
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'canvas-keys-chrome-'));
 const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', `--proxy-server=${served}`, '--proxy-bypass-list=<-loopback>', '--window-size=1440,900', '--disable-features=IsolateSandboxedIframes', '--disable-site-isolation-trials', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
-const done = (code) => { chrome.kill(); setTimeout(() => { fs.rmSync(profile, { recursive: true, force: true }); process.exit(code); }, 500); };
+// The profile is removed once Chrome has exited (a busy machine can keep it writing there well after the kill), and a
+// file it still holds is no failure of the run: the code is what the run said.
+const done = (code) => {
+  const end = () => { try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {} process.exit(code); };
+  if (chrome.exitCode !== null || chrome.signalCode !== null) return end();
+  chrome.once('exit', end);
+  setTimeout(end, 10_000);
+  chrome.kill();
+};
 setTimeout(() => { console.log('timed out'); done(1); }, 300_000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
