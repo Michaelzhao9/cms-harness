@@ -834,6 +834,8 @@ pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() ->
         return Ok(vec![]);
     }
     before()?;
+    // What to do was found in time: done however long it takes, as at a publish.
+    app.stop_at(None);
     app.begin(Begin::Write).map_err(|e| e.said)?;
     let done = match apply(app, &pending) {
         Ok(done) => done,
@@ -1196,13 +1198,13 @@ impl<'a> Own<'a> {
         }
         if self.lent.is_none() {
             let pool = self.sys.own_pool(data).map_err(Fail::run)?;
-            let mut app = pool.take().map_err(Fail::run)?;
+            let (mut app, idle) = pool.take_idle().map_err(Fail::run)?;
             // Waiting for the write lock is on the run's clock.
             app.stop_at(Some(deadline));
             let how = if self.at_writer || !self.sys.own_reads(self.func) { Begin::Write } else { Begin::Read };
             let mut began = app.begin(how);
             // A connection the server dropped while it was idle (a restart) fails at once: a new one is tried.
-            if began.is_err() && app.in_transaction() {
+            if began.is_err() && idle && app.in_transaction() {
                 pool.give(app);
                 app = pool.renew().map_err(Fail::run)?;
                 app.stop_at(Some(deadline));

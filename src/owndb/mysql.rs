@@ -115,6 +115,10 @@ impl Mysql {
     }
 
     fn fail(&mut self, e: mysql::Error) -> Fail {
+        // Refused before anything was sent: the connection is as it was.
+        if let mysql::Error::DriverError(mysql::DriverError::MismatchedStmtParams(wants, got)) = e {
+            return Fail::statement(format!("sql 没有运行成功：这条语句要 {wants} 个值，给了 {got} 个。"));
+        }
         let mysql::Error::MySqlError(e) = e else {
             eprintln!("a MySQL connection failed: {e}");
             self.spent = true;

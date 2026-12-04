@@ -135,14 +135,19 @@ impl Pool {
     // ponytail: no most at once; a system's runs are as many as its readers and its writer, so its connections
     // are too. Cap them here if runs come from elsewhere in numbers.
     pub fn take(&self) -> Result<Box<dyn Driver>, String> {
+        self.take_idle().map(|(conn, _)| conn)
+    }
+
+    /// `take`, and whether the connection was an idle one.
+    pub fn take_idle(&self) -> Result<(Box<dyn Driver>, bool), String> {
         let idle = {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             idle.retain(|(since, _)| since.elapsed() < IDLE_FOR);
             idle.pop()
         };
         let conn = match idle {
-            Some((_, c)) => c,
-            None => (self.open)()?,
+            Some((_, c)) => (c, true),
+            None => ((self.open)()?, false),
         };
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(conn)

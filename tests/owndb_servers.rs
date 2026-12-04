@@ -80,6 +80,7 @@ fn on(kind: &Kind) -> cms_harness::Shared {
         // Reads, then takes a second.
         ("hold", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{}'); return r }}", sleep.replace("0.3", "1"))),
         ("add", "export default function (req) { sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); return sql('SELECT text FROM notes ORDER BY text') }".to_string()),
+        ("short", "export default function () { return sql.run('UPDATE stock SET qty = ? WHERE id = ?', [1]) }".to_string()),
     ];
     for (name, content) in &fns {
         ok(&app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
@@ -364,5 +365,16 @@ async fn a_connection_the_server_closed_while_idle_is_replaced() {
         drop(db);
         let (status, _, body) = get(&app, "/api/count", None).await;
         assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
+    }
+}
+
+#[tokio::test]
+async fn too_few_values_are_said_in_the_database_s_words() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        assert_eq!(get(&app, "/api/short", None).await.0.as_u16(), 500, "{}", kind.name);
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert!(log.contains("sql 没有运行成功") && !log.contains("连接断了"), "{}: {log}", kind.name);
     }
 }

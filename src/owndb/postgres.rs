@@ -150,8 +150,9 @@ impl Postgres {
             return Fail::run(format!("sql 没有运行成功：{e}"));
         };
         match db.code().code() {
-            // The server ended the connection (shut down, restarted) or it failed: not used again.
-            code if code.starts_with("08") || code.starts_with("57P") => self.lost(),
+            // The server ended the connection (shut down, restarted) or it failed: not used again. Not `08P01`,
+            // which is also what a statement sent with too few values gets, the connection fine.
+            code if code != "08P01" && (code.starts_with("08") || code.starts_with("57P")) => self.lost(),
             // Not lost: what it read was changed by a run that kept its change first. Again from the start.
             "40001" => Fail { said: "系统自己的数据（Postgres）在这次运行读过以后被别的运行改了，这次运行的改动全部撤回了：请再试一次。".into(), ends: Ends::Stale },
             "40P01" => Fail { said: "这次运行和别的运行互相等着对方的锁（死锁），Postgres 撤回了这一次：请再试一次。".into(), ends: Ends::Stale },

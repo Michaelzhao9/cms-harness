@@ -107,8 +107,8 @@ impl System {
         let writes = self.cache.writes();
         if own.checked != Some(writes) {
             let mut app = pool.take()?;
-            // Every run of the system waits for this: not past half a minute, for a server that stopped answering.
-            // A migration found here that takes longer is undone, and tried again by the next run.
+            // Every run of the system waits for this: the look at what is to be done not past half a minute, for a
+            // server that stopped answering. Migrations found to do are done however long they take (`migrate`).
             app.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(30)));
             let done = crate::appdata::migrate(conn, &mut *app, || crate::appdata::backup(&self.home, &self.name));
             pool.give(app);
