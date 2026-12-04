@@ -952,13 +952,17 @@ fn tokens(text: &str, dbms: Dbms) -> Vec<(usize, String)> {
 
 /// The first word in `text` that would end the run's transaction, open one of its own, or change the connection for
 /// the runs after it, wherever it stands: SQL Server needs no `;` before a second statement (`SELECT 1 COMMIT` is two),
-/// and a function's statement may hold none. A name that is one of these words is written quoted.
+/// and a function's statement may hold none. A name that is one of these words is written quoted. ODBC's call escape
+/// too: the procedure it calls may end the transaction.
 fn controls(text: &str, dbms: Dbms) -> Option<String> {
     let words = tokens(text, dbms);
     let at = |i: usize| words.get(i).map_or("", |(_, w)| w.as_str());
     (0..words.len()).find_map(|i| {
         let w = at(i).trim_start_matches('@');
+        let back = |n: usize| i.checked_sub(n).map_or("", at);
         let hit = match w {
+            // ODBC's call escape (`{call p}`, `{?= call f}`), which the driver makes a call of a procedure.
+            "call" => back(1) == "{" || (back(1) == "=" && back(2) == "?" && back(3) == "{"),
             "begin" | "commit" | "rollback" | "savepoint" | "autocommit" | "implicit_transactions" | "xact_abort" => true,
             "start" => at(i + 1) == "transaction",
             "release" => at(i + 1) == "savepoint",
@@ -2105,6 +2109,11 @@ mod tests {
             ("SELECT \"commit\", $$ rollback $$ FROM t", Dbms::Postgres, None),
             ("SELECT 1; START TRANSACTION", Dbms::Postgres, Some("start")),
             ("SELECT start, release FROM t", Dbms::Oracle, None),
+            // ODBC's call escape, which the driver turns into a call of a procedure that may commit.
+            ("SELECT 1 {call place(1)}", Dbms::SqlServer, Some("call")),
+            ("{?= call f(1)}", Dbms::Postgres, Some("call")),
+            ("SELECT 1; { CALL p }", Dbms::Mysql, Some("call")),
+            ("SELECT call, '{call p}' FROM t", Dbms::Mysql, None),
         ] {
             assert_eq!(controls(text, dbms).as_deref(), word, "{text}");
         }
