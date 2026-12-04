@@ -315,6 +315,22 @@ fn a_lens_over_a_megabyte_still_gives_the_pictures_and_forms() {
     let wrapped = wrap_into(&app, "", &files);
     let found = &wrapped["recognized"];
     assert!(found["error"].is_null(), "{found}");
+    // On a busy machine the wrap's wait runs out first and the work goes on behind it: then what it found is read
+    // once it has ended, and the lens, never kept, is not there.
+    if found["finished"] == false {
+        let seen = loop {
+            let seen = ok(&app, &reader(), "read_recognized", json!({ "end": "", "rows": 1 }));
+            if seen["recognizing"] != true {
+                break seen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        assert!(seen["last_error"].is_null(), "{}", seen["last_error"]);
+        assert_eq!(seen["pictures"].as_array().map(Vec::len), Some(1), "{}", seen["pictures"]);
+        assert_eq!(seen["forms"][0]["to"], "/ask.php", "{}", seen["forms"]);
+        assert!(cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, LENS).unwrap().is_none(), "a lens over 1 MB is not kept");
+        return;
+    }
     assert!(found["not_kept"].as_str().is_some_and(|s| s.contains("1 MB") || s.contains("1MB")), "{found}");
     assert_eq!(found["pictures"]["files"], 1, "{found}");
     assert_eq!(found["forms"][0]["to"], "/ask.php", "{found}");
