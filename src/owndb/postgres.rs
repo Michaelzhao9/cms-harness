@@ -625,7 +625,7 @@ impl Driver for Postgres {
         // harness's data to keep too, found by `appdata::settle` should the harness's half be lost.
         if let (Some(run), true) = (run, named.is_some()) {
             let (id, run) = (id.to_string(), run.to_string());
-            match self.call(move |pg| pg.execute("INSERT INTO _hc_commits(id, run) VALUES ($1, $2)", &[&id, &run])) {
+            match self.call(move |pg| pg.execute("INSERT INTO _hc_commits(id, run, at) VALUES ($1, $2, clock_timestamp())", &[&id, &run])) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     let e = self.fail(e);

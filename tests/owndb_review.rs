@@ -255,3 +255,22 @@ async fn a_run_still_being_asked_after_is_not_taken_off_by_seen() {
     let state: String = app.site().read().query_row("SELECT state FROM runs_to_check WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
     assert_eq!(state, "asking");
 }
+
+/// E12. Postgres: a run's row in `_hc_commits` is stamped as it is written, just before the commit, not when the
+/// run's transaction began: a run that waited before its commit (for the system's writer) is not "over a minute old"
+/// the moment it is kept, for the look of another server on the folder to take while its harness half is on its way.
+#[test]
+fn a_run_s_row_of_commit_is_stamped_as_it_is_written() {
+    let Some(kind) = kinds().into_iter().find(|k| k.name == "Postgres") else { return };
+    let _one = ONE.blocking_lock();
+    let _app = on(&kind);
+    let mut db = owndb::connect(&kind.url, "site").unwrap();
+    db.begin(Begin::Write).unwrap();
+    db.run("INSERT INTO t VALUES (1)", &[], Want::Run).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(db.ticket("e12", Some("POST /api/e12")).is_some());
+    db.commit().unwrap();
+    let (age, _) = db.run("SELECT extract(epoch FROM clock_timestamp() - at)::float8 AS age FROM _hc_commits WHERE id = 'e12'", &[], Want::One).unwrap();
+    let age = age[0]["age"].as_f64().unwrap();
+    assert!(age < 1.0, "stamped {age} s before now");
+}
