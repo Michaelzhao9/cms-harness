@@ -1174,6 +1174,29 @@ async fn a_file_no_browser_asks_for_is_held_back_whatever_its_kind_or_case() {
     assert!(out["unreached"].as_array().unwrap().iter().all(|u| u["public"] == false && u["why"].is_string()), "{held}");
 }
 
+/// A held-back file is reached only by its whole name: not by the end of a longer one (`record.metadata.db`,
+/// `tsconfig.json`, `public-key.pem`), nor by its start (`data.db.bak`). A script that names a database whole
+/// reaches it (a page loads one that way); a private key is reached only by an address a browser follows, never by
+/// prose or a script that writes its name.
+#[tokio::test]
+async fn a_held_back_file_is_reached_by_its_whole_name_and_a_key_only_by_an_address() {
+    let app = open_app();
+    let page = b"<h1>Hi</h1><script src=\"/app.js\"></script><p>Copy server.key next to the app, and keep data.db.bak.</p><a href=\"/public-key.pem?v=1\">our public key</a>";
+    let script = b"const name = 'record.metadata.db'; // the privatekey.pem stays home; see tsconfig.json and app.config.json\nfetch('/sample.db');\nconst note = 'id.pem is ours';";
+    let files: [(&str, &[u8]); 10] = [
+        ("index.html", page), ("app.js", script), ("sample.db", b"SQLite format 3\0"), ("public-key.pem", b"-----BEGIN PUBLIC"),
+        ("data.db", b"SQLite format 3\0"), ("key.pem", b"-----BEGIN PRIVATE"), ("server.key", b"-----BEGIN PRIVATE"), ("config.json", b"{\"password\":\"x\"}"), ("id.pem", b"-----BEGIN PRIVATE"), ("tsconfig.json", b"{}"),
+    ];
+    let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
+    publish_all(&app);
+    for (path, _) in &files[..4] {
+        assert_eq!(get_with(&app, &format!("/{path}"), None).await.0, StatusCode::OK, "{path} is what a page asks for: {out}");
+    }
+    for (path, _) in &files[4..] {
+        assert_eq!(get_with(&app, &format!("/{path}"), None).await.0, StatusCode::NOT_FOUND, "{path} is held back: {out}");
+    }
+}
+
 /// An archive whose rows name bytes beside the database, restored where binaries go into rows. A program that reads
 /// them raises the floor to the first release that does, just before a database is put in, so no older release
 /// meets those rows; a restore it refuses (bytes that do not match their names) leaves the floor, the mode and the

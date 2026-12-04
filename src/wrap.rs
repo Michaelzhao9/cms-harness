@@ -74,9 +74,15 @@ fn needs_a_page(path: &str) -> bool {
     is_script(path) || matches!(e, "json" | "md") || !(site::EXTENSIONS.contains(&e) || site::BINARY_EXTENSIONS.contains(&e))
 }
 
+/// A private key's kinds: no page loads one, so only an address a browser follows reaches it (`followed`), never
+/// a name written in a script or in prose.
+const KEYS: [&str; 7] = ["key", "pem", "p12", "pfx", "jks", "keystore", "ppk"];
+
 /// Of a project's files (`paths`), those that need a page (`needs_a_page`) and that no page reaches: named by no
-/// page, style or picture, nor by a file one of those reaches. A name counts wherever it is written in a text.
-/// `text(i)` is the text of file `i`, `None` for bytes; each is asked for at most once.
+/// page, style or picture, nor by a file one of those reaches. A name counts where a text writes it whole
+/// (`names`), a script's strings too, since a script loads a database or a module by its name; a private key's
+/// only where it is an address a browser follows. `text(i)` is the text of file `i`, `None` for bytes; each is
+/// asked for at most once.
 // ponytail: a file a script names only in pieces (`./pages/${name}.js`) is listed too; read the pieces if projects
 // that load their own files that way turn up.
 fn unreached(paths: &[&str], text: &mut dyn FnMut(usize) -> Option<String>) -> Vec<usize> {
@@ -85,8 +91,14 @@ fn unreached(paths: &[&str], text: &mut dyn FnMut(usize) -> Option<String>) -> V
     let mut reached: Vec<usize> = (0..paths.len()).filter(|&i| matches!(ext(paths[i]), "html" | "css" | "svg" | "xml" | "webmanifest")).collect();
     while let Some(i) = reached.pop() {
         let Some(t) = text(i) else { continue };
+        let mut addresses: Option<Vec<String>> = None;
         left.retain(|&j| {
-            let found = !PROJECT_FILES.contains(&base(paths[j]).as_str()) && t.contains(&base(paths[j]));
+            let name = base(paths[j]);
+            let found = !PROJECT_FILES.contains(&name.as_str())
+                && match KEYS.contains(&ext(paths[j]).to_ascii_lowercase().as_str()) {
+                    false => names(&t, &name),
+                    true => addresses.get_or_insert_with(|| followed(&t, ext(paths[i]))).iter().any(|a| a.rsplit('/').next() == Some(name.as_str())),
+                };
             if found {
                 reached.push(j);
             }
@@ -94,6 +106,43 @@ fn unreached(paths: &[&str], text: &mut dyn FnMut(usize) -> Option<String>) -> V
         });
     }
     left
+}
+
+/// Whether `text` writes `name` whole: not as the end of a longer name (`tsconfig.json` does not write
+/// `config.json`, nor `public-key.pem` `key.pem`), nor as its start (`key.pem.bak`, `data.dbx`).
+fn names(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(name).any(|(i, _)| {
+        let after = &text[i + name.len()..];
+        let mut next = after.chars();
+        let goes_on = match next.next() {
+            Some('.') => next.next().is_some_and(part),
+            Some(c) => part(c),
+            None => false,
+        };
+        !text[..i].chars().next_back().is_some_and(|c| part(c) || c == '.') && !goes_on
+    })
+}
+
+/// The addresses a browser follows in a page, a picture or a style (`kind`, its extension): every attribute value
+/// (each word of it, for `srcset`), and what each `url(…)` names; each without its `?…` or `#…`.
+fn followed(text: &str, kind: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    if matches!(kind, "html" | "svg" | "xml") {
+        for tag in tags(text) {
+            for a in attrs(text, &tag) {
+                out.extend(a.value.split(|c: char| c == ',' || c.is_whitespace()).map(String::from));
+            }
+        }
+    }
+    if matches!(kind, "html" | "svg" | "css") {
+        let lower = text.to_ascii_lowercase();
+        for (i, _) in lower.match_indices("url(") {
+            let rest = text[i + 4..].trim_start().trim_start_matches(['"', '\'']);
+            out.extend(rest.split(|c: char| "\"')".contains(c) || c.is_whitespace()).next().map(String::from));
+        }
+    }
+    out.into_iter().filter_map(|a| a.split(['?', '#']).next().filter(|p| !p.is_empty()).map(String::from)).collect()
 }
 
 /// Not worth a line in a report: dependencies, version control, dot files (which may hold secrets).
