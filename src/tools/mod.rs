@@ -309,10 +309,10 @@ pub fn offered(actor: &Actor, name: &str) -> bool {
 
 /// Tools that only read, on a reader's connection. (The checks and trial runs write and undo: those stay at the
 /// writer.)
-const ON_READER: [&str; 21] = [
+const ON_READER: [&str; 22] = [
     "read_recognized", "list_collections", "get_collection", "get_record", "query_records", "aggregate_records", "list_pending", "list_versions", "list_releases",
     "list_views", "get_site_notes", "get_site_settings", "list_site_files", "get_site_file", "list_members", "list_ends", "list_timers",
-    "list_routines", "translation_status", "function_log", "list_services",
+    "list_routines", "translation_status", "function_log", "list_services", "app_data",
 ];
 
 /// Marker of the fall-through message for a listed tool that has no dispatch arm (checked by a test).

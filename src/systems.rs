@@ -123,8 +123,8 @@ impl System {
         let writes = self.cache.writes();
         if own.checked != Some(writes) {
             // Every run of the system waits for this: the look at what is to be done not past the caller's limit or
-            // half a minute, for a server that stopped answering. Migrations found to do are done however long they
-            // take (`migrate`).
+            // half a minute, for a server that stopped answering. Migrations found to do are done within
+            // `appdata::MIGRATING` on a server (`migrate`).
             let until = until.min(std::time::Instant::now() + std::time::Duration::from_secs(30));
             let mut app = pool.take(Some(until))?;
             app.stop_at(Some(until));

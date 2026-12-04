@@ -332,3 +332,18 @@ fn a_sqlite_file_that_cannot_be_opened_is_said_without_its_path() {
     std::fs::remove_dir_all(at.parent().unwrap()).unwrap();
     assert!(!e.contains("zzfile") && !e.contains("hc-review"), "{e}");
 }
+
+/// E20. `app_data` only reads: it runs on a reader, and whatever holds the system's writer meanwhile (a publish, a
+/// back-office save) does not hold it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_data_does_not_wait_for_the_system_s_writer() {
+    let _one = ONE.lock().await;
+    std::env::remove_var("HC_SYSTEM_DB_SITE");
+    let app = pooled_app();
+    let site = app.site();
+    let held = site.conn();
+    let a = app.clone();
+    let looked = tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || ok(&a, &builder(), "app_data", json!({})))).await;
+    drop(held);
+    assert!(looked.is_ok(), "app_data waited for the writer");
+}
