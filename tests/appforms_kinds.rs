@@ -419,6 +419,10 @@ async fn a_save_writes_only_the_fields_the_person_changed() {
         // Without the page's list of what changed, nothing is written.
         let (status, _, body) = post(sent(None, "乙", "")).await;
         assert!(status.as_u16() == 400 && body.contains("分不出改了哪几项"), "{k}: {status} {body}");
+        // The page it comes back with names nothing: saved again without the script, it is refused again.
+        assert!(body.contains("name=\"changed\" value=\"\" data-changed"), "{k}: {body}");
+        let (status, _, body) = post(sent(Some(""), "乙", "")).await;
+        assert!(status.as_u16() == 400 && body.contains("分不出改了哪几项"), "{k}: {status} {body}");
         assert_eq!(rows(&app, json!({ "table": "kept", "action": "get", "key": 1 })), before, "{k}");
         // A refused save shows again what was changed, named as changed, and the rest as the row has it.
         let (status, _, body) = post(sent(Some(r#"["v.name", "v.kind"]"#), "丙", "不在")).await;

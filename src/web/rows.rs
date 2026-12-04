@@ -381,7 +381,8 @@ fn page(app: &Office, user: &AdminUser, table: &str, params: &Params, key: Optio
                 "key": key, "title": row.as_ref().map_or_else(|| format!("#{key}"), |r| title_of(&form, r, &json!(key))), "gone": row.is_none(),
                 "fields": fields(&form, &shown, typed.as_ref(), &links), "action": at, "delete": format!("{at}/delete"),
                 "seen": typed.as_ref().and_then(|t| t.seen.clone()).unwrap_or_else(|| seen(&shown)),
-                "changed": typed.as_ref().and_then(|t| t.changed.as_ref()).map(|c| json!(c).to_string()).unwrap_or_default(),
+                // Never an empty list: a page whose script did not run would send it back as it is and seem to save.
+                "changed": typed.as_ref().and_then(|t| t.changed.as_ref()).filter(|c| !c.is_empty()).map(|c| json!(c).to_string()).unwrap_or_default(),
                 "error": typed.as_ref().map(|t| &t.error), "saved": typed.is_none() && param(params, "saved") == "1", "undone": typed.is_none() && param(params, "undone") == "1",
                 "history": history_of(&form, &history, &base, &links, may),
             });
