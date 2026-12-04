@@ -67,7 +67,7 @@
 {%- for r in to_check %}
 <tr><td class="omono">{{ r.at }}</td><td>{{ r.system }}</td><td class="omono">{{ r.method }} {{ r.path }}</td>
 <td>{% if r.state == "kept" %}{{ "系统自己的数据库存下了；写进 harness 的部分没有存下。请对照数据看要不要补上。"|t }}{% elif r.state == "undone" %}{{ "系统自己的数据库没有存下：这次运行什么都没有留下。"|t }}{% elif r.state == "asking" %}{{ "提交时没有得到回答，正在问它的数据库。"|t }}{% else %}{{ "问不清系统自己的数据库有没有存下：请对照数据看一下。"|t }}{% endif %}</td>
-<td><form class="inline" method="post" action="/admin/ops/checked"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="system" value="{{ r.system }}"><input type="hidden" name="id" value="{{ r.id }}"><button type="submit" class="act">{{ "看过了"|t }}</button></form></td></tr>
+<td>{% if r.state != "asking" %}<form class="inline" method="post" action="/admin/ops/checked"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="system" value="{{ r.system }}"><input type="hidden" name="id" value="{{ r.id }}"><button type="submit" class="act">{{ "看过了"|t }}</button></form>{% endif %}</td></tr>
 {%- endfor %}
 </tbody>
 </table>

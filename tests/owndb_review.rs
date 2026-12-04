@@ -237,3 +237,21 @@ fn a_ticket_is_answered_on_its_own_timeline_only() {
     // A ticket from before tickets named their timeline is answered as it was.
     assert_eq!(asker.committed(&format!("{}:{}", parts[0], parts[1])), Some(true));
 }
+
+/// E10. A run still being asked after has no "seen" on the operations page, and one sent anyway leaves it: taken off
+/// then, nothing would ask after it again, and nothing would ever be said of it.
+#[tokio::test]
+async fn a_run_still_being_asked_after_is_not_taken_off_by_seen() {
+    let app = app();
+    let builder = admin_session(&app, "builder").await;
+    app.site()
+        .conn()
+        .execute("INSERT INTO runs_to_check(id, at, method, path, ticket, state) VALUES ('c1', '2026-12-04 10:00:00', 'POST', '/api/order', '1:x', 'asking')", [])
+        .unwrap();
+    let (_, _, page) = get_with(&app, "/admin/ops", Some(&builder.0)).await;
+    assert!(page.contains("正在问它的数据库") && !page.contains("/admin/ops/checked"), "{page}");
+    let (status, _, _) = post_form(&app, "/admin/ops/checked", Some(&builder), &[("system", "site"), ("id", "c1")]).await;
+    assert_eq!(status.as_u16(), 303);
+    let state: String = app.site().read().query_row("SELECT state FROM runs_to_check WHERE id = 'c1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "asking");
+}

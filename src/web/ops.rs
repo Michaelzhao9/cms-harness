@@ -68,7 +68,8 @@ pub async fn checked(app: Office, Extension(user): Extension<AdminUser>, req: Re
     content::blocking(move || {
         whole(&user)?;
         let sys = app.system(posted.one("system")).ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, "没有这个系统。".into()))?;
-        sys.conn().execute("DELETE FROM runs_to_check WHERE id = ?1", [posted.one("id")]).map_err(|e| content::internal(e.to_string()))?;
+        // Not one still being asked after: taken off, nothing would ask after it again or ever say what became of it.
+        sys.conn().execute("DELETE FROM runs_to_check WHERE id = ?1 AND state <> 'asking'", [posted.one("id")]).map_err(|e| content::internal(e.to_string()))?;
         Ok(Out::Go("/admin/ops#check".into()))
     })
     .await
