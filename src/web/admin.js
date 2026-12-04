@@ -989,14 +989,20 @@ let portAt = 0; // the one taken
 // A page offers its hello again until it is answered (this script may start after the frame's page): a value is
 // asked about once.
 const helloed = new Set();
+// Hellos asked about since the frame last loaded or was sent somewhere: a page cannot make the admin ask without
+// end (the genuine one is its first message; a few more for pages that load in between).
+const HELLOS_A_LOAD = 3;
+let hellosAsked = 0;
+frame?.addEventListener('load', () => { hellosAsked = 0; });
 function onFrame(fn) { fromFrame.push(fn); }
 window.addEventListener('message', (e) => {
   const m = e.data;
   if (!frame || e.source !== frame.contentWindow || !m || m.type !== 'hc:hello' || e.ports.length !== 1) return;
   const p = e.ports[0];
   const n = ++hellos;
-  if (typeof m.once !== 'string' || !/^[0-9a-f]{32}$/.test(m.once) || helloed.has(m.once)) return p.close();
+  if (typeof m.once !== 'string' || !/^[0-9a-f]{32}$/.test(m.once) || helloed.has(m.once) || hellosAsked >= HELLOS_A_LOAD) return p.close();
   helloed.add(m.once);
+  hellosAsked += 1;
   fetch('/admin/canvas/hello', { method: 'POST', body: form({ once: m.once }), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' })
     .then((r) => (r.ok ? r.json() : null))
     .catch(() => null)
@@ -1011,7 +1017,11 @@ window.addEventListener('message', (e) => {
       if (open) open.href = previewBase + shown.path;
       p.onmessage = (ev) => {
         if (p !== framePort || !ev.data || typeof ev.data !== 'object') return;
-        if (ev.data.type === 'hc:bye') return;
+        // The page is left: the next one's hello is asked about.
+        if (ev.data.type === 'hc:bye') {
+          hellosAsked = 0;
+          return;
+        }
         for (const fn of fromFrame) fn(ev.data);
       };
     });
@@ -1030,6 +1040,7 @@ function markColor() {
 
 function navTo(path) {
   if (!frame) return;
+  hellosAsked = 0;
   frame.src = previewBase + path;
 }
 
@@ -1042,6 +1053,7 @@ const lit = () => stage?.classList.remove('reloading');
 function reloadFrames() {
   const path = (page.path || stage?.dataset.path || '/').split('#')[0];
   keepAt = path;
+  hellosAsked = 0;
   stage?.classList.add('reloading');
   for (const f of $$('[data-frame]')) {
     // Whatever comes back, even a page that cannot answer, ends the dimming.
@@ -1419,6 +1431,19 @@ let lastSel = null; // the one selected before: a gesture made on it may still b
 // a builder's. So what was typed is saved here, whether or not there is a bar.
 let typedIn = null; // the element selected last: {src, tag}
 let goOn = null; // the paragraph to go on writing in once the preview has loaded again
+let goOnTag = 'p';
+// That paragraph while it is being written in: begun empty by Enter. An edit the person ends sends its words (none
+// takes it out again); one that ends without the person (the page drew it away) sends nothing, the frame may not
+// ask for it, and the admin takes the paragraph out itself (`dropBegun`), which the server does only while it is
+// empty in its file.
+let begun = null;
+function dropBegun() {
+  const { src, tag } = begun;
+  begun = null;
+  canvasSave('/admin/canvas/text', { src, tag, text: '', was: '', field: '', page: shown?.file || '' })
+    .then((out) => { if (out.reload) reloadFrames(); })
+    .catch(() => {});
+}
 // Words of a drawn element changed in a file: once the same page has loaded again it must show them there. Still the
 // old ones (the words in the file were something else: a value the code looks for, data), or the element gone (the
 // edit broke what draws it): the edit is taken back (`checking`), and the element selected again to say why
@@ -1433,6 +1458,8 @@ const whyTaken = (c) => (c.gone
   : tr('改完以后页面上这里还是原来的字：这段字也是程序用的值或者数据，改到的是别的东西，已经撤回了。请在对话里说要怎么改。', 'The page still shows the old words here: they are also a value the code uses, or data, so the edit changed something else and was taken back. Say in the chat what to change.'));
 if (frame) {
   onFrame((m) => {
+    if (begun && m.type === 'hc:text' && m.src === begun.src) begun = null;
+    else if (begun && (m.type === 'hc:deselect' || m.type === 'hc:navigated' || m.type === 'hc:ready' || (m.type === 'hc:select' && m.src !== begun.src))) dropBegun();
     if (m.type === 'hc:select' && typeof m.src === 'string') typedIn = { src: m.src, tag: String(m.tag || ''), el: String(m.drawn?.el || ''), field: typeof m.field === 'string' ? m.field : '' };
     if (m.type === 'hc:deselect') typedIn = null;
     if (m.type === 'hc:hidden') toast(tr('不能单独选中', 'Cannot be selected on its own'), HIDDEN_WHY, true);
@@ -1455,6 +1482,7 @@ if (frame) {
       queueMicrotask(() => canvasWhy(whyTaken(c), tr(`把“${c.was}”改成“${c.text}”`, `Change “${c.was}” to “${c.text}”`)));
     } else if (m.type === 'hc:ready' && goOn) {
       post({ type: 'hc:edit', src: goOn });
+      begun = { src: goOn, tag: goOnTag };
       goOn = null;
     } else if (m.type === 'hc:text' && m.refused === 'pieces') {
       const was = String(m.was || '');
@@ -1473,6 +1501,7 @@ if (frame) {
       canvasSave('/admin/canvas/text', { src: m.src, tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field, next: m.next ? '1' : '', page: shown?.file || '' })
         .then((out) => {
           goOn = typeof out.edit === 'string' ? out.edit : null;
+          goOnTag = tag || 'p';
           // A record that was never live took its address from the title just written: its page is there now.
           if (out.path) return navTo(out.path);
           // A text the page shows from a record was changed there: say where, as a draft.
@@ -1990,7 +2019,7 @@ if (cbar && frame) {
       placeBar();
     } else if (m.type === 'hc:deselect' || m.type === 'hc:navigated' || m.type === 'hc:ready') {
       closeBar();
-      // A page (re)loaded: positions may have moved, so old undo steps could hit other elements.
+      // A page (re)loaded: the bar closes; the line of edits stays, each step taken back on the server by its entry.
       if (m.type === 'hc:ready') {
         // What was copied is found by where it is in its file: only its own copy leaves that as it was.
         copied = keepCopied;

@@ -199,15 +199,24 @@ fn raw_len(s: &str, name: &str) -> usize {
 }
 
 /// Length of the start tag at `at` in `src`, up to and including `>`. Template blocks are skipped whole, inside
-/// quotes too (a `{{ "a > b" }}` in an attribute), then quotes are respected.
+/// quotes too (a `{{ "a > b" }}` in an attribute), then quotes are respected. A block that would run on into the
+/// next tag (`<img title="{{ x" src="a.png"><p>}} words`, as a page that came in as it was may write) is no block:
+/// its `{{` is a character of the tag.
 fn tag_end(src: &str, at: usize, ahead: &mut Ahead) -> usize {
     let s = &src[at..];
     let mut quote: Option<char> = None;
     let mut j = 1;
+    // Where the next tag after this one's `<` begins, looked for once and only when a block is met.
+    let mut next_tag: Option<usize> = None;
     while j < s.len() {
         let rest = &s[j..];
         if rest.starts_with("{{") || rest.starts_with("{%") || rest.starts_with("{#") {
-            j += skip_block(src, at + j, src.len(), ahead).unwrap_or(1);
+            let next = *next_tag.get_or_insert_with(|| {
+                let b = s.as_bytes();
+                (1..b.len()).find(|&k| b[k] == b'<' && b.get(k + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'/' || *c == b'!')).unwrap_or(s.len())
+            });
+            let len = skip_block(src, at + j, src.len(), ahead).filter(|len| j + len <= next).unwrap_or(1);
+            j += len;
             continue;
         }
         let c = rest.chars().next().unwrap_or(' ');
@@ -1685,12 +1694,13 @@ fn written_in(value: &str) -> Vec<String> {
     out
 }
 
-/// Which of `files` the template engine reads as templates: the pages (`.html`), and every file one of them pulls in
-/// with `{% include %}`, `{% import %}`, `{% from %}` or `{% extends %}`, whatever its name (`<script>{% include
-/// "js/inline.js" %}</script>`), each in turn.
-pub fn templated(files: &[(String, String)]) -> std::collections::HashSet<String> {
+/// Which of `files` the template engine reads as templates: the pages it draws as templates (`.html`, where `page`
+/// says so: not a page wrapped as it came), and every file one of them pulls in with `{% include %}`, `{% import %}`,
+/// `{% from %}` or `{% extends %}`, whatever its name (`<script>{% include "js/inline.js" %}</script>`), each in turn.
+/// A page wrapped as it came is one too when a template pulls it in: the engine reads what it is given.
+pub fn templated(files: &[(String, String)], page: &dyn Fn(&str) -> bool) -> std::collections::HashSet<String> {
     let by: HashMap<&str, &str> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
-    let mut out: std::collections::HashSet<String> = files.iter().filter(|(p, _)| p.ends_with(".html")).map(|(p, _)| p.clone()).collect();
+    let mut out: std::collections::HashSet<String> = files.iter().filter(|(p, _)| p.ends_with(".html") && page(p)).map(|(p, _)| p.clone()).collect();
     let mut todo: Vec<String> = out.iter().cloned().collect();
     while let Some(f) = todo.pop() {
         let Some(src) = by.get(f.as_str()) else { continue };
@@ -2880,6 +2890,20 @@ mod tests {
     }
 
     #[test]
+    fn a_block_begun_in_a_tag_does_not_run_on_into_the_next_tag() {
+        let src = "<img title=\"{{ x\" src=\"a.png\"><p>}} words</p>";
+        let all = tags(src);
+        assert_eq!(all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["img", "p"]);
+        assert_eq!(&src[all[0].start..all[0].open_end], "<img title=\"{{ x\" src=\"a.png\">");
+        let names: Vec<String> = attrs(src, &all[0]).into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["title", "src"]);
+        // A block wholly in the tag is still skipped whole, a `>` in it too.
+        let src = "<a title={{ \"a > b\" }} href=\"/x\">x</a><p>y</p>";
+        assert_eq!(tags(src).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["a", "p"]);
+        assert_eq!(&src[..tags(src)[0].open_end], "<a title={{ \"a > b\" }} href=\"/x\">");
+    }
+
+    #[test]
     fn annotate_marks_drawn_elements_and_edited_ones() {
         let out = annotate("index.html", PAGE, &json!({}), true, None);
         assert!(out.contains("<h1 data-hc-src=\"index.html#6\" class=\"{{ c }}\">"));
@@ -3225,6 +3249,25 @@ mod written_tests {
 #[cfg(test)]
 mod drawn_tests {
     use super::*;
+
+    #[test]
+    fn a_page_wrapped_as_it_came_is_template_text_only_where_a_template_pulls_it_in() {
+        let files = |list: &[(&str, &str)]| list.iter().map(|(p, s)| (p.to_string(), s.to_string())).collect::<Vec<_>>();
+        let site = files(&[
+            ("index.html", "<body>{% include 'shop/part.html' %}</body>"),
+            ("shop/index.html", "<body>{% include 'shop/note.html' %} {{ as text }}</body>"),
+            ("shop/part.html", "<p>{% include 'shop/deeper.html' %}</p>"),
+            ("shop/deeper.html", "<b>x</b>"),
+            ("shop/note.html", "<i>y</i>"),
+        ]);
+        let wrapped = |p: &str| p.starts_with("shop/");
+        let t = templated(&site, &|p| !wrapped(p));
+        // Pulled in by the site's own template: read as one there, with what it pulls in in turn.
+        assert!(t.contains("index.html") && t.contains("shop/part.html") && t.contains("shop/deeper.html"), "{t:?}");
+        // A page that came in, and what only it names: never read as templates.
+        assert!(!t.contains("shop/index.html") && !t.contains("shop/note.html"), "{t:?}");
+        assert_eq!(templated(&site, &|_| true).len(), 5);
+    }
 
     #[test]
     fn a_drawn_element_is_named_by_one_spelling_of_a_few_tokens() {

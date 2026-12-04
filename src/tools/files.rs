@@ -159,11 +159,16 @@ pub(crate) fn new_page_file(sys: &str, conn: &Connection, title: &str, address: 
     if crate::site::file(conn, preview, &file)?.is_some() || crate::site::file(conn, preview, &format!("{address}/index.html"))?.is_some() {
         return Err(format!("已经有 /{address} 这个网页了：换一个网址，或者直接打开它来改。"));
     }
-    // In the look of the home page of its folder, else of its 端's, else of the site's.
+    // In the look of the home page of its folder, else of its 端's, else of the site's: one of its own kind, a page
+    // that came in as it was for one in a front end that did, a template for one that is evaluated.
     let dir = address.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
     let end_home = crate::ends::of(&ends, &address).map(|e| format!("{}/index.html", e.name));
+    let as_is = crate::site::as_is(conn, preview, &file).is_some();
     let mut sample = None;
     for near in std::iter::once(format!("{dir}index.html")).chain(end_home).chain(["index.html".to_string()]) {
+        if crate::site::as_is(conn, preview, &near).is_some() != as_is {
+            continue;
+        }
         sample = crate::site::file(conn, preview, &near)?;
         if sample.is_some() {
             break;

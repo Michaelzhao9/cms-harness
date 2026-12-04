@@ -744,9 +744,12 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     // Only the files the page shown is made of and runs, from its own template (`page`, as the server told the admin
     // when the page loaded): a page template that loads the anchor's, else the anchor's own template.
     let all = draft_texts(&conn)?;
-    // A file any template pulls in is template text, wherever this page loads it from. A page wrapped as it came is
-    // none.
-    let templates = canvas::templated(&all);
+    // A file any template pulls in is template text, wherever this page loads it from: a page wrapped as it came is
+    // none on its own, but is one where a template includes it.
+    let as_is = changes::setting(&conn, site::AS_IS, true);
+    let ends = crate::ends::load(&conn, true);
+    let wrapped_at = |p: &str| as_is.get(crate::ends::of(&ends, p).map_or("", |e| e.name.as_str())).is_some();
+    let templates = canvas::templated(&all, &|p| !wrapped_at(p));
     let files_of = |page: &str, all: Vec<(String, String)>| {
         let folder = wrapped(&conn, page).unwrap_or_default();
         canvas::page_files(all, page, &folder)
@@ -768,7 +771,7 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
         })
     })?;
     let (file, old) = &files[i];
-    let new = canvas::put_text(old, a, b, spot, &f.text, templates.contains(file) && wrapped(&conn, file).is_none()).map_err(bad)?;
+    let new = canvas::put_text(old, a, b, spot, &f.text, templates.contains(file)).map_err(bad)?;
     let what = json!({ "kind": "text", "src": key_of(&path, &tag, sub.as_deref()), "el": { "tag": f.tag.to_ascii_lowercase(), "text": was.chars().take(32).collect::<String>() }, "new": f.text.trim().chars().take(200).collect::<String>() });
     let entry = stage(app, &conn, user, file, &new, &what)?;
     // A page's own template keeps the hand edits of its elements.
@@ -779,9 +782,7 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     let pages = match file.ends_with(".html") {
         true => canvas::pages_using(&all, file),
         false => {
-            let wrapped = changes::setting(&conn, site::AS_IS, true);
-            let ends = crate::ends::load(&conn, true);
-            let folder_of = |p: &str| crate::ends::of(&ends, p).map(|e| e.name.clone()).filter(|end| wrapped.get(end).is_some()).unwrap_or_default();
+            let folder_of = |p: &str| crate::ends::of(&ends, p).map(|e| e.name.clone()).filter(|end| as_is.get(end).is_some()).unwrap_or_default();
             canvas::pages_loading(&all, file, &folder_of)
         }
     };

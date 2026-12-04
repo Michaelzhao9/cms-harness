@@ -66,12 +66,36 @@ pub(super) fn check_structure_scope(actor: &Actor, target: &Target) -> Result<()
 pub(super) fn publish(conn: &Connection, ledger: &Connection, actor: &Actor, a: Publish) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let targets = a.targets.map(|list| changes::expand(conn, actor, &list)?.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
+    if let Some(list) = &targets {
+        as_is_along(conn, list)?;
+    }
     let release = changes::publish(conn, ledger, actor, targets.as_deref(), note)?;
     let mut out = json!({ "release_id": release.id, "published": changes::describe(conn, &release.published), "skipped": release.skipped });
     if !release.migrations.is_empty() {
         out["migrations"] = json!(release.migrations);
     }
     Ok(out)
+}
+
+/// A file of a front end that came in as it was is that only where the setting that says so (`setting:as_is`, and
+/// `setting:ends`, which names its 端) is: published without it, the live site would read the page as a template.
+/// Such a file, listed while only the draft of the setting marks it, goes live with that setting or not at all. The
+/// setting is not added here: it is the whole system's, and whoever lists it is checked for it as for any target.
+fn as_is_along(conn: &Connection, list: &[Target]) -> Result<(), String> {
+    use crate::site::Mode;
+    let newly = |p: &str| crate::site::as_is(conn, Mode::Preview, p).is_some() && crate::site::as_is(conn, Mode::Live, p).is_none();
+    let Some(file) = list.iter().find(|t| matches!(t, Target::File(p) if newly(p))) else { return Ok(()) };
+    let missing: Vec<String> = [crate::site::AS_IS, "ends"]
+        .into_iter()
+        .filter(|name| changes::setting(conn, name, true) != changes::setting(conn, name, false))
+        .map(|name| Target::Setting(name.to_string()))
+        .filter(|t| !list.contains(t))
+        .map(|t| t.to_string())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!("“{file}”是原样导入的前端里的页面：要和 {} 一起发布，不然线上会把它当模板来读。请把它们也列进 targets。", missing.join("、")))
 }
 
 pub(super) fn list_versions(conn: &Connection, a: TargetArgs) -> Result<Value, String> {

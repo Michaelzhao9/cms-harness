@@ -149,7 +149,44 @@ async fn a_page_that_came_in_as_it_was_is_marked_and_changed_by_hand_and_never_r
     assert!(live.contains("Hello {{ 7*7 }}") && live.contains("title=\"{{ x }}\"") && live.contains("title=\"{{ a }}\"") && live.contains("title=\"{{ i }}\"") && live.contains("Write {{ to open one"), "never evaluated: {live}");
     assert!(live.contains("<h1 data-hc-style=\"") && live.contains("<style data-hc-edits>") && live.contains("color:#123456"), "{live}");
     assert!(!live.contains("request.path") && !live.contains("data-hc-src") && !live.contains("font-size:20px"), "{live}");
+    assert!(!live.contains("/_hc/preview.js") && !live.contains("data-hc-once") && !live.contains("data-hc-file"), "nothing of the preview: {live}");
     assert_eq!(get_text(&app, "/about.html").await, ABOUT, "a page nobody changed is as it came");
+}
+
+/// A page that came in, published on its own: it goes live only with the setting that says it came in as it was, so
+/// live it is never read as a template (`{{ 7*7 }}` stays, the block left open is text).
+#[tokio::test]
+async fn a_page_that_came_in_goes_live_only_with_the_setting_that_says_so() {
+    let app = app();
+    wrap(&app, "", &[("index.html", OLD.as_bytes()), ("about.html", ABOUT.as_bytes())]);
+    let refused = err(&app, &builder(), "publish", json!({ "targets": ["file:index.html"], "note": "只发首页" }));
+    assert!(refused.contains("setting:as_is"), "{refused}");
+    let mut targets = vec!["file:index.html", "setting:as_is"];
+    if refused.contains("setting:ends") {
+        targets.push("setting:ends");
+    }
+    ok(&app, &builder(), "publish", json!({ "targets": targets, "note": "首页和它的设置" }));
+    assert_eq!(get_text(&app, "/").await, OLD);
+    // The other page waits for its own publish.
+    let (status, _) = get_bytes(&app, "/about.html", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A page made by hand in a 端 built with templates, beside a root that came in as it was: its frame is not the
+/// imported home page's (which would be read as a template there), but a plain page.
+#[tokio::test]
+async fn a_new_page_in_a_template_end_does_not_take_the_frame_of_a_page_that_came_in() {
+    let app = app();
+    // A home page that a template engine could read too: its frame would be copied, and `{{ 7*7 }}` would be 49.
+    let home = "<!doctype html><html><head><title>Old shop</title></head><body><header>{{ 7*7 }}</header><main><h1>Old</h1></main><footer>Foot</footer></body></html>";
+    wrap(&app, "", &[("index.html", home.as_bytes())]);
+    ok(&app, &builder(), "set_end", json!({ "name": "app", "title": "应用", "note": "n" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let (status, _, body) = post_form(&app, "/admin/pages/new", Some(&s), &[("title", "Help"), ("address", "/help"), ("p", "/app/")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let made = draft(&app, "app/help.html");
+    assert!(!made.contains("Old shop") && !made.contains("7*7") && made.contains("Help"), "{made}");
 }
 
 /// A `{{` written as text and a `}}` further on with no opener between: the tag reader takes what is between for a

@@ -208,6 +208,9 @@ async fn drafts(app: Shared, req: Request) -> Response {
     let (_, query, _) = parts(&req);
     // Loaded into a frame (the admin's): the page's preview script is told a value good once (`with_once`).
     let framed = req.method() == Method::GET && req.headers().get("sec-fetch-dest").is_some_and(|d| d == "iframe");
+    // Loaded by the admin itself (its own page sets the frame's address), not by a page in the sandbox (whose origin
+    // is none, so a frame it opens or a link it follows is `cross-site`).
+    let by_admin = req.headers().get("sec-fetch-site").is_some_and(|s| s == "same-origin");
     let shown = req.uri().query().map_or_else(|| path.clone(), |q| format!("{path}?{q}"));
     let lang = crate::i18n::for_visitor(req.headers(), req.uri().query());
     let picked = crate::i18n::from_query(req.uri().query());
@@ -323,7 +326,7 @@ async fn drafts(app: Shared, req: Request) -> Response {
         let v = Visit { app: &a, sys: &site, conn: &conn, writes: conn.writes(), mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
             host: String::new(), accept_language: String::new(), site: Default::default() };
         let resp = v.respond();
-        let resp = if framed { with_once(resp, &token, &shown) } else { resp };
+        let resp = if framed { with_once(resp, &token, &shown, by_admin) } else { resp };
         // The site's "not found" page may say which address was asked for (a multilingual site names it in each
         // language): it says the one that was asked, as it would of any address where nothing is.
         match asked {
@@ -490,20 +493,24 @@ pub struct Once {
     pub file: String,
     /// What that page's render put out (`site::PreviewScript`).
     pub drawn: site::PreviewScript,
+    /// Asked for by a load the admin made itself (`Sec-Fetch-Site: same-origin`): such values wait apart from those of
+    /// loads a page made, so a page that opens many frames cannot push out the value of the page the admin loaded.
+    by_admin: bool,
     at: std::time::Instant,
 }
 
 // ponytail: in memory, so a restart forgets the values waiting (their frames load again with new ones).
 static ONCE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Once>>> = std::sync::LazyLock::new(Default::default);
 
-/// How long a value waits to be asked about; how many wait for one preview at most (the newest are kept).
+/// How long a value waits to be asked about; how many wait for one preview at most (the newest are kept), of those
+/// the admin's loads asked for and of the others, each.
 const ONCE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 const ONCE_EACH: usize = 20;
 
 /// The preview's script in a page loaded into a frame (`Sec-Fetch-Dest: iframe`, which a page's own `fetch` never
 /// sends) is told a value good once (`Once`), at the place the server put the script (`site::preview_at`). Asked in
 /// any other way, the page carries none: no script can read one out of a page it asks for.
-fn with_once(resp: Response, token: &str, shown: &str) -> Response {
+fn with_once(resp: Response, token: &str, shown: &str, by_admin: bool) -> Response {
     use futures_util::FutureExt;
     const OPEN: &str = "<script src=\"/_hc/preview.js\" data-hc-once=\"";
     let Some(drawn) = resp.extensions().get::<site::PreviewScript>().cloned() else { return resp };
@@ -516,25 +523,25 @@ fn with_once(resp: Response, token: &str, shown: &str) -> Response {
     };
     let file = tag.split_once(" data-hc-file=\"").and_then(|(_, v)| v.split_once('"')).map_or("", |(v, _)| v);
     let file = file.replace("&quot;", "\"").replace("&lt;", "<").replace("&amp;", "&");
-    let once = issue_once(token, shown, &file, drawn);
+    let once = issue_once(token, shown, &file, drawn, by_admin);
     html.insert_str(at + OPEN.len(), &once);
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, axum::body::Body::from(html))
 }
 
-fn issue_once(token: &str, path: &str, file: &str, drawn: site::PreviewScript) -> String {
+fn issue_once(token: &str, path: &str, file: &str, drawn: site::PreviewScript, by_admin: bool) -> String {
     use rand::{rngs::OsRng, RngCore};
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     let once = hex::encode(bytes);
     let mut all = ONCE.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|_, o| o.at.elapsed() < ONCE_FOR);
-    let mut mine: Vec<(std::time::Instant, String)> = all.iter().filter(|(_, o)| o.token == token).map(|(k, o)| (o.at, k.clone())).collect();
+    let mut mine: Vec<(std::time::Instant, String)> = all.iter().filter(|(_, o)| o.token == token && o.by_admin == by_admin).map(|(k, o)| (o.at, k.clone())).collect();
     mine.sort();
     for (_, k) in mine.iter().take((mine.len() + 1).saturating_sub(ONCE_EACH)) {
         all.remove(k);
     }
-    all.insert(once.clone(), Once { token: token.to_string(), path: path.to_string(), file: file.to_string(), drawn, at: std::time::Instant::now() });
+    all.insert(once.clone(), Once { token: token.to_string(), path: path.to_string(), file: file.to_string(), drawn, by_admin, at: std::time::Instant::now() });
     once
 }
 

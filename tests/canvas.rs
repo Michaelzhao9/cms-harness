@@ -799,6 +799,42 @@ async fn framed(app: &cms_harness::Shared, path: &str) -> (StatusCode, axum::htt
     (status, headers, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
 }
 
+/// The values a page's own loads ask for (`Sec-Fetch-Site: cross-site`: a frame it opens, a link it follows, from
+/// the sandbox) wait apart from those the admin's own loads of the frame ask for (`same-origin`): however many frames
+/// a page opens in itself, the value of the page the admin loaded is still there to trade. Among themselves, each kind
+/// keeps its newest 20.
+#[tokio::test]
+async fn a_page_s_own_frames_do_not_push_out_the_value_of_the_page_the_admin_loaded() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": PAGE, "note": "n" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let url = format!("{}/", preview_base(&app, &s.0).await);
+    let once = |site: &'static str| {
+        let (app, url) = (app.clone(), url.clone());
+        async move {
+            let req = Request::get(url).header("sec-fetch-dest", "iframe").header("sec-fetch-site", site).body(axum::body::Body::empty()).unwrap();
+            let resp = cms_harness::api::router(app).oneshot(req).await.unwrap();
+            let html = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+            html.split("data-hc-once=\"").nth(1).and_then(|r| r.split('"').next()).unwrap().to_string()
+        }
+    };
+    let hello = |value: String| {
+        let (app, s) = (app.clone(), s.clone());
+        async move { post_form(&app, "/admin/canvas/hello", Some(&s), &[("once", &value)]).await.0 }
+    };
+    let admins = once("same-origin").await;
+    for _ in 0..25 {
+        once("cross-site").await;
+    }
+    assert_eq!(hello(admins).await, StatusCode::OK);
+    let first = once("cross-site").await;
+    for _ in 0..20 {
+        once("cross-site").await;
+    }
+    assert_eq!(hello(first).await, StatusCode::FORBIDDEN, "pushed out by the newer 20 of its kind");
+}
+
 /// A page in the preview only reads: it is drawn while something else holds the system's writer (a long write, a
 /// publish), as a page of the live site is.
 #[tokio::test]
