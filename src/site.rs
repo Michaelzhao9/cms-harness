@@ -163,9 +163,7 @@ pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(
     if path == crate::appforms::FORMS {
         crate::appforms::parse(content)?;
     }
-    if crate::func::is_fn_path(path) && !matches!(ext(path), "js" | "mjs" | "ts") {
-        return Err(format!("站点文件“{path}”不能放在 _fn 文件夹里：那里只放服务器端的函数（.js 或 .ts），页面和样式放在别处。"));
-    }
+    functions_only(path)?;
     if is_binary(path) {
         let bytes = decode_binary(content).ok_or_else(|| format!("站点文件“{path}”是二进制文件，内容必须是标准 base64 编码。"))?;
         if bytes.is_empty() {
@@ -207,8 +205,17 @@ pub fn check_written_within(conn: &Connection, path: &str, content: &str, max_te
         return check_file_within(path, content, max);
     }
     check_path(path)?;
+    functions_only(path)?;
     match content.len() > max {
         true => Err(format!("站点文件“{path}”太大：每个文件最多 {} MB（{max} 字节），现在有 {} 字节。", max >> 20, content.len())),
+        false => Ok(()),
+    }
+}
+
+/// A `_fn` folder holds the server's functions alone: a page there would never be served.
+fn functions_only(path: &str) -> Result<(), String> {
+    match crate::func::is_fn_path(path) && !matches!(ext(path), "js" | "mjs" | "ts") {
+        true => Err(format!("站点文件“{path}”不能放在 _fn 文件夹里：那里只放服务器端的函数（.js 或 .ts），页面和样式放在别处。")),
         false => Ok(()),
     }
 }
@@ -543,7 +550,8 @@ pub enum Stored {
 }
 
 /// A reference to a site file's bytes: their SHA-256 and their length. A field a later release adds is read past,
-/// so going back to this release keeps reading its rows.
+/// so going back to this release keeps reading its rows, as long as a row stays under the 4096 bytes the sweep reads
+/// a reference in (`blobs::NAMERS`): one longer is not read as naming its bytes.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Blob {
     pub blob: BlobHash,

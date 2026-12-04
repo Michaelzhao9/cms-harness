@@ -156,10 +156,14 @@ async fn undo_and_restore_put_a_reference_back() {
     publish_all(&app);
     assert_eq!(fetch(&app, "/a.png", None).await.2, v1);
 
-    // A version whose bytes are gone is not put back.
+    // A version whose bytes are cut short or gone is not put back.
     let id: i64 = sys.conn().query_row("SELECT id FROM versions WHERE target = 'file:a.png' ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap();
     ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": b64(&v2), "note": "x" }));
     publish_all(&app);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::of(&v1));
+    std::fs::OpenOptions::new().write(true).open(&at).unwrap().set_len(1).unwrap();
+    let e = err(&app, &builder(), "restore_version", json!({ "target": "file:a.png", "version_id": id, "note": "x" }));
+    assert!(e.contains("不完整"), "{e}");
     std::fs::remove_dir_all(sys.site_files()).unwrap();
     let e = err(&app, &builder(), "restore_version", json!({ "target": "file:a.png", "version_id": id, "note": "x" }));
     assert!(e.contains("不在了"), "{e}");
@@ -352,4 +356,30 @@ async fn a_move_takes_bytes_only_a_version_names_and_a_failed_one_leaves_nothing
     std::fs::remove_file(staff.site_files().join(".tmp")).unwrap();
     ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "confirm": "b", "note": "x" }));
     assert_eq!((std::fs::read(there(&now)).unwrap(), std::fs::read(there(&old)).unwrap()), (now, old));
+}
+
+#[tokio::test]
+async fn a_move_keeps_the_whole_copy_the_target_has_over_one_as_long_from_here() {
+    let app = pooled_app();
+    cms_harness::upgrade::raise_floor(&app.site().home, cms_harness::blobs::FIRST_READER).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "b", "title": "乙", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "b/index.html", "content": "<h1>乙</h1>", "note": "x" }));
+    // An earlier logo, kept in the history only.
+    let (old, new) = (picture(2500, 12), picture(2500, 13));
+    for png in [&old, &new] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": "b/logo.png", "content": b64(png), "note": "x" }));
+        publish_all(&app);
+    }
+    ok(&app, &builder(), "create_system", json!({ "name": "staff", "title": "员工", "note": "x" }));
+    let (sys, staff) = (app.site(), app.system("staff").unwrap());
+    kept(&staff, &old);
+    // Here its bytes went bad and kept their length (a backup leaves out what only the history names, and says so);
+    // there they are whole, and stay so.
+    let hash = cms_harness::site::BlobHash::of(&old);
+    std::fs::write(cms_harness::site::blob_path(&sys.site_files(), &hash), vec![0u8; old.len()]).unwrap();
+    ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "confirm": "b", "note": "x" }));
+    assert!(std::fs::read(cms_harness::site::blob_path(&staff.site_files(), &hash)).unwrap() == old);
+    let (status, _, body) = fetch(&app, "/b/logo.png", None).await;
+    assert_eq!((status, body == new), (StatusCode::OK, true));
 }

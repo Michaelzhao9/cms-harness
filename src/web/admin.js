@@ -3351,8 +3351,9 @@ localTimes(document);
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const json = async (r) => { try { return await r.json(); } catch (e) { return {}; } };
   const failed = (j, r) => new Error(j.error || tr(`出错了（${r.status}）`, `Something went wrong (${r.status})`));
+  const keyOf = (file) => `hc-upload:${SYSTEM}:${file.name}:${file.size}:${file.lastModified}`;
   const send = async (file) => {
-    const key = `hc-upload:${SYSTEM}:${file.name}:${file.size}:${file.lastModified}`;
+    const key = keyOf(file);
     let id = localStorage.getItem(key);
     let at = 0;
     let part = 16 << 20;
@@ -3396,6 +3397,8 @@ localTimes(document);
       said.hidden = false;
       try {
         const id = await send(file);
+        // The form takes the upload: its id is of no use to a later visit.
+        localStorage.removeItem(keyOf(file));
         said.textContent = tr('传完了，正在包进来……', 'Uploaded; bringing it in…');
         const named = Object.assign(document.createElement('input'), { type: 'hidden', name: 'upload', value: id });
         up.append(named);

@@ -524,6 +524,16 @@ async fn a_zip_comes_in_in_parts_and_goes_on_where_its_bytes_end() {
     assert_eq!(put(half, &more).await.0, StatusCode::BAD_REQUEST);
     let (_, _, b) = call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &auth), vec![]).await;
     let at = said(&b)["length"].as_u64().unwrap() as usize;
+    assert_eq!(at, half, "nothing of a part past the size is kept");
+    // A part over the most one may be is refused whole, whatever size the upload said.
+    let most = cms_harness::blobs::MAX_PART as usize;
+    let (s, _, b) = call(&app, Request::post("/api/v1/uploads").header(header::AUTHORIZATION, &auth), json!({ "size": 2 * most, "name": "big.zip" }).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let big = said(&b)["id"].as_str().unwrap().to_string();
+    let (s, _, _) = call(&app, Request::put(format!("/api/v1/uploads/{big}?at=0")).header(header::AUTHORIZATION, &auth), vec![1u8; most + 1]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, _, b) = call(&app, Request::get(format!("/api/v1/uploads/{big}")).header(header::AUTHORIZATION, &auth), vec![]).await;
+    assert_eq!(said(&b)["length"].as_u64(), Some(0), "nothing of a part over the most is kept");
     let (s, _, b) = put(at, &zip[at..]).await;
     assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::OK, Some(zip.len() as u64)));
     // Someone else's upload is nobody's to them, and an id is never a path.

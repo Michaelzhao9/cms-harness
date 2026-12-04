@@ -426,3 +426,18 @@ async fn an_earlier_version_of_a_page_that_came_in_as_it_was_comes_back_as_its_b
     publish_all(&app);
     assert_eq!(get_text(&app, "/").await, OLD);
 }
+
+#[test]
+fn the_assistant_writes_and_edits_a_page_that_came_in_as_it_was_as_a_hand_edit_does() {
+    let app = app();
+    wrap(&app, "", &[("index.html", OLD.as_bytes()), ("about.html", ABOUT.as_bytes()), ("pic.png", &png())]);
+    // A page of its own holding what a template engine would refuse, written new and changed in place: kept as text.
+    let page = "<!doctype html><html><head><title>Sale</title></head><body><p>Write {{ to open one</p></body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "sale.html", "content": page, "note": "x" }));
+    assert_eq!(draft(&app, "sale.html"), page);
+    ok(&app, &builder(), "edit_site_file", json!({ "path": "index.html", "find": "Hello", "replace": "Hi", "note": "x" }));
+    assert_eq!(draft(&app, "index.html"), OLD.replace("Hello", "Hi"));
+    // `_fn` holds server functions alone, in such a front end too: a page there is never served.
+    let e = err(&app, &builder(), "write_site_file", json!({ "path": "_fn/x.html", "content": "<p>x</p>", "note": "x" }));
+    assert!(e.contains("_fn"), "{e}");
+}

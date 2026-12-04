@@ -1650,9 +1650,8 @@ fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what:
                 crate::site::Stored::Text(text) if crate::site::decode_binary(&text).is_some_and(|b| !b.is_empty()) => {}
                 crate::site::Stored::Text(_) => return Err(format!("{what}已损坏：不是有效的 base64，没有恢复。")),
                 crate::site::Stored::Blob(b) => {
-                    let kept = conn.system().map(|(home, name)| crate::site::blob_path(&crate::site::files_dir(&home, &name), &b.blob));
-                    if kept.is_some_and(|at| !at.is_file()) {
-                        return Err(format!("{what}的内容已经不在了（{}/{}），没有恢复。", crate::site::FILES_DIR, b.blob));
+                    if bytes_gone(conn, path, &doc.to_string()) {
+                        return Err(format!("{what}的内容已经不在了或不完整（{}/{}），没有恢复。", crate::site::FILES_DIR, b.blob));
                     }
                 }
             }

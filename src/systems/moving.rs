@@ -529,8 +529,16 @@ fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobH
         if std::fs::metadata(crate::site::blob_path(&from.site_files(), hash)).map(|m| m.len()).ok() != Some(*size) {
             continue;
         }
-        if !crate::site::blob_path(&target.site_files(), hash).exists() {
-            new.push(crate::site::blob_path(&target.site_files(), hash));
+        let there = crate::site::blob_path(&target.site_files(), hash);
+        match std::fs::metadata(&there).map(|m| m.len()).ok() {
+            // A whole copy there already stays: the one here is not hashed, and may be as long and not the same. It
+            // is made new, as an adopted one is, so the target's sweep leaves it until the rows that name it are in.
+            Some(n) if n == *size => {
+                std::fs::File::options().append(true).open(&there).and_then(|f| f.set_modified(std::time::SystemTime::now())).map_err(|e| format!("站点文件的内容 {hash} 没能留下：{e}"))?;
+                continue;
+            }
+            Some(_) => {}
+            None => new.push(there),
         }
         adopted.push(crate::blobs::adopt(&from.site_files(), &target.site_files(), hash).map_err(|e| format!("复制站点文件的内容 {hash} 失败：{e}"))?);
     }

@@ -141,6 +141,8 @@ pub fn place(files: &Path, written: Vec<Written>) -> Result<Vec<Blob>, String> {
         }
         let tmp = w.tmp.clone().unwrap_or_default();
         std::fs::rename(&tmp, &to).map_err(|e| failed(&to, e))?;
+        // A link to the file already under that name is left where it was by the rename (POSIX): it goes now.
+        let _ = std::fs::remove_file(&tmp);
         w.tmp = None;
         out.push(w.blob.clone());
     }
