@@ -113,22 +113,29 @@ const KEYS: [&str; 15] = ["key", "pem", "p12", "pfx", "p8", "pk8", "der", "jks",
 
 /// The kinds of code a server runs. On the host a project came from, asking for one ran it; here it would be sent as
 /// it is, with whatever password it holds. So no address opens one (`never_reached`): a handed-over project's server
-/// code is kept and never sent.
-const SERVER_CODE: [&str; 47] = [
-    "php", "php3", "php4", "php5", "php7", "php8", "phps", "pht", "phtml", "phar", "inc", "asp", "aspx", "ashx", "asmx", "asax", "ascx", "cshtml",
-    "vbhtml", "cs", "vb", "jsp", "jspx", "jspf", "java", "cgi", "fcgi", "pl", "pm", "py", "wsgi", "rb", "erb", "rhtml", "sh", "bash", "zsh", "ps1",
-    "bat", "cmd", "cfm", "cfml", "cfc", "go", "rs", "lua", "kt",
+/// code is kept and never sent. These mean nothing else, so any extension of a name counts (`config.php.txt`).
+const SERVER_CODE: [&str; 29] = [
+    "php", "php3", "php4", "php5", "php7", "php8", "phps", "pht", "phtml", "phar", "asp", "aspx", "ashx", "asmx", "asax", "ascx", "cshtml", "vbhtml",
+    "jsp", "jspx", "jspf", "cgi", "fcgi", "cfm", "cfml", "cfc", "wsgi", "erb", "rhtml",
 ];
+
+/// Server code of a kind whose name is also a language's or a country's code (`pl`, `cs`), or a short word: only the
+/// last extension counts (`brochure.pl.pdf` is a PDF).
+const SERVER_CODE_LAST: [&str; 18] = ["inc", "cs", "vb", "java", "pl", "pm", "py", "rb", "sh", "bash", "zsh", "ps1", "bat", "cmd", "go", "rs", "lua", "kt"];
 
 /// What no address opens, however a page names it (the tag reader can take a page's text for an attribute, and a
 /// form posts to a server's code): a project's own settings, a private key, a server's code. Held back always: only
 /// an un-hold a person publishes opens one, and one with a page's kind is no page that reaches another file. A key is
-/// known by any extension of its name (`server.key.bak`, `id.pem.txt`); a server's code too where its last is no kind
-/// a site serves (`wp-config.php.bak`), so a mirrored page (`about.php.html`) or a locale's script
-/// (`datepicker.pl.min.js`) is what its last extension says.
+/// known by any extension of its name (`server.key.bak`, `id.pem.txt`), and so is a server's code (`SERVER_CODE`)
+/// unless the last is a page's or a style's, which is what a mirror makes of a page (`about.php.html`); a short kind
+/// only by the last (`SERVER_CODE_LAST`).
 fn never_reached(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    PROJECT_FILES.contains(&name) || of_kind(name, &KEYS) || (!plain_kind(name) && of_kind(name, &SERVER_CODE))
+    let last = ext(name).to_ascii_lowercase();
+    PROJECT_FILES.contains(&name)
+        || of_kind(name, &KEYS)
+        || SERVER_CODE_LAST.contains(&last.as_str())
+        || (!matches!(last.as_str(), "html" | "htm" | "css") && of_kind(name, &SERVER_CODE))
 }
 
 /// Whether any extension of the file name `name`, in lower case, is one of `kinds`.
@@ -2304,6 +2311,20 @@ mod tests {
         ];
         let all = ["AuthKey_1A2B.p8", "backup.kdbx", "id.key.svg", "id.pem.txt", "server.key.bak", "signing.jwk", "under.db", "wp-config.php.bak"];
         assert_eq!(held(&files), all);
+    }
+
+    /// A server's code of a kind that means nothing else is known by any extension, a page's or a style's as the last
+    /// one aside (what a mirror makes of them); a short kind, which may be a language's or a country's code, only as
+    /// the last one, so a page's link reaches a brochure in Polish or Czech subtitles.
+    #[test]
+    fn a_server_s_code_is_known_by_any_extension_only_where_its_kind_means_nothing_else() {
+        let files = [
+            ("index.html", r#"<a href="brochure.pl.pdf">PDF</a><video><track src="film.cs.vtt"></video><a href="about.php.html">about</a><link rel="stylesheet" href="style.php.css"><script src="app.js"></script>"#),
+            ("app.js", r#"$.post("/send.py", {}); fetch("/config.php.txt");"#),
+            ("brochure.pl.pdf", ""), ("film.cs.vtt", ""), ("about.php.html", ""), ("style.php.css", ""), ("send.py", ""),
+            ("config.php.txt", "<?php $pw = 'x';"), ("wp-config.php.bak", ""), ("db.php.js", ""), ("shell.php.jpg", ""),
+        ];
+        assert_eq!(held(&files), ["config.php.txt", "db.php.js", "send.py", "shell.php.jpg", "wp-config.php.bak"]);
     }
 
     /// Text the tag reader takes for an attribute, where a browser reads text or a comment, opens no key.
