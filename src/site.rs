@@ -2138,8 +2138,9 @@ pub fn check_live_from(conn: &Connection, problems: &mut Vec<String>, seen: bool
             }
             result.map(|_| read)
         } else if ext(&path) == "html" {
-            // The settings too: hand edits, a front end taken as it came, the languages. A page that read records
-            // read their addresses (`url`), which their detail templates give them (`routes`).
+            // The settings too: a front end taken as it came, the languages (hand edits are counted file by file,
+            // below). A page that read records read their addresses (`url`), which their detail templates give
+            // them (`routes`).
             renders(ctx).map(|deps| {
                 let records = deps.iter().any(|k| k.starts_with("c:") || k == "records");
                 deps.into_iter().chain(["settings".to_string()]).chain(records.then(|| "routes".to_string())).collect()
@@ -2162,7 +2163,10 @@ pub fn check_live_from(conn: &Connection, problems: &mut Vec<String>, seen: bool
         match result {
             Err(e) => problems.push(format!("file:{path} 上线后会出错：{}", e.trim_end_matches('。'))),
             // A page that reads the time draws differently later: never taken as drawn.
-            Ok(read) => {
+            Ok(mut read) => {
+                // The marks hand edits put on each template it read (`canvas::marks`), its own among them.
+                let marks: Vec<String> = read.iter().filter_map(|k| k.strip_prefix("f:")).filter(|f| ext(f) == "html").map(|f| format!("canvas:{f}")).collect();
+                read.extend(marks);
                 let own = format!("f:{path}");
                 let pulls = found.remove(&path).map(|s| s.pulls).unwrap_or_default();
                 let drawn = !read.iter().any(|k| k == CLOCK);
@@ -2196,9 +2200,28 @@ fn database(conn: &Connection) -> Option<String> {
     conn.path().filter(|p| !p.is_empty()).map(String::from)
 }
 
-/// Every counter of `cache::TRIGGERS`, as `conn` sees them.
+/// Every counter of `cache::TRIGGERS` as `conn` sees them, as the publish check reads them. Two are not the rows'
+/// own count. `settings` counts every setting that goes live, and no page's drawing reads a timer or a routine, nor
+/// more of the hand edits than the marks on the files it read: so here it is a number made of every other live
+/// setting (it moves when one of them does, and only then), and each file with hand edits has a number of its own,
+/// `canvas:<file>` (`canvas::marks`). A release of hand edits or of a timer then draws the pages it touches, not
+/// the whole site.
 pub fn counters(conn: &Connection) -> Result<HashMap<String, i64>, String> {
-    conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(|e| format!("读取站点文件失败：{e}"))
+    use std::hash::{Hash, Hasher};
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
+    let mut all: HashMap<String, i64> = conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(fail)?;
+    let mut stmt = conn.prepare("SELECT key, published FROM options WHERE published IS NOT NULL ORDER BY key").map_err(fail)?;
+    let live: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let mut settings = std::collections::hash_map::DefaultHasher::new();
+    for (key, doc) in live {
+        match key.as_str() {
+            crate::canvas::KEY => all.extend(crate::canvas::marks(&serde_json::from_str(&doc).unwrap_or(Value::Null)).into_iter().map(|(file, n)| (format!("canvas:{file}"), n))),
+            crate::timers::KEY | crate::routines::KEY => {}
+            _ => (key, doc).hash(&mut settings),
+        }
+    }
+    all.insert("settings".into(), settings.finish() as i64);
+    Ok(all)
 }
 
 /// Forgets what the publish check found on `conn`'s database: it was swapped (a restore), or is new under an old

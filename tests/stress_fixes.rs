@@ -649,12 +649,48 @@ fn a_publish_check_draws_only_the_files_a_release_moved() {
         drew
     };
     assert_eq!(check("nothing moved since the publish"), 0);
-    let page = "{% extends 'layout.html' %}{% block main %}three{% endblock %}";
+    let page = "{% extends 'layout.html' %}{% block main %}<b>three</b>{% endblock %}";
     // A row holds a text file as a JSON string.
     conn.execute("UPDATE site_files SET published = ?1 WHERE path = 'p3.html'", [json!(page).to_string()]).unwrap();
     assert_eq!(check("one page changed"), 1);
-    conn.execute("UPDATE site_files SET published = ?1 WHERE path = 'layout.html'", [json!("<main>{% block main %}{% endblock %}</main><hr>").to_string()]).unwrap();
+    let layout = "<main>{% block main %}{% endblock %}</main><hr>";
+    conn.execute("UPDATE site_files SET published = ?1 WHERE path = 'layout.html'", [json!(layout).to_string()]).unwrap();
     assert_eq!(check("the layout every page extends"), 40);
+    assert_eq!(check("nothing moved since"), 0);
+    // A setting goes live with every page drawn again, but for the three no page's drawing reads whole: a timer, a
+    // routine, and the hand edits, of which a page reads only which elements of the files it draws are marked.
+    let setting = |key: &str, doc: Value| {
+        conn.execute("INSERT INTO options(key, published) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET published = excluded.published", [key.to_string(), doc.to_string()]).unwrap();
+    };
+    let edit = |doc: &Value, file: &str, src: &str, colour: &str| {
+        let fp = cms_harness::canvas::fingerprint(src, &cms_harness::canvas::tags(src)[0]);
+        cms_harness::canvas::set_style(doc, &format!("{file}#1"), &fp, None, "all", "color", Some(colour)).unwrap()
+    };
+    let drawn = |path: &str| {
+        let ctx = json!({ "request": { "path": format!("/{path}"), "query": {} }, "member": null });
+        cms_harness::site::render(&conn, std::path::Path::new(""), cms_harness::site::Mode::Live, path, ctx).unwrap().html
+    };
+    assert!(!drawn("p3.html").contains("data-hc="));
+    let one = edit(&json!({}), "p3.html", page, "#ff0000");
+    setting("canvas", one.clone());
+    assert_eq!(check("a hand edit on one page"), 1);
+    assert!(drawn("p3.html").contains("<b data-hc=\""), "{}", drawn("p3.html"));
+    setting("canvas", edit(&one, "p3.html", page, "#00ff00"));
+    assert_eq!(check("another look for the element already marked"), 0);
+    let two = edit(&one, "layout.html", layout, "#0000ff");
+    setting("canvas", two.clone());
+    assert_eq!(check("a hand edit on the layout"), 40);
+    setting("timers", json!([]));
+    setting("routines", json!([]));
+    assert_eq!(check("a timer and a routine"), 0);
+    // A dry run keeps what it found of every file that read nothing it changed, by the same numbers.
+    conn.execute("UPDATE site_files SET draft = ?1, draft_actor = 'builder', draft_note = 'x' WHERE path = 'p5.html'", [json!(page).to_string()]).unwrap();
+    cms_harness::changes::dry_run_publish(&conn, &app.ledger().conn(), &builder(), None).unwrap();
+    assert_eq!(check("a dry run of one page, rolled back"), 1);
+    setting("canvas", cms_harness::canvas::without_file(&two, "p3.html"));
+    assert_eq!(check("the hand edit of one page gone"), 1);
+    setting("site_name", json!("另一个名字"));
+    assert_eq!(check("any other setting"), 40);
     assert_eq!(check("nothing moved since"), 0);
 }
 
@@ -760,6 +796,26 @@ fn a_publish_that_draws_only_what_changed_stops_for_what_drawing_everything_does
     both(&|app| ok(app, &builder(), "create_record", json!({ "collection": "items", "data": { "title": "鼓" }, "note": "x" })));
     publish("file:items/_item.html 上线后会出错");
     both(&file("items/_item.html", "<h1>{{ item.title }}</h1>"));
+    publish("");
+    // Hand edits and a timer: settings that draw only the pages they touch. What is kept through them still stops
+    // what drawing everything stops (the releases after these).
+    both(&|app| {
+        let sys = app.site();
+        let conn = sys.conn();
+        let src = cms_harness::site::file(&conn, cms_harness::site::Mode::Preview, "layout.html").unwrap().unwrap();
+        let fp = cms_harness::canvas::fingerprint(&src, &cms_harness::canvas::tags(&src)[0]);
+        let doc = cms_harness::canvas::set_style(&json!({}), "layout.html#1", &fp, None, "all", "color", Some("#ff0000")).unwrap();
+        cms_harness::changes::save_draft(&conn, &builder(), &cms_harness::changes::Target::Setting(cms_harness::canvas::KEY.into()), &doc, "x").unwrap();
+        Value::Null
+    });
+    publish("");
+    both(&file("_fn/_jobs/tick.js", "export default () => ({});"));
+    publish("");
+    both(&|app| ok(app, &builder(), "set_timer", json!({ "name": "tick", "path": "/_fn/_jobs/tick", "every_minutes": 10, "note": "x" })));
+    publish("");
+    both(&file("frag.html", "<i class=\"f\">{{ (nothing + 1)|money }}</i>"));
+    publish("file:b.html 上线后会出错");
+    both(&file("frag.html", "<i class=\"g\">{{ (x + 1)|number }}</i>"));
     publish("");
     // A dry run is rolled back: what it drew under a draft is not taken for what a later, different draft draws.
     both(&|app| {

@@ -318,9 +318,9 @@ async fn publish_figures(n: usize, as_is: bool) {
     let files = ok(&app, &who, "list_site_files", json!({})).to_string().len();
     say("list_site_files", t.elapsed().as_secs_f64(), format!("answer {:.2} MB", files as f64 / 1e6));
     ok(&app, &who, "write_site_file", json!({ "path": "p/0.html", "content": page(0, "again"), "note": "bench" }));
-    let (cookie, _) = admin_session(&app, "builder").await;
+    let session = admin_session(&app, "builder").await;
     let t = Instant::now();
-    let (status, _, review) = get_with(&app, "/admin/publish", Some(&cookie)).await;
+    let (status, _, review) = get_with(&app, "/admin/publish", Some(&session.0)).await;
     assert_eq!(status, StatusCode::OK);
     say("/admin/publish, one change waiting", t.elapsed().as_secs_f64(), format!("page {:.2} MB", review.len() as f64 / 1e6));
     let t = Instant::now();
@@ -340,6 +340,17 @@ async fn publish_figures(n: usize, as_is: bool) {
     timed("publish of a deleted page", &|| { ok(&app, &who, "delete_site_file", json!({ "path": "p/1.html", "note": "bench" })); });
     timed("publish of a record", &|| { ok(&app, &who, "create_record", json!({ "collection": "news", "data": { "title": "one" }, "note": "bench" })); });
     timed("publish of a setting (a surface)", &|| { ok(&app, &who, "set_end", json!({ "name": "club", "title": format!("club {}", Instant::now().elapsed().as_nanos()), "note": "bench" })); });
+    // Settings no page's drawing reads: a hand edit (the heading of one page; the publish writes it into that page's
+    // file) and a timer.
+    let heading = format!("p/2.html#{}", if as_is { 8 } else { 1 });
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&session), &[("src", &heading), ("tag", "h1"), ("prop", "color"), ("value", "#ff0000")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let t = Instant::now();
+    changes_publish(&app, &who);
+    say("publish of a hand edit on one page", t.elapsed().as_secs_f64(), String::new());
+    ok(&app, &who, "write_site_file", json!({ "path": "_fn/_jobs/tick.js", "content": "export default () => ({});", "note": "bench" }));
+    changes_publish(&app, &who);
+    timed("publish of a timer", &|| { ok(&app, &who, "set_timer", json!({ "name": "tick", "path": "/_fn/_jobs/tick", "every_minutes": 10, "note": "bench" })); });
     if !as_is {
         timed("publish of the layout every page extends", &|| { ok(&app, &who, "write_site_file", json!({ "path": "layout.html", "content": "<!doctype html><title>{% block title %}{% endblock %}</title><main>{% block main %}{% endblock %}</main>", "note": "bench" })); });
     }
