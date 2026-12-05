@@ -269,7 +269,8 @@ async fn a_moved_system_against_one_not_moved() {
 
 /// The command moving a system of many live rows (`HC_BENCH_ROWS`, 100,000 by default) into its own database, run
 /// beside the server as another process: how long the move takes, and what a visitor's write sent every 200 ms
-/// meanwhile gets (each write's wait; kept, or refused and in which words). Run alone:
+/// meanwhile gets (each write's wait; kept, or refused and in which words); then the move back (`--back`), alone.
+/// `HC_BENCH_RSS=1` (macOS) runs each command under `/usr/bin/time -l`, which says its peak memory. Run alone:
 /// `cargo test --release --test bench_commit a_move_of_many_rows -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
@@ -296,11 +297,23 @@ async fn a_move_of_many_rows_and_the_writes_meanwhile() {
         .unwrap();
     println!();
     println!("{} {}: {rows} live rows", std::env::consts::OS, std::env::consts::ARCH);
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"));
-    c.args(["move-content", "site"]).env("HC_DATA", &dir);
-    for unset in ["HC_DB", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS", "HC_TEST_OWNCOLL_HOLD"] {
-        c.env_remove(unset);
-    }
+    let command = |args: &[&str]| {
+        let bin = env!("CARGO_BIN_EXE_cms-harness");
+        let mut c = match std::env::var("HC_BENCH_RSS").is_ok_and(|v| v == "1") {
+            true => {
+                let mut c = std::process::Command::new("/usr/bin/time");
+                c.args(["-l", bin]);
+                c
+            }
+            false => std::process::Command::new(bin),
+        };
+        c.args(args).env("HC_DATA", &dir);
+        for unset in ["HC_DB", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS", "HC_TEST_OWNCOLL_HOLD"] {
+            c.env_remove(unset);
+        }
+        c
+    };
+    let mut c = command(&["move-content", "site"]);
     let started = Instant::now();
     let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let mut n = 0;
@@ -323,20 +336,23 @@ async fn a_move_of_many_rows_and_the_writes_meanwhile() {
     let out = child.wait_with_output().unwrap();
     println!("  the move: {:.2} s, {} writes sent meanwhile; {}{}", started.elapsed().as_secs_f64(), n, String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim());
     assert!(out.status.success());
+    let started = Instant::now();
+    let out = command(&["move-content", "site", "--back"]).output().unwrap();
+    println!("  the move back: {:.2} s; {}{}", started.elapsed().as_secs_f64(), String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim());
+    assert!(out.status.success());
 }
 
-/// A catch-up of many changes another program made in a moved system's database (`HC_BENCH_CHANGES`, 10,000 by
-/// default: that many rows changed there, one line of the log each). First a visitor's write that comes before any
-/// catch-up: it carries the copy in its own push up to `moved::CARRY` changes, and is refused at once past that; then
-/// the catch-up on the writer, with no time limit as the server's background one (`catch_up_soon`), with a visitor's
-/// write sent every 100 ms meanwhile: how long each took, what each write got. Run alone: `cargo test --release --test bench_commit a_catch_up_of_many -- --ignored --nocapture`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a measurement, run by hand in release mode"]
-async fn a_catch_up_of_many_changes_and_the_writes_meanwhile() {
-    let changes: usize = std::env::var("HC_BENCH_CHANGES").ok().and_then(|s| s.parse().ok()).unwrap_or(10_000);
+/// `HC_BENCH_CHANGES`, 10,000 by default.
+fn changes() -> usize {
+    std::env::var("HC_BENCH_CHANGES").ok().and_then(|s| s.parse().ok()).unwrap_or(10_000)
+}
+
+/// A site in a folder of its own whose collection `posts` holds `rows` live records and a function `/_fn/one` that
+/// creates one, moved into its own database (`move-content`), prepared by this process.
+fn moved_site(rows: usize, what: &str) -> (Folder, cms_harness::Shared) {
     let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let folder = Folder(base.join(format!("hc-bench-catch-up-{}-{nanos}", std::process::id())));
+    let folder = Folder(base.join(format!("hc-bench-{what}-{}-{nanos}", std::process::id())));
     let dir = &folder.0;
     std::fs::create_dir_all(dir.join("systems/site")).unwrap();
     let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
@@ -349,12 +365,67 @@ async fn a_catch_up_of_many_changes_and_the_writes_meanwhile() {
     ok(&app, &who, "publish", json!({ "note": "bench" }));
     app.conn()
         .execute_batch(&format!(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {changes}) \
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
              INSERT INTO records(collection, published, slug) SELECT 'posts', json_object('title', 'post ' || i, 'body', 'a body of a few words, ' || i), 'post-' || i FROM n"
         ))
         .unwrap();
+    cms_harness::owncoll::moved::move_in(&app.system("site").unwrap()).unwrap();
+    (folder, app)
+}
+
+/// A start of the server (`cms-harness`, a process of its own) that copies in `HC_BENCH_CHANGES` changes another
+/// program made in the system's database before it serves (`systems::starting`), under `/usr/bin/time -l` (macOS):
+/// how long until it serves, and its peak memory, the server's alone (this process prepared the data before). Then
+/// a start with nothing to catch up, for what the server holds without it. Run alone:
+/// `cargo test --release --test bench_commit a_start_that_catches_up -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn a_start_that_catches_up_many_changes() {
+    let changes = changes();
+    let (folder, app) = moved_site(changes, "start");
+    drop(app);
+    let dir = folder.0.clone();
+    let there = Connection::open(dir.join("systems/site/app.db")).unwrap();
+    there.execute(&format!("UPDATE posts SET title = title || '!' WHERE id IN (SELECT id FROM posts ORDER BY id LIMIT {changes})"), []).unwrap();
+    drop(there);
+    println!();
+    println!("{} {}: {changes} rows changed there", std::env::consts::OS, std::env::consts::ARCH);
+    for what in ["a start that catches up", "a start with nothing to catch up"] {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut c = std::process::Command::new("/usr/bin/time");
+        c.args(["-l", env!("CARGO_BIN_EXE_cms-harness")]).env("HC_DATA", &dir).env("HC_PORT", port.to_string());
+        for unset in ["HC_DB", "HC_HOST", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS", "HC_TEST_OWNCOLL_HOLD"] {
+            c.env_remove(unset);
+        }
+        let started = Instant::now();
+        let child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(900), "not serving after 900 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let serving = started.elapsed();
+        std::process::Command::new("pkill").args(["-TERM", "-P", &child.id().to_string()]).status().unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        let peak: Vec<&str> = said.lines().map(str::trim).filter(|l| l.ends_with("maximum resident set size") || l.ends_with("peak memory footprint")).collect();
+        let data = Connection::open(dir.join("systems/site/data.db")).unwrap();
+        let copied: i64 = data.query_row("SELECT count(*) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') LIKE '%!'", [], |r| r.get(0)).unwrap();
+        println!("  {what}: serving after {:.2} s; {}; {copied} of {changes} copied", serving.as_secs_f64(), peak.join("; "));
+    }
+}
+
+/// A catch-up of many changes another program made in a moved system's database (`HC_BENCH_CHANGES`, 10,000 by
+/// default: that many rows changed there, one line of the log each). First a visitor's write that comes before any
+/// catch-up: it carries the copy in its own push up to `moved::CARRY` changes, and is refused at once past that; then
+/// the catch-up on the writer, with no time limit as the server's background one (`catch_up_soon`), with a visitor's
+/// write sent every 100 ms meanwhile: how long each took, what each write got. Run alone: `cargo test --release --test bench_commit a_catch_up_of_many -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn a_catch_up_of_many_changes_and_the_writes_meanwhile() {
+    let changes = changes();
+    let (folder, app) = moved_site(changes, "catch-up");
+    let dir = &folder.0;
     let sys = app.system("site").unwrap();
-    cms_harness::owncoll::moved::move_in(&sys).unwrap();
     let there = Connection::open(dir.join("systems/site/app.db")).unwrap();
     let outside = |mark: &str| there.execute(&format!("UPDATE posts SET title = title || '{mark}' WHERE id IN (SELECT id FROM posts ORDER BY id LIMIT {changes})"), []).unwrap();
     let router = cms_harness::api::router(app.clone());
