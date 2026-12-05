@@ -523,6 +523,9 @@ async fn a_zip_comes_in_in_parts_and_goes_on_where_its_bytes_end() {
     assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::CONFLICT, Some(half as u64)));
     // Not all there yet: nothing to wrap.
     let wrap = format!("/api/v1/ends/wrap?upload={id}&note=x");
+    // A body besides the id is refused unread, as the tool refuses both; the upload waits for the call that names it alone.
+    let (s, _, b) = call(&app, Request::post(&wrap).header(header::AUTHORIZATION, &auth), zip.clone()).await;
+    assert!(s == StatusCode::BAD_REQUEST && String::from_utf8_lossy(&b).contains("只给一个"), "{s} {}", String::from_utf8_lossy(&b));
     let (s, _, b) = call(&app, Request::post(&wrap).header(header::AUTHORIZATION, &auth), vec![]).await;
     assert!(s == StatusCode::BAD_REQUEST && String::from_utf8_lossy(&b).contains("还没传完"), "{}", String::from_utf8_lossy(&b));
     // After a reload: how far, then the rest; past the size is refused.

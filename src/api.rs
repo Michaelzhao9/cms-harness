@@ -948,11 +948,14 @@ async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: Head
         Ok(a) => a,
         Err(r) => return *r,
     };
-    let body = match read_body(body, crate::blobs::MAX_ONE_REQUEST).await {
+    let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    // A zip sent in parts is named by its id alone: a body besides it is refused unread, as `site_bundle` does.
+    let limit = if param("upload").is_some() { 0 } else { crate::blobs::MAX_ONE_REQUEST };
+    let body = match read_body(body, limit).await {
         Ok(b) => b,
+        Err(_) if limit == 0 => return error_response(StatusCode::BAD_REQUEST, "给 zip_base64（zip 的 base64），或者 upload（分段传完的压缩包的 id），只给一个。".into()),
         Err(r) => return *r,
     };
-    let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let yes = |k: &str| matches!(param(k).as_deref(), Some("1" | "true"));
     // A zip sent in parts before (`upload_start`) is named by its id; else the body is the zip.
     let (zip, upload) = match param("upload") {

@@ -2654,7 +2654,8 @@ pub fn waited_within(out: &mut Result<Value, String>, budget: std::time::Duratio
                 // A form given a back end now is no problem of the wrap's any more: its address is answered, once
                 // published (`check` reads the drafted routes). The check was waited for first.
                 let answered: Vec<&str> = found["forms"].as_array().into_iter().flatten().filter(|f| !f["stores_into"].is_null()).filter_map(|f| f["to"].as_str()).collect();
-                if let Some(problems) = out["check"]["problems"].as_array_mut().filter(|_| b.field == "recognized" && !answered.is_empty()) {
+                // Asked with `get_mut`: indexing a check that has no list yet (not finished, or failed) would add a null one.
+                if let Some(problems) = out.get_mut("check").and_then(|c| c.get_mut("problems")).and_then(Value::as_array_mut).filter(|_| b.field == "recognized" && !answered.is_empty()) {
                     problems.retain(|p| p["kind"] != "form" || !p["at"].as_str().is_some_and(|at| answered.contains(&at)));
                     let ok = problems.is_empty() && out["check"]["more"].is_null();
                     out["check"]["ok"] = json!(ok);
