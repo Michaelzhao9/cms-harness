@@ -881,6 +881,10 @@ impl Engine {
 /// What every run's context has before its script: `__host` and `__log`, which ask the run's host (`ask`), and the
 /// prelude on them.
 fn prelude(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    // The engine gives `DOMException` to the first context of a runtime alone (its `atob` adds it once for each
+    // runtime), so a thread's first run had a global its later runs had not. No run has it: a run's globals are the
+    // ones README.md names, the same every time and the same as a take-out's back end gives.
+    ctx.globals().remove("DOMException")?;
     ctx.globals().set("__host", Function::new(ctx.clone(), |op: String, args: String| ask(Ask::Data(op, args)))?)?;
     ctx.globals().set("__log", Function::new(ctx.clone(), |line: String| drop(ask(Ask::Log(line))))?)?;
     declare(ctx, "hc:prelude", &PRELUDE_MADE)?.eval()?.1.finish::<()>()
@@ -2682,5 +2686,22 @@ mod tests {
             assert_eq!((out.status, &out.body, out.error.as_deref()), (500, &Value::Null, Some(why)));
             assert_eq!((out.wrote, out.alone, out.may_wait()), (true, true, false), "{why}");
         }
+    }
+
+    /// A thread's engine makes a new context for each run. Its first has the globals of every later one: the
+    /// engine gave `DOMException` to the first context of a runtime alone, and no run has it.
+    #[test]
+    fn a_thread_s_first_run_has_the_globals_of_its_later_ones() {
+        let rt = Runtime::new().unwrap();
+        let globals = || -> Vec<String> {
+            let ctx = Context::full(&rt).unwrap();
+            ctx.with(|ctx| {
+                prelude(&ctx).unwrap();
+                ctx.eval("Object.getOwnPropertyNames(globalThis).sort()").unwrap()
+            })
+        };
+        let (first, later) = (globals(), globals());
+        assert_eq!(first, later);
+        assert!(!first.iter().any(|name| name == "DOMException"), "README.md names a run's globals, and this is not one");
     }
 }
