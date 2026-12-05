@@ -251,14 +251,17 @@ impl System {
         self.own_look.get(0, || {
             if crate::owncoll::moved::behind(conn) {
                 self.own_behind.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(held) = self.conn.try_lock() {
-                    let writer = Writer(held, &self.cache);
-                    self.commit_open(&writer);
-                    self.catch_up(&writer);
-                }
             }
             Some(())
         });
+        // Outside the look: the readers that come meanwhile do not wait for the catch-up, and only one does it.
+        if self.own_behind.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(held) = self.conn.try_lock() {
+                let writer = Writer(held, &self.cache);
+                self.commit_open(&writer);
+                self.catch_up(&writer);
+            }
+        }
     }
 
     /// The server looks soon for runs whose own database kept what the harness did not (`appdata::settle`), and
