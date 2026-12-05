@@ -622,3 +622,60 @@ async fn another_programs_write_is_on_the_live_site_within_fresh_without_a_write
     assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_previous_program_on_moved_content_writes_data_db_alone_and_the_next_start_and_the_move_back_keep_it() {
+    let dir = dir();
+    let (one, two) = {
+        let (app, _) = site(&dir);
+        moved::move_in(&app.system("site").unwrap()).unwrap();
+        let id_of = |slug: &str| -> i64 { app.conn().query_row("SELECT id FROM records WHERE slug = ?1", [slug], |r| r.get(0)).unwrap() };
+        (id_of("后台一"), id_of("后台二"))
+    };
+    // A version from before this one, back on the moved data: it knows nothing of the system's database and writes
+    // data.db alone, as it always did (plain SQL on its writer, no push); data.db's own triggers keep the outbox.
+    let prev = open(&dir);
+    let old = prev.conn();
+    old.execute("UPDATE records SET published = json_set(published, '$.stars', 1), updated_at = datetime('now') WHERE id = ?1", [one]).unwrap();
+    old.execute("UPDATE records SET published = NULL WHERE id = ?1", [two]).unwrap();
+    old.execute("INSERT INTO records(collection, published, slug) VALUES ('notes', '{\"title\":\"旧程序写的\",\"stars\":2}', '旧程序写的')", []).unwrap();
+    drop(old);
+    drop(prev);
+    // Meanwhile another program changed the same record there.
+    app_db(&dir).execute("UPDATE notes SET stars = 7 WHERE id = ?1", [one]).unwrap();
+
+    // This version again: what the previous one wrote goes there, and the record both changed keeps the system's,
+    // with the previous one's as its draft.
+    let app = open(&dir);
+    systems::starting(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|7|"))), "{here:?}");
+    assert!(!here.iter().any(|l| l.contains("后台二")) && here.iter().any(|l| l.contains("'旧程序写的'|2|")), "{here:?}");
+    let draft: String = app.conn().query_row("SELECT draft FROM records WHERE id = ?1", [one], |r| r.get(0)).unwrap();
+    assert!(draft.contains("\"stars\":1"), "{draft}");
+
+    // And back: data.db is live with every row as it was there, and the tables are gone.
+    moved::move_out(&app.system("site").unwrap()).unwrap();
+    assert_eq!(both(&app, &dir), (here, vec![]));
+    let left: Vec<String> = app_db(&dir).prepare("SELECT name FROM sqlite_master WHERE name IN ('notes', '_collections', '_hc_changes', '_hc_releases') OR tbl_name = 'notes'").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(left, Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_move_back_whose_rows_do_not_read_back_equal_is_refused_on_the_copies_and_nothing_changes() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    // A difference the outbox does not carry: a live row's time changed by hand here.
+    app.conn().execute("UPDATE records SET updated_at = '2000-01-01 00:00:00' WHERE slug = '后台一'", []).unwrap();
+    let before = both(&app, &dir);
+    let e = moved::move_out(&sys).unwrap_err();
+    assert!(e.contains("先在副本上试着搬回") && e.contains("读出来不一样"), "{e}");
+    assert!(moved::is_moved(&app.conn()).unwrap());
+    assert_eq!(both(&app, &dir), before);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name = 'notes'"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

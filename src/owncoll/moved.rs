@@ -634,26 +634,56 @@ fn drop_all(app: &mut dyn Driver) -> Result<(), String> {
 }
 
 /// `cms-harness move-content <system> --back`: what the system's database has that data.db lacks is copied in, and
-/// data.db is what is live again; then the collections' tables, `_collections` and the log leave the system's
-/// database. The system's write lock is held from the copy to the end, so no write there is lost between.
+/// what data.db has that it lacks is written there, then every live row is read back equal on both sides and data.db
+/// is what is live again; then the collections' tables, `_collections` and the log leave the system's database.
+/// Rehearsed first on copies of both databases, as the move is. The system's write lock is held from the copy to
+/// the end, so no write there is lost between.
 pub fn move_out(sys: &crate::System) -> Result<String, String> {
     let data = sys.conn();
     let Some((home, name)) = located(&data)? else { return Err(format!("系统“{}”的内容本来就在 harness 这里。", sys.name)) };
-    let mut app = open(&home, &name, LONG)?;
+    let dir = sys.home.join(format!(".move-content-{:08x}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建不了试搬用的文件夹：{e}"))?;
+    let tried = (|| {
+        let (data_copy, app_copy) = (dir.join("data.db"), dir.join("app.db"));
+        crate::backup::save_db(&data, &data_copy)?;
+        crate::appdata::copy(&sys.home, &sys.name, &app_copy)?;
+        let copy = crate::store::connect(&data_copy.to_string_lossy()).map_err(db)?;
+        let mut app = crate::owndb::Sqlite::new(crate::appdata::open_file(&app_copy, &sys.name)?);
+        app.stop_at(Some(Instant::now() + LONG));
+        back(&copy, &mut app)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    tried.map_err(|e| format!("先在副本上试着搬回，没有成功，什么都没有动：{e}"))?;
+    let count = back(&data, &mut *open(&home, &name, LONG)?)?;
+    Ok(format!("系统“{}”的内容（{count} 条线上记录）搬回了 harness（先在副本上试过）：系统自己数据库里的集合表已经拿掉。", sys.name))
+}
+
+/// The move back itself, on `data` and `app`: data.db's transaction committed first, then the system's, which drops
+/// the tables. How many live records data.db has.
+fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
     app.begin(Begin::Write).map_err(said)?;
     let done = (|| {
         let tx = data.savepoint("hc_own_back").map_err(db)?;
-        exchange(&data, &mut *app, Both::Theirs, false).map_err(String::from)?;
+        exchange(data, app, Both::Theirs, true).map_err(String::from)?;
         let held: i64 = data.query_row("SELECT count(*) FROM own_held", [], |r| r.get(0)).map_err(db)?;
         if held > 0 {
             return Err(format!("系统自己的数据库里有 {held} 条记录的编号和这里别的集合的记录相同，没有抄过来：先处理它们再搬回。"));
         }
-        let left = setting(&data, SEEN)?.unwrap_or_else(|| "0".into());
+        // Every live row read back equal: what data.db has of each collection is what its table there has.
+        for (cname, def) in &moved_defs(app)? {
+            let (rows, _) = app.run(&format!("SELECT * FROM {} ORDER BY id", Kind::Sqlite.quote(cname)), &[], Want::All).map_err(said)?;
+            let there: Vec<Value> = rows.as_array().into_iter().flatten().map(|r| record(def, &columns(def).iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
+            let here: Vec<Value> = live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
+            if there != here {
+                return Err(format!("集合 {cname} 在这里和在系统自己的数据库里读出来不一样：没有搬回。"));
+            }
+        }
+        let left = setting(data, SEEN)?.unwrap_or_else(|| "0".into());
         data.execute_batch(OUTBOX_GONE).map_err(db)?;
-        unset(&data, HOME)?;
-        unset(&data, SEEN)?;
-        unset(&data, RELEASE)?;
-        set(&data, LEFT, &left)?;
+        unset(data, HOME)?;
+        unset(data, SEEN)?;
+        unset(data, RELEASE)?;
+        set(data, LEFT, &left)?;
         let count: i64 = data.query_row("SELECT count(*) FROM records WHERE published IS NOT NULL", [], |r| r.get(0)).map_err(db)?;
         // data.db first: from here it is what is live.
         tx.release().map_err(db)?;
@@ -666,6 +696,6 @@ pub fn move_out(sys: &crate::System) -> Result<String, String> {
             return Err(e);
         }
     };
-    drop_all(&mut *app).and_then(|()| app.commit().map_err(said)).map_err(|e| format!("内容已经搬回 harness，可系统自己数据库里的集合表没能拿掉（下次搬进去之前会拿掉）：{e}"))?;
-    Ok(format!("系统“{}”的内容（{count} 条线上记录）搬回了 harness：系统自己数据库里的集合表已经拿掉。", sys.name))
+    drop_all(app).and_then(|()| app.commit().map_err(said)).map_err(|e| format!("内容已经搬回 harness，可系统自己数据库里的集合表没能拿掉（下次搬进去之前会拿掉）：{e}"))?;
+    Ok(count)
 }
