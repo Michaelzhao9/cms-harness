@@ -263,8 +263,8 @@ pub fn push(data: &Connection, release: Option<&Release>) -> Result<(), NotPushe
     if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
-    // Words of its own, as the content API answers a busy file (503): the driver's speak of a function run.
-    let busy = |e: String| failed(busy(e, format!("系统自己的{}。", crate::db::BUSY)));
+    // The content API's words for a busy file (503, CONTENT-API.md section 9): the driver's speak of a function run.
+    let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY)));
     let mut app = open(&home, &name, WAIT).map_err(busy)?;
     app.begin(Begin::Write).map_err(|e| busy(said(e)))?;
     if let Err(e) = exchange(data, &mut *app, Both::Refuse).and_then(|()| note_release(data, &mut *app, release)) {

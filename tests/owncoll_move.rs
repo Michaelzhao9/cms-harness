@@ -1400,7 +1400,7 @@ fn a_new_draft_while_another_program_holds_the_lock_there_is_refused_in_its_own_
     assert!(!e.contains("这次运行") && e.contains(cms_harness::db::BUSY), "{e}");
     let one = id_of(&app, "会员的");
     let (refusal, e) = access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap_err();
-    assert!(matches!(refusal, Refusal::Broken) && !e.contains("这次运行") && e.contains(cms_harness::db::BUSY), "{e}");
+    assert!(matches!(refusal, Refusal::Broken) && e.starts_with(cms_harness::db::BUSY), "{e}");
     c.execute_batch("ROLLBACK").unwrap();
     publish_all(&app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1705,7 +1705,7 @@ fn a_write_with_more_changes_there_than_it_carries_is_refused_at_once_and_the_ba
     let outside = "SELECT count(*) FROM records WHERE collection = 'notes' AND json_extract(published, '$.title') LIKE '外面 %'";
     let one = id_of(&app, "会员的");
     let (refusal, e) = access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap_err();
-    assert!(matches!(refusal, Refusal::Broken) && e.contains(moved::CATCHING_UP), "{e}");
+    assert!(matches!(refusal, Refusal::Broken) && e.starts_with(moved::CATCHING_UP), "{e}");
     ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "草稿"}, "note": "x"}));
     let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
     assert!(e.contains(moved::CATCHING_UP), "{e}");

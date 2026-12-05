@@ -492,8 +492,11 @@ src/search.rs | let end = (start + 100).min(chars.len()); | 8.2 snippet 取 100 
 src/search.rs | s.insert(0, '…'); | 8.2 截掉开头加 …
 src/api.rs | "请提交一个 JSON 对象，例如 {\"name\": \"小王\"}。" | 9.1 不是 JSON 对象回答 400
 src/api.rs | else if e.contains("太频繁") { StatusCode::TOO_MANY_REQUESTS } else if e.contains("登录") { StatusCode::UNAUTHORIZED } else if e.contains("不接受") | 9.1 状态码 429/401/403/400
-src/api.rs | let status = if e.contains(crate::db::BUSY) { StatusCode::SERVICE_UNAVAILABLE } | 9 等了 5 秒还没轮到写回答 503
-src/api.rs | Refusal::Broken if e.contains(crate::db::BUSY) => StatusCode::SERVICE_UNAVAILABLE, | 9 修改、删除等不到写也是 503
+src/api.rs | let status = if e.contains(crate::db::BUSY) || e.contains(crate::owncoll::moved::CATCHING_UP) { StatusCode::SERVICE_UNAVAILABLE } | 9 等了 5 秒还没轮到写回答 503，网站正在追上也是 503
+src/api.rs | Refusal::Broken if e.contains(crate::db::BUSY) || e.contains(crate::owncoll::moved::CATCHING_UP) => StatusCode::SERVICE_UNAVAILABLE, | 9 修改、删除等不到写、网站正在追上也是 503
+src/owncoll/moved.rs | let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY))); | 9 内容在系统自己数据库里时等不到写，说明也以“数据库正被另一个程序写着”开头
+src/owncoll/moved.rs | pub const CATCHING_UP: &str = "网站正在追上 | 9 网站正在追上时 503 的说明开头
+src/owncoll/moved.rs | if both == Both::Refuse && !few(app, &format!("SELECT n FROM _hc_changes WHERE n > ? ORDER BY n LIMIT 1 OFFSET {CARRY}") | 9 超过 CARRY 条就立刻回答，什么都没写
 src/db.rs | pub const BUSY: &str = "数据库正被另一个程序写着 | 9 503 的说明开头
 src/db.rs | patience: Cell::new(std::time::Duration::from_secs(5)) | 9 等 5 秒
 src/access.rs | return Err(format!("“{}”不接受提交。", def.title)); | 9.1 不接受、单例集合 403

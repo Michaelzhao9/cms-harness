@@ -1030,7 +1030,7 @@ fn limits() -> Vec<(String, &'static dyn Limit)> {
         schema::MAX_ITEMS, schema::MAX_RICHTEXT, schema::MAX_TEXT,
         search::NEWEST, shield::RECORDS_PER_MINUTE,
         site::FUEL, site::MAX_ASKS, site::MAX_PATH,
-        appdata::MAX_MANY, appdata::MAX_ROUTES, appdata::MAX_ROWS, appdata::MAX_TIME_MS, attach::MAX_FILES, calls::SHARE,
+        appdata::MAX_MANY, appdata::MAX_ROUTES, appdata::MAX_ROWS, appdata::MAX_TIME_MS, attach::MAX_FILES, calls::SHARE, owncoll::moved::CARRY,
         func::BODY, func::LOG_ROWS, func::MAX_BODY, func::MAX_CALLS, func::MAX_CHAIN, func::MAX_DEPTH, func::MAX_FILE_TEXT,
         func::MAX_LOG_LINES, func::MAX_MODULES, func::MAX_MODULE_BYTES, func::MAX_NOTIFY, func::MAX_REPLY,
         func::MAX_SERVICE_CALLS, func::MAX_SET_BODY, func::MAX_SIGNALS, func::MAX_SIGNAL_BYTES, func::MEMORY, func::STACK, func::TIME,
