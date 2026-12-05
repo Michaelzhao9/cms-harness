@@ -986,7 +986,7 @@ fn a_new_draft_on_a_moved_system_keeps_its_id_from_another_programs_next_row() {
     let second = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "第二稿", "stars": 1}, "note": "x"}))["id"].as_i64().unwrap();
     app_db(&dir).execute("INSERT INTO notes(id, title, stars) VALUES (?1, '外面同号', 3)", [second]).unwrap();
     moved::catch_up(&sys).unwrap();
-    let held = moved::held(&app.conn()).unwrap();
+    let held = moved::held(&app.conn()).unwrap().0;
     assert!(held.len() == 1 && held[0]["id"] == second && held[0]["why"].as_str().unwrap().contains("草稿"), "{held:?}");
     let titles = |id: i64| -> (Option<String>, Option<String>) {
         app.conn().query_row("SELECT json_extract(published, '$.title'), json_extract(draft, '$.title') FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
@@ -998,7 +998,7 @@ fn a_new_draft_on_a_moved_system_keeps_its_id_from_another_programs_next_row() {
     assert_eq!(titles(second), (None, Some("第二稿".to_string())));
     app_db(&dir).execute("UPDATE notes SET id = id + 1000 WHERE id = ?1", [second]).unwrap();
     moved::catch_up(&sys).unwrap();
-    assert!(moved::held(&app.conn()).unwrap().is_empty());
+    assert!(moved::held(&app.conn()).unwrap().0.is_empty());
     publish_all(&app);
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
@@ -1146,7 +1146,7 @@ async fn rows_another_program_writes_go_live_as_a_function_could_write_them_or_a
     let twin = insert(&format!("INSERT INTO posts(id, name) VALUES ({one}, '同号')"));
     moved::catch_up(&sys).unwrap();
     let live = |id: i64| count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {id} AND published IS NOT NULL")) == 1;
-    let held = || -> Vec<i64> { moved::held(&app.conn()).unwrap().iter().map(|h| h["id"].as_i64().unwrap()).collect() };
+    let held = || -> Vec<i64> { moved::held(&app.conn()).unwrap().0.iter().map(|h| h["id"].as_i64().unwrap()).collect() };
     let page = get_text(&app, "/").await;
     assert!(page.contains("<p>hi</p>;") && !page.contains("<script") && !page.contains("onclick"), "{page}");
     let body = |id: i64| -> (String, String) {
@@ -1189,7 +1189,7 @@ async fn rows_another_program_writes_go_live_as_a_function_could_write_them_or_a
 }
 
 fn held_ids(app: &Shared) -> Vec<i64> {
-    moved::held(&app.conn()).unwrap().iter().map(|h| h["id"].as_i64().unwrap()).collect()
+    moved::held(&app.conn()).unwrap().0.iter().map(|h| h["id"].as_i64().unwrap()).collect()
 }
 
 fn id_of(app: &Shared, title: &str) -> i64 {
@@ -1230,7 +1230,7 @@ fn a_write_here_to_a_record_whose_row_there_is_held_is_refused_and_says_why() {
     let c = app_db(&dir);
     c.execute("UPDATE notes SET tags = '[\"丙\"]', stars = 1 WHERE id = ?1", [mine]).unwrap();
     moved::catch_up(&sys).unwrap();
-    let held = moved::held(&app.conn()).unwrap();
+    let held = moved::held(&app.conn()).unwrap().0;
     assert_eq!(held_ids(&app), [mine]);
     let before = both(&app, &dir);
     let e = access::update(&app.conn(), "notes", mine, &json!({"stars": 2}), &Submitter::Member(member), None).unwrap_err();
@@ -1343,7 +1343,7 @@ fn a_record_with_a_draft_deleted_there_and_added_again_is_held_with_the_way_out(
     moved::catch_up(&sys).unwrap();
     c.execute("INSERT INTO notes(id, title, stars) VALUES (?1, '后台一', 7)", [one]).unwrap();
     moved::catch_up(&sys).unwrap();
-    let held = moved::held(&app.conn()).unwrap();
+    let held = moved::held(&app.conn()).unwrap().0;
     assert!(held.len() == 1 && held[0]["why"].as_str().unwrap().contains("草稿") && !held[0]["why"].as_str().unwrap().contains("换个编号"), "{held:?}");
     ok(&app, &builder(), "discard_draft", json!({"target": format!("record:{one}")}));
     moved::catch_up(&sys).unwrap();
@@ -1410,7 +1410,7 @@ fn a_row_deleted_there_that_a_live_record_points_at_stays_live_and_is_held() {
     c.execute("DELETE FROM notes WHERE id = ?1", [one]).unwrap();
     moved::catch_up(&sys).unwrap();
     let live = |id: i64| count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {id} AND published IS NOT NULL")) == 1;
-    let held = moved::held(&app.conn()).unwrap();
+    let held = moved::held(&app.conn()).unwrap().0;
     assert!(live(one) && held.len() == 1 && held[0]["id"] == one && held[0]["why"].as_str().unwrap().contains("指着"), "{held:?}");
     c.execute("UPDATE posts SET about = NULL WHERE id = ?1", [post]).unwrap();
     moved::catch_up(&sys).unwrap();
@@ -1444,7 +1444,46 @@ fn more_rows_than_one_statement_answers_move_in_are_caught_up_and_move_back() {
     c.execute("UPDATE posts SET title = title || '!'", []).unwrap();
     moved::catch_up(&sys).unwrap();
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') LIKE '%!'"), n);
+    assert_eq!(setting(&app, "own_seen").unwrap(), count(&c, "SELECT max(n) FROM _hc_changes").to_string(), "the mark at the last change copied");
     moved::move_out(&sys).unwrap();
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') LIKE '%!'"), n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The move looks for a table of the system's own named like a collection among every table there, not among the
+/// first that one statement answers.
+#[test]
+fn a_table_of_its_own_named_like_a_collection_is_found_past_the_first_thousand_tables_there() {
+    let dir = dir();
+    let app = open(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    publish_all(&app);
+    let c = app_db(&dir);
+    c.execute_batch(&(0..=cms_harness::appdata::MAX_ROWS).map(|i| format!("CREATE TABLE t{i}(x);")).collect::<String>()).unwrap();
+    c.execute_batch("CREATE TABLE posts(x);").unwrap();
+    let refused = moved::move_in(&app.system("site").unwrap()).unwrap_err();
+    assert!(refused.contains("已经有一张叫 posts 的表"), "{refused}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// More rows held than the publish page lists (200): the page says how many more, and the move back's refusal
+/// counts every one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_rows_held_than_the_publish_page_lists_are_counted_there_and_by_the_move_back() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text", "required": true}]}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    app_db(&dir).execute_batch("WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 205) INSERT INTO posts(name) SELECT NULL FROM k").unwrap();
+    moved::catch_up(&sys).unwrap();
+    let (shown, all) = moved::held(&app.conn()).unwrap();
+    assert_eq!((shown.len(), all), (200, 205));
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert!(page.contains("另有 5 项"), "{page}");
+    let refused = moved::move_out(&sys).unwrap_err();
+    assert!(refused.contains("有 205 条记录没有放到网站上"), "{refused}");
     let _ = std::fs::remove_dir_all(&dir);
 }

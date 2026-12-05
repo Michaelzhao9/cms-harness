@@ -93,12 +93,17 @@ CREATE TRIGGER _hc_collections_out BEFORE DELETE ON _collections BEGIN SELECT RA
 /// of the tables `tables` it has (`Driver::tables`). None when data.db says the content is not there (`moved`, from
 /// `is_moved`), whatever the database has: a table of the system's own that happens to be called `_collections`, or
 /// what a move that stopped half-way left behind, is the system's like any other.
-pub fn collection_tables(app: &mut dyn Driver, tables: &[String], moved: bool) -> Vec<String> {
+pub fn collection_tables(app: &mut dyn Driver, tables: &[String], moved: bool) -> Result<Vec<String>, String> {
     if !moved || !tables.iter().any(|t| t == "_collections") {
-        return vec![];
+        return Ok(vec![]);
     }
-    let rows = app.run("SELECT name FROM _collections", &[], Want::All).map(|(rows, _)| rows).unwrap_or_default();
-    rows.as_array().into_iter().flatten().filter_map(|r| r["name"].as_str().map(String::from)).collect()
+    names(app)
+}
+
+/// The collections `_collections` names, every one (`every`).
+fn names(app: &mut dyn Driver) -> Result<Vec<String>, String> {
+    let rows = every(app, "SELECT rowid AS k, name FROM _collections WHERE rowid >= ? ORDER BY rowid", "k", i64::MIN)?;
+    Ok(rows.iter().filter_map(|r| r["name"].as_str().map(String::from)).collect())
 }
 
 /// Why a write was not kept: the system's database changed the same record meanwhile (`changed`), or could not
@@ -284,8 +289,8 @@ pub fn new_id(data: &Connection, insert: impl FnOnce() -> Result<i64, String>) -
         let q = |n: &str| Kind::Sqlite.quote(n);
         let mut tops = vec![format!("SELECT seq AS top FROM sqlite_sequence WHERE seq <= {TOP_ID} AND name IN (SELECT name FROM _collections)")];
         tops.extend(moved_defs(&mut *app)?.keys().map(|t| format!("SELECT max(id) FROM {} WHERE id <= {TOP_ID}", q(t))));
-        let (rows, _) = app.run(&format!("SELECT coalesce(max(top), 0) AS top FROM ({})", tops.join(" UNION ALL ")), &[], Want::All).map_err(said)?;
-        keep_ids(data, rows[0]["top"].as_i64().unwrap_or(0))?;
+        let rows = few(&mut *app, &format!("SELECT coalesce(max(top), 0) AS top FROM ({})", tops.join(" UNION ALL ")), &[])?;
+        keep_ids(data, rows.first().and_then(|r| r["top"].as_i64()).unwrap_or(0))?;
         let id = insert()?;
         app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(id), json!(id)], Want::Run).map_err(said)?;
         Ok(id)
@@ -345,10 +350,8 @@ pub fn replay(app: &crate::App, sys: &crate::System) -> Result<(), String> {
     let data = sys.conn();
     let Some((home, name)) = located(&data)? else { return Ok(()) };
     let Some(harness) = sys.harness.get().filter(|h| !h.is_empty()) else { return Ok(()) };
-    let (rows, _) = open(&home, &name, LONG)?
-        .run("SELECT token, actor, note, targets, fingerprint FROM _hc_releases WHERE harness = ?", &[json!(harness)], Want::All)
-        .map_err(said)?;
-    let Some(r) = rows.as_array().and_then(|r| r.first()) else { return Ok(()) };
+    let rows = few(&mut *open(&home, &name, LONG)?, "SELECT token, actor, note, targets, fingerprint FROM _hc_releases WHERE harness = ?", &[json!(harness)])?;
+    let Some(r) = rows.first() else { return Ok(()) };
     let s = |k: &str| r[k].as_str().unwrap_or_default().to_string();
     if setting(&data, RELEASE)?.is_some_and(|t| t == s("token")) {
         return Ok(());
@@ -382,8 +385,8 @@ pub fn behind(data: &Connection, kept: &mut Option<Box<dyn Driver>>) -> bool {
     }
     let Some(app) = kept.as_mut() else { return false };
     app.stop_at(Some(Instant::now() + crate::cache::FRESH));
-    match app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All) {
-        Ok((top, _)) => top[0]["n"].as_i64().unwrap_or(0) > seen,
+    match logged(app.as_mut()) {
+        Ok(top) => top > seen,
         Err(_) => {
             *kept = None;
             false
@@ -458,6 +461,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
     let seen: i64 = setting(data, SEEN).map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0);
     let defs = moved_defs(app).map_err(fail)?;
     let rows = every(app, "SELECT n, tbl, id FROM _hc_changes WHERE n >= ? ORDER BY n", "n", seen.saturating_add(1)).map_err(fail)?;
+    let mut last = rows.last().and_then(|r| r["n"].as_i64()).unwrap_or(seen);
     let theirs: Vec<(String, i64)> = rows.iter().map(|r| (r["tbl"].as_str().unwrap_or_default().to_string(), r["id"].as_i64().unwrap_or_default())).collect();
     let mut out: Vec<i64> = {
         let mut st = data.prepare("SELECT id FROM own_out ORDER BY id").map_err(|e| failed(db(e)))?;
@@ -557,38 +561,65 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
     app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(top)], Want::Run).map_err(|e| failed(said(e)))?;
     // What was written there, and what was copied here (its outbox rows are not to go back there).
     data.execute("DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
-    let (top, _) = app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(|e| failed(said(e)))?;
-    set(data, SEEN, &top[0]["n"].as_i64().unwrap_or(0).to_string()).map_err(fail)
+    // own_seen: the last change copied above, then on past this pass's own writes there (`write_out`, the log's
+    // triggers), read back. Never past a change this pass did not copy: the next one copies it.
+    let wrote: HashSet<i64> = out.iter().copied().collect();
+    for r in every(app, "SELECT n, id FROM _hc_changes WHERE n >= ? ORDER BY n", "n", last.saturating_add(1)).map_err(fail)? {
+        match (r["n"].as_i64(), r["id"].as_i64().filter(|id| wrote.contains(id))) {
+            (Some(n), Some(_)) => last = n,
+            _ => break,
+        }
+    }
+    set(data, SEEN, &last.to_string()).map_err(fail)
 }
 
-/// Every row `sql` reads (it ends `WHERE … <key> >= ? ORDER BY <key>`), from `key` = `from` on, a page of
-/// `appdata::MAX_ROWS` at a time: the driver answers no more to one statement, as it does a function's `sql`.
+/// The two ways the system's database is read, as its driver answers one statement with `appdata::MAX_ROWS` rows
+/// and one more at most: `every` for a read whose length the data decides, a page at a time; `few` for one short by
+/// its nature, refused should it not be.
+///
+/// Every row `sql` reads (it ends `WHERE … <key> >= ? ORDER BY <key>`, `key` an integer), from `key` = `from` on.
 fn every(app: &mut dyn Driver, sql: &str, key: &str, from: i64) -> Result<Vec<Value>, String> {
     let (mut out, mut from) = (vec![], Some(from));
     while let Some(at) = from {
-        let (rows, _) = app.run(&format!("{sql} LIMIT {}", crate::appdata::MAX_ROWS), &[json!(at)], Want::All).map_err(said)?;
-        let Value::Array(page) = rows else { break };
+        let page = few(app, &format!("{sql} LIMIT {}", crate::appdata::MAX_ROWS), &[json!(at)])?;
         from = match page.len() < crate::appdata::MAX_ROWS {
             true => None,
-            false => page.last().and_then(|r| r[key].as_i64()).and_then(|k| k.checked_add(1)),
+            false => match page.last().and_then(|r| r[key].as_i64()) {
+                Some(k) => k.checked_add(1),
+                None => return Err(format!("系统自己的数据库答的一页没有 {key}，读不到下一页：{sql}")),
+            },
         };
         out.extend(page);
     }
     Ok(out)
 }
 
+/// The rows of `sql`, a read short by its nature (an aggregate, one id, a `LIMIT`; see `every`).
+fn few(app: &mut dyn Driver, sql: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+    match app.run(sql, args, Want::All).map_err(said)?.0 {
+        Value::Array(rows) if rows.len() > crate::appdata::MAX_ROWS => {
+            Err(format!("系统自己的数据库对一句查询答了超过 {} 行，读不全，这次没有做：{sql}", crate::appdata::MAX_ROWS))
+        }
+        Value::Array(rows) => Ok(rows),
+        other => Err(format!("系统自己的数据库答的不是一行一行的：{other}")),
+    }
+}
+
+/// The last change the system's log holds.
+fn logged(app: &mut dyn Driver) -> Result<i64, String> {
+    Ok(few(app, "SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[])?.first().and_then(|r| r["n"].as_i64()).unwrap_or(0))
+}
+
 /// Row `id` of `def`'s table there, in `columns` order; `None` when there is none.
 fn row_of(app: &mut dyn Driver, def: &CollectionDef, id: i64) -> Result<Option<Vec<Value>>, NotPushed> {
-    let (rows, _) = app.run(&format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(&def.name)), &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
-    Ok(rows.as_array().and_then(|r| r.first()).map(|r| columns(def).iter().map(|c| r[*c].clone()).collect()))
+    let rows = few(app, &format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(&def.name)), &[json!(id)]).map_err(failed)?;
+    Ok(rows.first().map(|r| columns(def).iter().map(|c| r[*c].clone()).collect()))
 }
 
 /// The definitions of the collections the system's database holds, by name.
 fn moved_defs(app: &mut dyn Driver) -> Result<BTreeMap<String, CollectionDef>, String> {
-    let (rows, _) = app.run("SELECT name, definition FROM _collections", &[], Want::All).map_err(said)?;
-    rows.as_array()
-        .into_iter()
-        .flatten()
+    every(app, "SELECT rowid AS k, name, definition FROM _collections WHERE rowid >= ? ORDER BY rowid", "k", i64::MIN)?
+        .iter()
         .map(|r| {
             let name = r["name"].as_str().unwrap_or_default().to_string();
             let def = serde_json::from_str(r["definition"].as_str().unwrap_or_default()).map_err(|e| format!("系统自己数据库里集合 {name} 的定义读不出来：{e}"))?;
@@ -625,14 +656,14 @@ fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, Co
     let q = |n: &str| Kind::Sqlite.quote(n);
     // Where the id may be there: wherever the log has seen it, and its collection here (a row that came over at the
     // move and was never changed since is not in the log).
-    let (there, _) = app.run("SELECT DISTINCT tbl FROM _hc_changes WHERE id = ?", &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
-    let mut there: Vec<String> = there.as_array().into_iter().flatten().filter_map(|r| r["tbl"].as_str().map(String::from)).collect();
+    // One row a table at most (`_hc_changes_row`): `few`.
+    let there = few(app, "SELECT DISTINCT tbl FROM _hc_changes WHERE id = ?", &[json!(id)]).map_err(failed)?;
+    let mut there: Vec<String> = there.iter().filter_map(|r| r["tbl"].as_str().map(String::from)).collect();
     let here: Option<String> = data.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| failed(db(e)))?;
     there.extend(here.filter(|c| !there.contains(c)));
     let now = live(data, "id = ?1", crate::db::Value::Integer(id)).map_err(failed)?.pop();
     for tbl in there.iter().filter(|t| defs.contains_key(*t) && now.as_ref().is_none_or(|(c, _)| c != *t)) {
-        let (rows, _) = app.run(&format!("SELECT id FROM {} WHERE id = ?", q(tbl)), &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
-        if rows.as_array().is_some_and(|r| !r.is_empty()) {
+        if !few(app, &format!("SELECT id FROM {} WHERE id = ?", q(tbl)), &[json!(id)]).map_err(failed)?.is_empty() {
             if now.is_some() {
                 return Err(failed(format!("系统自己的数据库里，集合 {tbl} 已经有一条编号 {id} 的记录（别的程序写的）：这次的改动没有存下。")));
             }
@@ -837,13 +868,15 @@ fn unhold(data: &Connection, def: &CollectionDef, id: i64) -> Result<(), String>
 
 /// The rows of the system's database held back from the live site (`copy_in`), with why: for the publish page.
 /// None for a system whose content is in data.db.
-pub fn held(data: &Connection) -> Result<Vec<Value>, String> {
+/// The first 200, and how many there are.
+pub fn held(data: &Connection) -> Result<(Vec<Value>, i64), String> {
     if !is_moved(data)? {
-        return Ok(vec![]);
+        return Ok((vec![], 0));
     }
+    let all: i64 = data.query_row("SELECT count(*) FROM own_held", [], |r| r.get(0)).map_err(db)?;
     let mut st = data.prepare("SELECT tbl, id, why FROM own_held ORDER BY tbl, id LIMIT 200").map_err(db)?;
     let rows = st.query_map([], |r| Ok(json!({ "collection": r.get::<_, String>(0)?, "id": r.get::<_, i64>(1)?, "why": r.get::<_, String>(2)? }))).map_err(db)?;
-    rows.collect::<Result<_, _>>().map_err(db)
+    Ok((rows.collect::<Result<_, _>>().map_err(db)?, all))
 }
 
 /// `cms-harness move-content <system>`: the system's live collections go into tables of its own database, which is
@@ -899,8 +932,8 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
     let done = (|| {
         leftovers(data, app)?;
         let defs = crate::changes::live_defs(data)?;
-        let (tables, _) = app.run("SELECT name FROM sqlite_master WHERE type = 'table'", &[], Want::All).map_err(said)?;
-        let tables: HashSet<String> = tables.as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        let tables = every(app, "SELECT rowid AS k, name FROM sqlite_master WHERE type = 'table' AND rowid >= ? ORDER BY rowid", "k", i64::MIN)?;
+        let tables: HashSet<String> = tables.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         if let Some((taken, _)) = defs.iter().find(|(n, _)| tables.contains(n)) {
             return Err(format!("系统自己的数据库里已经有一张叫 {taken} 的表，和集合同名：没有搬。"));
         }
@@ -921,8 +954,7 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
             moved += records.len();
             for f in def.fields.iter().filter(|f| f.unique) {
                 let twice = format!("SELECT {c} AS v FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1 LIMIT 3", q(cname), c = q(&f.name));
-                let (rows, _) = app.run(&twice, &[], Want::All).map_err(said)?;
-                for r in rows.as_array().into_iter().flatten() {
+                for r in few(app, &twice, &[])? {
                     repeats.push(format!("集合 {cname} 的 {} 有两条以上是 {}", f.name, r["v"]));
                 }
             }
@@ -995,15 +1027,13 @@ fn sweep(home: &std::path::Path) {
 /// move that stopped between its two commits (nothing in the log yet), or a move back that did (the log as it was
 /// then, `own_left`). Anything else is refused, so a write made since is never lost.
 fn leftovers(data: &Connection, app: &mut dyn Driver) -> Result<(), String> {
-    let (there, _) = app.run("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('_collections', '_hc_changes')", &[], Want::All).map_err(said)?;
-    if there[0]["n"].as_i64() != Some(2) {
-        return match there[0]["n"].as_i64() {
-            Some(0) => Ok(()),
-            _ => Err("系统自己的数据库里有一张 _collections 或 _hc_changes 表，不是 harness 搬内容时留下的那一对：没有搬。".into()),
-        };
+    let there = few(app, "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('_collections', '_hc_changes')", &[])?;
+    match there.first().and_then(|r| r["n"].as_i64()) {
+        Some(2) => {}
+        Some(0) => return Ok(()),
+        _ => return Err("系统自己的数据库里有一张 _collections 或 _hc_changes 表，不是 harness 搬内容时留下的那一对：没有搬。".into()),
     }
-    let (top, _) = app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(said)?;
-    let top = top[0]["n"].as_i64().unwrap_or(0);
+    let top = logged(app)?;
     let left: i64 = setting(data, LEFT)?.and_then(|s| s.parse().ok()).unwrap_or(0);
     if top != left {
         return Err("系统自己的数据库里还有上一次搬内容留下的集合表，之后又被改过：没有搬，免得丢掉那些改动。先看一下那几张表。".into());
@@ -1013,8 +1043,7 @@ fn leftovers(data: &Connection, app: &mut dyn Driver) -> Result<(), String> {
 
 /// Takes the collections' tables, their triggers, `_collections` and the log out of the system's database.
 fn drop_all(app: &mut dyn Driver) -> Result<(), String> {
-    let (names, _) = app.run("SELECT name FROM _collections", &[], Want::All).map_err(said)?;
-    let mut ddl: Vec<String> = names.as_array().into_iter().flatten().filter_map(|n| n["name"].as_str()).map(|n| format!("DROP TABLE IF EXISTS {}", Kind::Sqlite.quote(n))).collect();
+    let mut ddl: Vec<String> = names(app)?.iter().map(|n| format!("DROP TABLE IF EXISTS {}", Kind::Sqlite.quote(n))).collect();
     ddl.extend(["DROP TABLE _collections", "DROP TABLE _hc_changes", "DROP TABLE IF EXISTS _hc_releases"].map(String::from));
     app.batch(&ddl.join(";\n")).map_err(said)
 }
@@ -1054,13 +1083,12 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
     let done = (|| {
         // The log as it is before this writes there, which the write lock keeps: what it is again should the
         // commit there fail, and the next move then finds nothing changed since (`leftovers`).
-        let (before, _) = app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(said)?;
-        let left = before[0]["n"].as_i64().unwrap_or(0).to_string();
+        let left = logged(app)?.to_string();
         exchange(data, app, Both::Theirs).map_err(String::from)?;
-        let held = held(data)?;
-        if !held.is_empty() {
+        let (held, all) = held(data)?;
+        if all > 0 {
             let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h["collection"].as_str().unwrap_or_default(), h["id"], h["why"].as_str().unwrap_or_default())).collect();
-            return Err(format!("系统自己的数据库里有 {} 条记录没有放到网站上，先在那边改好再搬回（{}）。", held.len(), some.join("；")));
+            return Err(format!("系统自己的数据库里有 {all} 条记录没有放到网站上，先在那边改好再搬回（{}）。", some.join("；")));
         }
         // Every live row read back equal: what data.db has of each collection is what its table there has.
         for (cname, def) in &moved_defs(app)? {
@@ -1097,4 +1125,22 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
     // Nothing is left there to take away.
     unset(data, LEFT)?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::appdata::MAX_ROWS;
+
+    /// A read of more rows than the driver answers to one statement: `few` refuses it rather than use the rows it
+    /// got, `every` reads them all.
+    #[test]
+    fn a_short_read_that_is_not_short_is_refused_and_a_long_one_is_read_whole() {
+        let mut app = crate::owndb::Sqlite::new(crate::db::Connection::open_in_memory().unwrap());
+        let many = format!("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {}) SELECT x FROM c", MAX_ROWS + 1);
+        let refused = super::few(&mut app, &many, &[]).unwrap_err();
+        assert!(refused.contains("读不全"), "{refused}");
+        assert_eq!(super::few(&mut app, &format!("{many} LIMIT {MAX_ROWS}"), &[]).unwrap().len(), MAX_ROWS);
+        let all = super::every(&mut app, &format!("SELECT x FROM ({many}) WHERE x >= ? ORDER BY x"), "x", 1).unwrap();
+        assert_eq!(all.iter().map(|r| r["x"].as_i64().unwrap()).collect::<Vec<_>>(), (1..=MAX_ROWS as i64 + 1).collect::<Vec<_>>());
+    }
 }

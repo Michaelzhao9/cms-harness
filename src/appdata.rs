@@ -908,7 +908,7 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
     // A system whose content lives here (`owncoll::moved`): its collections' tables change only with their
     // definitions, which the harness makes.
     let names: Vec<String> = before.iter().map(|(t, _, _)| t.clone()).collect();
-    let mut held = crate::owncoll::moved::collection_tables(app, &names, moved);
+    let mut held = crate::owncoll::moved::collection_tables(app, &names, moved)?;
     if !held.is_empty() {
         held.push("_collections".into());
     }
@@ -1445,7 +1445,7 @@ pub fn describe(app: &Connection) -> Result<Value, String> {
 pub fn describe_in(app: &mut dyn Driver, moved: bool) -> Result<Value, String> {
     let (mut out, mut collections) = (vec![], vec![]);
     let tables = app.tables().map_err(|e| e.said)?;
-    let held = crate::owncoll::moved::collection_tables(app, &tables.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(), moved);
+    let held = crate::owncoll::moved::collection_tables(app, &tables.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(), moved)?;
     for (t, columns) in tables.into_iter().filter(|(t, _)| t != "_collections" || held.is_empty()) {
         let rows = count(app, &t);
         // Each column's type as the database names it, and the kind of field it reads as in `forms.json`
