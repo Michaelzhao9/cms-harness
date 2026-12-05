@@ -722,3 +722,40 @@ async fn templates_moved_into_a_system_are_not_as_they_came_by_what_it_said_of_a
     ok(&app, &builder(), "move_end", json!({ "name": "shop", "to": "store", "confirm": "shop", "note": "拆出去" }));
     assert!(get_with(&app, "/shop/", None).await.2.starts_with("<p>2</p>"), "{}", get_with(&app, "/shop/", None).await.2);
 }
+
+/// With the take-back of a wrap waiting, a template written since is only a draft there: a second wrap would send
+/// it as it came, so it is asked about as on any surface with templates of its own.
+#[tokio::test]
+async fn a_second_wrap_is_refused_for_a_template_drafted_beside_the_take_back_of_the_first() {
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE)]);
+    let first = publish_all(&app)["release_id"].as_i64().unwrap();
+    undo(&app, first);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "about.html", "content": TEMPLATE, "note": "写" }));
+    let waiting = pending(&app);
+    let zip = base64::engine::general_purpose::STANDARD.encode(zip_of(&[("index.html", PAGE)]));
+    let e = err(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip, "note": "包进来" }));
+    assert!(e.contains("about.html") && e.contains("replace"), "{e}");
+    assert_eq!(pending(&app), waiting, "nothing was drafted");
+}
+
+/// A live page a release does not write, turned only because one of the two settings is left out: the refusal
+/// asks for that setting and nothing else, and with it the release goes and the page is read as before.
+#[tokio::test]
+async fn a_live_page_turned_by_a_setting_left_out_asks_only_for_that_setting() {
+    let (app, files) = shop_waiting();
+    publish_all(&app);
+    ok(&app, &builder(), "delete_end", json!({ "name": "shop", "note": "删" }));
+    let mut gone: Vec<&str> = files.iter().map(String::as_str).collect();
+    gone.push("setting:ends");
+    publish(&app, &gone);
+    // The folder is the site's own now: a template there goes live as one, what was said of the 端 still live.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/x.html", "content": TEMPLATE, "note": "写" }));
+    publish(&app, &["file:shop/x.html"]);
+    assert!(get_with(&app, "/shop/x", None).await.2.starts_with("<p>2</p>"));
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["setting:ends"], "note": "建" }));
+    assert!(e.contains("file:shop/x.html") && e.contains("setting:as_is") && e.contains("也列进 targets") && !e.contains("删除"), "{e}");
+    publish(&app, &["setting:ends", "setting:as_is"]);
+    assert!(get_with(&app, "/shop/x", None).await.2.starts_with("<p>2</p>"), "read as a template still");
+}

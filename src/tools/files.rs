@@ -630,20 +630,23 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     // What this surface holds that the project does not bring. What the server keeps for itself (its back end, the
     // lens, functions) is no project's, whatever the surface: it stays.
     let brought: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
-    let now: Vec<String> = conn
-        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+    let now: Vec<(String, bool)> = conn
+        .prepare("SELECT path, published IS NOT NULL FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
         .map_err(fail)?;
+    let live: std::collections::HashSet<String> = now.iter().filter(|(_, live)| *live).map(|(p, _)| p.clone()).collect();
     let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
-    let others: Vec<String> = now.into_iter().filter(|p| mine(p) && !brought.contains(p.as_str()) && !crate::site::kept_by_server(p)).collect();
+    let others: Vec<String> = now.into_iter().map(|(p, _)| p).filter(|p| mine(p) && !brought.contains(p.as_str()) && !crate::site::kept_by_server(p)).collect();
     // A surface is one thing or the other: from here on its pages are sent as they came, never read as templates.
     // The templates it already has would then show their source to visitors, so they go (`replace`) or the project
-    // goes elsewhere: said before anything is drafted. One wrapped before has no templates to lose.
-    // (By the drafts or live: with the take-back of an earlier wrap waiting, what it left live is still as it came.)
-    let wrapped_before = [true, false].into_iter().any(|drafts| changes::setting(conn, crate::site::AS_IS, drafts).get(end).is_some());
-    let templates: Vec<&str> = match a.replace || wrapped_before {
+    // goes elsewhere: said before anything is drafted. One wrapped before, by the drafts, has no templates to lose.
+    // One wrapped live whose take-back waits (the drafts no longer say so) has pages that are live as they came and
+    // stay so: those are not asked about, a page that is only a draft there (a template written since) is.
+    let said_of_it = |drafts: bool| changes::setting(conn, crate::site::AS_IS, drafts).get(end).is_some();
+    let as_it_came = |p: &str| live.contains(p) && crate::site::as_is(conn, crate::site::Mode::Live, p).is_some();
+    let templates: Vec<&str> = match a.replace || said_of_it(true) {
         true => vec![],
-        false => others.iter().map(String::as_str).filter(|p| p.ends_with(".html") && !p.starts_with("_hc/")).collect(),
+        false => others.iter().map(String::as_str).filter(|p| p.ends_with(".html") && !p.starts_with("_hc/") && !as_it_came(p)).collect(),
     };
     if !templates.is_empty() {
         let at = if end.is_empty() { "网站本身".to_string() } else { format!("端“{end}”") };

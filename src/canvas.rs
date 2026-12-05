@@ -2911,6 +2911,26 @@ mod tests {
 
     const PAGE: &str = "<!doctype html><html><head><title>t</title><style>a<b{}</style></head><body>\n<h1 class=\"{{ c }}\">春季 新品</h1>{% if x %}<p>{{ \"<i>\" }}</p>{% endif %}<script>let a = '<div>';</script><a href=\"/\">去</a></body></html>";
 
+    /// What a live `annotate` reads of the hand edits is all `marks` numbers: a look changed moves no number; a new
+    /// element, another fingerprint, an element a script draws inside one (it is its template element's) move
+    /// their file's and no other's; a record's own text is a file of its own; a key that names nothing is nobody's.
+    #[test]
+    fn marks_number_a_file_by_its_edited_elements_and_their_fingerprints() {
+        let doc = |els: Value| json!({ "els": els, "pages": { "/a": { "a.html#1": { "all": { "color": "red" } } } } });
+        let one = marks(&doc(json!({ "a.html#1": { "fp": "h1||A", "all": { "color": "red" } }, "b.html#2": { "fp": "p||B" } })));
+        assert_eq!(one.len(), 2, "{one:?}");
+        let look = marks(&json!({ "els": { "a.html#1": { "fp": "h1||A", "all": { "color": "blue" }, "mobile": { "display": "none" } }, "b.html#2": { "fp": "p||B" } } }));
+        assert_eq!(look, one, "another look, and nothing for one page alone");
+        let fp = marks(&doc(json!({ "a.html#1": { "fp": "h1||other", "all": { "color": "red" } }, "b.html#2": { "fp": "p||B" } })));
+        assert!(fp["a.html"] != one["a.html"] && fp["b.html"] == one["b.html"], "another fingerprint: {fp:?}");
+        let more = marks(&doc(json!({ "a.html#1": { "fp": "h1||A" }, "a.html#1 > span.x": { "fp": "h1||A" }, "b.html#2": { "fp": "p||B" } })));
+        assert!(more["a.html"] != one["a.html"] && more["b.html"] == one["b.html"], "an element a script draws: {more:?}");
+        let other = marks(&doc(json!({ "a.html#1": { "fp": "h1||A" }, "b.html#2": { "fp": "p||B" }, "_hc/r/7/body.html#1": { "fp": "p||C" }, "a.html#0": {}, "a.html#1 >> ??": {}, "nothing": {} })));
+        assert_eq!(other.len(), 3, "{other:?}");
+        assert!(other["a.html"] == one["a.html"] && other.contains_key("_hc/r/7/body.html"), "{other:?}");
+        assert!(marks(&json!({})).is_empty() && marks(&json!({ "els": [] })).is_empty());
+    }
+
     #[test]
     fn a_stretch_read_as_a_template_block_is_marked_in_a_page_that_came_in() {
         // A stray `{{` and a `}}` further on, in text and inside a later tag; a block with no tag in it is not marked.

@@ -564,11 +564,11 @@ pub fn as_is_along(conn: &Connection, list: &[crate::changes::Target]) -> Result
         let missing = waiting(conn, list).join("、");
         return Err(match (seen, next) {
             (Some(_), None) => format!("“{file}”是原样导入的前端里的页面：要和 {missing} 一起发布，不然线上会把它当模板来读。请把它们也列进 targets。"),
-            (None, _) => format!("“{file}”在预览里是按模板读的页面，可线上的设置还把它所在的地方当成原样导入的前端：要和 {missing} 一起发布，不然它的模板写法会原样发给访客。请把它们也列进 targets。"),
+            (None, _) => format!("“{file}”在预览里是按模板读的页面，可线上的设置还把它所在的地方当成原样导入的前端：要和 {missing} 一起发布，不然它的模板写法会原样发给访客。请把它们也列进 targets。要是并不想撤掉那个原样导入的前端，就丢掉 {missing} 的草稿。"),
             (Some(a), Some(b)) => format!("“{file}”是原样导入的前端里的页面，预览里它属于{}：要和 {missing} 一起发布，不然线上会把它算在{}里，它里面的地址就对不上了。请把它们也列进 targets。", at(&a), at(&b)),
         });
     }
-    read_as_before(conn, list, (&said, &ends[..]), &after)
+    read_as_before(conn, list, (&said, &ends[..]), (&said_seen, &ends_seen[..]), &after)
 }
 
 /// The two settings as a release leaves them: the drafts of those it lists, the live ones of the rest.
@@ -600,7 +600,7 @@ fn waiting(conn: &Connection, list: &[crate::changes::Target]) -> Vec<String> {
 /// refused. Read as a template, a page that came as it was shows whatever its `{{` happens to mean (one that does
 /// not parse is stopped by `check_live`, in words that blame the page); sent as it came, a template shows its
 /// source. A page the release writes or removes is the release's own say (`as_is_along` looks at the written).
-fn read_as_before(conn: &Connection, list: &[crate::changes::Target], now: (&Value, &[crate::ends::End]), after: &After) -> Result<(), String> {
+fn read_as_before(conn: &Connection, list: &[crate::changes::Target], now: (&Value, &[crate::ends::End]), seen: (&Value, &[crate::ends::End]), after: &After) -> Result<(), String> {
     use crate::changes::Target;
     use std::collections::BTreeSet;
     let (said, ends) = now;
@@ -626,10 +626,19 @@ fn read_as_before(conn: &Connection, list: &[crate::changes::Target], now: (&Val
         .filter(|p| is_page(p) && !written.contains(p.as_str()))
         .find_map(|p| Some((p, end(said, ends, p), end(after.said, after.ends, p))).filter(|(_, now, next)| now != next));
     let Some((page, now, next)) = turned else { return Ok(()) };
+    // Read by all the drafts as it is read live: the setting left out is what turns it, and listing it is all it takes.
+    let unlisted = waiting(conn, list);
+    if !unlisted.is_empty() && end(seen.0, seen.1, page) == now {
+        return Err(format!(
+            "“{}”现在在线上，这次发布没有动它，可只发布这次列出的设置会改变它的读法（照原样发，还是当模板读）。{} 也在等着发布，和它一起发布，这一页的读法就不变。请把它也列进 targets。",
+            Target::File(page.clone()),
+            unlisted.join("、")
+        ));
+    }
     let name = |by: bool, key: &str| by.then(|| Target::Setting(key.to_string()).to_string());
     let changed: Vec<String> = [name(by_said, AS_IS), name(by_ends, crate::ends::KEY)].into_iter().flatten().collect();
     // What goes with the pages: these, and the one of the two that still waits unlisted (an 端 deleted drafts both).
-    let together = changed.iter().cloned().chain(waiting(conn, list)).collect::<Vec<_>>().join("、");
+    let together = changed.iter().cloned().chain(unlisted).collect::<Vec<_>>().join("、");
     let settings = changed.join("、");
     let file = Target::File(page.clone());
     let at = |end: &str| if end.is_empty() { "网站本身".to_string() } else { format!("端“{end}”") };
@@ -637,7 +646,7 @@ fn read_as_before(conn: &Connection, list: &[crate::changes::Target], now: (&Val
     // No `；` in these: the publish page shows a refusal's parts, cut there, as problems of their own.
     Err(match (now, next) {
         (Some(_), None) if home(ends) == home(after.ends) => format!(
-            "“{file}”是原样导入的前端里的页面，线上现在照原样发。这次发布之后 {settings} 不再这样说它，线上就会把它当模板来读。要撤掉这个前端，就把它的页面的删除（或换回来的模板）和 {together} 一起发布。要留着它，就把撤回带来的草稿都丢掉：{settings} 的，还有这些页面的删除。"
+            "“{file}”是原样导入的前端里的页面，线上现在照原样发。这次发布之后 {settings} 不再这样说它，线上就会把它当模板来读。要撤掉这个前端，就把它的页面的删除（或换回来的模板）和 {together} 一起发布。要留着它，就把这些草稿都丢掉：{together} 的，还有这些页面的删除。"
         ),
         (Some(a), None) => format!(
             "“{file}”是原样导入的前端里的页面，线上现在属于{}，照原样发。这次发布之后它落在{}，那里没有说是原样导入的，线上就会把它当模板来读。把它的删除（或换回来的模板）和 {together} 一起发布，或者先不发布 {settings}。",
@@ -2210,7 +2219,7 @@ pub fn counters(conn: &Connection) -> Result<HashMap<String, i64>, String> {
     use std::hash::{Hash, Hasher};
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut all: HashMap<String, i64> = conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(fail)?;
-    let mut stmt = conn.prepare("SELECT key, published FROM options WHERE published IS NOT NULL ORDER BY key").map_err(fail)?;
+    let mut stmt = conn.prepare("SELECT key, CAST(published AS TEXT) FROM options WHERE published IS NOT NULL ORDER BY key").map_err(fail)?;
     let live: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     let mut settings = std::collections::hash_map::DefaultHasher::new();
     for (key, doc) in live {
