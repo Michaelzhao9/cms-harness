@@ -917,3 +917,24 @@ fn an_update_that_changes_nothing_moves_updated_at_on_both_sides_and_the_move_ba
     moved::move_out(&sys).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A system not moved whose own database has a table called `_collections` (its own, or what a move that stopped
+/// half-way left) is a system not moved: data.db says so. Its migrations change the tables it lists, and the AI is
+/// shown that table and the others as the system's own, with no word about collections.
+#[test]
+fn a_system_not_moved_with_its_own_collections_table_is_not_taken_for_moved() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let migration = |name: &str, sql: &str| {
+        ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/migrations/{name}.sql"), "content": sql, "note": "t"}));
+        publish_all(&app);
+    };
+    migration("001-own", "CREATE TABLE _collections(name TEXT PRIMARY KEY, definition TEXT); INSERT INTO _collections VALUES ('things', '{}'); CREATE TABLE things(n INTEGER);");
+    migration("002-more", "ALTER TABLE things ADD COLUMN m TEXT;");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM pragma_table_info('things') WHERE name = 'm'"), 1);
+    let d = ok(&app, &reader(), "app_data", json!({}));
+    let tables: Vec<&str> = d["tables"].as_array().into_iter().flatten().filter_map(|t| t["table"].as_str()).collect();
+    assert!(tables.contains(&"_collections") && tables.contains(&"things"), "{d}");
+    assert!(d.get("collections").is_none() && d.get("collections_note").is_none(), "{d}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -86,9 +86,11 @@ CREATE TRIGGER _hc_collections_up BEFORE UPDATE ON _collections BEGIN SELECT RAI
 CREATE TRIGGER _hc_collections_out BEFORE DELETE ON _collections BEGIN SELECT RAISE(ABORT, '_collections 是 harness 搬内容时记下的集合定义，不能改'); END;";
 
 /// The tables that hold a system's collections while its content lives in its database (`_collections` names them),
-/// of the tables `tables` it has (`Driver::tables`): none when it has no `_collections`.
-pub fn collection_tables(app: &mut dyn Driver, tables: &[String]) -> Vec<String> {
-    if !tables.iter().any(|t| t == "_collections") {
+/// of the tables `tables` it has (`Driver::tables`). None when data.db says the content is not there (`moved`, from
+/// `is_moved`), whatever the database has: a table of the system's own that happens to be called `_collections`, or
+/// what a move that stopped half-way left behind, is the system's like any other.
+pub fn collection_tables(app: &mut dyn Driver, tables: &[String], moved: bool) -> Vec<String> {
+    if !moved || !tables.iter().any(|t| t == "_collections") {
         return vec![];
     }
     let rows = app.run("SELECT name FROM _collections", &[], Want::All).map(|(rows, _)| rows).unwrap_or_default();
