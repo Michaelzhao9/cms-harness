@@ -158,6 +158,28 @@ END;",
         ver = named("v"),
         del = named("out"),
         content = content.join(" OR "),
+    ) + &displaced(def)
+}
+
+/// For a table with unique fields: a row that `REPLACE` takes away to make room for another's value (`INSERT OR
+/// REPLACE`, `REPLACE INTO`, `UPDATE OR REPLACE`) is logged as changed, so the catch-up finds it gone. SQLite fires
+/// no delete trigger for it (`recursive_triggers` is off). Logged before the write, which a conflict that is not
+/// replaced undoes with the statement; one ignored (`OR IGNORE`) leaves a row logged that did not change, which the
+/// catch-up finds as it was.
+fn displaced(def: &CollectionDef) -> String {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let unique: Vec<&str> = def.fields.iter().filter(|f| f.unique).map(|f| f.name.as_str()).collect();
+    if unique.is_empty() {
+        return String::new();
+    }
+    let (t, lit) = (q(&def.name), format!("'{}'", def.name.replace('\'', "''")));
+    let matching = format!("SELECT id FROM {t} WHERE id IS NOT new.id AND ({})", unique.iter().map(|c| format!("{c} = new.{c}", c = q(c))).collect::<Vec<_>>().join(" OR "));
+    let body = format!("BEGIN\n  DELETE FROM _hc_changes WHERE tbl = {lit} AND id IN ({matching});\n  INSERT INTO _hc_changes(tbl, id) SELECT {lit}, id FROM ({matching});\nEND;");
+    format!(
+        "\nCREATE TRIGGER {} BEFORE INSERT ON {t} {body}\nCREATE TRIGGER {} BEFORE UPDATE OF {} ON {t} {body}",
+        q(&format!("_hc_roomin_{}", def.name)),
+        q(&format!("_hc_roomup_{}", def.name)),
+        unique.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "),
     )
 }
 

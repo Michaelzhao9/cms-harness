@@ -938,3 +938,25 @@ fn a_system_not_moved_with_its_own_collections_table_is_not_taken_for_moved() {
     assert!(d.get("collections").is_none() && d.get("collections_note").is_none(), "{d}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Rows another program takes away with `REPLACE` through the unique title (`INSERT OR REPLACE`, `REPLACE INTO`,
+/// `UPDATE OR REPLACE`), for which SQLite fires no delete trigger: after the catch-up each is gone here too.
+#[test]
+fn rows_another_program_replaces_through_a_unique_field_are_gone_here_too() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    c.execute("INSERT INTO notes(title, stars) VALUES ('丙', 1), ('丁', 1)", []).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(both(&app, &dir).0.len(), 5);
+    c.execute("INSERT OR REPLACE INTO notes(title, stars) VALUES ('后台一', 7)", []).unwrap();
+    c.execute("REPLACE INTO notes(title, stars) VALUES ('后台二', 8)", []).unwrap();
+    c.execute("UPDATE OR REPLACE notes SET title = '丙' WHERE title = '丁'", []).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there, "a row taken away by REPLACE is still live here");
+    assert_eq!(here.len(), 4, "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
