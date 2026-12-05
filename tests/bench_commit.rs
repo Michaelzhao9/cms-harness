@@ -202,3 +202,56 @@ async fn what_a_commit_costs_and_what_sharing_it_would_buy() {
     println!("  (runs answered: {} warming up, {} in the lines, {} in the calibration)", warm.runs, lines.iter().map(|l| l.runs).sum::<u64>(), calibration.runs);
     drop(app);
 }
+
+/// A system whose content lives in its own database (`owncoll::moved`, `cms-harness move-content`) against the same
+/// system not moved, on the path above (each run creates one record), at 1, 4 and 16 writers, `HC_BENCH_ROUNDS`
+/// rounds (3 by default), each on new files. On a moved system a run that writes a record is never batched (rule
+/// (a)) and commits twice, the system's database first. `HC_BENCH_FULLFSYNC=1` flushes data.db's commits to the
+/// medium; the system's database is opened by the harness for each push and its commits are a plain fsync.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn a_moved_system_against_one_not_moved() {
+    let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let rounds: usize = std::env::var("HC_BENCH_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    println!();
+    println!("{} {}, {:.1} s a line, fullfsync on data.db {}", std::env::consts::OS, std::env::consts::ARCH, secs().as_secs_f64(), full_fsync());
+    println!("round  content      writers   runs/s   median µs   p99 µs   busy/s");
+    for round in 1..=rounds {
+        for moved in [false, true] {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let folder = Folder(base.join(format!("hc-bench-moved-{}-{nanos}", std::process::id())));
+            let dir = &folder.0;
+            std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+            let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
+            let site = cms_harness::store::open(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+            let app = cms_harness::App::new(ledger, site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+            app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+            if full_fsync() {
+                app.conn().execute_batch("PRAGMA fullfsync = ON").unwrap();
+            }
+            let who = builder();
+            ok(&app, &who, "create_collection", json!({ "name": "posts", "title": "Posts", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }], "note": "bench" }));
+            ok(&app, &who, "write_site_file", json!({ "path": "_fn/one.js", "content": "export default function (req) { return db.create('posts', { title: 'n ' + req.query.n, body: 'b' }) }", "note": "bench" }));
+            ok(&app, &who, "create_record", json!({ "collection": "posts", "data": { "title": "first", "body": "b" }, "note": "bench" }));
+            ok(&app, &who, "publish", json!({ "note": "bench" }));
+            if moved {
+                cms_harness::owncoll::moved::move_in(&app.system("site").unwrap()).unwrap();
+            }
+            let before = records(&app);
+            let warm = writers(&app, 4).await;
+            assert_eq!(records(&app) - before, warm.runs as i64);
+            for w in [1, 4, 16] {
+                let before = records(&app);
+                let l = writers(&app, w).await;
+                assert_eq!(records(&app) - before, l.runs as i64, "{w} writers");
+                let content = if moved { "moved" } else { "not moved" };
+                println!("  {round}    {content:<10} {w:>9} {:>8.0} {:>11} {:>8} {:>8.0}", l.runs as f64 / l.secs, l.median, l.p99, l.busy as f64 / l.secs);
+            }
+            if moved {
+                let there: i64 = Connection::open(dir.join("systems/site/app.db")).unwrap().query_row("SELECT count(*) FROM posts", [], |r| r.get(0)).unwrap();
+                assert_eq!(there, records(&app), "every record there too");
+            }
+            drop(app);
+        }
+    }
+}
