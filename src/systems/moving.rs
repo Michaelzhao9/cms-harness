@@ -445,6 +445,9 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
     // What a wrap said of the 端's files goes with them: which it holds back from visitors, and that its pages are
     // sent as they came. Left behind, the other system would serve the one and draw the other as templates.
     move_option(&ss, &ts, crate::site::HELD_BACK, &|doc| part_list(doc, &|p| p.as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
+    // What the other system still says of an 端 of this name is of none it has, and goes first: left, templates
+    // moved in would be sent there as they came.
+    drop_keys(&ts, crate::site::AS_IS, &|k| k == end_name)?;
     move_option(&ss, &ts, crate::site::AS_IS, &|doc| part_keys(doc, &|k| k == end_name), put_keys)?;
     // And what keeps those files held back until an un-hold is published, with the un-holds. What the other system
     // still says of those paths names no file of its own (it has none there) and goes first: an un-hold of its own

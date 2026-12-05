@@ -597,7 +597,14 @@ pub fn delete(conn: &Connection, actor: &Actor, name: &str, note: &str) -> Resul
     let said = changes::setting(conn, crate::site::AS_IS, true);
     if let Some(mut all) = said.as_object().filter(|o| o.contains_key(name)).cloned() {
         all.remove(name);
-        changes::save_draft(conn, actor, &Target::Setting(crate::site::AS_IS.into()), &Value::Object(all), note)?;
+        let target = Target::Setting(crate::site::AS_IS.into());
+        // Left saying what is live already (nothing, when the wrap was never published): no draft, not one that
+        // changes nothing and still waits to be published.
+        let live = changes::setting(conn, crate::site::AS_IS, false);
+        match live.as_object().map_or(all.is_empty(), |now| *now == all) {
+            true => changes::discard_in(conn, &target)?,
+            false => changes::save_draft(conn, actor, &target, &Value::Object(all), note)?,
+        }
     }
     save(conn, actor, &ends, note)?;
     Ok(json!({ "name": name, "files": paths.len(), "status": "deleting" }))

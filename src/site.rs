@@ -520,49 +520,95 @@ pub fn robots(origin: &str) -> String {
 }
 
 /// A file of a front end that came in as it was is that only where the setting that says so (`setting:as_is`, and
-/// `setting:ends`, which names its 端) is: published without it, the live site would read the page as a template.
-/// Such a file, listed while only the draft of the setting marks it, goes live with that setting or not at all. The
-/// setting is not added here: it is the whole system's, and whoever lists it is checked for it as for any target.
-/// Asked by every release (`changes::run_publish`) of what it is about to put live, and by its dry run. The same
-/// the other way round is `read_as_before`.
+/// `setting:ends`, which names its 端) is. A release puts a file live read the way the preview shows it, or not at
+/// all: as it came and in the same 端, or as a template. A listed file the live settings would read otherwise once
+/// this release is out (the draft of a setting says the one thing, and that setting is not listed) is named with the
+/// settings that are missing. A file the release removes is read by nobody; what is no page is held only to the
+/// first of the two (as it came by the drafts), as it always was. The settings are not added here: they are the
+/// whole system's, and whoever lists one is checked for it as for any target. Asked by every release
+/// (`changes::run_publish`) of what it is about to put live, and by its dry run. The same for the live pages a
+/// release does not write is `read_as_before`.
 pub fn as_is_along(conn: &Connection, list: &[crate::changes::Target]) -> Result<(), String> {
     use crate::changes::Target;
-    let newly = |p: &str| as_is(conn, Mode::Preview, p).is_some() && as_is(conn, Mode::Live, p).is_none();
-    if let Some(file) = list.iter().find(|t| matches!(t, Target::File(p) if newly(p))) {
-        let missing: Vec<String> = [AS_IS, "ends"]
-            .into_iter()
-            .filter(|name| crate::changes::setting(conn, name, true) != crate::changes::setting(conn, name, false))
-            .map(|name| Target::Setting(name.to_string()))
-            .filter(|t| !list.contains(t))
-            .map(|t| t.to_string())
-            .collect();
-        if !missing.is_empty() {
-            return Err(format!("“{file}”是原样导入的前端里的页面：要和 {} 一起发布，不然线上会把它当模板来读。请把它们也列进 targets。", missing.join("、")));
-        }
+    let listed = |name: &str| list.contains(&Target::Setting(name.to_string()));
+    let files: Vec<&str> = list.iter().filter_map(|t| if let Target::File(p) = t { Some(p.as_str()) } else { None }).collect();
+    if files.is_empty() && !listed(AS_IS) && !listed(crate::ends::KEY) {
+        return Ok(());
     }
-    read_as_before(conn, list)
+    // Each setting as it is live and as the drafts have it, read once.
+    let (said, said_seen) = (crate::changes::setting(conn, AS_IS, false), crate::changes::setting(conn, AS_IS, true));
+    // No front end as it came, live or waiting: nothing here can be read two ways.
+    let none = |all: &Value| all.as_object().is_none_or(|o| o.is_empty());
+    if none(&said) && none(&said_seen) {
+        return Ok(());
+    }
+    let (ends, ends_seen) = (crate::ends::load(conn, false), crate::ends::load(conn, true));
+    // And as this release leaves them.
+    let after = After { said: if listed(AS_IS) { &said_seen } else { &said }, ends: if listed(crate::ends::KEY) { &ends_seen } else { &ends } };
+    let end = |all: &Value, ends: &[crate::ends::End], p: &str| wrapped_in(all, ends, p).map(|(end, _)| end);
+    let at = |end: &str| if end.is_empty() { "网站本身".to_string() } else { format!("端“{end}”") };
+    let mut removed: Option<std::collections::HashSet<String>> = None;
+    for p in files {
+        let (seen, next) = (end(&said_seen, &ends_seen, p), end(after.said, after.ends, p));
+        if seen == next || (seen.is_none() && !is_page(p)) {
+            continue;
+        }
+        if removed.is_none() {
+            let going = conn.prepare("SELECT path FROM site_files WHERE draft_deleted = 1").and_then(|mut s| s.query_map([], |r| r.get(0))?.collect());
+            removed = Some(going.map_err(|e| format!("读取站点文件失败：{e}"))?);
+        }
+        if removed.as_ref().is_some_and(|r| r.contains(p)) {
+            continue;
+        }
+        let file = Target::File(p.to_string());
+        let missing = waiting(conn, list).join("、");
+        return Err(match (seen, next) {
+            (Some(_), None) => format!("“{file}”是原样导入的前端里的页面：要和 {missing} 一起发布，不然线上会把它当模板来读。请把它们也列进 targets。"),
+            (None, _) => format!("“{file}”在预览里是按模板读的页面，可线上的设置还把它所在的地方当成原样导入的前端：要和 {missing} 一起发布，不然它的模板写法会原样发给访客。请把它们也列进 targets。"),
+            (Some(a), Some(b)) => format!("“{file}”是原样导入的前端里的页面，预览里它属于{}：要和 {missing} 一起发布，不然线上会把它算在{}里，它里面的地址就对不上了。请把它们也列进 targets。", at(&a), at(&b)),
+        });
+    }
+    read_as_before(conn, list, (&said, &ends[..]), &after)
+}
+
+/// The two settings as a release leaves them: the drafts of those it lists, the live ones of the rest.
+struct After<'a> {
+    said: &'a Value,
+    ends: &'a [crate::ends::End],
+}
+
+/// A page as the site takes one, of those a front end can be: not the server's own, nor what it keeps for itself.
+fn is_page(path: &str) -> bool {
+    path.ends_with(".html") && !path.starts_with("_hc/") && !kept_by_server(path)
+}
+
+/// Of the two settings, those whose draft says something else than what is live and that `list` leaves out.
+fn waiting(conn: &Connection, list: &[crate::changes::Target]) -> Vec<String> {
+    use crate::changes::Target;
+    [AS_IS, crate::ends::KEY]
+        .into_iter()
+        .filter(|name| crate::changes::setting(conn, name, true) != crate::changes::setting(conn, name, false))
+        .map(|name| Target::Setting(name.to_string()))
+        .filter(|t| !list.contains(t))
+        .map(|t| t.to_string())
+        .collect()
 }
 
 /// The other half of `as_is_along`: a release of `setting:as_is` or `setting:ends` leaves every live page it does
-/// not write sent as it is sent now: as it came and in the same 端, or read as a template. A page the settings alone
-/// would turn from one into the other is named and the release refused. Read as a template, a page that came as it
-/// was shows whatever its `{{` happens to mean (one that does not parse is stopped by `check_live`, in words that
-/// blame the page); sent as it came, a template shows its source. A page the release writes or removes is the
-/// release's own say.
-fn read_as_before(conn: &Connection, list: &[crate::changes::Target]) -> Result<(), String> {
+/// not write sent as it is sent now (`now`: the two settings as they are live): as it came and in the same 端, or
+/// read as a template. A page the settings alone would turn from one into the other is named and the release
+/// refused. Read as a template, a page that came as it was shows whatever its `{{` happens to mean (one that does
+/// not parse is stopped by `check_live`, in words that blame the page); sent as it came, a template shows its
+/// source. A page the release writes or removes is the release's own say (`as_is_along` looks at the written).
+fn read_as_before(conn: &Connection, list: &[crate::changes::Target], now: (&Value, &[crate::ends::End]), after: &After) -> Result<(), String> {
     use crate::changes::Target;
     use std::collections::BTreeSet;
-    let listed = |name: &str| list.contains(&Target::Setting(name.to_string()));
-    if !listed(AS_IS) && !listed(crate::ends::KEY) {
-        return Ok(());
-    }
-    let (said, said_next) = (crate::changes::setting(conn, AS_IS, false), crate::changes::setting(conn, AS_IS, listed(AS_IS)));
-    let (ends, ends_next) = (crate::ends::load(conn, false), crate::ends::load(conn, listed(crate::ends::KEY)));
+    let (said, ends) = now;
     // The 端 whose pages could be sent otherwise: said of now and not after or the other way, or there now and not
     // after or the other way. None: nothing to look at, as for every release that changes neither.
     let keys = |all: &Value| all.as_object().map(|o| o.keys().cloned().collect::<BTreeSet<_>>()).unwrap_or_default();
     let names = |ends: &[crate::ends::End]| ends.iter().map(|e| e.name.clone()).collect::<BTreeSet<_>>();
-    let (by_said, by_ends) = (keys(&said) != keys(&said_next), names(&ends) != names(&ends_next));
+    let (by_said, by_ends) = (keys(said) != keys(after.said), names(ends) != names(after.ends));
     if !by_said && !by_ends {
         return Ok(());
     }
@@ -577,22 +623,32 @@ fn read_as_before(conn: &Connection, list: &[crate::changes::Target]) -> Result<
     let end = |all: &Value, ends: &[crate::ends::End], p: &str| wrapped_in(all, ends, p).map(|(end, _)| end);
     let turned = live
         .iter()
-        .filter(|p| p.ends_with(".html") && !p.starts_with("_hc/") && !kept_by_server(p) && !written.contains(p.as_str()))
-        .find_map(|p| Some((p, end(&said, &ends, p), end(&said_next, &ends_next, p))).filter(|(_, now, next)| now != next));
+        .filter(|p| is_page(p) && !written.contains(p.as_str()))
+        .find_map(|p| Some((p, end(said, ends, p), end(after.said, after.ends, p))).filter(|(_, now, next)| now != next));
     let Some((page, now, next)) = turned else { return Ok(()) };
-    let settings: Vec<String> = [(by_said, AS_IS), (by_ends, crate::ends::KEY)].into_iter().filter(|(by, _)| *by).map(|(_, k)| Target::Setting(k.to_string()).to_string()).collect();
-    let settings = settings.join("、");
+    let name = |by: bool, key: &str| by.then(|| Target::Setting(key.to_string()).to_string());
+    let changed: Vec<String> = [name(by_said, AS_IS), name(by_ends, crate::ends::KEY)].into_iter().flatten().collect();
+    // What goes with the pages: these, and the one of the two that still waits unlisted (an 端 deleted drafts both).
+    let together = changed.iter().cloned().chain(waiting(conn, list)).collect::<Vec<_>>().join("、");
+    let settings = changed.join("、");
     let file = Target::File(page.clone());
     let at = |end: &str| if end.is_empty() { "网站本身".to_string() } else { format!("端“{end}”") };
+    let home = |ends: &[crate::ends::End]| crate::ends::of(ends, page).map_or_else(String::new, |e| e.name.clone());
+    // No `；` in these: the publish page shows a refusal's parts, cut there, as problems of their own.
     Err(match (now, next) {
-        (Some(_), None) => format!(
-            "“{file}”是原样导入的前端里的页面，线上现在照原样发；这次发布之后 {settings} 不再这样说它，线上就会把它当模板来读。要撤掉这个前端：把它的页面的删除（或换回来的模板）和 {settings} 一起发布；要留着它：丢掉 {settings} 的草稿。"
+        (Some(_), None) if home(ends) == home(after.ends) => format!(
+            "“{file}”是原样导入的前端里的页面，线上现在照原样发。这次发布之后 {settings} 不再这样说它，线上就会把它当模板来读。要撤掉这个前端，就把它的页面的删除（或换回来的模板）和 {together} 一起发布。要留着它，就把撤回带来的草稿都丢掉：{settings} 的，还有这些页面的删除。"
+        ),
+        (Some(a), None) => format!(
+            "“{file}”是原样导入的前端里的页面，线上现在属于{}，照原样发。这次发布之后它落在{}，那里没有说是原样导入的，线上就会把它当模板来读。把它的删除（或换回来的模板）和 {together} 一起发布，或者先不发布 {settings}。",
+            at(&a),
+            at(&home(after.ends))
         ),
         (None, _) => format!(
-            "“{file}”线上现在是按模板读的页面；这次发布之后 {settings} 把它所在的地方当成原样导入的前端，它的模板写法会原样发给访客。把它的删除或改写和 {settings} 一起发布，或者先不发布 {settings}。"
+            "“{file}”线上现在是按模板读的页面。这次发布之后 {settings} 把它所在的地方当成原样导入的前端，它的模板写法会原样发给访客。把它的删除、或改成不用模板写法的页面，和 {together} 一起发布，或者先不发布 {settings}。"
         ),
         (Some(a), Some(b)) => format!(
-            "“{file}”是原样导入的前端里的页面，线上现在属于{}；这次发布之后它属于{}，它里面的地址就对不上了。把它的删除或改写和 {settings} 一起发布，或者先不发布 {settings}。",
+            "“{file}”是原样导入的前端里的页面，线上现在属于{}。这次发布之后它属于{}，它里面的地址就对不上了。把它的删除、或改好地址的页面，和 {together} 一起发布，或者先不发布 {settings}。",
             at(&a),
             at(&b)
         ),

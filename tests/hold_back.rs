@@ -625,3 +625,100 @@ async fn a_wrapped_page_is_not_handed_to_another_front_end_by_a_setting_alone() 
     publish_all(&app);
     assert_eq!(status(&app, "/shop/").await, 404);
 }
+
+fn live_said(app: &Shared) -> Value {
+    cms_harness::changes::setting(&app.conn(), cms_harness::site::AS_IS, false)
+}
+
+/// What a wrap said of an 端 that is gone can stay live: its removal went out in a release that left
+/// `setting:as_is` waiting (one with a list; or one by an admin of that surface alone, who cannot publish the
+/// setting). A template then written into an 端 made again under that name does not go live as it came: its
+/// release is refused until it lists the setting, and with it the page is read as a template.
+#[tokio::test]
+async fn a_template_does_not_go_live_as_it_came_by_what_was_said_of_an_end_before_it() {
+    let (app, files) = shop_waiting();
+    publish_all(&app);
+    ok(&app, &builder(), "delete_end", json!({ "name": "shop", "note": "删" }));
+    let mut gone: Vec<&str> = files.iter().map(String::as_str).collect();
+    gone.push("setting:ends");
+    publish(&app, &gone);
+    assert!(live_said(&app).get("shop").is_some(), "what was said of it is still live: {}", live_said(&app));
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/index.html", "content": TEMPLATE, "note": "写" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["setting:ends", "file:shop/index.html"], "note": "发布" }));
+    assert!(e.contains("file:shop/index.html") && e.contains("setting:as_is") && e.contains("原样发给访客"), "{e}");
+    assert_eq!(status(&app, "/shop/").await, 404, "nothing went live");
+    publish(&app, &["setting:ends", "setting:as_is", "file:shop/index.html"]);
+    assert!(get_with(&app, "/shop/", None).await.2.starts_with("<p>2</p>"), "read as a template");
+    assert!(live_said(&app).get("shop").is_none(), "{}", live_said(&app));
+    // The same with no 端: a wrap of the site itself taken back, its page's removal published alone, a template
+    // written in its place.
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", RAW)]);
+    let first = publish_all(&app)["release_id"].as_i64().unwrap();
+    undo(&app, first);
+    publish(&app, &["file:index.html"]);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": TEMPLATE, "note": "写" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["file:index.html"], "note": "发布" }));
+    assert!(e.contains("file:index.html") && e.contains("setting:as_is") && e.contains("原样发给访客"), "{e}");
+    publish(&app, &["file:index.html", "setting:as_is"]);
+    assert!(get_with(&app, "/", None).await.2.starts_with("<p>2</p>"), "read as a template");
+}
+
+/// An 端 made, or given another title, beside a front end wrapped as it came turns no page: `setting:ends` goes
+/// live alone. One laid over a folder of that front end would take its pages for templates: refused, in words
+/// that say where the page would fall.
+#[tokio::test]
+async fn an_end_beside_a_wrapped_front_end_goes_live_alone_and_one_over_its_folder_does_not() {
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE), ("blog/index.html", RAW)]);
+    publish_all(&app);
+    for title in ["会员中心", "俱乐部"] {
+        ok(&app, &builder(), "set_end", json!({ "name": "club", "title": title, "note": "建" }));
+        publish(&app, &["setting:ends"]);
+    }
+    assert_eq!(get_with(&app, "/", None).await.2, String::from_utf8_lossy(PAGE));
+    ok(&app, &builder(), "set_end", json!({ "name": "blog", "title": "博客", "note": "建" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["setting:ends"], "note": "建" }));
+    assert!(e.contains("file:blog/index.html") && e.contains("端“blog”") && e.contains("当模板来读") && !e.contains('；'), "{e}");
+    assert_eq!(get_with(&app, "/blog/", None).await.2, String::from_utf8_lossy(RAW), "still as it came");
+}
+
+/// With the take-back of a wrap waiting, a page it left (changed since) is still as it came, and stays so under
+/// a second wrap: nothing to ask.
+#[tokio::test]
+async fn a_second_wrap_is_not_refused_for_a_page_the_take_back_of_the_first_left() {
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE), ("a.html", PAGE)]);
+    let first = publish_all(&app)["release_id"].as_i64().unwrap();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.html", "content": "<h1>A</h1>", "note": "改" }));
+    publish_all(&app);
+    undo(&app, first);
+    assert_eq!(status(&app, "/a").await, 200);
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE)]);
+}
+
+/// An 端 wrapped and never published, deleted: nothing of `setting:as_is` is left waiting to say nothing.
+#[tokio::test]
+async fn an_end_wrapped_and_never_published_leaves_no_as_is_draft_when_it_is_deleted() {
+    let (app, _) = shop_waiting();
+    ok(&app, &builder(), "delete_end", json!({ "name": "shop", "note": "删" }));
+    let waiting = ok(&app, &builder(), "list_pending", json!({})).to_string();
+    assert!(!waiting.contains("setting:as_is"), "{waiting}");
+}
+
+/// Templates moved into a system that still says "as it came" of an 端 of that name (one it no longer has) are
+/// read as templates there: what it said goes before they come in.
+#[tokio::test]
+async fn templates_moved_into_a_system_are_not_as_they_came_by_what_it_said_of_an_end_it_had() {
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/index.html", "content": TEMPLATE, "note": "写" }));
+    publish_all(&app);
+    assert!(get_with(&app, "/shop/", None).await.2.starts_with("<p>2</p>"));
+    ok(&app, &builder(), "create_system", json!({ "name": "store", "title": "商店系统", "note": "建" }));
+    app.system("store").unwrap().conn().execute("INSERT INTO options(key, published) VALUES ('as_is', '{\"shop\": {\"routes_itself\": false}}')", []).unwrap();
+    ok(&app, &builder(), "move_end", json!({ "name": "shop", "to": "store", "confirm": "shop", "note": "拆出去" }));
+    assert!(get_with(&app, "/shop/", None).await.2.starts_with("<p>2</p>"), "{}", get_with(&app, "/shop/", None).await.2);
+}

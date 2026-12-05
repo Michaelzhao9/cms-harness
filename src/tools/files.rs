@@ -639,7 +639,9 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     // A surface is one thing or the other: from here on its pages are sent as they came, never read as templates.
     // The templates it already has would then show their source to visitors, so they go (`replace`) or the project
     // goes elsewhere: said before anything is drafted. One wrapped before has no templates to lose.
-    let templates: Vec<&str> = match a.replace || changes::setting(conn, crate::site::AS_IS, true).get(end).is_some() {
+    // (By the drafts or live: with the take-back of an earlier wrap waiting, what it left live is still as it came.)
+    let wrapped_before = [true, false].into_iter().any(|drafts| changes::setting(conn, crate::site::AS_IS, drafts).get(end).is_some());
+    let templates: Vec<&str> = match a.replace || wrapped_before {
         true => vec![],
         false => others.iter().map(String::as_str).filter(|p| p.ends_with(".html") && !p.starts_with("_hc/")).collect(),
     };
@@ -647,7 +649,7 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
         let at = if end.is_empty() { "网站本身".to_string() } else { format!("端“{end}”") };
         let more = if templates.len() > 5 { format!(" 等 {} 个", templates.len()) } else { String::new() };
         return Err(format!(
-            "没有包进来：{at}里已经有自己的模板页（{}{more}），这个项目里没有它们。包进来以后这里的页面都照原样发、不再当模板读，这些页面的模板写法会原样发给访客。两个办法：带上 replace: true，用项目换掉这里现有的文件（这些页面会被删掉；都是草稿，发布后才生效）；或者把项目包进一个新的端（end 写一个新名字）。先问用户要哪一种。",
+            "没有包进来：{at}里已经有别的页面（{}{more}），这个项目里没有它们。包进来以后这里的页面都照原样发、不再当模板读，这些页面里的模板写法会原样发给访客。两个办法：带上 replace: true，用项目换掉这里现有的文件（这些页面会被删掉：已经发布的要到发布后才消失，从没发布过的当场就没了）；或者把项目包进一个新的端（end 写一个新名字）。先问用户要哪一种。",
             templates[..templates.len().min(5)].join("、")
         ));
     }
