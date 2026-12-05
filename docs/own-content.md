@@ -27,7 +27,7 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 ## A release's migration, a function's `sql`
 
-- A release's migration that changes rows of a collection's table counts as any other program's change: a release that also publishes records is refused when the migration touched one of them or more than 5,000 rows, in words of its own (a scheduled one fails, once).
+- A release's migration that changes rows of a collection's table counts as any other program's change: a release that also publishes records is refused when the migration touched one of them or more than 5,000 rows; the refusal says so, after the conflict's own words when it touched one of them (a scheduled one fails, once).
 - The check before a publish does not foresee that refusal, nor a conflict: it does not look there.
 - Publish the migration alone first, then the records once the site has caught up with its rows (a draft of a record the migration changed is written again over the live values first, as the publish asks).
 - After a migration published alone the site shows those rows as before until the next catch-up: the next read, or the server's tick within 20 s.
