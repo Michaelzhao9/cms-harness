@@ -54,8 +54,9 @@ const LONG: Duration = Duration::from_secs(60);
 pub const CARRY: usize = 5_000;
 /// What a write refused for that says (a visitor is answered 503).
 pub const CATCHING_UP: &str = "网站正在追上别的程序在系统自己数据库里做的改动，这次没有写进去：请稍后再试";
-/// What a release refused for that, or for a conflict, says when its own migrations changed rows of a collection's
-/// table (`push_into`): the way out, and nothing a schedule would take for "later" (`CATCHING_UP`'s words).
+/// What a release refused for that (in place of its words), or for a conflict (after them), says when its own
+/// migrations changed rows of a collection's table (`push_into`): the way out, and nothing a schedule would take for
+/// "later" (`CATCHING_UP`'s words).
 pub const MIGRATED: &str = "这次发布的迁移改了集合的表里的行，同一次发布又有记录要发布：先单独发布迁移，网站追上那些行以后，再发布记录";
 /// How long a catch-up in the background waits for it (`settle_soon`), holding the harness's writer meanwhile.
 // ponytail: while another program holds that lock, a try every `FRESH` holds the writer up to this long; look
@@ -295,17 +296,24 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
 /// the records go there and are committed with it. Refused, `app`'s transaction is to be undone with data.db's.
 /// Every line past `own_seen` counts as at any write, the migrations' own included: a conflict, or past `CARRY`.
 /// `mine_after`, the log's top when the migrations began (`logged`, under the write lock there since), only chooses
-/// the words of such a refusal: with lines after it, the migrations changed rows of a collection's table, and the
-/// release is told to publish them alone first (`MIGRATED`), never to try again later, which a schedule would do for
-/// ever.
+/// the words of a conflict or of the catching-up refusal: with lines after it, the migrations changed rows of a
+/// collection's table, and the release is told to publish them alone first (`MIGRATED`, after a conflict's own
+/// words; in place of the catching-up ones, never to try again later, which a schedule would do for ever).
 pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Release>, mine_after: Option<i64>) -> Result<(), NotPushed> {
     if located(data).map_err(failed)?.is_none() || !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
     if let Err(mut e) = exchange(data, app, Both::Refuse, false) {
-        if let Some(top) = mine_after.filter(|_| e.changed || e.said.starts_with(CATCHING_UP)) {
-            if logged(app).map_err(failed)? > top {
-                e.said = format!("{MIGRATED}。");
+        // Only a conflict (`settle`) or the catching-up refusal can be the migrations' doing; a held row's words
+        // stand alone. A conflict keeps its words, naming the record, with the way out after them; the catching-up
+        // words go, so that a schedule does not wait again and again for lines that are the release's own.
+        let catching_up = e.said.starts_with(CATCHING_UP);
+        if let Some(top) = mine_after.filter(|_| e.settle || catching_up) {
+            if logged(app).is_ok_and(|n| n > top) {
+                e.said = match catching_up {
+                    true => format!("{MIGRATED}。"),
+                    false => format!("{}{MIGRATED}。", e.said),
+                };
             }
         }
         return Err(e);

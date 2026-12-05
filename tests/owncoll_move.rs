@@ -1907,6 +1907,65 @@ fn a_release_whose_migration_writes_a_row_it_also_publishes_is_refused_in_its_ow
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A release with a migration that changes another row and the record of a row held there (another program made it
+/// what cannot go live): refused in the held row's own words, which name the way out, and not in the migration's
+/// (`moved::MIGRATED`): publishing the migration alone first would not help it. Nothing changed on either side.
+#[test]
+fn a_release_with_a_migration_and_a_held_rows_record_is_refused_in_the_held_rows_words() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let (one, two) = (id_of(&app, "后台一"), id_of(&app, "后台二"));
+    app_db(&dir).execute("UPDATE notes SET tags = '[\"丙\"]' WHERE id = ?1", [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app), [one]);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-two.sql", "content": format!("UPDATE notes SET stars = 1 WHERE id = {two};"), "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 9}, "note": "t"}));
+    let before = both(&app, &dir);
+    let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "迁移和扣着的记录"})).unwrap_err();
+    assert!(e.contains("放不到网站上") && e.contains("先在那边把它改好") && !e.contains(moved::MIGRATED), "{e}");
+    assert_eq!(both(&app, &dir), before);
+    assert_eq!(held_ids(&app), [one]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A release whose migration changes rows of a collection's table, none of them a record the release publishes, and
+/// fewer than `moved::CARRY`: it goes through and copies those rows itself; both sides alike, `own_seen` at the log's
+/// top. Then one whose migration gives a row a value that cannot go live: that row is held and listed, the record
+/// and the rest live, the release through.
+#[test]
+fn a_release_whose_migration_changes_other_rows_goes_through_and_copies_them() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let (one, two, mine) = (id_of(&app, "后台一"), id_of(&app, "后台二"), id_of(&app, "会员的"));
+    let line = |id: i64, stars: i64| format!("{id}|'{}'|{stars}|", ["后台一", "后台二", "会员的"][[one, two, mine].iter().position(|i| *i == id).unwrap()]);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-stars.sql", "content": format!("UPDATE notes SET stars = 3 WHERE id <> {one};"), "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 9}, "note": "t"}));
+    ok(&app, &builder(), "publish", json!({"note": "迁移和别的记录"}));
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    for l in [line(one, 9), line(two, 3), line(mine, 3)] {
+        assert!(here.iter().any(|h| h.starts_with(&l)), "{l}: {here:?}");
+    }
+    let top: i64 = app_db(&dir).query_row("SELECT max(n) FROM _hc_changes", [], |r| r.get(0)).unwrap();
+    assert_eq!(setting(&app, "own_seen"), Some(top.to_string()));
+    assert!(held_ids(&app).is_empty());
+
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/002-tags.sql", "content": format!("UPDATE notes SET tags = '[\"丙\"]', stars = 4 WHERE id = {two};"), "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 8}, "note": "t"}));
+    ok(&app, &builder(), "publish", json!({"note": "迁移放不上的行和别的记录"}));
+    assert_eq!(held_ids(&app), [two]);
+    let (here, there) = both(&app, &dir);
+    let not_two = |v: Vec<String>| v.into_iter().filter(|l| !l.starts_with(&format!("{two}|"))).collect::<Vec<_>>();
+    assert_eq!(not_two(here.clone()), not_two(there.clone()));
+    assert!(here.iter().any(|h| h.starts_with(&line(one, 8))) && here.iter().any(|h| h.starts_with(&line(two, 3))), "{here:?}");
+    assert!(there.iter().any(|h| h.starts_with(&line(two, 4))), "{there:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The fifth read's Major: a migration that touches a row another program changed there since the last catch-up, in
 /// the same release as that row's record, with nothing reading the system between: the release is refused in its own
 /// words and the other program's change is kept, on both sides; the migration alone, a catch-up and the record then
@@ -1927,7 +1986,8 @@ fn a_release_whose_migration_touches_a_row_another_program_changed_keeps_that_ch
     // Refused in the release's own words; nothing changed there but by the other program, whose write is live here
     // now (the refusal's catch-up), the draft still a draft.
     let e = published.unwrap_err();
-    assert!(e.contains(moved::MIGRATED), "{e}");
+    // The conflict's own words, naming the record, and the way out after them.
+    assert!(e.contains(&format!("记录 {seven} 刚刚在系统自己的数据库里被别的程序改过")) && e.contains(moved::MIGRATED), "{e}");
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE stars = 2"), 0);
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
