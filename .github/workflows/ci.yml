@@ -6,7 +6,13 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # The runner's disk does not hold every test program with full debug info: line numbers are kept, the rest is not.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: "0"
     steps:
+      - name: Room on the runner's disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
