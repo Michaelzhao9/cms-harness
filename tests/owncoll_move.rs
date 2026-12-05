@@ -604,8 +604,34 @@ async fn an_end_move_and_a_take_out_are_refused_while_the_content_is_in_its_own_
     assert_eq!(tasks("staff"), 1);
 }
 
+/// The live page, asked every `FRESH` as visitors do, until it has `text` (the catch-up runs in the background,
+/// `System::catch_up_soon`), 3 s at most: the page then.
+async fn page_soon(app: &Shared, text: &str) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let page = get_text(app, "/").await;
+        if page.contains(text) || std::time::Instant::now() > until {
+            return page;
+        }
+        tokio::time::sleep(cms_harness::cache::FRESH).await;
+    }
+}
+
+/// A reader asked every `FRESH`, as requests do, until both sides read alike, 3 s at most: what they then read.
+async fn alike_soon(app: &Shared, dir: &Path) -> (Vec<String>, Vec<String>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        drop(app.site().read());
+        let (here, there) = both(app, dir);
+        if here == there || std::time::Instant::now() > until {
+            return (here, there);
+        }
+        tokio::time::sleep(cms_harness::cache::FRESH).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_programs_write_is_on_the_live_site_within_fresh_without_a_write_here_or_a_start() {
+async fn another_programs_write_is_on_the_live_site_shortly_without_a_write_here_or_a_start() {
     let dir = dir();
     let (app, _) = site(&dir);
     ok(&app, &builder(), "write_site_file", json!({"path": "index.html", "content": "{% for n in collection('notes') %}{{ n.title }};{% endfor %}", "note": "x"}));
@@ -615,8 +641,7 @@ async fn another_programs_write_is_on_the_live_site_within_fresh_without_a_write
     // The sqlite3 tool, as a person or another program would write there.
     let out = std::process::Command::new("sqlite3").arg(dir.join("systems/site/app.db")).arg("UPDATE notes SET title = '外面改的' WHERE title = '后台一';").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    tokio::time::sleep(cms_harness::cache::FRESH * 2).await;
-    let page = get_text(&app, "/").await;
+    let page = page_soon(&app, "外面改的;").await;
     assert!(page.contains("外面改的;") && !page.contains("后台一;"), "{page}");
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
@@ -701,13 +726,11 @@ async fn its_own_database_lists_the_collections_apart_a_script_writes_their_rows
     assert_eq!(names("collections"), ["notes"], "{d}");
     assert!(!names("tables").iter().any(|t| t == "notes" || t == "_collections"), "{d}");
 
-    // A script's sql writes a collection's rows: logged there, and here within FRESH.
+    // A script's sql writes a collection's rows: logged there, and here shortly.
     let (status, _, body) = get(&app, "/api/star", None).await;
     assert_eq!(status.as_u16(), 200, "{body}");
     assert!(body.to_string().contains("\"stars\":8"), "{body}");
-    tokio::time::sleep(cms_harness::cache::FRESH * 2).await;
-    drop(sys.read());
-    let (here, there) = both(&app, &dir);
+    let (here, there) = alike_soon(&app, &dir).await;
     assert_eq!(here, there);
     assert!(here.iter().any(|l| l.contains("|'后台一'|8|")), "{here:?}");
 
@@ -958,5 +981,48 @@ fn rows_another_program_replaces_through_a_unique_field_are_gone_here_too() {
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there, "a row taken away by REPLACE is still live here");
     assert_eq!(here.len(), 4, "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another program changes a record there, then holds the system's write lock for 3 s: a visitor's page and a draft
+/// saved in the back office each answer meanwhile without waiting for that lock (the catch-up waits for it in the
+/// background, briefly, and tries again), and the change is live shortly after the lock is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_lock_another_program_holds_there_stalls_no_read_or_write_here() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "write_site_file", json!({"path": "index.html", "content": "{% for n in collection('notes') %}{{ n.title }};{% endfor %}", "note": "x"}));
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let one: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    let held = std::time::Duration::from_secs(3);
+    let holder = std::thread::spawn({
+        let dir = dir.clone();
+        move || {
+            let c = app_db(&dir);
+            c.execute_batch("UPDATE notes SET title = '外面改的' WHERE title = '后台二'; BEGIN IMMEDIATE;").unwrap();
+            std::thread::sleep(held);
+            c.execute_batch("COMMIT").unwrap();
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (started, mut slowest, mut stars) = (std::time::Instant::now(), std::time::Duration::ZERO, 0);
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        let t = std::time::Instant::now();
+        let page = get_text(&app, "/").await;
+        assert!(page.contains("后台一;"), "{page}");
+        slowest = slowest.max(t.elapsed());
+        stars += 1;
+        let t = std::time::Instant::now();
+        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": stars}, "note": "x"}));
+        slowest = slowest.max(t.elapsed());
+        tokio::time::sleep(cms_harness::cache::FRESH).await;
+    }
+    assert!(slowest < std::time::Duration::from_millis(500), "a read or a draft waited {slowest:?} for the lock another program holds");
+    holder.join().unwrap();
+    let page = page_soon(&app, "外面改的;").await;
+    assert!(page.contains("外面改的;") && !page.contains("后台二;"), "not live shortly after the lock was let go: {page}");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
 }

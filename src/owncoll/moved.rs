@@ -44,6 +44,10 @@ pub const TOP_ID: i64 = 9_007_199_254_740_991;
 const WAIT: Duration = Duration::from_secs(2);
 /// How long a move, a move back or a start waits for it.
 const LONG: Duration = Duration::from_secs(60);
+/// How long a catch-up in the background waits for it (`settle_soon`), holding the harness's writer meanwhile.
+// ponytail: while another program holds that lock, a try every `FRESH` holds the writer up to this long; look
+// whether the lock is free first (on the kept connection) if that shows in the writes.
+const SHORT: Duration = Duration::from_millis(20);
 
 /// data.db's half, made at the move and taken away at the move back: the outbox, and the records the system's
 /// database has that data.db could not take (an id another collection's record has here). Plain SQL, so a previous
@@ -358,13 +362,24 @@ pub fn replay(app: &crate::App, sys: &crate::System) -> Result<(), String> {
 }
 
 /// Whether the system's database has a change data.db has not looked at (`own_seen`): another program's write, or a
-/// stop between the two commits. Asked by a reader (`System::look_outside`): false when the content is in data.db,
+/// stop between the two commits. Asked by a reader (`System::look_outside`) on `kept`, a connection kept for it from
+/// one look to the next (opened when there is none, dropped when it fails): false when the content is in data.db,
 /// and when it cannot tell.
-pub fn behind(data: &Connection) -> bool {
+pub fn behind(data: &Connection, kept: &mut Option<Box<dyn Driver>>) -> bool {
     let Ok(Some((home, name))) = located(data) else { return false };
     let seen: i64 = setting(data, SEEN).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let top = open(&home, &name, crate::cache::FRESH).and_then(|mut app| app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(said));
-    top.is_ok_and(|(top, _)| top[0]["n"].as_i64().unwrap_or(0) > seen)
+    if kept.is_none() {
+        *kept = open(&home, &name, crate::cache::FRESH).ok();
+    }
+    let Some(app) = kept.as_mut() else { return false };
+    app.stop_at(Some(Instant::now() + crate::cache::FRESH));
+    match app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All) {
+        Ok((top, _)) => top[0]["n"].as_i64().unwrap_or(0) > seen,
+        Err(_) => {
+            *kept = None;
+            false
+        }
+    }
 }
 
 /// At start: what the system's own database has that data.db lacks is copied in, and what data.db's outbox still
@@ -385,11 +400,29 @@ pub fn settle(data: &Connection) {
     }
 }
 
+/// `settle` on a thread of its own (`System::catch_up_soon`): the system's write lock waited for `SHORT` at most.
+/// Whether data.db caught up. Not when another program holds that lock: then it is tried again later, and only
+/// another failure is said in the log.
+pub fn settle_soon(data: &Connection) -> bool {
+    match caught_up(data, SHORT) {
+        Ok(()) => true,
+        Err(e) => {
+            if !e.contains("占着写") {
+                eprintln!("{} {e}", crate::appdata::utc_now());
+            }
+            false
+        }
+    }
+}
+
+/// data.db caught up with the system's database, whose write lock is waited for `wait` at most; the copy itself has
+/// `LONG`.
 fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
     let Some((home, name)) = located(data)? else { return Ok(()) };
     let mut app = open(&home, &name, wait)?;
     let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
     app.begin(Begin::Write).map_err(said)?;
+    app.stop_at(Some(Instant::now() + LONG));
     if let Err(e) = exchange(data, &mut *app, Both::Theirs, true) {
         app.rollback();
         return Err(e.said);

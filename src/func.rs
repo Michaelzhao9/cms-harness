@@ -2075,11 +2075,11 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                     true => format!("{}。{OWN_KEPT}", e.said),
                     false => e.said.clone(),
                 });
-                // In a batch the writer's transaction is still open: then it is settled when the writer is next
-                // handed out with none open.
+                // In a batch the writer's transaction is still open: then it is settled in the background, once the
+                // batch has let the writer go (`System::catch_up_soon`).
                 if e.changed {
                     match at.in_transaction() {
-                        true => sys.own_behind.store(true, std::sync::atomic::Ordering::Relaxed),
+                        true => sys.catch_up_soon(),
                         false => crate::owncoll::moved::settle(at),
                     }
                 }
