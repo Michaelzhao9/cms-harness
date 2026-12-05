@@ -1683,3 +1683,39 @@ fn a_move_whose_rows_do_not_read_back_equal_names_the_record_and_the_field() {
     assert!(refused.contains(&format!("记录 {one} 的 stars")), "{refused}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// More changes there than a write here copies in itself (`moved::CARRY`): a visitor's save and a release are refused
+/// at once in words of their own, nothing copied; the next look (a read) has the catch-up in the background copy
+/// them all, and the writes then go through.
+#[test]
+fn a_write_with_more_changes_there_than_it_carries_is_refused_at_once_and_the_background_catch_up_copies_them() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let seen = setting(&app, "own_seen");
+    let many = moved::CARRY as i64 + 1;
+    app_db(&dir)
+        .execute_batch(&format!("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {many}) INSERT INTO notes(title, stars) SELECT '外面 ' || i, 1 FROM c"))
+        .unwrap();
+    let outside = "SELECT count(*) FROM records WHERE collection = 'notes' AND json_extract(published, '$.title') LIKE '外面 %'";
+    let one = id_of(&app, "会员的");
+    let (refusal, e) = access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap_err();
+    assert!(matches!(refusal, Refusal::Broken) && e.contains(moved::CATCHING_UP), "{e}");
+    ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "草稿"}, "note": "x"}));
+    let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+    assert!(e.contains(moved::CATCHING_UP), "{e}");
+    assert_eq!(setting(&app, "own_seen"), seen);
+    assert_eq!(count(&app.conn(), outside), 0);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while count(&app.conn(), outside) < many && std::time::Instant::now() < until {
+        drop(sys.read());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(count(&app.conn(), outside), many, "the background catch-up did not copy them");
+    access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap();
+    publish_all(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}

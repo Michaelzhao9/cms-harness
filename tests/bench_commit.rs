@@ -327,9 +327,9 @@ async fn a_move_of_many_rows_and_the_writes_meanwhile() {
 
 /// A catch-up of many changes another program made in a moved system's database (`HC_BENCH_CHANGES`, 10,000 by
 /// default: that many rows changed there, one line of the log each). First a visitor's write that comes before any
-/// catch-up, carrying the copy in its own push; then the catch-up on the writer, as the server's background one
-/// runs (`catch_up_soon`), with a visitor's write sent every 100 ms meanwhile: how long each took, what each write
-/// got. Run alone: `cargo test --release --test bench_commit a_catch_up_of_many -- --ignored --nocapture`.
+/// catch-up: it carries the copy in its own push up to `moved::CARRY` changes, and is refused at once past that; then
+/// the catch-up on the writer, with no time limit as the server's background one (`catch_up_soon`), with a visitor's
+/// write sent every 100 ms meanwhile: how long each took, what each write got. Run alone: `cargo test --release --test bench_commit a_catch_up_of_many -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement, run by hand in release mode"]
 async fn a_catch_up_of_many_changes_and_the_writes_meanwhile() {
@@ -380,7 +380,7 @@ async fn a_catch_up_of_many_changes_and_the_writes_meanwhile() {
     println!("{} {}: {changes} rows changed there", std::env::consts::OS, std::env::consts::ARCH);
     outside("!");
     let (first, _) = write(0).await;
-    println!("  a write before any catch-up, carrying the copy: {first}; {} of {changes} copied", copied("!"));
+    println!("  a write before any catch-up: {first}; {} of {changes} copied", copied("!"));
     outside("?");
     let started = Instant::now();
     let job = tokio::task::spawn_blocking(move || {

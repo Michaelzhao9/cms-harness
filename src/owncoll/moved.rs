@@ -42,8 +42,15 @@ pub const TOP_ID: i64 = 1 << 52;
 /// How long a write waits for the system's database (another program writing there) before it gives up: below
 /// data.db's own wait for another process (5 s), so the writes queued behind this one do not time out because of it.
 const WAIT: Duration = Duration::from_secs(2);
-/// How long a move, a move back or a start waits for it.
+/// How long a move, a move back or a start waits for it; a move and a move back have it for the whole of their work.
 const LONG: Duration = Duration::from_secs(60);
+/// The most changes another program made in the system's database (lines of its log past `own_seen`) that a write
+/// here copies in itself (`exchange`): about 77 µs each, so under half a second. With more it is refused at once in
+/// words of its own (`CATCHING_UP`), and the catch-up in the background (`System::catch_up_soon`, asked by the next
+/// look: a read, or the server's tick) copies them all, with no time limit, holding the harness's writer meanwhile.
+pub const CARRY: usize = 5_000;
+/// What a write refused for that says (a visitor is answered 503).
+pub const CATCHING_UP: &str = "网站正在追上别的程序在系统自己数据库里做的改动，这次没有写进去：请稍后再试";
 /// How long a catch-up in the background waits for it (`settle_soon`), holding the harness's writer meanwhile.
 // ponytail: while another program holds that lock, a try every `FRESH` holds the writer up to this long; look
 // whether the lock is free first (on the kept connection) if that shows in the writes.
@@ -407,7 +414,7 @@ pub fn behind(data: &Connection, kept: &mut Option<Box<dyn Driver>>) -> bool {
 /// holds (a writer that did not push, a previous program after a fallback) is written there, late. A record both
 /// changed keeps the system's, and data.db's becomes its draft.
 pub fn catch_up(sys: &crate::System) -> Result<(), String> {
-    caught_up(&sys.conn(), LONG)
+    caught_up(&sys.conn(), LONG, None)
 }
 
 /// A write here refused for a conflict (`push`), once it is undone: caught up as at start, so that a try again
@@ -415,7 +422,7 @@ pub fn catch_up(sys: &crate::System) -> Result<(), String> {
 /// (a writer that did not push) do not refuse every write after them.
 pub fn settle(data: &Connection) {
     if !data.in_transaction() {
-        if let Err(e) = caught_up(data, WAIT) {
+        if let Err(e) = caught_up(data, WAIT, Some(LONG)) {
             eprintln!("{} {e}", crate::appdata::utc_now());
         }
     }
@@ -425,7 +432,7 @@ pub fn settle(data: &Connection) {
 /// Whether data.db caught up. Not when another program holds that lock: then it is tried again later, and only
 /// another failure is said in the log.
 pub fn settle_soon(data: &Connection) -> bool {
-    match caught_up(data, SHORT) {
+    match caught_up(data, SHORT, None) {
         Ok(()) => true,
         Err(e) => {
             if !e.contains("占着写") {
@@ -437,13 +444,13 @@ pub fn settle_soon(data: &Connection) -> bool {
 }
 
 /// data.db caught up with the system's database, whose write lock is waited for `wait` at most; the copy itself has
-/// `LONG`.
-fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
+/// `copy`, none for the harness's own (a start, the background one): as long as the log is.
+fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Result<(), String> {
     let Some((home, name)) = located(data)? else { return Ok(()) };
     let mut app = open(&home, &name, wait)?;
     let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
     app.begin(Begin::Write).map_err(said)?;
-    app.stop_at(Some(Instant::now() + LONG));
+    app.stop_at(copy.map(|copy| Instant::now() + copy));
     if let Err(e) = exchange(data, &mut *app, Both::Theirs) {
         app.rollback();
         return Err(e.said);
@@ -468,6 +475,9 @@ enum Both {
 fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), NotPushed> {
     let fail = |e: String| failed(e);
     let seen: i64 = setting(data, SEEN).map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0);
+    if both == Both::Refuse && !few(app, &format!("SELECT n FROM _hc_changes WHERE n > ? ORDER BY n LIMIT 1 OFFSET {CARRY}"), &[json!(seen)]).map_err(fail)?.is_empty() {
+        return Err(failed(format!("{CATCHING_UP}。")));
+    }
     let defs = moved_defs(app).map_err(fail)?;
     let rows = every(app, "SELECT n, tbl, id FROM _hc_changes WHERE n >= ? ORDER BY n", "n", seen.saturating_add(1)).map_err(fail)?;
     let mut last = rows.last().and_then(|r| r["n"].as_i64()).unwrap_or(seen);

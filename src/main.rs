@@ -527,6 +527,9 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
                             eprintln!("系统“{}”清理变化记录出错：{e}", sys.name);
                         }
                         sys.settle_when_due();
+                        // A look whether another program wrote in the system's own database (`System::read`), which
+                        // has data.db catch up in the background, for a site no one reads: its writes wait for that.
+                        drop(sys.read());
                         // The system's writer first, then the ledger (`App::ledger`).
                         let conn = sys.conn();
                         if let Err(e) = cms_harness::schedule::run_due(&a.ledger().read(), &conn) {
