@@ -679,3 +679,53 @@ fn a_move_back_whose_rows_do_not_read_back_equal_is_refused_on_the_copies_and_no
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name = 'notes'"), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_own_database_lists_the_collections_apart_a_script_writes_their_rows_and_no_one_changes_their_tables_or_definitions() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    for (name, content) in [
+        ("star", "export default function () { sql.run('UPDATE notes SET stars = ? WHERE title = ?', [8, '后台一']); return sql('SELECT title, stars FROM notes ORDER BY id') }"),
+        ("defs", "export default function () { sql.run(\"UPDATE _collections SET definition = '{}'\"); return {} }"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/_fn/{name}.js"), "content": content, "note": "t"}));
+    }
+    write_routes(&app, "site", &json!([{"method": "GET", "path": "/api/star", "fn": "star"}, {"method": "GET", "path": "/api/defs", "fn": "defs"}]).to_string());
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+
+    // What the system's database holds, as the AI is told: the collections apart from its own tables.
+    let d = ok(&app, &reader(), "app_data", json!({}));
+    let names = |k: &str| d[k].as_array().into_iter().flatten().map(|t| t["table"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    assert_eq!(names("collections"), ["notes"], "{d}");
+    assert!(!names("tables").iter().any(|t| t == "notes" || t == "_collections"), "{d}");
+
+    // A script's sql writes a collection's rows: logged there, and here within FRESH.
+    let (status, _, body) = get(&app, "/api/star", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert!(body.to_string().contains("\"stars\":8"), "{body}");
+    tokio::time::sleep(cms_harness::cache::FRESH * 2).await;
+    drop(sys.read());
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.contains("|'后台一'|8|")), "{here:?}");
+
+    // The definitions: refused to a script and to the sqlite3 tool.
+    let (status, _, body) = get(&app, "/api/defs", None).await;
+    assert_eq!(status.as_u16(), 500, "{body}");
+    let line = cms_harness::func::log(&app.conn(), None, 1).unwrap();
+    assert!(line.to_string().contains("不能改"), "{line:?}");
+    let out = std::process::Command::new("sqlite3").arg(dir.join("systems/site/app.db")).arg("DELETE FROM _collections;").output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("不能改"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM _collections WHERE definition <> '{}'"), 1);
+
+    // A migration that changes a collection's table is refused, and the release with it.
+    let before = both(&app, &dir);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-more.sql", "content": "ALTER TABLE notes ADD COLUMN more TEXT;", "note": "t"}));
+    let e = err(&app, &builder(), "publish", json!({"note": "n"}));
+    assert!(e.contains("改了集合的表 notes"), "{e}");
+    assert_eq!(both(&app, &dir), before);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM pragma_table_info('notes') WHERE name = 'more'"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

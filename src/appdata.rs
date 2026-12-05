@@ -905,6 +905,14 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
     if let Some(first) = pending.first().and_then(|(name, _)| late(name)) {
         return Err(first);
     }
+    // A system whose content lives here (`owncoll::moved`): its collections' tables change only with their
+    // definitions, which the harness makes.
+    let names: Vec<String> = before.iter().map(|(t, _, _)| t.clone()).collect();
+    let mut held = crate::owncoll::moved::collection_tables(app, &names);
+    if !held.is_empty() {
+        held.push("_collections".into());
+    }
+    let columns = |of: &[(String, Vec<String>, i64)], t: &str| of.iter().find(|(n, _, _)| n == t).map(|(_, c, _)| c.clone());
     let kept_as_made = (!app.transactional_ddl()).then(|| app.kind());
     for (name, text) in pending {
         let at = json!(now("%Y-%m-%d %H:%M:%S"));
@@ -949,6 +957,9 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
         // A count the end cut short reads as no rows: not said as rows lost.
         if let Some(e) = cut {
             return Err(e);
+        }
+        if let Some(t) = held.iter().find(|t| columns(&before, t) != columns(&after, t)) {
+            return Err(format!("迁移 {name} 改了集合的表 {t}：这个系统的内容在它自己的数据库里，集合的表只跟着集合的定义变，迁移不能改它；没有做"));
         }
         let (did, lost) = told(text, &before, &after);
         out.push(Change { name: name.clone(), did, lost });
@@ -1427,8 +1438,10 @@ pub fn describe(app: &Connection) -> Result<Value, String> {
 /// The tables of `app` (its own, not the migrations' record) and their columns, and which kind of database it is
 /// (its migrations are written in its own SQL), for the AI and the back office.
 pub fn describe_in(app: &mut dyn Driver) -> Result<Value, String> {
-    let mut out = vec![];
-    for (t, columns) in app.tables().map_err(|e| e.said)? {
+    let (mut out, mut collections) = (vec![], vec![]);
+    let tables = app.tables().map_err(|e| e.said)?;
+    let held = crate::owncoll::moved::collection_tables(app, &tables.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>());
+    for (t, columns) in tables.into_iter().filter(|(t, _)| t != "_collections" || held.is_empty()) {
         let rows = count(app, &t);
         // Each column's type as the database names it, and the kind of field it reads as in `forms.json`
         // (`appforms::kind_of`; `binary`: shown as its size, never changed by hand).
@@ -1439,11 +1452,20 @@ pub fn describe_in(app: &mut dyn Driver) -> Result<Value, String> {
         key.sort_by_key(|c| c.key);
         let key: Vec<&str> = key.iter().map(|c| c.name.as_str()).collect();
         let generated: Vec<&str> = typed.iter().filter(|c| c.generated).map(|c| c.name.as_str()).collect();
-        out.push(json!({ "table": t, "columns": columns, "rows": rows, "types": types, "kinds": kinds, "key": key, "generated": generated }));
+        let entry = json!({ "table": t, "columns": columns, "rows": rows, "types": types, "kinds": kinds, "key": key, "generated": generated });
+        match held.contains(&t) {
+            true => collections.push(entry),
+            false => out.push(entry),
+        }
     }
     let (applied, _) = app.run("SELECT name FROM _hc_migrations WHERE sha IS NULL OR sha <> ? ORDER BY name", &[json!(STARTED)], Want::All).map_err(|e| e.said)?;
     let applied: Vec<Value> = applied.as_array().into_iter().flatten().map(|r| r["name"].clone()).collect();
-    Ok(json!({ "database": app.kind(), "tables": out, "migrations": applied }))
+    let mut said = json!({ "database": app.kind(), "tables": out, "migrations": applied });
+    if !collections.is_empty() {
+        said["collections"] = json!(collections);
+        said["collections_note"] = json!("collections 里的表是这个系统各个集合的线上内容（内容在系统自己的数据库里）：sql 可以读写它们的行，写了的 harness 会抄回去；表的结构只跟着集合的定义变，迁移不能改，_collections 谁都不能改。");
+    }
+    Ok(said)
 }
 
 /// The interface description: what the front end may call. Leaves with a system taken out.

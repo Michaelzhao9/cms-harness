@@ -73,6 +73,23 @@ CREATE INDEX _hc_changes_id ON _hc_changes(id);
 CREATE TABLE _hc_releases( -- CMS Harness: each environment's last release that wrote here, published again at its start if it did not finish.
   harness TEXT PRIMARY KEY, token TEXT NOT NULL, actor TEXT NOT NULL, note TEXT NOT NULL, targets TEXT NOT NULL, fingerprint TEXT NOT NULL);";
 
+/// The collections' definitions in the system's database are the harness's, made by the move: no one writes them,
+/// whatever program it is. Gone with the table at the move back.
+const DEFS_FIXED: &str = "
+CREATE TRIGGER _hc_collections_in BEFORE INSERT ON _collections BEGIN SELECT RAISE(ABORT, '_collections 是 harness 搬内容时记下的集合定义，不能改'); END;
+CREATE TRIGGER _hc_collections_up BEFORE UPDATE ON _collections BEGIN SELECT RAISE(ABORT, '_collections 是 harness 搬内容时记下的集合定义，不能改'); END;
+CREATE TRIGGER _hc_collections_out BEFORE DELETE ON _collections BEGIN SELECT RAISE(ABORT, '_collections 是 harness 搬内容时记下的集合定义，不能改'); END;";
+
+/// The tables that hold a system's collections while its content lives in its database (`_collections` names them),
+/// of the tables `tables` it has (`Driver::tables`): none when it has no `_collections`.
+pub fn collection_tables(app: &mut dyn Driver, tables: &[String]) -> Vec<String> {
+    if !tables.iter().any(|t| t == "_collections") {
+        return vec![];
+    }
+    let rows = app.run("SELECT name FROM _collections", &[], Want::All).map(|(rows, _)| rows).unwrap_or_default();
+    rows.as_array().into_iter().flatten().filter_map(|r| r["name"].as_str().map(String::from)).collect()
+}
+
 /// Why a write was not kept: the system's database changed the same record meanwhile (`changed`), or could not
 /// take it.
 #[derive(Debug)]
@@ -581,6 +598,7 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
                 return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样：没有搬。"));
             }
         }
+        app.batch(DEFS_FIXED).map_err(said)?;
         if !repeats.is_empty() {
             return Err(format!("唯一的字段里有重复的值，搬进去以后数据库会拒绝它们：{}。先改掉重复的再搬。", repeats.join("；")));
         }
