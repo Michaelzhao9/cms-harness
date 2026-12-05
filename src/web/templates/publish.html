@@ -21,6 +21,10 @@
 <form method="post" action="/admin/requests/{{ r.id }}/approve"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ "同意发布"|t }}</button></form>
 <form method="post" action="/admin/requests/{{ r.id }}/decline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "不要"|t }}</button></form></div>
 {% endfor %}</section>{% endif %}
+{% if held %}<section class="review" aria-labelledby="held-h"><h2 id="held-h">{{ "系统自己数据库里没有放到网站上的记录"|t }}</h2>
+<p class="small">{{ "别的程序写进系统自己数据库的这些记录不合集合的要求，网站上还是原来的样子。在那边改好以后，它们会自己上线。"|t }}</p>
+<ul class="went">{% for h in held %}<li><span class="kind">{{ h.collection }}</span><span class="grow">{{ h.why }}</span><code>{{ h.id }}</code></li>{% endfor %}</ul>
+</section>{% endif %}
 <form class="review" method="post" action="/admin/publish" aria-labelledby="pub-h">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <h1 id="pub-h">{{ "发布前看一遍"|t }}</h1>

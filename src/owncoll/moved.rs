@@ -54,7 +54,7 @@ const SHORT: Duration = Duration::from_millis(20);
 /// program that runs on data.db after a fallback fills the outbox too.
 const OUTBOX: &str = "
 CREATE TABLE IF NOT EXISTS own_out(id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS own_held(tbl TEXT NOT NULL, id INTEGER NOT NULL, PRIMARY KEY(tbl, id));
+CREATE TABLE IF NOT EXISTS own_held(tbl TEXT NOT NULL, id INTEGER NOT NULL, why TEXT NOT NULL DEFAULT '', PRIMARY KEY(tbl, id));
 CREATE TRIGGER IF NOT EXISTS own_out_new AFTER INSERT ON records WHEN new.published IS NOT NULL BEGIN
   INSERT INTO own_out(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM own_out WHERE id = new.id);
 END;
@@ -143,7 +143,7 @@ fn log_triggers(def: &CollectionDef) -> String {
   UPDATE {t} SET _updated_at = datetime('now') WHERE id = new.id AND new._updated_at IS NULL;
   DELETE FROM _hc_changes WHERE tbl = {lit} AND id = new.id;
   INSERT INTO _hc_changes(tbl, id) VALUES ({lit}, new.id);
-  UPDATE sqlite_sequence SET seq = new.id WHERE seq < new.id AND name IN (SELECT name FROM _collections);
+  UPDATE sqlite_sequence SET seq = new.id WHERE seq < new.id AND new.id <= {TOP_ID} AND name IN (SELECT name FROM _collections);
 END;
 CREATE TRIGGER {upd} AFTER UPDATE ON {t} BEGIN
   DELETE FROM _hc_changes WHERE tbl = {lit} AND id IN (old.id, new.id);
@@ -470,17 +470,31 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, push: bool) -> 
     }
     let mut copied = HashSet::new();
     for (tbl, id) in &theirs {
-        if !copied.insert(*id) {
+        if !copied.insert((tbl.clone(), *id)) {
             continue;
         }
         let Some(def) = defs.get(tbl) else { continue };
-        let (rows, _) = app.run(&format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(tbl)), &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
-        let row = rows.as_array().and_then(|r| r.first()).map(|r| columns(def).iter().map(|c| r[*c].clone()).collect::<Vec<_>>());
+        let row = row_of(app, def, *id)?;
         copy_in(data, def, *id, row.as_deref()).map_err(fail)?;
+    }
+    // Rows held back are looked at again, those just held too: one put right there since, or whose relation names a
+    // record that is live now (one copied above, after it), goes live; one gone there is held no longer. Not one
+    // this write changes (it goes there below).
+    let held: Vec<(String, i64)> = {
+        let mut st = data.prepare("SELECT tbl, id FROM own_held ORDER BY tbl, id").map_err(|e| failed(db(e)))?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))?
+    };
+    for (tbl, id) in held.into_iter().filter(|h| !out.contains(&h.1)) {
+        match defs.get(&tbl) {
+            Some(def) => copy_in(data, def, id, row_of(app, def, id)?.as_deref()).map_err(fail)?,
+            None => drop(data.execute("DELETE FROM own_held WHERE tbl = ?1 AND id = ?2", params![tbl, id]).map_err(|e| failed(db(e)))?),
+        }
     }
     if push {
         for id in &out {
             write_out(data, app, &defs, *id)?;
+            // What it held back of the same record is now what data.db has.
+            data.execute("DELETE FROM own_held WHERE id = ?1 AND tbl = (SELECT collection FROM records WHERE id = ?1)", [id]).map_err(|e| failed(db(e)))?;
         }
         // Every collection table's next id past every id data.db has given.
         let top: i64 = data
@@ -492,6 +506,12 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, push: bool) -> 
     data.execute("DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
     let (top, _) = app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(|e| failed(said(e)))?;
     set(data, SEEN, &top[0]["n"].as_i64().unwrap_or(0).to_string()).map_err(fail)
+}
+
+/// Row `id` of `def`'s table there, in `columns` order; `None` when there is none.
+fn row_of(app: &mut dyn Driver, def: &CollectionDef, id: i64) -> Result<Option<Vec<Value>>, NotPushed> {
+    let (rows, _) = app.run(&format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(&def.name)), &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
+    Ok(rows.as_array().and_then(|r| r.first()).map(|r| columns(def).iter().map(|c| r[*c].clone()).collect()))
 }
 
 /// The definitions of the collections the system's database holds, by name.
@@ -568,24 +588,26 @@ fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, Co
 /// Copies record `id` of `def`'s collection as the system's database has it (`row`, in `columns` order; `None`:
 /// gone there) into data.db. The fields and `_i18n` / `_page` go into the live copy over what it had, so keys the
 /// definition no longer declares stay; a row equal to what data.db has is left alone. A row whose id another
-/// collection's record has here is held back (`own_held`).
+/// collection's record has here, or that cannot go live as it is (`unfit`), is held back (`own_held`, listed on the
+/// publish page): what data.db had of it stays live.
 fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]>) -> Result<(), String> {
     let here: Option<(String, Option<String>)> = data.query_row("SELECT collection, published FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db)?;
-    if here.as_ref().is_some_and(|(c, _)| *c != def.name) {
-        eprintln!("{} 系统自己的数据库里集合 {} 的记录 {id}：这里编号 {id} 是别的集合的记录，没有抄过来。", crate::appdata::utc_now(), def.name);
-        return data.execute("INSERT OR IGNORE INTO own_held(tbl, id) VALUES (?1, ?2)", params![def.name, id]).map(drop).map_err(db);
-    }
     let Some(row) = row else {
-        if here.as_ref().is_some_and(|(_, p)| p.is_some()) {
+        unhold(data, def, id)?;
+        // Only this collection's record leaves the site: a row with the id of another's was held, never live.
+        if here.as_ref().is_some_and(|(c, p)| *c == def.name && p.is_some()) {
             data.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
             crate::media::note_uses(data, id, None)?;
         }
         return Ok(());
     };
+    if here.as_ref().is_some_and(|(c, _)| *c != def.name) {
+        return hold(data, def, id, &format!("这里编号 {id} 是别的集合的记录"));
+    }
     let theirs = record(def, row);
     let mine = live(data, "id = ?1", crate::db::Value::Integer(id))?.pop();
     if mine.as_ref().is_some_and(|(_, m)| record(def, &cells(def, m)) == theirs) {
-        return Ok(());
+        return unhold(data, def, id);
     }
     let mut doc = match here.and_then(|(_, p)| p).and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
         Some(Value::Object(o)) => o,
@@ -603,7 +625,11 @@ fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]
             None => drop(doc.remove(k)),
         }
     }
-    let text = Value::Object(doc).to_string();
+    let doc = Value::Object(doc);
+    if let Some(why) = unfit(data, def, id, &doc, &theirs, mine.as_ref().map(|(_, m)| m)) {
+        return hold(data, def, id, &why);
+    }
+    let text = doc.to_string();
     let (owner, slug, at, updated) = (theirs["_owner"].as_i64(), theirs["_slug"].as_str(), theirs["_submitted_at"].as_str(), theirs["_updated_at"].as_str());
     data.execute(
         "INSERT INTO records(id, collection, published, owner, slug, submitted_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, coalesce(?7, datetime('now'))) \
@@ -614,7 +640,73 @@ fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]
     .map_err(db)?;
     // As the system's database numbers it: data.db's own trigger raised it as the live copy changed.
     data.execute("UPDATE records SET version = ?2 WHERE id = ?1", params![id, theirs["_version"].as_i64().unwrap_or(0)]).map_err(db)?;
+    unhold(data, def, id)?;
     crate::media::note_uses(data, id, Some(&text))
+}
+
+/// Why a row another program wrote there cannot go live as it is (`None`: it can), judged as a function's write of
+/// it is: its fields as the definition takes them (`schema::normalize`: types, options, required fields; rich text
+/// and translations sanitised) with nothing changed by that; rich text the row changed with nothing a write from the
+/// site loses either (`access::clean`: pictures), while rich text it left as data.db has it is not judged again by
+/// that rule (the admin's may hold pictures); every record a relation names live here; a slug that is one and no
+/// other record's; an id a script holds exactly. Who owns a file it names is not asked: no member wrote it.
+fn unfit(data: &Connection, def: &CollectionDef, id: i64, doc: &Value, theirs: &Value, mine: Option<&Value>) -> Option<String> {
+    if id > TOP_ID {
+        return Some(format!("编号 {id} 太大：超过 {TOP_ID}，网页里的脚本存不准它"));
+    }
+    let fit = match crate::schema::normalize(def, doc, &json!({})) {
+        Ok(fit) => fit,
+        Err(e) => return Some(e.trim_end_matches('。').to_string()),
+    };
+    let site = crate::access::clean(def, fit.clone());
+    for f in &def.fields {
+        let changed = mine.is_none_or(|m| m.get(&f.name) != theirs.get(&f.name));
+        if (if changed { &site } else { &fit }).get(&f.name) != doc.get(&f.name) {
+            return Some(format!("字段“{}”里有网页上不能放的内容（脚本、样式、事件属性或图片），要先在那边改掉", f.name));
+        }
+    }
+    if fit.get(crate::langs::KEY) != doc.get(crate::langs::KEY) {
+        return Some("翻译里有网页上不能放的内容，要先在那边改掉".into());
+    }
+    if let Err(e) = crate::access::check_live_relations(data, def, &fit) {
+        return Some(e.trim_end_matches('。').to_string());
+    }
+    let slug = theirs["_slug"].as_str().filter(|s| mine.is_none_or(|m| m["_slug"].as_str() != Some(*s)))?;
+    if let Err(e) = crate::routes::check_slug(slug) {
+        return Some(e.trim_end_matches('。').to_string());
+    }
+    match data.query_row(crate::routes::TAKEN_SQL, params![def.name, id, slug], |r| r.get::<_, bool>(0)) {
+        Ok(false) => None,
+        Ok(true) => Some(format!("网址名“{slug}”已经有别的记录在用")),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Row `id` of `def`'s table held back from the live site, and why; said in the server's log when it is new or the
+/// reason changed.
+fn hold(data: &Connection, def: &CollectionDef, id: i64, why: &str) -> Result<(), String> {
+    let noted = data
+        .execute("INSERT INTO own_held(tbl, id, why) VALUES (?1, ?2, ?3) ON CONFLICT(tbl, id) DO UPDATE SET why = excluded.why WHERE why IS NOT excluded.why", params![def.name, id, why])
+        .map_err(db)?;
+    if noted > 0 {
+        eprintln!("{} 系统自己的数据库里集合 {} 的记录 {id} 没有放到网站上：{why}。", crate::appdata::utc_now(), def.name);
+    }
+    Ok(())
+}
+
+fn unhold(data: &Connection, def: &CollectionDef, id: i64) -> Result<(), String> {
+    data.execute("DELETE FROM own_held WHERE tbl = ?1 AND id = ?2", params![def.name, id]).map(drop).map_err(db)
+}
+
+/// The rows of the system's database held back from the live site (`copy_in`), with why: for the publish page.
+/// None for a system whose content is in data.db.
+pub fn held(data: &Connection) -> Result<Vec<Value>, String> {
+    if !is_moved(data)? {
+        return Ok(vec![]);
+    }
+    let mut st = data.prepare("SELECT tbl, id, why FROM own_held ORDER BY tbl, id LIMIT 200").map_err(db)?;
+    let rows = st.query_map([], |r| Ok(json!({ "collection": r.get::<_, String>(0)?, "id": r.get::<_, i64>(1)?, "why": r.get::<_, String>(2)? }))).map_err(db)?;
+    rows.collect::<Result<_, _>>().map_err(db)
 }
 
 /// `cms-harness move-content <system>`: the system's live collections go into tables of its own database, which is
@@ -811,9 +903,10 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
     app.begin(Begin::Write).map_err(said)?;
     let done = (|| {
         exchange(data, app, Both::Theirs, true).map_err(String::from)?;
-        let held: i64 = data.query_row("SELECT count(*) FROM own_held", [], |r| r.get(0)).map_err(db)?;
-        if held > 0 {
-            return Err(format!("系统自己的数据库里有 {held} 条记录的编号和这里别的集合的记录相同，没有抄过来：先处理它们再搬回。"));
+        let held = held(data)?;
+        if !held.is_empty() {
+            let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h["collection"].as_str().unwrap_or_default(), h["id"], h["why"].as_str().unwrap_or_default())).collect();
+            return Err(format!("系统自己的数据库里有 {} 条记录没有放到网站上，先在那边改好再搬回（{}）。", held.len(), some.join("；")));
         }
         // Every live row read back equal: what data.db has of each collection is what its table there has.
         for (cname, def) in &moved_defs(app)? {

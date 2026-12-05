@@ -880,9 +880,12 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
             v
         })
         .collect();
+    // Rows another program wrote in the system's own database that are not on the site, and why (`owncoll::moved`).
+    let held = crate::owncoll::moved::held(&conn).map_err(content::internal)?;
     drop(conn);
     let ctx = json!({ "items": items, "check": check, "publishable": publishable.len(), "note": note, "error": error,
-        "schedules": schedules, "can_publish": can_publish, "requests": requests, "rest": rest, "rest_print": rest_print, "rest_kinds": rest_kinds });
+        "schedules": schedules, "can_publish": can_publish, "requests": requests, "rest": rest, "rest_print": rest_print, "rest_kinds": rest_kinds,
+        "held": held });
     Ok(Out::Page(status, "publish.html", content::shell(app, user, "publish", ctx)))
 }
 

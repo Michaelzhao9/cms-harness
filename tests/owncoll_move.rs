@@ -1026,3 +1026,64 @@ async fn a_write_lock_another_program_holds_there_stalls_no_read_or_write_here()
     assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Rows another program writes there that a function's write could not be (rich text with a script, a value outside
+/// a field's options, a required field empty, a relation to no live record, an id past what a script holds) are held
+/// back from the site and listed on the publish page, while one naming a record written there after it goes live; the
+/// id past the top does not end new records; each goes live once it is put right there, and the move back waits
+/// until none is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_another_program_writes_that_a_function_could_not_are_held_back_and_shown_until_put_right() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [
+        {"name": "name", "title": "名字", "type": "text", "required": true}, {"name": "body", "title": "正文", "type": "richtext"},
+        {"name": "kind", "title": "类别", "type": "select", "options": ["甲", "乙"]}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    let insert = |sql: &str| -> i64 { c.query_row(&format!("{sql} RETURNING id"), [], |r| r.get(0)).unwrap() };
+    let fine = insert("INSERT INTO posts(name, body, kind) VALUES ('好的', '<p>正文</p>', '甲')");
+    let script = insert("INSERT INTO posts(name, body) VALUES ('脚本', '<p>hi</p><script>alert(1)</script>')");
+    let option = insert("INSERT INTO posts(name, kind) VALUES ('选项', '丙')");
+    let required = insert("INSERT INTO posts(body) VALUES ('<p>没有名字</p>')");
+    let dangling = insert("INSERT INTO posts(name, about) VALUES ('悬空', 999999)");
+    let huge = insert("INSERT INTO posts(id, name) VALUES (9223372036854775807, '太大')");
+    // One naming a note written there after it: live with it, in the same catch-up.
+    let later = insert("INSERT INTO posts(name, about) VALUES ('后来的', 900)");
+    c.execute("INSERT INTO notes(id, title, stars) VALUES (900, '后来', 1)", []).unwrap();
+    // One with the id of a note here, written there with a change to that note: both are looked at.
+    let one: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    c.execute("UPDATE notes SET stars = 9 WHERE id = ?1", [one]).unwrap();
+    let twin = insert(&format!("INSERT INTO posts(id, name) VALUES ({one}, '同号')"));
+    moved::catch_up(&sys).unwrap();
+    let live = |id: i64| count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {id} AND published IS NOT NULL")) == 1;
+    let held = || -> Vec<i64> { moved::held(&app.conn()).unwrap().iter().map(|h| h["id"].as_i64().unwrap()).collect() };
+    assert!(live(fine) && live(later) && live(900));
+    for id in [script, option, required, dangling, huge] {
+        assert!(!live(id) && held().contains(&id), "{id}: {:?}", held());
+    }
+    assert!(held().contains(&twin), "{:?}", held());
+    let nine = format!("SELECT count(*) FROM records WHERE id = {one} AND collection = 'notes' AND json_extract(published, '$.stars') = 9");
+    assert_eq!(count(&app.conn(), &nine), 1);
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert!(page.contains("没有放到网站上的记录") && page.contains("“body”") && page.contains(&format!("<code>{required}</code>")), "{page}");
+    let next = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "后台的"}, "note": "x"}))["id"].as_i64().unwrap();
+    assert!(next < moved::TOP_ID, "{next}");
+    publish_all(&app);
+    assert!(live(next));
+
+    c.execute("UPDATE posts SET body = '<p>hi</p>' WHERE id = ?1", [script]).unwrap();
+    c.execute("UPDATE posts SET kind = '乙' WHERE id = ?1", [option]).unwrap();
+    c.execute("DELETE FROM posts WHERE id = ?1", [huge]).unwrap();
+    c.execute("DELETE FROM posts WHERE id = ?1", [twin]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert!(live(script) && live(option));
+    assert_eq!(count(&app.conn(), &nine), 1, "the row of posts gone there took note {one} off the site");
+    assert_eq!(held(), [required, dangling]);
+    let e = moved::move_out(&sys).unwrap_err();
+    assert!(e.contains("没有放到网站上"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
