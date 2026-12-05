@@ -444,7 +444,7 @@ async fn a_trial_on_a_moved_system_writes_nothing_there_and_a_run_refused_there_
     let (app, _) = site(&dir);
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
     ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
-    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/up.js", "content": "export default function (req) { db.update('notes', Number(req.query.id), { stars: 9 }); return db.create('notes', { title: req.query.n }) }", "note": "t"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/up.js", "content": "export default function (req) { const t = Date.now() + Number(req.query.wait || 0); while (Date.now() < t) {} db.update('notes', Number(req.query.id), { stars: 9 }); return db.create('notes', { title: req.query.n }) }", "note": "t"}));
     publish_all(&app);
     let sys = app.system("site").unwrap();
     moved::move_in(&sys).unwrap();
@@ -457,8 +457,14 @@ async fn a_trial_on_a_moved_system_writes_nothing_there_and_a_run_refused_there_
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE '试%'"), 0);
 
     let id: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    // Changed there while the run is under way: after its reader looked (`System::look_outside`), before it writes.
+    let slow = tokio::spawn({
+        let app = app.clone();
+        async move { ask(&app, &format!("/_fn/up?id={id}&n=跟着写的&wait=400")).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     app_db(&dir).execute("UPDATE notes SET title = '外面改的' WHERE id = ?1", [id]).unwrap();
-    let (status, body) = ask(&app, &format!("/_fn/up?id={id}&n=跟着写的")).await;
+    let (status, body) = slow.await.unwrap();
     assert_eq!(status.as_u16(), 500, "{body}");
     let line = cms_harness::func::log(&app.conn(), Some("/_fn/up"), 1).unwrap()[0].clone();
     assert!(line["error"].as_str().is_some_and(|e| e.contains("别的程序改过")), "{line}");
@@ -596,4 +602,23 @@ async fn an_end_move_and_a_take_out_are_refused_while_the_content_is_in_its_own_
     assert!(e.contains("move-content staff --back"), "{e}");
     assert!(!out.exists());
     assert_eq!(tasks("staff"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_programs_write_is_on_the_live_site_within_fresh_without_a_write_here_or_a_start() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "write_site_file", json!({"path": "index.html", "content": "{% for n in collection('notes') %}{{ n.title }};{% endfor %}", "note": "x"}));
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    assert!(get_text(&app, "/").await.contains("后台一;"));
+    // The sqlite3 tool, as a person or another program would write there.
+    let out = std::process::Command::new("sqlite3").arg(dir.join("systems/site/app.db")).arg("UPDATE notes SET title = '外面改的' WHERE title = '后台一';").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    tokio::time::sleep(cms_harness::cache::FRESH * 2).await;
+    let page = get_text(&app, "/").await;
+    assert!(page.contains("外面改的;") && !page.contains("后台一;"), "{page}");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
 }

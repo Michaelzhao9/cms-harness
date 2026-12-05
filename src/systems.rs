@@ -83,6 +83,8 @@ pub struct System {
     /// the writer was in a transaction): caught up the next time the writer is handed out with none open
     /// (`catch_up`).
     pub own_behind: AtomicBool,
+    /// When a reader last looked whether data.db is behind the system's own database (`look_outside`).
+    own_look: cache::Recent<()>,
 }
 
 impl System {
@@ -229,6 +231,7 @@ impl System {
             settle_again: Mutex::new(None),
             harness: Default::default(),
             own_behind: Default::default(),
+            own_look: Default::default(),
         }
     }
 
@@ -238,6 +241,24 @@ impl System {
         if self.own_behind.load(std::sync::atomic::Ordering::Relaxed) && self.own_behind.swap(false, std::sync::atomic::Ordering::Relaxed) {
             crate::owncoll::moved::settle(writer);
         }
+    }
+
+    /// Its content in its own database: at most every `FRESH`, a reader looks whether that database has a change
+    /// data.db has not (another program's write, `owncoll::moved::behind`); then data.db is caught up before the
+    /// reader's view begins when the writer is free, else the next time the writer is handed out. For a system whose
+    /// content is in data.db, one read of a setting every `FRESH`.
+    fn look_outside(&self, conn: &Connection) {
+        self.own_look.get(0, || {
+            if crate::owncoll::moved::behind(conn) {
+                self.own_behind.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(held) = self.conn.try_lock() {
+                    let writer = Writer(held, &self.cache);
+                    self.commit_open(&writer);
+                    self.catch_up(&writer);
+                }
+            }
+            Some(())
+        });
     }
 
     /// The server looks soon for runs whose own database kept what the harness did not (`appdata::settle`), and
@@ -394,6 +415,7 @@ impl System {
         // Before the view begins: whatever this server writes later is not in what it reads.
         let writes = self.cache.writes();
         if let Some(conn) = self.readers.take(wait)? {
+            self.look_outside(&conn);
             if conn.snapshot().is_ok() {
                 return Some(Read(Held::Reader(&self.readers, Some(conn)), writes));
             }

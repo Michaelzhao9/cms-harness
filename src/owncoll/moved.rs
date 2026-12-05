@@ -270,6 +270,16 @@ pub fn replay(app: &crate::App, sys: &crate::System) -> Result<(), String> {
     Err(format!("上一次发布没有做完（系统自己的数据库存下了，这里没有）：记录已经是那次的样子，其余的改动还在待发布里，没有重新发布，因为{why}。"))
 }
 
+/// Whether the system's database has a change data.db has not looked at (`own_seen`): another program's write, or a
+/// stop between the two commits. Asked by a reader (`System::look_outside`): false when the content is in data.db,
+/// and when it cannot tell.
+pub fn behind(data: &Connection) -> bool {
+    let Ok(Some((home, name))) = located(data) else { return false };
+    let seen: i64 = setting(data, SEEN).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let top = open(&home, &name, crate::cache::FRESH).and_then(|mut app| app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(said));
+    top.is_ok_and(|(top, _)| top[0]["n"].as_i64().unwrap_or(0) > seen)
+}
+
 /// At start: what the system's own database has that data.db lacks is copied in, and what data.db's outbox still
 /// holds (a writer that did not push, a previous program after a fallback) is written there, late. A record both
 /// changed keeps the system's, and data.db's becomes its draft.
