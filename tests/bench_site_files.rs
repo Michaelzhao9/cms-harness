@@ -306,7 +306,8 @@ async fn publish_figures(n: usize, as_is: bool) {
         }
         tx.commit().unwrap();
     }
-    let say = |what: &str, secs: f64, more: String| println!("{n:>6} pages, {shape:<12} {what:<36} {secs:>7.2} s {more}");
+    ok(&app, &who, "create_collection", json!({ "name": "news", "title": "News", "read": "public", "note": "bench", "fields": [{ "name": "title", "title": "Title", "type": "text" }] }));
+    let say = |what: &str, secs: f64, more: String| println!("{n:>6} pages, {shape:<12} {what:<42} {secs:>7.3} s {more}");
     let t = Instant::now();
     let pending = ok(&app, &who, "list_pending", json!({})).to_string().len();
     say("list_pending, all waiting", t.elapsed().as_secs_f64(), format!("answer {:.2} MB", pending as f64 / 1e6));
@@ -328,13 +329,30 @@ async fn publish_figures(n: usize, as_is: bool) {
     let t = Instant::now();
     changes_publish(&app, &who);
     say("publish of one change", t.elapsed().as_secs_f64(), String::new());
+    // Each kind of release, drawing only what it moved (`site::Checked`).
+    let timed = |what: &str, change: &dyn Fn()| {
+        change();
+        let t = Instant::now();
+        changes_publish(&app, &who);
+        say(what, t.elapsed().as_secs_f64(), String::new());
+    };
+    timed("publish of a new page", &|| { ok(&app, &who, "write_site_file", json!({ "path": "p/new.html", "content": page(0, "new"), "note": "bench" })); });
+    timed("publish of a deleted page", &|| { ok(&app, &who, "delete_site_file", json!({ "path": "p/1.html", "note": "bench" })); });
+    timed("publish of a record", &|| { ok(&app, &who, "create_record", json!({ "collection": "news", "data": { "title": "one" }, "note": "bench" })); });
+    timed("publish of a setting (a surface)", &|| { ok(&app, &who, "set_end", json!({ "name": "club", "title": format!("club {}", Instant::now().elapsed().as_nanos()), "note": "bench" })); });
+    if !as_is {
+        timed("publish of the layout every page extends", &|| { ok(&app, &who, "write_site_file", json!({ "path": "layout.html", "content": "<!doctype html><title>{% block title %}{% endblock %}</title><main>{% block main %}{% endblock %}</main>", "note": "bench" })); });
+    }
     let t = Instant::now();
     let fragments = cms_harness::site::pulled_in(&sys.read(), cms_harness::site::Mode::Live).unwrap().len();
-    say("  of which reading every page source", t.elapsed().as_secs_f64(), format!("({fragments} pulled in)"));
-    let t = Instant::now();
+    say("  reading every page source", t.elapsed().as_secs_f64(), format!("({fragments} pulled in)"));
     let mut problems = vec![];
+    let t = Instant::now();
+    cms_harness::site::check_live_from(&sys.read(), &mut problems, false).unwrap();
+    say("  check_live, every file drawn", t.elapsed().as_secs_f64(), String::new());
+    let t = Instant::now();
     cms_harness::site::check_live(&sys.read(), &mut problems).unwrap();
-    say("  check_live alone", t.elapsed().as_secs_f64(), String::new());
+    say("  check_live, nothing moved", t.elapsed().as_secs_f64(), String::new());
     assert!(problems.is_empty(), "{problems:?}");
     // The system's database is in a folder of its own (`pooled_app`): a 100,000-page one is 1.6 GB.
     let db: String = sys.conn().query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)).unwrap();
@@ -366,6 +384,9 @@ async fn listing_a_system_of_many_files() {
     let t = Instant::now();
     let size = ok(&app, &who, "list_pending", json!({})).to_string().len();
     say("list_pending", t, size);
+    let t = Instant::now();
+    cms_harness::changes::dry_run_publish(&sys.conn(), &app.ledger().conn(), &who, None).unwrap();
+    say("  dry run of everything waiting", t, 0);
     let (cookie, _) = admin_session(&app, "builder").await;
     for page in ["/admin/publish", "/admin"] {
         let t = Instant::now();
@@ -439,6 +460,53 @@ async fn how_long_a_write_waits_behind_a_wrap() {
     println!("{what}: wrap answered {:.2} s | longest a write waited {:.2} s ({writes} writes) | check alone {:.2} s | check in the answer: {}", wrapped.as_secs_f64(), worst.as_secs_f64(), alone.as_secs_f64(), if out["check"]["finished"] == false { "not finished" } else { "finished" });
     assert!(check.is_object() || check.is_array());
     let db: String = sys.conn().query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)).unwrap();
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+    let _ = std::path::Path::new(&db).parent().map(std::fs::remove_dir_all);
+}
+
+/// What exporting and taking out a site with one file of 512 MB beside the database holds in memory: the resident
+/// size of this process, looked at every 20 ms while each runs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn exporting_a_large_file() {
+    let app = pooled_app();
+    open_floor(&app);
+    {
+        let film = noise(512 << 20);
+        cms_harness::changes::stage_file(&app.site().conn(), &builder(), "film.mp4", cms_harness::site::Put::Bytes(&film), "x").unwrap();
+    }
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<video src=\"/film.mp4\"></video>", "note": "x" }));
+    changes_publish(&app, &builder());
+    let rss = || -> u64 {
+        let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) << 10
+    };
+    let watch = |done: std::sync::Arc<std::sync::atomic::AtomicBool>| {
+        std::thread::spawn(move || {
+            let mut most = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                most = most.max(rss());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            most
+        })
+    };
+    println!("before: {} MB resident", rss() >> 20);
+    for take_out in [false, true] {
+        let dir = std::env::temp_dir().join(format!("hc-bench-export-{:016x}", rand::random::<u64>()));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peak = watch(done.clone());
+        let t = Instant::now();
+        match take_out {
+            true => drop(cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap()),
+            false => drop(cms_harness::export::export(&app, &app.site(), &dir).await.unwrap()),
+        }
+        let took = t.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        println!("{}: {:.2} s, at most {} MB resident while it ran", if take_out { "take-out" } else { "export" }, took.as_secs_f64(), peak.join().unwrap() >> 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let db: String = app.site().conn().query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)).unwrap();
     let _ = std::fs::remove_dir_all(&app.data_dir);
     let _ = std::path::Path::new(&db).parent().map(std::fs::remove_dir_all);
 }

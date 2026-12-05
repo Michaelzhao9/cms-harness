@@ -21,19 +21,59 @@ pub const SETTING: &str = "HC_SITE_FILES";
 /// Whether this environment (`home`, its data folder) writes a binary site file's bytes to `site-files`. Otherwise
 /// a binary is base64 in its row, which every release reads, and today's byte limits hold (`closed`).
 pub fn on_disk(home: &Path) -> bool {
-    floor_reads(home) || by_setting(home, std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk"))
+    kept_why(home).0
 }
 
-/// Whether the folder's floor keeps out every release that cannot read a file stored by reference.
-fn floor_reads(home: &Path) -> bool {
-    crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor).is_some_and(|f| !crate::upgrade::older(&f, FIRST_READER))
+/// `on_disk`, and why, in words: the setting (which raises the floor where it can), or how far back the folder may
+/// still go (its upgrade floor); below the first reader, this release's rule (`ROWS`), the setting ignored.
+pub fn kept_why(home: &Path) -> (bool, String) {
+    let set = std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk");
+    match by_setting(home, set) {
+        Ok(true) => return (true, format!("设了 {SETTING}=disk：这个数据文件夹从此不再退回到 {FIRST_READER} 之前的版本")),
+        // Set, and refused for a reason other than this program's version: said as it is, not advised again.
+        Err(e) if !rows_only() => return (false, format!("设了 {SETTING}=disk，但没能记下这个数据文件夹从此不再退回到 {FIRST_READER} 之前的版本：{e}")),
+        _ => {}
+    }
+    let floor = crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor);
+    match floor {
+        Some(f) if !crate::upgrade::older(&f, FIRST_READER) => (true, format!("这个数据文件夹最多退回到 {f}，那个版本读得了磁盘上的文件")),
+        // Below the first reader, every folder alike. (One kept to the first reader, above, is a folder such a
+        // program does not start on: only a test gets there with one.)
+        _ if rows_only() => (false, format!("{}{ROWS}", if set { format!("这个版本不认 {SETTING}=disk。") } else { String::new() })),
+        Some(f) => (false, format!("这个数据文件夹还能退回到 {f}，那个版本读不了磁盘上的文件；确认不再退回 {FIRST_READER} 之前的版本以后，设 {SETTING}=disk")),
+        None => (false, format!("这个数据文件夹没有记下最多退回到哪个版本（{FIRST_READER} 之前建的，或者记录不在了）；确认不再退回 {FIRST_READER} 之前的版本以后，设 {SETTING}=disk")),
+    }
+}
+
+/// What the server says at start of where a binary's bytes go (`on_disk`) and why: below the first reader, the same
+/// everywhere (`rows_only`), so once; else once for each data folder, with how many systems it holds.
+pub fn start_lines(app: &crate::App) -> Vec<String> {
+    if rows_only() {
+        return vec![format!("站点文件：{}。", kept_why(&app.data_dir).1)];
+    }
+    let mut homes: Vec<(PathBuf, usize)> = vec![];
+    for s in app.systems() {
+        match homes.iter_mut().find(|(home, _)| *home == s.home) {
+            Some((_, n)) => *n += 1,
+            None => homes.push((s.home.clone(), 1)),
+        }
+    }
+    homes
+        .into_iter()
+        .map(|(home, n)| {
+            let (on, why) = kept_why(&home);
+            let at = if on { "磁盘上" } else { "数据库里（一次最多 50 MB）" };
+            format!("站点文件（{}）：{n} 个系统存在{at}：{why}。", home.display())
+        })
+        .collect()
 }
 
 /// The setting (`set`), taken at its word: the floor rises to `FIRST_READER` before a byte goes beside the database,
 /// so no release that would answer an error for such a file ever runs here. A program below `FIRST_READER` cannot
-/// raise it that far (it would keep itself out too), so there the setting does nothing.
-fn by_setting(home: &Path, set: bool) -> bool {
-    set && crate::upgrade::raise_floor(home, FIRST_READER).is_ok()
+/// raise it that far (it would keep itself out too), so there the setting does nothing. An error says why it did not
+/// take.
+fn by_setting(home: &Path, set: bool) -> Result<bool, String> {
+    if set { crate::upgrade::raise_floor(home, FIRST_READER).map(|()| true) } else { Ok(false) }
 }
 
 /// Why more than today's limits cannot come in while binaries go into rows (`on_disk` false): `what` says how
@@ -643,17 +683,22 @@ mod tests {
         let floor = || crate::upgrade::State::load(&home).unwrap().and_then(|s| s.floor);
         // A program below the first reader: no floor it may write keeps out a release that cannot read the files.
         crate::upgrade::as_version("0.6.1", || {
-            assert!(!by_setting(&home, true));
+            assert!(by_setting(&home, true).is_err());
             assert!(crate::upgrade::raise_floor(&home, FIRST_READER).is_err());
         });
         assert_eq!(floor(), None);
         crate::upgrade::as_version(FIRST_READER, || {
-            assert!(!by_setting(&home, false));
+            assert_eq!(by_setting(&home, false), Ok(false));
             assert_eq!(floor(), None);
-            assert!(by_setting(&home, true));
+            assert_eq!(by_setting(&home, true), Ok(true));
         });
         assert_eq!(floor().as_deref(), Some(FIRST_READER));
-        assert!(floor_reads(&home));
+        assert!(on_disk(&home));
+        // A state that cannot be read: the setting is refused with why, which `kept_why` says instead of advising it.
+        let bad = home.join("bad");
+        std::fs::create_dir_all(bad.join("versions")).unwrap();
+        std::fs::write(bad.join("versions").join("state.json"), "not json").unwrap();
+        crate::upgrade::as_version(FIRST_READER, || assert!(by_setting(&bad, true).is_err_and(|e| e.contains("state.json"))));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

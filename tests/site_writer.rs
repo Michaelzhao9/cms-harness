@@ -715,6 +715,34 @@ fn the_sweep_lets_its_reader_go_once_it_knows_what_is_named_and_puts_back_what_w
     assert_eq!((gone, at.exists(), free), (0, true, true));
 }
 
+/// A bundle too large for a call comes in in parts too, and its pages are templates as a bundle's are.
+#[tokio::test]
+async fn a_bundle_comes_in_in_parts_as_a_wrap_does() {
+    let app = open_app();
+    let auth = format!("Bearer {}", key(&app, &[cms_harness::auth::Scope::Write, cms_harness::auth::Scope::Structure]));
+    let zip = zip_of(&[("index.html", b"<h1>{{ 6 * 7 }}</h1>"), ("a.png", &picture(9000, 3))]);
+    let (s, _, b) = call(&app, Request::post("/api/v1/uploads").header(header::AUTHORIZATION, &auth), json!({ "size": zip.len(), "name": "b.zip" }).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let id = said(&b)["id"].as_str().unwrap().to_string();
+    let (s, _, _) = call(&app, Request::put(format!("/api/v1/uploads/{id}?at=0")).header(header::AUTHORIZATION, &auth), zip.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    // A body besides the id is refused, as the tool refuses both; the upload waits for the call that names it alone.
+    let (s, _, b) = call(&app, Request::post(format!("/api/v1/site/bundle?upload={id}&note=x")).header(header::AUTHORIZATION, &auth), zip.clone()).await;
+    assert!(s == StatusCode::BAD_REQUEST && String::from_utf8_lossy(&b).contains("只给一个"), "{s} {}", String::from_utf8_lossy(&b));
+    let (s, _, b) = call(&app, Request::post(format!("/api/v1/site/bundle?upload={id}&note=x")).header(header::AUTHORIZATION, &auth), vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(said(&b)["result"]["files"], 2);
+    assert!(row(&app, "a.png").unwrap().1.unwrap().starts_with("{\"blob\""));
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &cookie).await;
+    let (_, _, page) = call(&app, Request::get(format!("{base}/")).header(header::COOKIE, &cookie), vec![]).await;
+    assert!(String::from_utf8_lossy(&page).contains(">42</h1>"), "{}", String::from_utf8_lossy(&page));
+    // The upload is done with; one call names the zip one way.
+    assert_eq!(call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &auth), vec![]).await.0, StatusCode::NOT_FOUND);
+    let both = cms_harness::tools::call(&app, &builder(), "upload_site_bundle", json!({ "zip_base64": "UEsFBg==", "upload": id, "note": "x" }));
+    assert!(both.is_err_and(|e| e.contains("只给一个")));
+}
+
 /// A body that says whether anything read a byte of it.
 fn watched() -> (axum::body::Body, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -826,6 +854,37 @@ async fn a_file_beside_the_database_is_sent_in_parts_as_asked() {
     assert_eq!((s, h[header::CONTENT_RANGE].to_str().unwrap(), b.as_slice()), (StatusCode::PARTIAL_CONTENT, "bytes 0-1/1000", &video[..2]));
 }
 
+/// The program's export copies a file beside the database to its place a piece at a time: its peak memory, read
+/// from the process itself when it ends (not timed), stays far below the file's size, and the copy is whole.
+#[test]
+fn the_program_exports_a_big_file_without_holding_it_in_memory() {
+    let data = std::env::temp_dir().join(format!("hc-export-held-{:016x}", rand::random::<u64>()));
+    let program = env!("CARGO_BIN_EXE_cms-harness");
+    let made = std::process::Command::new(program).args(["admin", "a@localhost"]).env("HC_DATA", &data).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let mut film = vec![7u8; 128 << 20];
+    film[..8].copy_from_slice(&rand::random::<u64>().to_le_bytes());
+    let hash = BlobHash::of(&film);
+    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&data, "site"), &hash);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, &film).unwrap();
+    let db = cms_harness::db::Connection::open(data.join("systems/site/data.db")).unwrap();
+    db.execute("INSERT INTO site_files(path, published) VALUES ('film.mp4', ?1)", [json!({ "blob": hash, "size": film.len() }).to_string()]).unwrap();
+    drop(db);
+    let out = data.join("out");
+    #[allow(clippy::zombie_processes)] // reaped by `wait4` below, which gives its figures
+    let child = std::process::Command::new(program).arg("export").arg(&out).env("HC_DATA", &data).stdout(std::process::Stdio::null()).spawn().unwrap();
+    // The child's own figures, waited for here and not through `Child::wait`.
+    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    assert_eq!(unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) }, child.id() as i32);
+    let peak = if cfg!(target_os = "macos") { usage.ru_maxrss as u64 } else { usage.ru_maxrss as u64 * 1024 };
+    println!("export of a {} MB file: peak memory {} MB", film.len() >> 20, peak >> 20);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status}");
+    assert!(std::fs::read(out.join("film.mp4")).unwrap() == film, "the copy is whole");
+    assert!(peak < 80 << 20, "peak memory {} MB for a {} MB file", peak >> 20, film.len() >> 20);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_beside_the_database_bigger_than_a_page_is_exported_whole() {
     let app = open_app();
@@ -837,8 +896,22 @@ async fn a_file_beside_the_database_bigger_than_a_page_is_exported_whole() {
     let dir = std::env::temp_dir().join(format!("hc-export-big-{:016x}", rand::random::<u64>()));
     cms_harness::export::export(&app, &app.site(), &dir).await.unwrap();
     assert!(std::fs::read(dir.join("film.mp4")).unwrap() == film, "the exported film is the stored one");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&app.data_dir);
+    // A take-out copies it from where it is stored.
+    let out = std::env::temp_dir().join(format!("hc-take-out-big-{:016x}", rand::random::<u64>()));
+    cms_harness::export::take_out(&app, &app.site(), &out).await.unwrap();
+    let copies: Vec<PathBuf> = walk(&out).into_iter().filter(|p| p.ends_with("film.mp4")).collect();
+    assert!(!copies.is_empty() && copies.iter().all(|p| std::fs::read(p).unwrap() == film), "{copies:?}");
+    // Stored bytes shorter than their row says: the take-out stops and says so, and leaves no short copy.
+    let stored = reference(&row(&app, "film.mp4").unwrap().0.unwrap());
+    let at = cms_harness::site::blob_path(&app.site().site_files(), &stored.blob);
+    std::fs::OpenOptions::new().write(true).open(&at).unwrap().set_len(1000).unwrap();
+    let again = std::env::temp_dir().join(format!("hc-take-out-short-{:016x}", rand::random::<u64>()));
+    let said = cms_harness::export::take_out(&app, &app.site(), &again).await.err().unwrap_or_default();
+    assert!(said.contains("内容不完整"), "{said}");
+    assert!(walk(&again).iter().all(|p| !p.ends_with("film.mp4")), "a short copy was left");
+    for d in [&dir, &out, &again, &app.data_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 #[test]
@@ -1027,6 +1100,70 @@ async fn a_front_end_that_came_in_as_it_was_is_served_byte_for_byte_with_its_pic
         let resp = cms_harness::api::router(app.clone()).oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
         assert_eq!(resp.into_body().collect().await.unwrap().to_bytes().to_vec(), want, "{path}");
+    }
+}
+
+/// From the first reader on, the start line is said for each data folder: how many systems it holds, where their
+/// bytes go and why. Run here as that release (this build is numbered below it), on a folder whose floor is not
+/// raised, then on one whose is.
+#[test]
+fn from_the_first_reader_the_start_line_is_said_for_each_data_folder() {
+    let app = pooled_app();
+    let home = app.site().home.display().to_string();
+    let closed = as_reader(|| cms_harness::blobs::start_lines(&app));
+    assert!(closed.len() == 1 && closed[0].contains(&format!("（{home}）：1 个系统存在数据库里")) && closed[0].contains("HC_SITE_FILES=disk"), "{closed:?}");
+    open_floor(&app);
+    let open = as_reader(|| cms_harness::blobs::start_lines(&app));
+    assert!(open.len() == 1 && open[0].contains(&format!("（{home}）：1 个系统存在磁盘上")) && open[0].contains(&format!("最多退回到 {}", cms_harness::blobs::FIRST_READER)), "{open:?}");
+}
+
+/// The server says at start, for each data folder, where a binary's bytes go and why: the setting, or how far back
+/// the folder may still go.
+#[test]
+fn the_server_says_at_start_where_a_folders_bytes_go_and_why() {
+    let program = env!("CARGO_BIN_EXE_cms-harness");
+    let said = |setting: Option<&str>| {
+        let data = std::env::temp_dir().join(format!("hc-start-{:016x}", rand::random::<u64>()));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let mut run = std::process::Command::new(program);
+        run.env("HC_DATA", &data).env("HC_PORT", &port).env_remove("HC_SITE_FILES").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        if let Some(v) = setting {
+            run.env("HC_SITE_FILES", v);
+        }
+        let mut child = run.spawn().unwrap();
+        let err = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                if line.starts_with("站点文件") {
+                    let _ = tx.send(line);
+                }
+            }
+        });
+        // A guard against a server that never says it, not a measure.
+        let line = rx.recv_timeout(Duration::from_secs(60));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&data);
+        line.unwrap()
+    };
+    let made_by = env!("CARGO_PKG_VERSION");
+    let closed = said(None);
+    if cms_harness::upgrade::older(made_by, cms_harness::blobs::FIRST_READER) {
+        // Below the first reader, which this build is: this release's rule, the same for every folder, and no
+        // setting it would ignore, no release it has not.
+        assert!(closed.contains(cms_harness::blobs::ROWS) && !closed.contains("HC_SITE_FILES") && !closed.contains(cms_harness::blobs::FIRST_READER), "{closed}");
+    } else {
+        assert!(closed.contains("1 个系统存在磁盘上") && closed.contains(&format!("最多退回到 {made_by}")), "{closed}");
+    }
+    // The setting raises the floor to the first reader, which a program below it cannot do: there it is ignored,
+    // and the line says so.
+    let set = said(Some("disk"));
+    if cms_harness::upgrade::older(made_by, cms_harness::blobs::FIRST_READER) {
+        assert!(set.contains("这个版本不认 HC_SITE_FILES=disk") && set.contains(cms_harness::blobs::ROWS), "{set}");
+    } else {
+        assert!(set.contains("1 个系统存在磁盘上") && set.contains("设了 HC_SITE_FILES=disk"), "{set}");
     }
 }
 
@@ -1393,4 +1530,43 @@ async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_
     let (code, _, part) = ranged(&app, "/data.db", "GET", Some("bytes=0-9"), None).await;
     assert_eq!((code, part.as_slice()), (StatusCode::PARTIAL_CONTENT, &db[..10]));
     assert_eq!(get_with(&app, &format!("{base}/data.db"), Some(&s.0)).await.0, StatusCode::OK, "and the preview sends it");
+}
+
+/// A take-out copies a held-back file kept beside the database to `held-back/` as it copies the rest, a piece at a
+/// time: the program's peak memory, read from the process itself when it ends (not timed), stays far below the
+/// file's size; the copy is whole, and nothing of it is in `site/`, nor in what the program exports.
+#[test]
+fn the_program_takes_out_a_big_held_back_file_without_holding_it_in_memory() {
+    let data = std::env::temp_dir().join(format!("hc-take-out-held-{:016x}", rand::random::<u64>()));
+    let program = env!("CARGO_BIN_EXE_cms-harness");
+    let made = std::process::Command::new(program).args(["admin", "a@localhost"]).env("HC_DATA", &data).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let mut dump = vec![7u8; 128 << 20];
+    dump[..8].copy_from_slice(&rand::random::<u64>().to_le_bytes());
+    let hash = BlobHash::of(&dump);
+    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&data, "site"), &hash);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, &dump).unwrap();
+    let db = cms_harness::db::Connection::open(data.join("systems/site/data.db")).unwrap();
+    db.execute("INSERT INTO site_files(path, published) VALUES ('data.db', ?1)", [json!({ "blob": hash, "size": dump.len() }).to_string()]).unwrap();
+    db.execute("INSERT OR REPLACE INTO options(key, published) VALUES (?1, ?2)", [cms_harness::site::HOLDS, &json!({ "data.db": { "id": 1 } }).to_string()]).unwrap();
+    drop(db);
+    let out = data.join("out");
+    #[allow(clippy::zombie_processes)] // reaped by `wait4` below, which gives its figures
+    let child = std::process::Command::new(program).args(["take-out", "site"]).arg(&out).env("HC_DATA", &data).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    assert_eq!(unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) }, child.id() as i32);
+    let peak = if cfg!(target_os = "macos") { usage.ru_maxrss as u64 } else { usage.ru_maxrss as u64 * 1024 };
+    println!("take-out of a {} MB held-back file: peak memory {} MB", dump.len() >> 20, peak >> 20);
+    let (copy, inside) = (std::fs::read(out.join("held-back/data.db")).ok(), out.join("site/data.db").exists());
+    // An export, which copies what visitors get a piece at a time too, has nothing of it.
+    let exported = data.join("exported");
+    let export = std::process::Command::new(program).arg("export").arg(&exported).env("HC_DATA", &data).output().unwrap();
+    let all = walk(&exported);
+    let leaked: Vec<PathBuf> = all.iter().filter(|p| p.ends_with("data.db")).cloned().collect();
+    let _ = std::fs::remove_dir_all(&data);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status}");
+    assert!(copy.as_deref() == Some(dump.as_slice()) && !inside, "whole in held-back/, not in site/");
+    assert!(export.status.success() && !all.is_empty() && leaked.is_empty(), "the export wrote the site and none of it: {leaked:?} {}", String::from_utf8_lossy(&export.stderr));
+    assert!(peak < 80 << 20, "peak memory {} MB for a {} MB file", peak >> 20, dump.len() >> 20);
 }

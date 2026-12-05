@@ -677,7 +677,7 @@ pub fn waiting_sql(name: &str) -> String {
 }
 
 /// Every object with a draft or a pending deletion, in release order: collections, views, site files, notes, records.
-fn pending_targets(conn: &Connection) -> Result<Vec<Target>, String> {
+pub fn pending_targets(conn: &Connection) -> Result<Vec<Target>, String> {
     let mut out: Vec<Target> = vec![];
     let waiting = "draft IS NOT NULL OR draft_deleted = 1";
     out.extend(names(conn, &format!("SELECT name FROM collections WHERE {waiting} ORDER BY name"))?.into_iter().map(Target::Collection));
@@ -763,43 +763,48 @@ pub struct Pending {
 pub fn pending(conn: &Connection) -> Result<Vec<Pending>, String> {
     let mut out = vec![];
     for target in pending_targets(conn)? {
-        let Some(s) = slot(conn, &target)? else { continue };
-        let (old, new) = (parse_doc(&s.published), parse_doc(&s.draft));
-        let shown = if new.is_null() { &old } else { &new };
-        let title = match &target {
-            Target::Notes => "站点说明".to_string(),
-            Target::Record(id) => ["title", "name"]
-                .iter()
-                .find_map(|k| shown.get(*k).and_then(Value::as_str))
-                .map_or_else(|| format!("记录 {id}"), String::from),
-            Target::Collection(n) | Target::View(n) => shown.get("title").and_then(Value::as_str).unwrap_or(n).to_string(),
-            Target::File(p) => p.clone(),
-            Target::Setting(k) => setting_title(k).to_string(),
-        };
-        let kind = if s.draft_deleted { "deleted" } else if s.published.is_none() { "created" } else { "changed" };
-        out.push(Pending {
-            target: target.to_string(),
-            kind,
-            title,
-            fields: {
-                let mut fields = if kind == "changed" && !matches!(target, Target::File(_)) { changed_keys(&old, &new) } else { vec![] };
-                if let Target::Record(id) = &target {
-                    if draft_owner(conn, *id)?.is_some() {
-                        fields.push("提交人".to_string());
-                    }
-                }
-                fields
-            },
-            actor: s.actor.unwrap_or_default(),
-            note: s.note.unwrap_or_default(),
-            affected: if let Target::Collection(n) = &target { record_count(conn, n)? } else { 1 },
-            lines: matches!(&target, Target::File(p) if !crate::site::is_binary(p)).then(|| {
-                let count = |v: &Value| v.as_str().map_or(0, |s| s.lines().count());
-                [count(&old), if s.draft_deleted { 0 } else { count(&new) }]
-            }),
-        });
+        out.extend(pending_one(conn, target)?);
     }
     Ok(out)
+}
+
+/// What waits of one pending target (`pending_targets`), as `pending` lists it; none once it no longer waits.
+pub fn pending_one(conn: &Connection, target: Target) -> Result<Option<Pending>, String> {
+    let Some(s) = slot(conn, &target)? else { return Ok(None) };
+    let (old, new) = (parse_doc(&s.published), parse_doc(&s.draft));
+    let shown = if new.is_null() { &old } else { &new };
+    let title = match &target {
+        Target::Notes => "站点说明".to_string(),
+        Target::Record(id) => ["title", "name"]
+            .iter()
+            .find_map(|k| shown.get(*k).and_then(Value::as_str))
+            .map_or_else(|| format!("记录 {id}"), String::from),
+        Target::Collection(n) | Target::View(n) => shown.get("title").and_then(Value::as_str).unwrap_or(n).to_string(),
+        Target::File(p) => p.clone(),
+        Target::Setting(k) => setting_title(k).to_string(),
+    };
+    let kind = if s.draft_deleted { "deleted" } else if s.published.is_none() { "created" } else { "changed" };
+    Ok(Some(Pending {
+        target: target.to_string(),
+        kind,
+        title,
+        fields: {
+            let mut fields = if kind == "changed" && !matches!(target, Target::File(_)) { changed_keys(&old, &new) } else { vec![] };
+            if let Target::Record(id) = &target {
+                if draft_owner(conn, *id)?.is_some() {
+                    fields.push("提交人".to_string());
+                }
+            }
+            fields
+        },
+        actor: s.actor.unwrap_or_default(),
+        note: s.note.unwrap_or_default(),
+        affected: if let Target::Collection(n) = &target { record_count(conn, n)? } else { 1 },
+        lines: matches!(&target, Target::File(p) if !crate::site::is_binary(p)).then(|| {
+            let count = |v: &Value| v.as_str().map_or(0, |s| s.lines().count());
+            [count(&old), if s.draft_deleted { 0 } else { count(&new) }]
+        }),
+    }))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1198,6 +1203,9 @@ pub fn dry_run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, on
 }
 
 fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str, commit: bool) -> Result<Release, String> {
+    // The counters before anything is written: what a dry run's check found of a file that read nothing it changed
+    // is kept (`site::Checked::keep_unmoved`).
+    let before = if commit { None } else { crate::site::counters(conn).ok() };
     let mut all = pending_targets(conn)?;
     // An actor with surfaces of their own publishes what is within them: the rest is not waiting, as far as they
     // can tell. Here, and not only at the tool, because a request and a schedule publish through this too.
@@ -1458,7 +1466,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     check_relations(&tx, &renewed, &released, &emptied, &mut problems)?;
     let scope: Vec<String> = touched.iter().cloned().chain(defs.iter().map(|(n, _)| n.clone())).collect();
     check_views(&tx, &views, &scope, &mut problems)?;
-    crate::site::check_live(&tx, &mut problems)?;
+    let checked = crate::site::check_live(&tx, &mut problems)?;
     crate::timers::check_live(&tx, &mut problems);
     // Who sets routines is the ledger's to say: one whose admin is gone would never run.
     crate::routines::check_live(&tx, ledger, &mut problems);
@@ -1581,6 +1589,9 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
             true => fail(e),
             false => format!("发布失败：{e}。系统自己的数据已经按这次的迁移改好了（多出来的表和列不影响线上），再发布一次就行。"),
         })?;
+        checked.keep();
+    } else if let Some(before) = &before {
+        checked.keep_unmoved(before);
     }
     // Without a commit, dropping the transaction rolls everything back, and the migrations with it.
     Ok(Release { id: release, published, skipped, migrations, held_back })

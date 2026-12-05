@@ -338,7 +338,7 @@ src/timers.rs | const DAY: i64 = 24 * 60; | system.json timers: 1440 minutes a d
 src/func.rs | rel.split('/').skip_while( | README: a module is a name, or a folder under _fn, starting with _
 src/timers.rs | let found = func::find(&conn, Mode::Live, &call.path, true); | README: timers (and waits/ai then via run_env) may call modules
 src/relay.rs | crate::timers::run_env(&s, &call, | README: waits' then runs like a timer, so it may be a module
-src/export.rs | write(&under(to, &path)?, &bytes)?; | README: back-end/ keeps each function at its path in the site, so imports resolve
+src/export.rs | put(&under(to, &path)?, &got)?; | README: back-end/ keeps each function at its path in the site, so imports resolve
 src/export.rs | write(&under(root, &format!("{path}.js"))?, body.as_bytes())?; | README: the built script is beside its source as <name>.js
 src/export.rs | next.push_str(".js"); | README: only quoted addresses ending in the file name are pointed at the built script
 src/export.rs | html.insert_str(crate::canvas::sheet_at(&html), &format!("<style data-hc-canvas>{css}</style>")); | README: as-is pages carry a <style data-hc-canvas> for hand edits
@@ -351,7 +351,7 @@ src/export.rs | let stored = if take_out && rel != "robots.txt" { stored(&sys.co
 src/pages.rs | return Ok(self.page(&own, json!({}), StatusCode::OK)); | README/as_is: 200.html answers with status 200
 src/pages.rs | if !names_file { | README/as_is: the 200.html fallback is only for addresses whose last segment has no .
 src/export.rs | write(&root.join("404.html"), page.as_bytes())?; | README: 404.html exists only when written (system site)
-src/export.rs | false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?, | as_is about: a front end that routes itself without 200.html gets its home page as one
+src/export.rs | false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?.map(|got| got.bytes(&fallback)).transpose()?, | as_is about: a front end that routes itself without 200.html gets its home page as one
 src/schema.rs | (Relation, Some(t)) if valid_name(t) => {} | README/people id: no field type points at people (only _owner)
 src/members.rs | pub const MEMBERS: &str = "_members"; | README views: collection _members is the people
 src/appdata.rs | v["max_body_mb"].as_f64() | README server.json: max_body_mb in MB
@@ -600,7 +600,7 @@ Cargo.toml | minijinja = { version = "2", features = ["fuel", "urlencode"] } | m
 src/site.rs | const FALLBACKS: [(&str, &str); 5] = [ | five built-in _hc/ templates
 src/site.rs | env.set_undefined_behavior(UndefinedBehavior::Chainable); | chainable undefined
 src/site.rs | if value.is_none() { Ok(()) } else { minijinja::escape_formatter(out, state, value) } | none prints as empty, not None
-src/site.rs | if pulled_in.contains(&path) | publish does not draw templates that other templates pull in
+src/site.rs | (pulled_in.contains(&path) || crate::ends::closed(&ends, &path)) | publish does not draw templates that other templates pull in
 src/site.rs | SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1 | a record template is drawn at publish with the first record of each public collection
 src/changes.rs | return Err(format!("发布被拦下，什么都没有上线。{}{more}", problems.join("；"))); | a page that cannot be drawn stops the publish
 src/site.rs | b"._/-".contains(&b) | template names use only ASCII letters, digits and . _ / -

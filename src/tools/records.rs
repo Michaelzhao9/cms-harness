@@ -575,41 +575,72 @@ pub(super) const PENDING_EACH: usize = 20;
 
 /// `list_pending`: what waits, a collection's records as one line once there are more than a few, with how many
 /// were added, changed and are to be removed, and which fields changed.
-pub(super) fn pending_view(conn: &Connection) -> Result<Value, String> {
-    let all = changes::pending(conn)?;
+pub(super) fn pending_view(conn: &Connection, actor: &Actor, page: Page) -> Result<Value, String> {
+    let mut targets = changes::pending_targets(conn)?;
+    // An actor with surfaces of their own is told of what is within them, and counted so.
+    if let Some(reach) = crate::reach::Reach::of(conn, actor) {
+        targets.retain(|t| reach.target(conn, t));
+    }
     let fail = |e: crate::db::Error| format!("读取待发布清单失败：{e}");
     let mut stmt = conn.prepare("SELECT id, collection FROM records WHERE draft IS NOT NULL OR draft_deleted = 1").map_err(fail)?;
     let of: std::collections::HashMap<i64, String> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    let collection = |p: &changes::Pending| p.target.strip_prefix("record:").and_then(|id| id.parse::<i64>().ok()).and_then(|id| of.get(&id).cloned());
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for p in &all {
-        if let Some(c) = collection(p) {
-            *counts.entry(c).or_default() += 1;
+    let collection = |t: &Target| if let Target::Record(id) = t { of.get(id).cloned() } else { None };
+    let mut counts: std::collections::HashMap<String, Vec<Target>> = std::collections::HashMap::new();
+    for t in &targets {
+        if let Some(c) = collection(t) {
+            counts.entry(c).or_default().push(t.clone());
         }
     }
+    // Each line: one target (`Ok`), or a collection's records as one (`Err`), after the rest. Only the lines of
+    // the page are read.
+    let mut lines: Vec<Result<Target, String>> = vec![];
+    let mut batches: Vec<String> = vec![];
+    for t in targets {
+        match collection(&t).filter(|c| counts[c].len() > PENDING_EACH) {
+            None => lines.push(Ok(t)),
+            Some(c) if !batches.contains(&c) => batches.push(c),
+            Some(_) => {}
+        }
+    }
+    lines.extend(batches.into_iter().map(Err));
+    let total = lines.len();
     let mut out: Vec<Value> = vec![];
-    let mut batches: Vec<(String, Value)> = vec![];
-    for p in all {
-        match collection(&p).filter(|c| counts[c] > PENDING_EACH) {
-            None => out.push(json!(p)),
-            Some(c) => {
-                if !batches.iter().any(|(n, _)| *n == c) {
-                    batches.push((c.clone(), json!({ "target": format!("records:{c}"), "kind": "records", "title": format!("集合“{c}”的 {} 条记录", counts[&c]), "count": counts[&c], "created": 0, "changed": 0, "deleted": 0, "fields": [], "note": p.note })));
-                }
-                let (_, b) = batches.iter_mut().find(|(n, _)| *n == c).expect("just added");
-                b[p.kind] = json!(b[p.kind].as_i64().unwrap_or(0) + 1);
-                if let Some(fields) = b["fields"].as_array_mut() {
-                    for f in p.fields {
-                        if !fields.iter().any(|x| x == &json!(f)) {
-                            fields.push(json!(f));
+    // A site file held back from visitors, as it will be once the drafts are published (`site::held_list`), says so.
+    let held = crate::site::held_list(conn, crate::site::Mode::Preview);
+    for line in lines.drain(page.range(total)) {
+        match line {
+            Ok(t) => {
+                let file = if let Target::File(p) = &t { Some(held.as_ref().is_none_or(|h| h.contains(p))) } else { None };
+                out.extend(changes::pending_one(conn, t)?.map(|p| {
+                    let mut p = json!(p);
+                    if let Some(held_back) = file {
+                        p["held_back"] = json!(held_back);
+                    }
+                    p
+                }))
+            }
+            Err(c) => {
+                let records = &counts[&c];
+                let mut b = json!({ "target": format!("records:{c}"), "kind": "records", "title": format!("集合“{c}”的 {} 条记录", records.len()), "count": records.len(), "created": 0, "changed": 0, "deleted": 0, "fields": [], "note": "" });
+                for t in records {
+                    let Some(p) = changes::pending_one(conn, t.clone())? else { continue };
+                    if b["note"] == "" {
+                        b["note"] = json!(p.note);
+                    }
+                    b[p.kind] = json!(b[p.kind].as_i64().unwrap_or(0) + 1);
+                    if let Some(fields) = b["fields"].as_array_mut() {
+                        for f in p.fields {
+                            if !fields.iter().any(|x| x == &json!(f)) {
+                                fields.push(json!(f));
+                            }
                         }
                     }
                 }
+                out.push(b);
             }
         }
     }
-    out.extend(batches.into_iter().map(|(_, b)| b));
-    Ok(Value::Array(out))
+    Ok(page.answer(out, total))
 }
 
 /// `change_records`: every record chosen, changed as one, or none of them. Drafts, like every admin write.

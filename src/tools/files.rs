@@ -202,7 +202,12 @@ pub(super) struct DeleteSiteFile {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UploadSiteBundle {
+    /// The zip, in base64; or, for one larger than a call carries, `upload` instead.
+    #[serde(default)]
     pub(super) zip_base64: String,
+    /// The id of a zip sent in parts to /api/v1/uploads (all its bytes there).
+    #[serde(default)]
+    pub(super) upload: String,
     pub(super) note: String,
     /// Also delete live files that are not in the bundle.
     #[serde(default)]
@@ -282,21 +287,30 @@ pub(super) fn no_file(path: &str) -> String {
     format!("站点文件“{path}”不存在或已删除，请先用 list_site_files 查看现有文件。")
 }
 
-pub(super) fn list_site_files(conn: &Connection) -> Result<Value, String> {
+pub(super) fn list_site_files(conn: &Connection, actor: &Actor, page: Page) -> Result<Value, String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL OR draft IS NOT NULL ORDER BY path").map_err(fail)?;
-    let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let mut paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    // An actor with surfaces of their own is told of the files within them, and counted so.
+    if let Some(reach) = crate::reach::Reach::of(conn, actor) {
+        paths.retain(|p| reach.file(p));
+    }
+    let total = paths.len();
     let mut out = vec![];
-    for path in paths {
+    // Which are held back from visitors, as they will be once the drafts are published (`site::held_list`).
+    let held = crate::site::held_list(conn, crate::site::Mode::Preview);
+    // Only the files of the page are read.
+    for path in paths.drain(page.range(total)) {
         let Some((status, content)) = site_file(conn, &path)? else { continue };
+        let held_back = held.as_ref().is_none_or(|h| h.contains(&path));
         match content {
             crate::site::Stored::Text(text) if !crate::site::is_binary(&path) => {
-                out.push(json!({ "path": path, "status": status, "bytes": text.len(), "lines": text.lines().count() }))
+                out.push(json!({ "path": path, "status": status, "bytes": text.len(), "lines": text.lines().count(), "held_back": held_back }))
             }
-            stored => out.push(json!({ "path": path, "status": status, "bytes": stored.size(&path), "binary": true })),
+            stored => out.push(json!({ "path": path, "status": status, "bytes": stored.size(&path), "binary": true, "held_back": held_back })),
         }
     }
-    Ok(Value::Array(out))
+    Ok(page.answer(out, total))
 }
 
 pub(super) fn get_site_file(sys: &crate::System, conn: &Connection, a: PathArgs) -> Result<Value, String> {
@@ -462,15 +476,25 @@ pub(super) enum Ready {
 pub(super) fn ready(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: &Value) -> Result<Ready, String> {
     match name {
         "wrap_project" => take_project(app, sys, actor, &parse(name, args.clone())?).map(|(w, one)| Ready::Wrap(w, one)),
-        _ => read_bundle(sys, &parse(name, args.clone())?).map(Ready::Bundle),
+        _ => read_bundle(sys, actor, &parse(name, args.clone())?).map(Ready::Bundle),
     }
 }
 
-/// A bundle's files as their rows will hold them: where binaries go beside the database, each already there.
-fn read_bundle(sys: &crate::System, a: &UploadSiteBundle) -> Result<Vec<(String, crate::site::Stored)>, String> {
+/// A bundle's files as their rows will hold them: where binaries go beside the database, each already there. The
+/// zip is the call's base64, or one sent in parts before (`upload`), read from its file.
+fn read_bundle(sys: &crate::System, actor: &Actor, a: &UploadSiteBundle) -> Result<Vec<(String, crate::site::Stored)>, String> {
     use std::io::Write;
     check_note(&a.note)?;
-    let files = crate::site::read_bundle(&zip_bytes(&a.zip_base64)?)?;
+    let upload = a.upload.trim();
+    let files = match (a.zip_base64.is_empty(), upload.is_empty()) {
+        (false, true) => crate::site::read_bundle(std::io::Cursor::new(zip_bytes(&a.zip_base64)?))?,
+        (true, false) => {
+            let at = crate::blobs::finished(sys, &actor.name, upload)?;
+            let zip = std::fs::File::open(&at).map_err(|e| format!("读不了传上来的压缩包：{e}"))?;
+            crate::site::read_bundle(std::io::BufReader::new(zip))?
+        }
+        _ => return Err("给 zip_base64（zip 的 base64），或者 upload（分段传完的压缩包的 id），只给一个。".into()),
+    };
     if files.is_empty() {
         return Err("压缩包里没有文件。".into());
     }
@@ -496,9 +520,10 @@ fn read_bundle(sys: &crate::System, a: &UploadSiteBundle) -> Result<Vec<(String,
 
 pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: &Actor, a: UploadSiteBundle, ready: Option<Ready>) -> Result<Value, String> {
     let note = check_note(&a.note)?;
+    let upload = a.upload.trim();
     let files = match ready {
         Some(Ready::Bundle(files)) => files,
-        _ => read_bundle(sys, &a)?,
+        _ => read_bundle(sys, actor, &a)?,
     };
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
     crate::ends::check_inside(&sys.name, conn, &paths)?;
@@ -530,6 +555,9 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
         changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
     }
     tx.commit().map_err(fail)?;
+    if !upload.is_empty() {
+        crate::blobs::forget(sys, upload);
+    }
     Ok(json!({ "files": files.len(), "written": written, "unchanged": files.len() - written, "deleted": deleted }))
 }
 

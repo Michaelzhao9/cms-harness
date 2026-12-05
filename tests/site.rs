@@ -454,7 +454,7 @@ async fn changed_values_are_marked_in_preview_without_changing_template_logic() 
     publish_all(&app);
     ok(&app, &builder(), "update_record", json!({ "id": a, "data": { "title": "新标题", "tag": "行业", "price": 21, "body": "<p>新</p>" }, "note": "改" }));
     let fresh = record(&app, "news", json!({ "title": "新来的" }));
-    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     let n = |t: String| pending.iter().position(|p| *p == t).unwrap() + 1;
     let (na, nf) = (n(format!("record:{a}")), n(format!("record:{fresh}")));
 
@@ -489,7 +489,7 @@ async fn a_changed_include_is_wrapped_in_a_region_and_a_changed_layout_marks_the
     write(&app, "part.html", "<p>v2</p>");
     write(&app, "meta.html", "<meta name=\"v\" content=\"2\">");
     write(&app, "layout.html", "<!doctype html><html><head>{% include 'meta.html' %}</head><body class=\"new\">{% block main %}{% endblock %}</body></html>");
-    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     let n = |t: &str| pending.iter().position(|p| p == t).unwrap() + 1;
 
     let (cookie, _) = admin_session(&app, "builder").await;
@@ -582,7 +582,7 @@ async fn a_raw_zip_uploads_over_http_with_replace() {
     assert_eq!(status_of("old.html"), "deleting");
     assert_eq!(status_of("keep-draft.css"), "draft");
     assert_eq!(status_of("index.html"), "draft");
-    let pending = ok(&app, &reader(), "list_pending", json!({}));
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].clone();
     assert!(pending.as_array().unwrap().iter().all(|p| p["note"] == "整包" || p["target"] == "file:keep-draft.css"), "{pending}");
 }
 
@@ -612,7 +612,7 @@ fn site_settings_are_drafts_until_published() {
     assert_eq!(v["import_map"]["status"], "draft");
     // Nothing reaches the live site before publishing.
     assert_eq!(cms_harness::changes::setting(&app.conn(), "import_map", false), Value::Null);
-    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     assert!(pending.contains(&"setting:import_map".to_string()) && pending.contains(&"setting:script_origins".to_string()));
     publish_all(&app);
     assert_eq!(cms_harness::changes::setting(&app.conn(), "import_map", false), map);

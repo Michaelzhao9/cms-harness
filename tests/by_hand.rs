@@ -24,7 +24,7 @@ async fn a_surface_is_made_from_a_name_and_who_may_enter() {
     let ends = ok(&app, &reader(), "list_ends", json!({})).to_string();
     assert!(ends.contains("\"e1\"") && ends.contains("老师端") && ends.contains("\"shop\""), "{ends}");
     // Members only: member accounts came on with it, as a draft.
-    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("member_login"));
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("member_login"));
 
     // Renaming keeps its address; what is wrong is said on the page, in words.
     posted(&app, &s, "/admin/env/end", &[("name", "shop"), ("title", "门店端"), ("enter", "public")]).await;

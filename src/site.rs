@@ -586,14 +586,15 @@ pub fn held_back(conn: &Connection, mode: Mode, path: &str) -> bool {
     held_list(conn, mode).is_none_or(|l| l.contains(path))
 }
 
-/// The files held back from visitors (`held_list`) as `mode` sees them, each with its bytes (`bytes`): for a
-/// take-out, which hands back every file that came in, these too. `files` is the system's `site-files` folder.
-pub fn held_back_files(conn: &Connection, files: &std::path::Path, mode: Mode) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The files held back from visitors (`held_list`) as `mode` sees them, each as it is stored (`stored`), its bytes
+/// not read: for a take-out, which hands back every file that came in, these too, and copies one kept beside the
+/// database a piece at a time.
+pub fn held_back_files(conn: &Connection, mode: Mode) -> Result<Vec<(String, Stored)>, String> {
     let list = held_list(conn, mode).ok_or("读不出哪些站点文件不给访客（held_back）：没有拿出去。")?;
     let mut out = vec![];
     for path in list {
-        let Some(bytes) = bytes(conn, files, mode, &path)? else { continue };
-        out.push((path, bytes));
+        let Some(stored) = stored(conn, mode, &path)? else { continue };
+        out.push((path, stored));
     }
     Ok(out)
 }
@@ -1938,32 +1939,69 @@ pub fn head_insert_at(html: &str) -> usize {
 /// the release touched it. Not drawn on their own: a template other templates pull in (a layout, a fragment: it is
 /// drawn as part of each page that does, with the values it gets there), and a page inside a surface that is not open
 /// to everyone (no visitor gets to it, and drawn without a member it fails on the very member it is for).
-// ponytail: renders and transpiles every live file on each publish and each review-page dry run; cache results by
-// content hash if sites grow to hundreds of large files.
-pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), String> {
+///
+/// A file drawn by an earlier check that was kept (`Checked::keep`), none of whose counters (`cache::TRIGGERS`) has
+/// moved since, is not drawn again: what it read is as it was, so it draws as it did. The rest is drawn; so a
+/// release costs what it changed. What it found is kept once the release is.
+pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<Checked, String> {
+    check_live_from(conn, problems, true)
+}
+
+/// `check_live`, every file drawn whatever was found before (`seen` false): what it is measured against.
+pub fn check_live_from(conn: &Connection, problems: &mut Vec<String>, seen: bool) -> Result<Checked, String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path").map_err(fail)?;
     let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    let pulled_in = pulled_in(conn, Mode::Live)?;
+    // ponytail: every counter is read, a row for each file ever published; read only those asked if that grows slow.
+    let now = counters(conn)?;
+    let at = |key: &str| now.get(key).copied().unwrap_or(0);
+    let of = database(conn);
+    let before = match (&of, seen) {
+        (Some(of), true) => CHECKED.lock().unwrap_or_else(|e| e.into_inner()).get(of).cloned().unwrap_or_default(),
+        _ => HashMap::new(),
+    };
+    let unmoved = |path: &str| before.get(path).filter(|s| s.own == at(&format!("f:{path}")));
+    // What each live page pulls in: read again only from a page that changed.
+    let mut found: HashMap<String, Seen> = HashMap::new();
+    let mut drew = 0;
+    for path in paths.iter().filter(|p| ext(p) == "html") {
+        let pulls = match unmoved(path) {
+            Some(s) => s.pulls.clone(),
+            None => referenced(&file(conn, Mode::Live, path)?.unwrap_or_default()),
+        };
+        found.insert(path.clone(), Seen { own: at(&format!("f:{path}")), pulls, ..Default::default() });
+    }
+    let pulled_in: std::collections::HashSet<String> = found.values().flat_map(|s| s.pulls.iter().cloned()).collect();
     let ends = crate::ends::load(conn, false);
     let record_pages = crate::routes::routable_public(conn);
     for path in paths {
         let ctx = json!({ "request": { "path": format!("/{path}"), "query": {} }, "member": null });
+        let item = path == "_item.html" || path.ends_with("/_item.html");
+        if !item && ext(&path) == "html" && (pulled_in.contains(&path) || crate::ends::closed(&ends, &path)) {
+            continue;
+        }
+        if let Some(s) = unmoved(&path).filter(|s| s.drawn && s.read.iter().all(|(k, n)| at(k) == *n)) {
+            found.insert(path, s.clone());
+            continue;
+        }
         // Whether it renders, not what it looks like: a picture's size is not looked up. A page carries on when
         // something it asks the database fails; on Postgres that failure would spoil the release this runs in, so
-        // each render gets a savepoint, undone to (when dropped) if that happened.
-        let renders = |ctx: Value| -> Result<(), String> {
+        // each render gets a savepoint, undone to (when dropped) if that happened. What it read comes back.
+        let renders = |ctx: Value| -> Result<std::collections::BTreeSet<String>, String> {
             let alone = conn.savepoint("hc_page").map_err(fail)?;
-            let rendered = render(conn, std::path::Path::new(""), Mode::Live, &path, ctx).map(|_| ());
+            let rendered = render(conn, std::path::Path::new(""), Mode::Live, &path, ctx).map(|r| r.deps);
             let _ = alone.release();
             rendered
         };
-        let result = if path == "_item.html" || path.ends_with("/_item.html") {
+        let result: Result<Vec<String>, String> = if item {
             // A detail template is never a page of its own: it is rendered as the site renders it, as the page
-            // of a record a visitor may open, and not at all while there is none.
+            // of a record a visitor may open, and not at all while there is none. Which collections it serves,
+            // and their first records, are what it read too.
             // ponytail: the first record of each collection it serves; every record if one bad record matters.
+            let mut read = vec!["routes".to_string(), "settings".to_string()];
             let mut result = Ok(());
             for (def, _) in record_pages.iter().filter(|(_, template)| *template == path) {
+                read.push(format!("c:{}", def.name));
                 let first: Option<(i64, String)> = conn
                     .query_row("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1", [&def.name], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()
@@ -1976,28 +2014,109 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
                 if let Some((id, _)) = first.filter(open) {
                     let mut ctx = ctx.clone();
                     ctx["route"] = json!({ "collection": def.name, "id": id });
-                    result = result.and(renders(ctx));
+                    result = result.and(renders(ctx).map(|deps| read.extend(deps)));
                 }
             }
-            result
+            result.map(|_| read)
         } else if ext(&path) == "html" {
-            if pulled_in.contains(&path) || crate::ends::closed(&ends, &path) {
-                continue;
-            }
-            renders(ctx)
+            // The settings too: hand edits, a front end taken as it came, the languages. A page that read records
+            // read their addresses (`url`), which their detail templates give them (`routes`).
+            renders(ctx).map(|deps| {
+                let records = deps.iter().any(|k| k.starts_with("c:") || k == "records");
+                deps.into_iter().chain(["settings".to_string()]).chain(records.then(|| "routes".to_string())).collect()
+            })
         } else if is_script(&path) {
             let source = file(conn, Mode::Live, &path)?.unwrap_or_default();
             // A function goes live with everything it imports, each exporting what the others import from it, or
-            // not at all.
-            transpile(&path, &source).and_then(|js| if crate::func::is_fn_path(&path) { crate::func::modules(conn, Mode::Live, &path, &js).and_then(|all| crate::func::link(&path, &js, &all)) } else { Ok(()) })
+            // not at all. Which file an import finds can change when one appears (`routes` counts that).
+            transpile(&path, &source).and_then(|js| match crate::func::is_fn_path(&path) {
+                true => crate::func::modules(conn, Mode::Live, &path, &js).and_then(|all| {
+                    crate::func::link(&path, &js, &all)?;
+                    Ok(all.into_iter().map(|(file, _)| format!("f:{file}")).chain(["routes".to_string()]).collect())
+                }),
+                false => Ok(vec![]),
+            })
         } else {
             continue;
         };
-        if let Err(e) = result {
-            problems.push(format!("file:{path} 上线后会出错：{}", e.trim_end_matches('。')));
+        drew += 1;
+        match result {
+            Err(e) => problems.push(format!("file:{path} 上线后会出错：{}", e.trim_end_matches('。'))),
+            // A page that reads the time draws differently later: never taken as drawn.
+            Ok(read) => {
+                let own = format!("f:{path}");
+                let pulls = found.remove(&path).map(|s| s.pulls).unwrap_or_default();
+                let drawn = !read.iter().any(|k| k == CLOCK);
+                let mut read: Vec<(String, i64)> = read.into_iter().filter(|k| *k != own).map(|k| { let n = at(&k); (k, n) }).collect();
+                read.sort();
+                read.dedup();
+                found.insert(path, Seen { own: at(&own), read, pulls, drawn });
+            }
         }
     }
-    Ok(())
+    Ok(Checked { of, found, drew })
+}
+
+/// What the publish check found of a live file, as of the counters (`cache::TRIGGERS`) it was drawn under: its own
+/// (`own`), and those of everything its drawing read (`read`); the templates it pulls in; and whether it was drawn
+/// (one pulled in by others, or inside a closed surface, is not; nor one that reads the time).
+#[derive(Clone, Default)]
+pub struct Seen {
+    own: i64,
+    read: Vec<(String, i64)>,
+    pulls: Vec<String>,
+    drawn: bool,
+}
+
+/// What the publish check found, by database file: kept only from a release that was kept, so no counter it holds
+/// is one a rolled-back transaction moved to and a later one moved to again with something else. None for a
+/// database in memory.
+static CHECKED: std::sync::LazyLock<Mutex<HashMap<String, HashMap<String, Seen>>>> = std::sync::LazyLock::new(Default::default);
+
+fn database(conn: &Connection) -> Option<String> {
+    conn.path().filter(|p| !p.is_empty()).map(String::from)
+}
+
+/// Every counter of `cache::TRIGGERS`, as `conn` sees them.
+pub fn counters(conn: &Connection) -> Result<HashMap<String, i64>, String> {
+    conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(|e| format!("读取站点文件失败：{e}"))
+}
+
+/// Forgets what the publish check found on `conn`'s database: it was swapped (a restore), or is new under an old
+/// name; its counters may count from anywhere.
+pub fn forget_checks(conn: &Connection) {
+    if let Some(of) = database(conn) {
+        CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&of);
+    }
+}
+
+/// What one run of `check_live` found.
+pub struct Checked {
+    of: Option<String>,
+    found: HashMap<String, Seen>,
+    drew: usize,
+}
+
+impl Checked {
+    /// How many files it drew (rendered or linked) rather than took as before: what a release cost it.
+    pub fn drew(&self) -> usize {
+        self.drew
+    }
+
+    /// Kept for the next check: once the release it checked is kept. That commit is final: a publish begins a
+    /// transaction of its own, which SQLite refuses inside another.
+    pub fn keep(self) {
+        if let Some(of) = self.of {
+            CHECKED.lock().unwrap_or_else(|e| e.into_inner()).insert(of, self.found);
+        }
+    }
+
+    /// Kept from a release that was not, what read nothing it changed: what every counter was before it (`before`).
+    pub fn keep_unmoved(mut self, before: &HashMap<String, i64>) {
+        let was = |k: &str, n: i64| before.get(k).copied().unwrap_or(0) == n;
+        self.found.retain(|path, s| was(&format!("f:{path}"), s.own) && s.read.iter().all(|(k, n)| was(k, *n)));
+        self.keep();
+    }
 }
 
 // ---- bundles ----
@@ -2010,9 +2129,9 @@ pub(crate) fn is_junk(name: &str) -> bool {
 /// The files of a zip bundle, each checked like a single write; any problem rejects the bundle, all of them
 /// listed. Directory entries and macOS metadata are skipped; when the site sits in one top folder (it holds
 /// `index.html` and nothing lies outside it), that folder is stripped.
-pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+pub fn read_bundle<R: std::io::Read + std::io::Seek>(zip: R) -> Result<Vec<(String, String)>, String> {
     let bad_zip = |e: zip::result::ZipError| format!("压缩包读不出来：{e}。请上传 zip 格式的压缩包。");
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad_zip)?;
+    let mut zip = zip::ZipArchive::new(zip).map_err(bad_zip)?;
     // Headers first: names and declared sizes, nothing decompressed yet.
     let mut entries = vec![];
     let mut declared = 0u64;

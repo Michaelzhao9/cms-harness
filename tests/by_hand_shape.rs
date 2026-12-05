@@ -94,7 +94,7 @@ async fn a_field_is_changed_from_its_own_form() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(fields(&app, "c1")[0]["title"], json!("学生姓名"));
     // All of it is a draft.
-    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("c1"));
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("c1"));
 }
 
 #[tokio::test]
@@ -215,7 +215,7 @@ async fn a_kind_of_content_is_taken_away_after_asking() {
     let (_, _, page) = post_form(&app, "/admin/c/c1/delete", Some(&s), &[]).await;
     assert!(page.contains("1 条记录") && page.contains("/admin/c/c1/delete?n=1"), "{page}");
     assert_eq!(posted(&app, &s, "/admin/c/c1/delete?n=1", &[("confirm", "1")]).await, "/admin/publish");
-    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("c1"));
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("c1"));
     assert_eq!(ok(&app, &reader(), "get_collection", json!({ "name": "c1" }))["status"], json!("deleting"));
 
     // An editor takes nothing away.
@@ -236,7 +236,7 @@ async fn who_may_do_what_is_a_few_choices() {
     assert_eq!(posted(&app, &s, "/admin/c/c1/access", &[("read", "public"), ("create", "members"), ("update", "owner"), ("delete", "none")]).await, "/admin/c/c1");
     assert_eq!(access(&app), json!({ "read": "public", "create": "members", "update": "owner" }));
     // Members are named: member accounts came on with it, as a draft.
-    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("member_login"));
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("member_login"));
     posted(&app, &s, "/admin/c/c1/access", &[("read", "owner"), ("create", "public"), ("update", "members"), ("delete", "owner")]).await;
     assert_eq!(access(&app), json!({ "read": "owner", "create": "public", "update": "members", "delete": "owner" }));
 

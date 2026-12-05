@@ -908,7 +908,8 @@ async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers:
     }
 }
 
-/// `POST /api/v1/site/bundle?note=…&replace=1`: a zip as the raw body, for bundles too large for a tool call.
+/// `POST /api/v1/site/bundle?note=…&replace=1`: a zip as the raw body, for bundles too large for a tool call; or
+/// `?upload=<id>`, a zip sent in parts before (`upload_start`).
 /// The same tool, the same rules and scope check as `upload_site_bundle`.
 async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
     use base64::Engine;
@@ -916,15 +917,23 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
         Ok(a) => a,
         Err(r) => return *r,
     };
-    let body = match read_body(body, crate::site::MAX_BUNDLE_BYTES).await {
+    let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    // A zip sent in parts is named by its id alone: a body besides it is refused unread, as the tool refuses both.
+    let limit = if param("upload").is_empty() { crate::site::MAX_BUNDLE_BYTES } else { 0 };
+    let body = match read_body(body, limit).await {
         Ok(b) => b,
+        Err(_) if limit == 0 => return error_response(StatusCode::BAD_REQUEST, "给 zip_base64（zip 的 base64），或者 upload（分段传完的压缩包的 id），只给一个。".into()),
         Err(r) => return *r,
     };
-    let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let replace = matches!(param("replace").as_str(), "1" | "true");
     let hand = matches!(param("replace_hand_edits").as_str(), "1" | "true");
     let system = Some(param("system")).filter(|s| !s.is_empty());
-    let args = json!({ "system": system, "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "note": param("note"), "replace": replace, "replace_hand_edits": hand });
+    // A zip sent in parts before (`upload_start`) is named by its id; else the body is the zip.
+    let (zip, upload) = match param("upload") {
+        id if !id.is_empty() => (String::new(), id),
+        _ => (base64::engine::general_purpose::STANDARD.encode(&body), String::new()),
+    };
+    let args = json!({ "system": system, "zip_base64": zip, "upload": upload, "note": param("note"), "replace": replace, "replace_hand_edits": hand });
     match run_tool(&app, actor, "upload_site_bundle".into(), args).await {
         Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
         Err(e) => error_response(StatusCode::BAD_REQUEST, e),

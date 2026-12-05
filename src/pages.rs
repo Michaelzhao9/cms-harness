@@ -1112,11 +1112,16 @@ pub fn safe_next(next: &str) -> String {
 #[derive(Clone)]
 pub struct OnDisk(std::path::PathBuf, u64);
 
+/// Where a response that is a file beside the database reads from, and its length; `None` for any other response.
+pub fn on_disk(resp: &Response) -> Option<(&std::path::Path, u64)> {
+    resp.extensions().get::<OnDisk>().map(|OnDisk(at, len)| (at.as_path(), *len))
+}
+
 /// The whole of a response that is a file beside the database, read from there whatever its size; `None` for any
 /// other response.
-// ponytail: the file is read into memory whole; copy it to where it goes if exporting files of gigabytes matters.
-pub fn read_on_disk(resp: &Response) -> Option<std::io::Result<Vec<u8>>> {
-    resp.extensions().get::<OnDisk>().map(|OnDisk(at, _)| std::fs::read(at))
+// ponytail: read into memory whole, for `check_page` on a file's own address; an export copies it instead (`on_disk`).
+fn read_on_disk(resp: &Response) -> Option<std::io::Result<Vec<u8>>> {
+    on_disk(resp).map(|(at, _)| std::fs::read(at))
 }
 
 /// `len` bytes of `file` from `from` on, read as they are sent, a quarter of a megabyte at a time.

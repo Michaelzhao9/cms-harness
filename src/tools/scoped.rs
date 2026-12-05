@@ -115,7 +115,7 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
     };
     let refuse_unless = |theirs: bool| if theirs { Ok(vec![]) } else { Err(()) };
     let found: Result<Vec<Outside>, ()> = match name {
-        // What they list is cut down afterwards (`trimmed`).
+        // What they list is cut down afterwards (`trimmed`); `list_site_files` and `list_pending` do it themselves.
         "list_collections" | "list_views" | "list_ends" | "list_site_files" | "list_pending" | "list_releases" | "list_schedules" | "upload_media" => Ok(vec![]),
         "get_collection" => Ok(collection("name")),
         "create_record" | "query_records" | "change_records" | "aggregate_records" => Ok(collection("collection")),
@@ -213,8 +213,7 @@ fn trimmed(conn: &Connection, actor: &Actor, reach: &Reach, name: &str, answer: 
         "list_collections" => keep(&|c| c["name"].as_str().is_some_and(|n| reach.collection(n))),
         "list_views" => keep(&|v| v["definition"]["collection"].as_str().is_some_and(|c| reach.collection(c))),
         "list_ends" => keep(&|e| e["name"].as_str().is_some_and(|n| reach.end(n))),
-        "list_site_files" => keep(&|f| f["path"].as_str().is_some_and(|p| reach.file(p))),
-        "list_pending" => keep(&|p| p["target"].as_str().is_some_and(|t| reach.named(conn, t))),
+        // `list_site_files` and `list_pending` list only what is within reach themselves: a page is counted in it.
         "list_releases" => keep(&|r| r["id"].as_i64().is_some_and(|id| reach.release(conn, id))),
         "list_schedules" => keep(&|s| s["actor"] == actor.name.as_str()),
         "search" => keep(&|h| h["collection"].as_str().is_some_and(|c| reach.collection(c))),

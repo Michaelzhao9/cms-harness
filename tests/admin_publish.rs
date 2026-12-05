@@ -521,3 +521,71 @@ async fn revoking_a_key_and_removing_an_admin_ask_first() {
     assert!(page.contains("确认删除") && page.contains("editor@test"));
     assert_eq!(count(&app, "SELECT count(*) FROM admins"), 2, "nobody removed yet");
 }
+
+/// A review of more changes than it lists: the rest are counted, checked, and go live with what is ticked; what
+/// was unticked waits.
+#[tokio::test]
+async fn a_review_too_long_to_list_publishes_what_it_did_not_list() {
+    let app = app();
+    {
+        let conn = app.conn();
+        for i in 0..510 {
+            conn.execute("INSERT INTO site_files(path, draft, draft_actor, draft_note) VALUES (?1, ?2, 'builder', 'x')", [&format!("p/{i:03}.html"), &json!(format!("<p>{i}</p>")).to_string()]).unwrap();
+        }
+    }
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["total"], 510);
+    let s = admin_session(&app, "builder").await;
+    let (status, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_clean(&page);
+    assert_eq!(page.matches("name=\"target\"").count(), 500, "listed");
+    assert!(page.contains("另有 10 处改动没有列在这里") && page.contains("name=\"rest\" value=\"1\"") && page.contains("检查通过"), "{page}");
+    // Every listed one ticked but the first: that one waits, the unlisted go live with the rest.
+    assert!(page.contains("文件 10 处，设置 0 处，记录 0 处，其他 0 处"), "the unlisted, by kind: {page}");
+    let shown: Vec<String> = (0..500).map(|i| format!("file:p/{i:03}.html")).collect();
+    let print = rest_print(&page).unwrap_or_else(|| panic!("no rest_print: {page}"));
+    let mut form: Vec<(&str, &str)> = vec![("note", "全部"), ("rest", "1"), ("rest_print", &print)];
+    form.extend(shown.iter().map(|t| ("shown", t.as_str())));
+    form.extend(shown.iter().skip(1).map(|t| ("target", t.as_str())));
+    let (status, headers, _) = post_form(&app, "/admin/publish", Some(&s), &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{}", location(&headers));
+    let left = ok(&app, &reader(), "list_pending", json!({}));
+    assert_eq!(left["items"].as_array().unwrap().iter().map(|p| p["target"].clone()).collect::<Vec<_>>(), [json!("file:p/000.html")]);
+}
+
+/// The fingerprint a review too long to list puts on what it did not list, if any.
+fn rest_print(page: &str) -> Option<String> {
+    let mark = "name=\"rest_print\" value=\"";
+    page.find(mark).map(|at| page[at + mark.len()..].split('"').next().unwrap().to_string())
+}
+
+/// What the unlisted part of a review holds is bound to what the page counted and checked: a change drafted after
+/// the page was opened is not published with it, by the publish button or the schedule button. Nothing goes live,
+/// and the page says why.
+#[tokio::test]
+async fn a_review_too_long_to_list_publishes_nothing_when_what_it_did_not_list_has_changed() {
+    let app = app();
+    let draft = |path: &str| {
+        app.conn().execute("INSERT INTO site_files(path, draft, draft_actor, draft_note) VALUES (?1, ?2, 'builder', 'x')", [path, &json!("<p>x</p>").to_string()]).unwrap();
+    };
+    for i in 0..510 {
+        draft(&format!("p/{i:03}.html"));
+    }
+    let s = admin_session(&app, "builder").await;
+    let page = get_with(&app, "/admin/publish", Some(&s.0)).await.2;
+    let print = rest_print(&page).unwrap_or_default();
+    draft("p/new.html");
+    let shown: Vec<String> = (0..500).map(|i| format!("file:p/{i:03}.html")).collect();
+    let mut form: Vec<(&str, &str)> = vec![("note", "全部"), ("rest", "1"), ("rest_print", &print)];
+    form.extend(shown.iter().map(|t| ("shown", t.as_str())));
+    form.extend(shown.iter().map(|t| ("target", t.as_str())));
+    let (status, _, page) = post_form(&app, "/admin/publish", Some(&s), &form).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    assert!(page.contains("没有列在这里的改动在这一页打开以后变了：什么都没有发布"), "{page}");
+    form.push(("at", "2099-01-01T10:00"));
+    let (status, _, page) = post_form(&app, "/admin/publish/schedule", Some(&s), &form).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["total"], 511, "nothing published");
+    assert_eq!(ok(&app, &builder(), "list_schedules", json!({})).as_array().map(Vec::len), Some(0), "nothing scheduled");
+    assert!(!print.is_empty(), "the page put a fingerprint on what it did not list");
+}

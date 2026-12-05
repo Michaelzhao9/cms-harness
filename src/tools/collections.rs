@@ -8,6 +8,30 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct NoArgs {}
 
+/// A list given a page at a time, in the shape `query_records` answers: `{items, total, more}`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Page {
+    /// Entries to skip first: the next page of a list that did not fit (more: true).
+    pub(super) offset: Option<usize>,
+    /// How many to list, 1 to 1000 (default 200).
+    pub(super) limit: Option<usize>,
+}
+
+impl Page {
+    /// Which of `total` entries this page holds.
+    pub(super) fn range(&self, total: usize) -> std::ops::Range<usize> {
+        let from = self.offset.unwrap_or(0).min(total);
+        from..(from + self.limit.unwrap_or(200).clamp(1, 1000)).min(total)
+    }
+
+    /// The answer: `items`, the page's entries, of `total` in all.
+    pub(super) fn answer(&self, items: Vec<Value>, total: usize) -> Value {
+        let more = self.range(total).end < total;
+        json!({ "items": items, "total": total, "more": more })
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NameArgs {

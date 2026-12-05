@@ -2335,3 +2335,7 @@ held_back 里的文件上线了，或者从不对外的列表里拿掉了，但�
 这个系统的数据在 {} 上：表单没有自动接上。要接住它，请让 AI 写它的后端。	This system's data is on {}: the form is not answered by itself. To answer it, ask the AI to write its back end.
 _server/routes.json 或 _server/forms.json 不是一个 JSON 列表：表单没有自动接上。改好它们再认一次。	_server/routes.json or _server/forms.json is not a JSON list: the form is not answered by itself. Fix them and recognize again.
 表单没有自动接上：{}	The form is not answered by itself: {}
+处改动没有列在这里，发布时和勾选的一起上线。	more changes are not listed here; they go live with the ticked ones.
+不对外：发布以后访客也打不开，要等放开它的改动（un_held）发布。	Held back: visitors cannot open it after publishing either, until a change that un-holds it (un_held) is published.
+它们在这里看不了；你能发布、会一起上线的有：文件 {} 处，设置 {} 处，记录 {} 处，其他 {} 处。	They cannot be looked at here; of them, what you may publish and what goes live: {} files, {} settings, {} records, {} others.
+没有列在这里的改动在这一页打开以后变了：什么都没有发布，请再看一遍。	The changes not listed here changed after this page was opened: nothing was published. Look it over again.

@@ -213,7 +213,7 @@ fn an_import_must_name_another_function_file_that_is_there() {
     assert!(e.contains("_fn/_gone.js"), "a re-export is an import: {e}");
     let e = write("_fn/_lib.js", "import './_lib.js';").unwrap_err();
     assert!(e.contains("一圈"), "{e}");
-    assert!(ok(&app, &reader(), "list_site_files", json!({})).to_string().matches("_fn/").count() == 1, "none of them was stored");
+    assert!(ok(&app, &reader(), "list_site_files", json!({}))["items"].to_string().matches("_fn/").count() == 1, "none of them was stored");
 
     write("_fn/a.js", "import { half } from './_lib.js';\nexport default () => half(2)").unwrap();
     let e = err(&app, &builder(), "edit_site_file", json!({"path": "_fn/a.js", "find": "./_lib.js", "replace": "./_other.js", "note": "换一个"}));

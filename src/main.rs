@@ -420,12 +420,8 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    // Where a binary's bytes go (`blobs::on_disk`), said once for the server.
-    if cms_harness::blobs::rows_only() {
-        eprintln!("站点文件：{}。", cms_harness::blobs::ROWS);
-    } else {
-        let open = app.systems().iter().filter(|s| cms_harness::blobs::on_disk(&s.home)).count();
-        eprintln!("站点文件：{open} 个系统存在磁盘上，{} 个存在数据库里（一次最多 50 MB，见 {}）。", app.systems().len() - open, cms_harness::blobs::SETTING);
+    for line in cms_harness::blobs::start_lines(&app) {
+        eprintln!("{line}");
     }
     if alone {
         cms_harness::systems::starting(&app);
