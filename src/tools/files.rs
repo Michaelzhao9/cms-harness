@@ -631,9 +631,10 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     // lens, functions) is no project's, whatever the surface: it stays.
     let brought: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
     let now: Vec<(String, bool)> = conn
-        .prepare("SELECT path, published IS NOT NULL FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
+        .prepare("SELECT path, published IS NOT NULL AND draft IS NULL FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
         .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
         .map_err(fail)?;
+    // Live with nothing waiting on it: what the preview shows of it is what is live.
     let live: std::collections::HashSet<String> = now.iter().filter(|(_, live)| *live).map(|(p, _)| p.clone()).collect();
     let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
     let others: Vec<String> = now.into_iter().map(|(p, _)| p).filter(|p| mine(p) && !brought.contains(p.as_str()) && !crate::site::kept_by_server(p)).collect();
@@ -641,9 +642,12 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     // The templates it already has would then show their source to visitors, so they go (`replace`) or the project
     // goes elsewhere: said before anything is drafted. One wrapped before, by the drafts, has no templates to lose.
     // One wrapped live whose take-back waits (the drafts no longer say so) has pages that are live as they came and
-    // stay so: those are not asked about, a page that is only a draft there (a template written since) is.
+    // stay so: those are not asked about, a page with a draft there (a template written since, over one of them or
+    // beside them) is.
     let said_of_it = |drafts: bool| changes::setting(conn, crate::site::AS_IS, drafts).get(end).is_some();
-    let as_it_came = |p: &str| live.contains(p) && crate::site::as_is(conn, crate::site::Mode::Live, p).is_some();
+    // Nothing is as it came live on most sites: one read says so, and no page is then asked of the settings.
+    let any_live = changes::setting(conn, crate::site::AS_IS, false).as_object().is_some_and(|said| !said.is_empty());
+    let as_it_came = |p: &str| any_live && live.contains(p) && crate::site::as_is(conn, crate::site::Mode::Live, p).is_some();
     let templates: Vec<&str> = match a.replace || said_of_it(true) {
         true => vec![],
         false => others.iter().map(String::as_str).filter(|p| p.ends_with(".html") && !p.starts_with("_hc/") && !as_it_came(p)).collect(),
