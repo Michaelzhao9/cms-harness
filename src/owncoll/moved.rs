@@ -691,9 +691,8 @@ fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]
     };
     for f in &def.fields {
         match &theirs[&f.name] {
-            // Left out of a record new here, a field with a default gets it (`fit`); a record here keeps the NULL
-            // there, so both read the same.
-            Value::Null if !doc.contains_key(&f.name) && (f.default.is_none() || mine.is_none()) => {}
+            // Left out of a record new here, a field with a default gets it (`fit`).
+            Value::Null if !doc.contains_key(&f.name) => {}
             v => drop(doc.insert(f.name.clone(), v.clone())),
         }
     }
