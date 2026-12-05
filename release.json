@@ -1,9 +1,9 @@
 {
   "version": "0.6.2",
   "security": false,
-  "back_to": "0.6.1",
+  "back_to": "0.6.2",
   "notes": {
-    "zh": "系统自己的表可以放在你的 SQLite、Postgres 或 MySQL 里；整站导入后自动认出列表、字段、图片和表单；在预览里直接选中修改；导出包自带能直接运行的后端；写入更快。",
-    "en": "A system's own tables may live in your SQLite, Postgres or MySQL; a site taken in whole has its lists, fields, pictures and forms recognized; edit in the preview by selecting; a take-out carries a back end that runs; faster writes."
+    "zh": "系统自己的表可以放在你的 SQLite、Postgres 或 MySQL 里；整站导入后自动认出列表、字段、图片和表单；在预览里直接选中修改；导出包自带能直接运行的后端；写入更快。这一版改了数据的存放方式：更新前自动做一份整站备份，更新后不能直接退回 0.6.1，要退回就用那份备份恢复。",
+    "en": "A system's own tables may live in your SQLite, Postgres or MySQL; a site taken in whole has its lists, fields, pictures and forms recognized; edit in the preview by selecting; a take-out carries a back end that runs; faster writes. This release changes how data is kept: a whole backup is made before the update, and going back to 0.6.1 afterwards is by restoring that backup, not by switching back."
   }
 }
