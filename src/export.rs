@@ -595,7 +595,15 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         Some(_) => {
             let held = sys.app(&conn)?;
             let app_db = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
+            // Asked again under data.db's write lock, which the command holds through a whole move
+            // (`owncoll::moved::fill`): not moved now, so not when the copy of data.db above was taken either, and
+            // its database copied here holds no collection's tables.
+            let lock = conn.savepoint("hc_take_out").map_err(|e| e.to_string())?;
+            if crate::owncoll::moved::is_moved(&conn)? {
+                return Err(format!("没有拿出去：系统“{0}”的内容刚搬进了它自己的数据库。先用 cms-harness move-content {0} --back 搬回 harness，再拿出去。", sys.name));
+            }
             crate::appdata::copy(&sys.home, &sys.name, &data.join("app.db"))?;
+            drop(lock);
             // The record of which migrations were applied is the harness's own bookkeeping: it stays behind.
             crate::appdata::without_record(&data.join("app.db"))?;
             Some(crate::appdata::describe(app_db)?["tables"].as_array().map_or(0, Vec::len))

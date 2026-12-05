@@ -787,12 +787,7 @@ async fn the_command_moves_the_content_beside_a_live_server_and_the_servers_next
     };
     let (p, status, body) = run("之前").await.remove(0);
     assert_eq!(status.as_u16(), 200, "{p}: {body}");
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"));
-    c.args(["move-content", "site"]).env("HC_DATA", &dir);
-    for unset in ["HC_DB", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS"] {
-        c.env_remove(unset);
-    }
-    let out = c.output().unwrap();
+    let out = move_command(&dir).output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(moved::is_moved(&app.conn()).unwrap());
     let there = || -> Vec<String> { app_db(&dir).prepare("SELECT title FROM notes").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
@@ -805,5 +800,83 @@ async fn the_command_moves_the_content_beside_a_live_server_and_the_servers_next
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `cms-harness move-content site` as another process, the environment's variables of a server left out.
+fn move_command(dir: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"));
+    c.args(["move-content", "site"]).env("HC_DATA", dir);
+    for unset in ["HC_DB", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS", "HC_TEST_OWNCOLL_HOLD"] {
+        c.env_remove(unset);
+    }
+    c
+}
+
+/// The command started on `site` and held, in a debug build, with every row read and written in the system's
+/// database and nothing committed (`HC_TEST_OWNCOLL_HOLD`); `let_go` lets it finish.
+fn held_move(dir: &Path) -> (std::process::Child, PathBuf) {
+    let hold = dir.join("hold");
+    std::fs::write(&hold, b"").unwrap();
+    let mut child = move_command(dir).env("HC_TEST_OWNCOLL_HOLD", &hold).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !hold.with_extension("reached").exists() {
+        assert!(std::time::Instant::now() < until && child.try_wait().unwrap().is_none(), "the move did not reach the hold");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (child, hold)
+}
+
+fn let_go((child, hold): (std::process::Child, PathBuf)) {
+    std::fs::remove_file(&hold).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+/// A visitor's write through the server while the command moves the content: it waits for the move and is then on
+/// both sides, or is refused busy and on neither. Never in data.db alone.
+#[test]
+fn a_write_the_server_makes_during_the_move_waits_for_it_and_is_then_on_both_sides() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let held = held_move(&dir);
+    let writer = {
+        let app = app.clone();
+        std::thread::spawn(move || access::submit(&app.conn(), "notes", &json!({"title": "搬的时候", "stars": 3}), &Submitter::Member(member)).map(|_| ()).map_err(|e| format!("{e:?}")))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let went_through_during_the_move = writer.is_finished();
+    let_go(held);
+    let wrote = writer.join().unwrap();
+    assert!(moved::is_moved(&app.conn()).unwrap());
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there, "a write during the move is in data.db alone");
+    let kept = here.iter().any(|l| l.contains("'搬的时候'"));
+    assert_eq!(kept, wrote.is_ok(), "{wrote:?}: {here:?}");
+    assert!(!went_through_during_the_move, "the server committed a write while the move held data.db");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A release that starts while the command moves the content waits for it, and asks whether the content is moved
+/// once it holds the write lock: its line is in the system's database, for a start to publish it again after a stop
+/// between its two commits.
+#[test]
+fn a_release_during_the_move_asks_after_it_and_leaves_its_line_there() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let one: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 2}, "note": "x"}));
+    let held = held_move(&dir);
+    let release = {
+        let app = app.clone();
+        std::thread::spawn(move || cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "搬的时候发布"})))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let_go(held);
+    release.join().unwrap().unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|2|"))), "{here:?}");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM _hc_releases WHERE note = '搬的时候发布'"), 1, "the release took the content for not moved");
     let _ = std::fs::remove_dir_all(&dir);
 }

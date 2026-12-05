@@ -557,8 +557,18 @@ pub fn move_in(sys: &crate::System) -> Result<String, String> {
 
 /// The move itself, on `data` and `app`: one transaction in the system's database (tables, rows, indexes, triggers,
 /// the log, `_collections`), committed, then data.db's in one. How many collections and records it moved.
+///
+/// data.db's write lock is taken first, before anything is read there, and held until `content_home` is set: a
+/// server beside the command (another process) cannot commit a write between the rows read and the move, which
+/// would then be in data.db alone. Its writers wait, or are told the database is busy, while the move runs. The
+/// same order as `push` and `caught_up`: data.db, then the system's database.
 fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, usize), String> {
     let q = |n: &str| Kind::Sqlite.quote(n);
+    // A system's connection begins its outermost savepoint with the write lock (`Connection::wait_for_writers`).
+    let tx = data.savepoint("hc_own_move").map_err(db)?;
+    if is_moved(data)? {
+        return Err(format!("系统“{name}”的内容已经在它自己的数据库里了。"));
+    }
     app.stop_at(Some(Instant::now() + LONG));
     app.begin(Begin::Write).map_err(said)?;
     let done = (|| {
@@ -619,16 +629,30 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
             return Err(e);
         }
     };
+    held_for_test(data, name);
     app.commit().map_err(said)?;
     // data.db second: a stop before it leaves data.db as it was, and what the system's database has then is taken
     // away by the next move (`leftovers`).
-    let tx = data.savepoint("hc_own_move").map_err(db)?;
     data.execute_batch(OUTBOX).map_err(db)?;
     set(data, HOME, name)?;
     set(data, SEEN, "0")?;
     unset(data, LEFT)?;
     tx.release().map_err(db)?;
     Ok(done)
+}
+
+/// The test of a write made while a move runs (`HC_TEST_OWNCOLL_HOLD`, a debug build): the move of the real files
+/// (not the rehearsal's copies) waits here, its reads done and nothing committed, until that file is gone.
+fn held_for_test(data: &Connection, name: &str) {
+    let Some(hold) = std::env::var_os("HC_TEST_OWNCOLL_HOLD").filter(|_| cfg!(debug_assertions)).map(PathBuf::from) else { return };
+    if !data.path().is_some_and(|p| std::path::Path::new(p).ends_with(std::path::Path::new("systems").join(name).join("data.db"))) {
+        return;
+    }
+    let _ = std::fs::write(hold.with_extension("reached"), b"");
+    let until = Instant::now() + Duration::from_secs(30);
+    while hold.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// What a stopped move or move back left in the system's database, taken away when nothing changed there since: a
@@ -687,9 +711,10 @@ pub fn move_out(sys: &crate::System) -> Result<String, String> {
 /// The move back itself, on `data` and `app`: data.db's transaction committed first, then the system's, which drops
 /// the tables. How many live records data.db has.
 fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
+    // data.db's write lock first, as everywhere (`fill`).
+    let tx = data.savepoint("hc_own_back").map_err(db)?;
     app.begin(Begin::Write).map_err(said)?;
     let done = (|| {
-        let tx = data.savepoint("hc_own_back").map_err(db)?;
         exchange(data, app, Both::Theirs, true).map_err(String::from)?;
         let held: i64 = data.query_row("SELECT count(*) FROM own_held", [], |r| r.get(0)).map_err(db)?;
         if held > 0 {

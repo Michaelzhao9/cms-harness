@@ -1305,29 +1305,28 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     // Whoever starts it (the publish page, a schedule, an approved request, a publish with no list), a front end's
     // page that came in as it was goes live with the setting that says so, or the release is refused whole.
     crate::site::as_is_along(conn, &chosen)?;
+    let fail = |e: crate::db::Error| format!("发布失败：{e}");
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    // Asked inside the transaction, which holds the write lock: the command cannot move the content between the
+    // answer and the commit (`owncoll::moved::fill` takes the same lock first).
+    let moved = crate::owncoll::moved::is_moved(&tx)?;
     // A system whose content lives in its own database keeps its collections' tables there as they were made at the
     // move (`owncoll::moved`): a collection's definition does not change while it is there.
-    if let Some(c) = chosen.iter().find(|t| matches!(t, Target::Collection(_))) {
-        if crate::owncoll::moved::is_moved(conn)? {
-            return Err(format!("发布被拦下，什么都没有上线：这个系统的内容在它自己的数据库里，集合的结构（{c}）现在不能改。先用 cms-harness move-content <系统> --back 搬回 harness，改完再搬过去。"));
-        }
+    if let Some(c) = chosen.iter().find(|t| matches!(t, Target::Collection(_))).filter(|_| moved) {
+        return Err(format!("发布被拦下，什么都没有上线：这个系统的内容在它自己的数据库里，集合的结构（{c}）现在不能改。先用 cms-harness move-content <系统> --back 搬回 harness，改完再搬过去。"));
     }
-
     // A system whose content lives in its own database: what a start needs to publish this again if that database
     // keeps its records and this file does not (`owncoll::moved::replay`), with the drafts as they are before it.
-    let again = match commit && crate::owncoll::moved::is_moved(conn)? {
+    let again = match commit && moved {
         true => Some(crate::owncoll::moved::Release {
             harness: ledger.query_row("SELECT value FROM site_settings WHERE key = 'harness_id'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default(),
             actor: actor.name.clone(),
             note: note.to_string(),
             targets: chosen.iter().map(Target::to_string).collect(),
-            fingerprint: fingerprint(conn, &chosen)?,
+            fingerprint: fingerprint(&tx, &chosen)?,
         }),
         false => None,
     };
-
-    let fail = |e: crate::db::Error| format!("发布失败：{e}");
-    let tx = conn.unchecked_transaction().map_err(fail)?;
     // Hand edits go live written into the files they are on: the live site needs nothing kept apart for them.
     if chosen.contains(&Target::Setting(crate::canvas::KEY.into())) {
         bake_canvas(&tx, actor, &mut chosen)?;
