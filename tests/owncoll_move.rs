@@ -136,14 +136,23 @@ fn a_system_moves_its_content_in_and_back_and_every_write_reaches_its_own_databa
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name IN ('notes', '_collections', '_hc_changes')"), 0);
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM sqlite_master WHERE name GLOB 'own_out*' OR name = 'own_held'"), 0);
     assert!(setting(&app, "content_home").is_none());
+    assert!(setting(&app, "own_left").is_none(), "nothing of the move is left in data.db");
     // A write now touches data.db alone.
     access::update(&app.conn(), "notes", id, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap();
     assert!(moved::move_out(&sys).unwrap_err().contains("本来就在"));
 
-    // And in again, from what data.db has now.
+    // And in again, from what data.db has now. A rehearsal's folder a stop left an hour ago is taken away; one
+    // another command may be using now is not.
+    let (stale, young) = (dir.join(".move-content-0000dead"), dir.join(".move-content-0000beef"));
+    for d in [&stale, &young] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("data.db"), b"x").unwrap();
+    }
+    assert!(std::process::Command::new("touch").args(["-t", "202001010000"]).arg(&stale).status().unwrap().success());
     moved::move_in(&sys).unwrap();
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
+    assert!(!stale.exists() && young.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -854,6 +863,29 @@ fn let_go((child, hold): (std::process::Child, PathBuf)) {
     std::fs::remove_file(&hold).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+/// A move back stopped between its two commits (`HC_TEST_OWNCOLL_CRASH=back`) after it wrote a record there: data.db
+/// has the content, the system's database its tables as they were before the move back (its log too). Nothing
+/// changed there since, so the next move takes them away and moves again.
+#[test]
+fn a_move_back_stopped_between_its_two_commits_leaves_tables_the_next_move_takes_away() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    // A change data.db has not written there (a program that did not push): the move back writes it there first.
+    let one: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    app.conn().execute("UPDATE records SET published = json_set(published, '$.stars', 7) WHERE id = ?1", [one]).unwrap();
+    let out = move_command(&dir).arg("--back").env("HC_TEST_OWNCOLL_CRASH", "back").output().unwrap();
+    assert!(!out.status.success(), "the move back was to stop: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(!moved::is_moved(&app.conn()).unwrap());
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name IN ('notes', '_collections', '_hc_changes')"), 3);
+    moved::move_in(&sys).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|7|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A visitor's write through the server while the command moves the content: it waits for the move and is then on

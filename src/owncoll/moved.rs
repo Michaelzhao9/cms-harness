@@ -243,7 +243,7 @@ pub fn push(data: &Connection, release: Option<&Release>) -> Result<(), NotPushe
     }
     let mut app = open(&home, &name, WAIT).map_err(failed)?;
     app.begin(Begin::Write).map_err(|e| failed(said(e)))?;
-    if let Err(e) = exchange(data, &mut *app, Both::Refuse, true).and_then(|()| note_release(data, &mut *app, release)) {
+    if let Err(e) = exchange(data, &mut *app, Both::Refuse).and_then(|()| note_release(data, &mut *app, release)) {
         app.rollback();
         return Err(e);
     }
@@ -261,7 +261,7 @@ pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Relea
     if located(data).map_err(failed)?.is_none() || !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
-    exchange(data, app, Both::Refuse, true)?;
+    exchange(data, app, Both::Refuse)?;
     note_release(data, app, release)
 }
 
@@ -423,7 +423,7 @@ fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
     let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
     app.begin(Begin::Write).map_err(said)?;
     app.stop_at(Some(Instant::now() + LONG));
-    if let Err(e) = exchange(data, &mut *app, Both::Theirs, true) {
+    if let Err(e) = exchange(data, &mut *app, Both::Theirs) {
         app.rollback();
         return Err(e.said);
     }
@@ -442,9 +442,9 @@ enum Both {
 }
 
 /// The two brought together, both transactions open (the system's with its write lock): what the system's database
-/// changed since data.db last looked (`own_seen`) is copied into data.db, then (`push`) what is in data.db's outbox
-/// is written there. data.db is then even with the system's log.
-fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, push: bool) -> Result<(), NotPushed> {
+/// changed since data.db last looked (`own_seen`) is copied into data.db, and the rows held back before are looked at
+/// again; then what is in data.db's outbox is written there. data.db is then even with the system's log.
+fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), NotPushed> {
     let fail = |e: String| failed(e);
     let seen: i64 = setting(data, SEEN).map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0);
     let defs = moved_defs(app).map_err(fail)?;
@@ -490,18 +490,16 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, push: bool) -> 
             None => drop(data.execute("DELETE FROM own_held WHERE tbl = ?1 AND id = ?2", params![tbl, id]).map_err(|e| failed(db(e)))?),
         }
     }
-    if push {
-        for id in &out {
-            write_out(data, app, &defs, *id)?;
-            // What it held back of the same record is now what data.db has.
-            data.execute("DELETE FROM own_held WHERE id = ?1 AND tbl = (SELECT collection FROM records WHERE id = ?1)", [id]).map_err(|e| failed(db(e)))?;
-        }
-        // Every collection table's next id past every id data.db has given.
-        let top: i64 = data
-            .query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0))", [], |r| r.get(0))
-            .map_err(|e| failed(db(e)))?;
-        app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(top)], Want::Run).map_err(|e| failed(said(e)))?;
+    for id in &out {
+        write_out(data, app, &defs, *id)?;
+        // What it held back of the same record is now what data.db has.
+        data.execute("DELETE FROM own_held WHERE id = ?1 AND tbl = (SELECT collection FROM records WHERE id = ?1)", [id]).map_err(|e| failed(db(e)))?;
     }
+    // Every collection table's next id past every id data.db has given.
+    let top: i64 = data
+        .query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0))", [], |r| r.get(0))
+        .map_err(|e| failed(db(e)))?;
+    app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(top)], Want::Run).map_err(|e| failed(said(e)))?;
     // What was written there, and what was copied here (its outbox rows are not to go back there).
     data.execute("DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
     let (top, _) = app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(|e| failed(said(e)))?;
@@ -713,6 +711,7 @@ pub fn held(data: &Connection) -> Result<Vec<Value>, String> {
 /// what is live from then on. Rehearsed first on copies of both databases in a folder of its own; then done.
 pub fn move_in(sys: &crate::System) -> Result<String, String> {
     sqlite_only(&sys.name)?;
+    sweep(&sys.home);
     let data = sys.conn();
     let place = crate::store::system_file(&sys.home, &sys.name);
     let canonical = |p: &std::path::Path| std::fs::canonicalize(p).ok();
@@ -842,6 +841,17 @@ fn held_for_test(data: &Connection, name: &str) {
     }
 }
 
+/// The rehearsals' folders (`.move-content-*`, a copy of both databases each) that a stop left in the data folder
+/// `home`: those an hour old, so a move another command is rehearsing now keeps its own.
+fn sweep(home: &std::path::Path) {
+    let old = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(3600)));
+    for e in std::fs::read_dir(home).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(".move-content-") && old(&e) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// What a stopped move or move back left in the system's database, taken away when nothing changed there since: a
 /// move that stopped between its two commits (nothing in the log yet), or a move back that did (the log as it was
 /// then, `own_left`). Anything else is refused, so a write made since is never lost.
@@ -876,6 +886,7 @@ fn drop_all(app: &mut dyn Driver) -> Result<(), String> {
 /// Rehearsed first on copies of both databases, as the move is. The system's write lock is held from the copy to
 /// the end, so no write there is lost between.
 pub fn move_out(sys: &crate::System) -> Result<String, String> {
+    sweep(&sys.home);
     let data = sys.conn();
     let Some((home, name)) = located(&data)? else { return Err(format!("系统“{}”的内容本来就在 harness 这里。", sys.name)) };
     let dir = sys.home.join(format!(".move-content-{:08x}", rand::random::<u32>()));
@@ -902,7 +913,11 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
     let tx = data.savepoint("hc_own_back").map_err(db)?;
     app.begin(Begin::Write).map_err(said)?;
     let done = (|| {
-        exchange(data, app, Both::Theirs, true).map_err(String::from)?;
+        // The log as it is before this writes there, which the write lock keeps: what it is again should the
+        // commit there fail, and the next move then finds nothing changed since (`leftovers`).
+        let (before, _) = app.run("SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[], Want::All).map_err(said)?;
+        let left = before[0]["n"].as_i64().unwrap_or(0).to_string();
+        exchange(data, app, Both::Theirs).map_err(String::from)?;
         let held = held(data)?;
         if !held.is_empty() {
             let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h["collection"].as_str().unwrap_or_default(), h["id"], h["why"].as_str().unwrap_or_default())).collect();
@@ -917,7 +932,6 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
                 return Err(format!("集合 {cname} 在这里和在系统自己的数据库里读出来不一样：没有搬回。"));
             }
         }
-        let left = setting(data, SEEN)?.unwrap_or_else(|| "0".into());
         data.execute_batch(OUTBOX_GONE).map_err(db)?;
         unset(data, HOME)?;
         unset(data, SEEN)?;
@@ -935,6 +949,13 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
             return Err(e);
         }
     };
+    // The test of a stop between the two commits of a move back (`HC_TEST_OWNCOLL_CRASH=back`, a debug build, the
+    // real files and not the rehearsal's copies): data.db has the content, the system's database its tables still.
+    if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "back") && data.path().is_some_and(|p| !p.contains(".move-content-")) {
+        std::process::abort();
+    }
     drop_all(app).and_then(|()| app.commit().map_err(said)).map_err(|e| format!("内容已经搬回 harness，可系统自己数据库里的集合表没能拿掉（下次搬进去之前会拿掉）：{e}"))?;
+    // Nothing is left there to take away.
+    unset(data, LEFT)?;
     Ok(count)
 }
