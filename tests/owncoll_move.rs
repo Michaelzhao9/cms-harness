@@ -58,12 +58,12 @@ fn both(app: &Shared, dir: &Path) -> (Vec<String>, Vec<String>) {
     let here = read(
         &app.conn(),
         "SELECT concat_ws('|', id, quote(json_extract(published, '$.title')), quote(json_extract(published, '$.stars')), version, quote(slug), quote(owner), \
-         quote(json_extract(published, '$.pic'))) FROM records WHERE collection = 'notes' AND published IS NOT NULL ORDER BY id",
+         quote(json_extract(published, '$.pic')), quote(updated_at)) FROM records WHERE collection = 'notes' AND published IS NOT NULL ORDER BY id",
     );
     let app_db = app_db(dir);
     let there = match count(&app_db, "SELECT count(*) FROM sqlite_master WHERE name = 'notes'") {
         0 => vec![],
-        _ => read(&app_db, "SELECT concat_ws('|', id, quote(title), quote(stars), _version, quote(_slug), quote(_owner), quote(pic)) FROM notes ORDER BY id"),
+        _ => read(&app_db, "SELECT concat_ws('|', id, quote(title), quote(stars), _version, quote(_slug), quote(_owner), quote(pic), quote(_updated_at)) FROM notes ORDER BY id"),
     };
     (here, there)
 }
@@ -669,8 +669,8 @@ fn a_move_back_whose_rows_do_not_read_back_equal_is_refused_on_the_copies_and_no
     let (app, _) = site(&dir);
     let sys = app.system("site").unwrap();
     moved::move_in(&sys).unwrap();
-    // A difference the outbox does not carry: a live row's time changed by hand here.
-    app.conn().execute("UPDATE records SET updated_at = '2000-01-01 00:00:00' WHERE slug = '后台一'", []).unwrap();
+    // A difference the log does not carry: a row changed there, and its line taken out of the log by hand.
+    app_db(&dir).execute_batch("UPDATE notes SET stars = 99 WHERE title = '后台一'; DELETE FROM _hc_changes WHERE tbl = 'notes' AND id = (SELECT id FROM notes WHERE title = '后台一');").unwrap();
     let before = both(&app, &dir);
     let e = moved::move_out(&sys).unwrap_err();
     assert!(e.contains("先在副本上试着搬回") && e.contains("读出来不一样"), "{e}");
@@ -897,5 +897,23 @@ fn a_new_draft_on_a_moved_system_keeps_its_id_from_another_programs_next_row() {
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     assert!(here.iter().any(|l| l.starts_with(&format!("{outside}|'外面的'|"))) && here.iter().any(|l| l.starts_with(&format!("{draft}|'草稿'|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A member's save that changes nothing moves `updated_at` alone: it reaches the system's database as any change
+/// does, so the two read back equal and the move back goes through.
+#[test]
+fn an_update_that_changes_nothing_moves_updated_at_on_both_sides_and_the_move_back_goes_through() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let sys = app.system("site").unwrap();
+    app.conn().execute("UPDATE records SET updated_at = '2020-01-01 00:00:00' WHERE collection = 'notes'", []).unwrap();
+    moved::move_in(&sys).unwrap();
+    let mine: i64 = app.conn().query_row("SELECT id FROM records WHERE json_extract(published, '$.title') = '会员的'", [], |r| r.get(0)).unwrap();
+    access::update(&app.conn(), "notes", mine, &json!({"title": "会员的"}), &Submitter::Member(member), None).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{mine}|")) && !l.contains("2020-01-01")), "the save did not move updated_at: {here:?}");
+    moved::move_out(&sys).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

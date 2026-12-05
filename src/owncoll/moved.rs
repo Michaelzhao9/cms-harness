@@ -57,7 +57,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS own_out_change AFTER UPDATE ON records
   WHEN (new.published IS NOT NULL OR old.published IS NOT NULL) AND (new.published IS NOT old.published OR new.slug IS NOT old.slug
     OR new.owner IS NOT old.owner OR new.submitted_at IS NOT old.submitted_at OR new.version IS NOT old.version
-    OR new.collection IS NOT old.collection OR new.id IS NOT old.id) BEGIN
+    OR new.updated_at IS NOT old.updated_at OR new.collection IS NOT old.collection OR new.id IS NOT old.id) BEGIN
   INSERT INTO own_out(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM own_out WHERE id = new.id);
   INSERT INTO own_out(id) SELECT old.id WHERE old.id <> new.id AND NOT EXISTS (SELECT 1 FROM own_out WHERE id = old.id);
 END;
@@ -124,7 +124,8 @@ fn said(e: crate::owndb::Fail) -> String {
 /// The log triggers of `def`'s table, and the one that raises `_version` when another program changes what the record
 /// holds and leaves `_version` as it was (as data.db's version moves when the live copy does: not for a slug or an
 /// owner alone). An insert levels every collection table's next id with the highest one there, so a row another
-/// program adds takes an id no collection has.
+/// program adds takes an id no collection has. A row added without `_updated_at` gets the time it was added, as
+/// data.db gives a record (and as it then has it: the two read back equal).
 fn log_triggers(def: &CollectionDef) -> String {
     let q = |n: &str| Kind::Sqlite.quote(n);
     let t = q(&def.name);
@@ -133,6 +134,7 @@ fn log_triggers(def: &CollectionDef) -> String {
     let content: Vec<String> = def.fields.iter().map(|f| f.name.as_str()).chain([crate::langs::KEY, crate::canvas::PAGE]).map(|c| format!("new.{c} IS NOT old.{c}", c = q(c))).collect();
     format!(
         "CREATE TRIGGER {ins} AFTER INSERT ON {t} BEGIN
+  UPDATE {t} SET _updated_at = datetime('now') WHERE id = new.id AND new._updated_at IS NULL;
   DELETE FROM _hc_changes WHERE tbl = {lit} AND id = new.id;
   INSERT INTO _hc_changes(tbl, id) VALUES ({lit}, new.id);
   UPDATE sqlite_sequence SET seq = new.id WHERE seq < new.id AND name IN (SELECT name FROM _collections);
