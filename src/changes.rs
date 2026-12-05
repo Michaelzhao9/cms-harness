@@ -1610,7 +1610,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         // The other way round it would ask for ones that are not there.
         let pushed = match own {
             Some(mut own) => own.push(conn, again.as_ref()).map(|()| Some(own)),
-            None => crate::owncoll::moved::push(conn, again.as_ref()).map(|()| None),
+            None => crate::owncoll::moved::push(conn, again.as_ref(), None).map(|()| None),
         };
         let own = match pushed {
             Ok(own) => own,

@@ -104,7 +104,7 @@ fn a_system_moves_its_content_in_and_back_and_every_write_reaches_its_own_databa
         let conn = app.conn();
         let tx = conn.savepoint("t").unwrap();
         conn.execute("UPDATE records SET slug = 'renamed' WHERE id = ?1", [id]).unwrap();
-        moved::push(&conn, None).unwrap();
+        moved::push(&conn, None, None).unwrap();
         tx.release().unwrap();
     }
     let (here, there) = both(&app, &dir);
@@ -1728,5 +1728,177 @@ fn a_write_with_more_changes_there_than_it_carries_is_refused_at_once_and_the_ba
     access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap();
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A catch-up that fails every time (another program renamed a collection's table there, after writing more rows than
+/// a write copies in itself): writes are told to try again, and the publish page says why, as the catch-up said it.
+/// Once the table is back, the look at the page has the catch-up copy them, and the cause is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_up_that_fails_every_time_says_why_on_the_publish_page() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let many = moved::CARRY as i64 + 1;
+    app_db(&dir)
+        .execute_batch(&format!("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {many}) INSERT INTO notes(title, stars) SELECT '外面 ' || i, 1 FROM c; ALTER TABLE notes RENAME TO notes_away"))
+        .unwrap();
+    let e = moved::catch_up(&sys).unwrap_err();
+    let one = id_of(&app, "会员的");
+    let (_, refused) = access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap_err();
+    assert!(refused.starts_with(moved::CATCHING_UP), "{refused}");
+    let stuck = setting(&app, "own_failed").expect("the failure is kept");
+    assert!(stuck.ends_with(&e), "{stuck} / {e}");
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert!(page.contains("上一次没能抄到这里") && page.contains(&e), "{page}");
+    app_db(&dir).execute_batch("ALTER TABLE notes_away RENAME TO notes").unwrap();
+    let outside = "SELECT count(*) FROM records WHERE collection = 'notes' AND json_extract(published, '$.title') LIKE '外面 %'";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while count(&app.conn(), outside) < many && std::time::Instant::now() < until {
+        let _ = get_with(&app, "/admin/publish", Some(&s.0)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(count(&app.conn(), outside), many);
+    assert_eq!(setting(&app, "own_failed"), None);
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert!(!page.contains("上一次没能抄到这里"), "{page}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `many` rows written there by another program and caught up: "外面 1" and on, stars 1.
+fn many_there(app: &Shared, dir: &Path, many: i64) {
+    app_db(dir)
+        .execute_batch(&format!("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {many}) INSERT INTO notes(title, stars) SELECT '外面 ' || i, 1 FROM c"))
+        .unwrap();
+    moved::catch_up(&app.system("site").unwrap()).unwrap();
+}
+
+/// Both sides read alike, a read at a time (which asks for the catch-up in the background), within 20 s.
+async fn alike_within(app: &Shared, dir: &Path) -> (Vec<String>, Vec<String>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        drop(app.site().read());
+        let (here, there) = both(app, dir);
+        if here == there || std::time::Instant::now() > until {
+            return (here, there);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A release's own migration that writes more rows of a collection's table than a write copies in itself
+/// (`moved::CARRY`), with a record in the same release: its lines are the release's own, not another program's. It
+/// goes through, a scheduled one too, and the catch-up after it brings both sides alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_whose_migration_writes_more_rows_there_than_a_write_carries_goes_through_a_scheduled_one_too() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    many_there(&app, &dir, moved::CARRY as i64 + 1);
+    let one = id_of(&app, "后台一");
+    let migration = |name: &str, stars: i64| {
+        let sql = format!("UPDATE notes SET stars = {stars} WHERE title LIKE '外面 %';");
+        ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/migrations/{name}.sql"), "content": sql, "note": "t"}));
+        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": stars}, "note": "t"}));
+    };
+    migration("001-two", 2);
+    ok(&app, &builder(), "publish", json!({"note": "迁移和记录"}));
+    let (here, there) = alike_within(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.stars') = 2"), moved::CARRY as i64 + 2);
+    migration("002-three", 3);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let due = cms_harness::schedule::create(&app.conn(), &builder(), "2000-01-01 00:00:00", None, "定时").unwrap();
+    cms_harness::schedule::run_due(&app.ledger().read(), &app.conn()).unwrap();
+    let (state, why) = app.conn().query_row("SELECT status, result FROM schedules WHERE id = ?1", [due], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).unwrap();
+    assert_eq!(state, "done", "{why:?}");
+    let (here, there) = alike_within(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.stars') = 3"), moved::CARRY as i64 + 2);
+    moved::move_out(&app.system("site").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A release whose migration writes the row of a record the same release publishes: the record is written after
+/// the migration and wins on both sides; not a conflict with another program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_whose_migration_writes_a_row_it_also_publishes_goes_through_with_the_published_content_on_both_sides() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let one = id_of(&app, "后台一");
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-one.sql", "content": format!("UPDATE notes SET stars = 1 WHERE id = {one};"), "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 9}, "note": "t"}));
+    ok(&app, &builder(), "publish", json!({"note": "迁移和同一条记录"}));
+    assert_eq!(count(&app_db(&dir), &format!("SELECT stars FROM notes WHERE id = {one}")), 9);
+    let (here, there) = alike_within(&app, &dir).await;
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|9|"))), "{here:?}");
+    moved::move_out(&app.system("site").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A function's run that writes more rows of a collection's table than a write copies in itself, by `sql`, and a
+/// record by `db.update`: its `sql` committed first, so its lines are copied in by the run's own push, not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_writes_many_rows_by_sql_and_a_record_by_db_goes_through() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let body = "export default function (req) { sql.run(\"UPDATE notes SET stars = 7 WHERE title LIKE '外面 %'\"); db.update('notes', Number(req.query.id), { stars: 4 }); return 'ok' }";
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/_fn/many.js", "content": body, "note": "t"}));
+    write_routes(&app, "site", &json!([{"method": "GET", "path": "/api/many", "fn": "many", "time_ms": 10000}]).to_string());
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    many_there(&app, &dir, moved::CARRY as i64 + 1);
+    let two = id_of(&app, "后台二");
+    let (status, _, body) = get(&app, &format!("/api/many?id={two}"), None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.stars') = 7"), moved::CARRY as i64 + 1);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{two}|'后台二'|4|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A release with a migration that writes no collection's rows: as a release with none, `own_seen` moves on over the
+/// release's own lines there.
+#[test]
+fn a_release_whose_migration_writes_no_collection_rows_moves_the_mark_over_its_own_lines() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let one = id_of(&app, "后台一");
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-extra.sql", "content": "CREATE TABLE extra(n INTEGER); INSERT INTO extra VALUES (1);", "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 6}, "note": "t"}));
+    publish_all(&app);
+    assert_eq!(setting(&app, "own_seen").unwrap(), count(&app_db(&dir), "SELECT max(n) FROM _hc_changes").to_string());
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row there taken just under the top id (`moved::TOP_ID`) levels the next ids here past it: a record made here
+/// then is this harness's own, and another program's change to it is copied in, not held.
+#[test]
+fn a_record_made_here_past_the_top_id_takes_another_programs_change() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    c.execute("INSERT INTO notes(id, title, stars) VALUES (?1, '顶下', 1)", [moved::TOP_ID - 1]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "到顶", "stars": 1}, "note": "x"}));
+    let past = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "过顶", "stars": 1}, "note": "x"}))["id"].as_i64().unwrap();
+    publish_all(&app);
+    assert!(past > moved::TOP_ID, "{past}");
+    c.execute("UPDATE notes SET stars = 3 WHERE id = ?1", [past]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert!(held_ids(&app).is_empty(), "{:?}", held_ids(&app));
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{past}|'过顶'|3|"))), "{here:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

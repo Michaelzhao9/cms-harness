@@ -1225,13 +1225,15 @@ pub struct Staged {
     before: Option<Before>,
     /// The system's content is in this database (`owncoll::moved`).
     moved: bool,
+    /// Its log's top when the migrations began, under the write lock: what comes after is the release's own.
+    mine_after: Option<i64>,
 }
 
 impl Staged {
     /// A release's records, for a system whose content lives in its own database: written in this transaction, so
     /// that `keep` commits them with the migrations (`owncoll::moved::push_into`).
     pub fn push(&mut self, data: &Connection, release: Option<&crate::owncoll::moved::Release>) -> Result<(), crate::owncoll::moved::NotPushed> {
-        crate::owncoll::moved::push_into(data, &mut *self.app, release)
+        crate::owncoll::moved::push_into(data, &mut *self.app, release, self.mine_after)
     }
 
     /// Keeps what was applied: the tables are changed for good.
@@ -1324,7 +1326,7 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     if !app.transactional_ddl() {
         let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![] }).collect();
         // Applied at `keep`, within `MIGRATING`.
-        return Ok(Some(Staged { app, did, later: pending, before: None, moved }));
+        return Ok(Some(Staged { app, did, later: pending, before: None, moved, mine_after: None }));
     }
     // A release to be kept copies the data as it was aside: one with no room for the copy is stopped first.
     let to = match (keep, file(home, name)) {
@@ -1339,11 +1341,15 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     };
     // The write lock from the start: whoever else writes this data waits, or is waited for, here and not half-way.
     app.begin(Begin::Write).map_err(|e| format!("系统 {name} 自己的数据正在被别的运行改着，这次没有发布：稍后再试。（{}）", e.said))?;
+    let mine_after = match moved {
+        true => Some(crate::owncoll::moved::logged(&mut *app)?),
+        false => None,
+    };
     let before = match to {
         Some((from, to)) => Before::take(home, name, &from, to)?,
         None => None,
     };
-    let mut staged = Staged { app, did: vec![], later: vec![], before, moved };
+    let mut staged = Staged { app, did: vec![], later: vec![], before, moved, mine_after };
     // Only tried, they hold the live tables no longer than the wait around them. Kept, a server's within
     // `MIGRATING`; a SQLite file's as long as they take.
     let end = match (trying, staged.app.kind()) {

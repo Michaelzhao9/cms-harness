@@ -2068,7 +2068,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         // transaction its writes commit in, no other connection can have moved it since.
         let not_moved = reading.is_none() && content_moved.get() == Some(&false);
         if !trial && again == Again::No && !at.read_only() && !not_moved {
-            if let Err(e) = crate::owncoll::moved::push(at, None) {
+            if let Err(e) = crate::owncoll::moved::push(at, None, own_kept.then(|| clock.deadline())) {
                 drop(moved.take());
                 whole.rollback();
                 out.fail(match own_kept {

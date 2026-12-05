@@ -360,7 +360,7 @@ fn broken(e: String) -> Refused {
 /// content lives there (`owncoll::moved::push`). Refused for a conflict, it is undone and what the system's
 /// database changed is copied in (`settle`), so that a try again is not refused for the same change.
 fn pushed(conn: &Connection, whole: crate::db::Savepoint<'_>) -> Result<(), crate::owncoll::moved::NotPushed> {
-    if let Err(e) = crate::owncoll::moved::push(conn, None) {
+    if let Err(e) = crate::owncoll::moved::push(conn, None, None) {
         whole.rollback();
         if e.settle {
             crate::owncoll::moved::settle(conn);

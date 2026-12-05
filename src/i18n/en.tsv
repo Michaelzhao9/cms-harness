@@ -2341,3 +2341,4 @@ _server/routes.json 或 _server/forms.json 不是一个 JSON 列表：表单没�
 没有列在这里的改动在这一页打开以后变了：什么都没有发布，请再看一遍。	The changes not listed here changed after this page was opened: nothing was published. Look it over again.
 系统自己数据库里没有放到网站上的记录	Records in the system's own database not on the site
 别的程序写进系统自己数据库的这些记录不合集合的要求，网站上还是原来的样子。在那边改好以后，它们会自己上线。	Another program wrote these records into the system's own database, and they do not meet their collection's rules: the site still shows them as they were. Once they are put right there, they go live by themselves.
+别的程序在系统自己数据库里做的改动，上一次没能抄到这里，网站还是原来的样子；没抄完以前，这里的写入可能被“请稍后再试”挡住。原因：	The changes another program made in the system's own database could not be copied here last time, so the site still shows things as they were; until they are, writes here may be told to try again shortly. Why:

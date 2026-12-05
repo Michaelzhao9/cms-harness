@@ -21,9 +21,10 @@
 <form method="post" action="/admin/requests/{{ r.id }}/approve"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ "同意发布"|t }}</button></form>
 <form method="post" action="/admin/requests/{{ r.id }}/decline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "不要"|t }}</button></form></div>
 {% endfor %}</section>{% endif %}
-{% if held %}<section class="review" aria-labelledby="held-h"><h2 id="held-h">{{ "系统自己数据库里没有放到网站上的记录"|t }}</h2>
-<p class="small">{{ "别的程序写进系统自己数据库的这些记录不合集合的要求，网站上还是原来的样子。在那边改好以后，它们会自己上线。"|t }}</p>
-<ul class="went">{% for h in held %}<li><span class="kind">{{ h.collection }}</span><span class="grow">{{ h.why }}</span><code>{{ h.id }}</code></li>{% endfor %}{% if held_more %}<li class="by">{{ "另有"|t }} {{ held_more }} {{ "项"|t }}</li>{% endif %}</ul>
+{% if held or stuck %}<section class="review" aria-labelledby="held-h"><h2 id="held-h">{{ "系统自己数据库里没有放到网站上的记录"|t }}</h2>
+{% if stuck %}<p class="note bad" role="alert">{{ "别的程序在系统自己数据库里做的改动，上一次没能抄到这里，网站还是原来的样子；没抄完以前，这里的写入可能被“请稍后再试”挡住。原因："|t }} {{ stuck }}</p>{% endif %}
+{% if held %}<p class="small">{{ "别的程序写进系统自己数据库的这些记录不合集合的要求，网站上还是原来的样子。在那边改好以后，它们会自己上线。"|t }}</p>
+<ul class="went">{% for h in held %}<li><span class="kind">{{ h.collection }}</span><span class="grow">{{ h.why }}</span><code>{{ h.id }}</code></li>{% endfor %}{% if held_more %}<li class="by">{{ "另有"|t }} {{ held_more }} {{ "项"|t }}</li>{% endif %}</ul>{% endif %}
 </section>{% endif %}
 <form class="review" method="post" action="/admin/publish" aria-labelledby="pub-h">
 <input type="hidden" name="csrf" value="{{ csrf }}">
