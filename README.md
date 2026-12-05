@@ -659,6 +659,7 @@ Every tool about a system takes `system`. Every key can read. Changing structure
 | `HC_PORT` | `4200` | port |
 | `HC_DATA` | `data` | data folder, uploads included (`/data` in the Docker image) |
 | `HC_DB` | `<HC_DATA>/harness.db` | where a data folder from before systems kept its one database; split at the first start into `ledger.db` and `systems/site/data.db` |
+| `HC_SITE_FILES` | unset | `disk`: a binary site file (a picture, a font) is kept in `site-files/` in the system's own folder, not in the database, so the limits of 5 MB a file and 50 MB at a time no longer hold. Once set, no version before 0.6.2 opens the data folder again. A data folder made by 0.6.2 or later, or converted on the way up from 0.6.1, keeps them there already and needs no setting; the server says at start where they go and why |
 | `HC_READERS` | one for each core, 8 at most | how many read-only database connections answer pages and API reads, beside the one that writes; `0` for none (everything then shares the one connection) |
 | `HC_ORIGIN` | `http://127.0.0.1:<port>` | the public address, exactly as the browser shows it |
 | `HC_SITE_NAME` | `CMS Harness` | the name until one is set in Settings |
