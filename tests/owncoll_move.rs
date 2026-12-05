@@ -730,6 +730,22 @@ async fn its_own_database_lists_the_collections_apart_a_script_writes_their_rows
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+#[test]
+fn a_move_is_refused_with_the_list_when_a_unique_fields_live_values_repeat_and_nothing_changes() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    // Two live records with one title, as an import before the field was unique left them.
+    app.conn().execute("INSERT INTO records(collection, published, slug) VALUES ('notes', '{\"title\":\"后台一\",\"stars\":1}', '重复的')", []).unwrap();
+    let e = moved::move_in(&sys).unwrap_err();
+    assert!(e.contains("唯一的字段里有重复的值") && e.contains("集合 notes 的 title") && e.contains("后台一"), "{e}");
+    assert!(!moved::is_moved(&app.conn()).unwrap());
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name IN ('notes', '_collections', '_hc_changes', '_hc_releases')"), 0);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM sqlite_master WHERE name = 'own_out'"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_live_restore_whose_own_database_is_ahead_of_its_data_db_is_caught_up_and_published_again_without_a_start() {
     let dir = dir();
