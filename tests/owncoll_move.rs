@@ -880,3 +880,22 @@ fn a_release_during_the_move_asks_after_it_and_leaves_its_line_there() {
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM _hc_releases WHERE note = '搬的时候发布'"), 1, "the release took the content for not moved");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A new draft on a moved system keeps its id from the system's database: another program's next row there takes
+/// another, the catch-up makes it a record of its own, and publishing the draft leaves it as it is.
+#[test]
+fn a_new_draft_on_a_moved_system_keeps_its_id_from_another_programs_next_row() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let draft = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "草稿", "stars": 1}, "note": "x"}))["id"].as_i64().unwrap();
+    let outside: i64 = app_db(&dir).query_row("INSERT INTO notes(title, stars) VALUES ('外面的', 2) RETURNING id", [], |r| r.get(0)).unwrap();
+    assert_ne!(outside, draft, "another program's row took the draft's id");
+    moved::catch_up(&sys).unwrap();
+    publish_all(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{outside}|'外面的'|"))) && here.iter().any(|l| l.starts_with(&format!("{draft}|'草稿'|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

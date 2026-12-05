@@ -34,6 +34,11 @@ const LEFT: &str = "own_left";
 /// The last release data.db committed that wrote to the system's database (`_hc_releases`): its token.
 const RELEASE: &str = "own_release";
 
+/// The highest id a row of the system's database is taken in with, and that levels the next ids: 2^53 − 1, the
+/// largest whole number a script (a function, a page) holds exactly. Above it a row would end AUTOINCREMENT here
+/// (9223372036854775807 is the last id SQLite gives) and could not be read back as itself by a script.
+pub const TOP_ID: i64 = 9_007_199_254_740_991;
+
 /// How long a write waits for the system's database (another program writing there) before it gives up: below
 /// data.db's own wait for another process (5 s), so the writes queued behind this one do not time out because of it.
 const WAIT: Duration = Duration::from_secs(2);
@@ -228,6 +233,37 @@ pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Relea
     }
     exchange(data, app, Both::Refuse, true)?;
     note_release(data, app, release)
+}
+
+/// A new record's id, given by `insert` (data.db's AUTOINCREMENT), kept from both sides on a moved system: a draft is
+/// not pushed, so the id would otherwise be free in the system's database for another program's next row, and the two
+/// would become one record. Under the system's write lock: data.db's next id is raised to the highest one there
+/// (rows, and ids given out and deleted), the record is inserted, and the system's next ids are raised to it. A
+/// rollback of data.db's transaction after that leaves a gap in the ids, nothing more. For a system not moved:
+/// `insert` alone.
+pub fn new_id(data: &Connection, insert: impl FnOnce() -> Result<i64, String>) -> Result<i64, String> {
+    let Some((home, name)) = located(data)? else { return insert() };
+    let mut app = open(&home, &name, WAIT)?;
+    app.begin(Begin::Write).map_err(said)?;
+    let done = (|| {
+        let q = |n: &str| Kind::Sqlite.quote(n);
+        let mut tops = vec![format!("SELECT seq AS top FROM sqlite_sequence WHERE seq <= {TOP_ID} AND name IN (SELECT name FROM _collections)")];
+        tops.extend(moved_defs(&mut *app)?.keys().map(|t| format!("SELECT max(id) FROM {} WHERE id <= {TOP_ID}", q(t))));
+        let (rows, _) = app.run(&format!("SELECT coalesce(max(top), 0) AS top FROM ({})", tops.join(" UNION ALL ")), &[], Want::All).map_err(said)?;
+        let top = rows[0]["top"].as_i64().unwrap_or(0);
+        data.execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'records' AND seq < ?1", [top]).map_err(db)?;
+        data.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'records', ?1 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'records')", [top]).map_err(db)?;
+        let id = insert()?;
+        app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(id), json!(id)], Want::Run).map_err(said)?;
+        Ok(id)
+    })();
+    match done {
+        Ok(id) => app.commit().map(|()| id).map_err(said),
+        Err(e) => {
+            app.rollback();
+            Err(e)
+        }
+    }
 }
 
 /// A release whose records go to the system's database (`changes::run_publish`): what a start needs to publish it

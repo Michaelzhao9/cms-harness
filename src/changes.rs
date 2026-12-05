@@ -341,12 +341,16 @@ pub fn collection_view(conn: &Connection, name: &str) -> Result<Option<(Collecti
 }
 
 /// Inserts a new record whose draft is `doc` (already normalized) and returns its id.
+/// On a system whose content is in its own database, the id is kept there too (`owncoll::moved::new_id`).
 pub fn insert_record(conn: &Connection, actor: &Actor, collection: &str, doc: &Value, note: &str) -> Result<i64, String> {
-    conn.query_row(
-        "INSERT INTO records(collection, draft, draft_actor, draft_note) VALUES(?1, ?2, ?3, ?4) RETURNING id",
-        params![collection, doc.to_string(), actor.name, note],
-        |r| r.get(0),
-    )
+    crate::owncoll::moved::new_id(conn, || {
+        conn.query_row(
+            "INSERT INTO records(collection, draft, draft_actor, draft_note) VALUES(?1, ?2, ?3, ?4) RETURNING id",
+            params![collection, doc.to_string(), actor.name, note],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    })
     .map_err(|e| format!("新建集合“{collection}”的记录失败：{e}"))
 }
 
