@@ -963,7 +963,8 @@ fn a_release_during_the_move_asks_after_it_and_leaves_its_line_there() {
 }
 
 /// A new draft on a moved system keeps its id from the system's database: another program's next row there takes
-/// another, the catch-up makes it a record of its own, and publishing the draft leaves it as it is.
+/// another, the catch-up makes it a record of its own, and publishing the draft leaves it as it is. A row given a
+/// draft's id by hand is held back instead, and the draft is not published over it.
 #[test]
 fn a_new_draft_on_a_moved_system_keeps_its_id_from_another_programs_next_row() {
     let dir = dir();
@@ -978,6 +979,29 @@ fn a_new_draft_on_a_moved_system_keeps_its_id_from_another_programs_next_row() {
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     assert!(here.iter().any(|l| l.starts_with(&format!("{outside}|'外面的'|"))) && here.iter().any(|l| l.starts_with(&format!("{draft}|'草稿'|"))), "{here:?}");
+
+    // Another program that gives its row a draft's id itself: the row is held and shown, never made one record with
+    // the draft, and the draft's release is refused, changing nothing, until that row has another id there.
+    let second = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "第二稿", "stars": 1}, "note": "x"}))["id"].as_i64().unwrap();
+    app_db(&dir).execute("INSERT INTO notes(id, title, stars) VALUES (?1, '外面同号', 3)", [second]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let held = moved::held(&app.conn()).unwrap();
+    assert!(held.len() == 1 && held[0]["id"] == second && held[0]["why"].as_str().unwrap().contains("草稿"), "{held:?}");
+    let titles = |id: i64| -> (Option<String>, Option<String>) {
+        app.conn().query_row("SELECT json_extract(published, '$.title'), json_extract(draft, '$.title') FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    };
+    assert_eq!(titles(second), (None, Some("第二稿".to_string())));
+    let before = both(&app, &dir);
+    assert!(cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "同号"})).is_err());
+    assert_eq!(both(&app, &dir), before);
+    assert_eq!(titles(second), (None, Some("第二稿".to_string())));
+    app_db(&dir).execute("UPDATE notes SET id = id + 1000 WHERE id = ?1", [second]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert!(moved::held(&app.conn()).unwrap().is_empty());
+    publish_all(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{second}|'第二稿'|"))) && here.iter().any(|l| l.starts_with(&format!("{}|'外面同号'|", second + 1000))), "{here:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1085,32 +1109,36 @@ async fn a_write_lock_another_program_holds_there_stalls_no_read_or_write_here()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Rows another program writes there that a function's write could not be (rich text with a script, a value outside
-/// a field's options, a required field empty, a relation to no live record, an id past what a script holds) are held
-/// back from the site and listed on the publish page, while one naming a record written there after it goes live; the
-/// id past the top does not end new records; each goes live once it is put right there, and the move back waits
-/// until none is held.
+/// Rows another program writes there go live as a function's write of them would. Rich text with a script and an
+/// event attribute goes live cleaned, and the cleaned row is written back there: the page serves neither, and the two
+/// sides read alike. Rows a function's write could not be (a value outside a field's options, a required field empty,
+/// a relation to no live record, an id past what a script holds, the id of another collection's record here) are held
+/// back from the site and listed on the publish page, while one naming a record written there after it goes live;
+/// the id past the top does not end new records; each goes live once it is put right there, and the move back waits
+/// until none is held, then goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rows_another_program_writes_that_a_function_could_not_are_held_back_and_shown_until_put_right() {
+async fn rows_another_program_writes_go_live_as_a_function_could_write_them_or_are_held_back_and_shown() {
     let dir = dir();
     let (app, _) = site(&dir);
     ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [
         {"name": "name", "title": "名字", "type": "text", "required": true}, {"name": "body", "title": "正文", "type": "richtext"},
         {"name": "kind", "title": "类别", "type": "select", "options": ["甲", "乙"]}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "index.html", "content": "{% for p in collection('posts') %}{{ p.body }};{% endfor %}", "note": "x"}));
     publish_all(&app);
     let sys = app.system("site").unwrap();
     moved::move_in(&sys).unwrap();
     let c = app_db(&dir);
     let insert = |sql: &str| -> i64 { c.query_row(&format!("{sql} RETURNING id"), [], |r| r.get(0)).unwrap() };
     let fine = insert("INSERT INTO posts(name, body, kind) VALUES ('好的', '<p>正文</p>', '甲')");
-    let script = insert("INSERT INTO posts(name, body) VALUES ('脚本', '<p>hi</p><script>alert(1)</script>')");
+    let script = insert("INSERT INTO posts(name, body) VALUES ('脚本', '<p onclick=\"alert(2)\">hi</p><script>alert(1)</script>')");
     let option = insert("INSERT INTO posts(name, kind) VALUES ('选项', '丙')");
     let required = insert("INSERT INTO posts(body) VALUES ('<p>没有名字</p>')");
     let dangling = insert("INSERT INTO posts(name, about) VALUES ('悬空', 999999)");
-    let huge = insert("INSERT INTO posts(id, name) VALUES (9223372036854775807, '太大')");
     // One naming a note written there after it: live with it, in the same catch-up.
     let later = insert("INSERT INTO posts(name, about) VALUES ('后来的', 900)");
     c.execute("INSERT INTO notes(id, title, stars) VALUES (900, '后来', 1)", []).unwrap();
+    // Last: past it, SQLite gives the table no next id of its own.
+    let huge = insert("INSERT INTO posts(id, name) VALUES (9223372036854775807, '太大')");
     // One with the id of a note here, written there with a change to that note: both are looked at.
     let one: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
     c.execute("UPDATE notes SET stars = 9 WHERE id = ?1", [one]).unwrap();
@@ -1118,8 +1146,15 @@ async fn rows_another_program_writes_that_a_function_could_not_are_held_back_and
     moved::catch_up(&sys).unwrap();
     let live = |id: i64| count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {id} AND published IS NOT NULL")) == 1;
     let held = || -> Vec<i64> { moved::held(&app.conn()).unwrap().iter().map(|h| h["id"].as_i64().unwrap()).collect() };
-    assert!(live(fine) && live(later) && live(900));
-    for id in [script, option, required, dangling, huge] {
+    let page = get_text(&app, "/").await;
+    assert!(page.contains("<p>hi</p>;") && !page.contains("<script") && !page.contains("onclick"), "{page}");
+    let body = |id: i64| -> (String, String) {
+        let here: String = app.conn().query_row("SELECT json_extract(published, '$.body') FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        (here, c.query_row("SELECT body FROM posts WHERE id = ?1", [id], |r| r.get(0)).unwrap())
+    };
+    assert_eq!(body(script), ("<p>hi</p>".to_string(), "<p>hi</p>".to_string()), "the cleaned row is not what both have");
+    assert!(live(fine) && live(script) && live(later) && live(900));
+    for id in [option, required, dangling, huge] {
         assert!(!live(id) && held().contains(&id), "{id}: {:?}", held());
     }
     assert!(held().contains(&twin), "{:?}", held());
@@ -1127,21 +1162,27 @@ async fn rows_another_program_writes_that_a_function_could_not_are_held_back_and
     assert_eq!(count(&app.conn(), &nine), 1);
     let s = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
-    assert!(page.contains("没有放到网站上的记录") && page.contains("“body”") && page.contains(&format!("<code>{required}</code>")), "{page}");
+    assert!(page.contains("没有放到网站上的记录") && page.contains("“name”是必填的") && page.contains(&format!("<code>{required}</code>")), "{page}");
     let next = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "后台的"}, "note": "x"}))["id"].as_i64().unwrap();
     assert!(next < moved::TOP_ID, "{next}");
     publish_all(&app);
     assert!(live(next));
 
-    c.execute("UPDATE posts SET body = '<p>hi</p>' WHERE id = ?1", [script]).unwrap();
     c.execute("UPDATE posts SET kind = '乙' WHERE id = ?1", [option]).unwrap();
     c.execute("DELETE FROM posts WHERE id = ?1", [huge]).unwrap();
     c.execute("DELETE FROM posts WHERE id = ?1", [twin]).unwrap();
     moved::catch_up(&sys).unwrap();
-    assert!(live(script) && live(option));
+    assert!(live(option));
     assert_eq!(count(&app.conn(), &nine), 1, "the row of posts gone there took note {one} off the site");
     assert_eq!(held(), [required, dangling]);
     let e = moved::move_out(&sys).unwrap_err();
     assert!(e.contains("没有放到网站上"), "{e}");
+    c.execute("UPDATE posts SET name = '有名字了' WHERE id = ?1", [required]).unwrap();
+    c.execute("UPDATE posts SET about = NULL WHERE id = ?1", [dangling]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert!(held().is_empty() && live(required) && live(dangling), "{:?}", held());
+    moved::move_out(&sys).unwrap();
+    let page = get_text(&app, "/").await;
+    assert!(page.contains("<p>hi</p>;") && !page.contains("<script"), "{page}");
     let _ = std::fs::remove_dir_all(&dir);
 }

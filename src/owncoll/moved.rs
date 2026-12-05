@@ -54,7 +54,7 @@ const SHORT: Duration = Duration::from_millis(20);
 /// program that runs on data.db after a fallback fills the outbox too.
 const OUTBOX: &str = "
 CREATE TABLE IF NOT EXISTS own_out(id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS own_held(tbl TEXT NOT NULL, id INTEGER NOT NULL, why TEXT NOT NULL DEFAULT '', PRIMARY KEY(tbl, id));
+CREATE TABLE IF NOT EXISTS own_held(tbl TEXT NOT NULL, id INTEGER NOT NULL, why TEXT NOT NULL DEFAULT '', draft INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tbl, id));
 CREATE TRIGGER IF NOT EXISTS own_out_new AFTER INSERT ON records WHEN new.published IS NOT NULL BEGIN
   INSERT INTO own_out(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM own_out WHERE id = new.id);
 END;
@@ -475,7 +475,9 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
         }
         let Some(def) = defs.get(tbl) else { continue };
         let row = row_of(app, def, *id)?;
-        copy_in(data, def, *id, row.as_deref()).map_err(fail)?;
+        if copy_in(data, def, *id, row.as_deref()).map_err(fail)? && !out.contains(id) {
+            out.push(*id);
+        }
     }
     // Rows held back are looked at again, those just held too: one put right there since, or whose relation names a
     // record that is live now (one copied above, after it), goes live; one gone there is held no longer. Not one
@@ -484,12 +486,34 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
         let mut st = data.prepare("SELECT tbl, id FROM own_held ORDER BY tbl, id").map_err(|e| failed(db(e)))?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))?
     };
-    for (tbl, id) in held.into_iter().filter(|h| !out.contains(&h.1)) {
+    let held: Vec<(String, i64)> = held.into_iter().filter(|h| !out.contains(&h.1)).collect();
+    for (tbl, id) in held {
         match defs.get(&tbl) {
-            Some(def) => copy_in(data, def, id, row_of(app, def, id)?.as_deref()).map_err(fail)?,
+            Some(def) => {
+                if copy_in(data, def, id, row_of(app, def, id)?.as_deref()).map_err(fail)? {
+                    out.push(id);
+                }
+            }
             None => drop(data.execute("DELETE FROM own_held WHERE tbl = ?1 AND id = ?2", params![tbl, id]).map_err(|e| failed(db(e)))?),
         }
     }
+    // A record whose id a row there took while it was a draft here (`copy_in`): not written over that row. A write
+    // is refused, and says so; at a start or a move back it stays as it is, and held.
+    let mut taken = vec![];
+    for id in &out {
+        let tbl: Option<String> = data
+            .query_row("SELECT h.tbl FROM own_held h JOIN records r ON r.id = h.id AND r.collection = h.tbl WHERE h.id = ?1 AND h.draft", [id], |r| r.get(0))
+            .optional()
+            .map_err(|e| failed(db(e)))?;
+        if let Some(tbl) = tbl {
+            if both == Both::Refuse {
+                return Err(failed(format!("记录 {id} 的编号在系统自己的数据库里已经被别的程序的一行占了（集合 {tbl}），这次的改动没有存下：先在那边给那一行换个编号或者删掉，再发布。")));
+            }
+            eprintln!("{} 记录 {id}（集合 {tbl}）的编号在系统自己的数据库里被别的程序的一行占了：这里的没有写过去。", crate::appdata::utc_now());
+            taken.push(*id);
+        }
+    }
+    out.retain(|id| !taken.contains(id));
     for id in &out {
         write_out(data, app, &defs, *id)?;
         // What it held back of the same record is now what data.db has.
@@ -585,29 +609,38 @@ fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, Co
 
 /// Copies record `id` of `def`'s collection as the system's database has it (`row`, in `columns` order; `None`:
 /// gone there) into data.db. The fields and `_i18n` / `_page` go into the live copy over what it had, so keys the
-/// definition no longer declares stay; a row equal to what data.db has is left alone. A row whose id another
-/// collection's record has here, or that cannot go live as it is (`unfit`), is held back (`own_held`, listed on the
-/// publish page): what data.db had of it stays live.
-fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]>) -> Result<(), String> {
-    let here: Option<(String, Option<String>)> = data.query_row("SELECT collection, published FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db)?;
+/// definition no longer declares stay; a row equal to what data.db has is left alone. What goes live is the row as
+/// a function's write of it would be (`fit`): when that cleaned it, true, and it is to be written back there. A row
+/// that cannot go live (`fit`), or whose id another collection's record or a draft has here, is held back
+/// (`own_held`, listed on the publish page): what data.db had of it stays live.
+fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]>) -> Result<bool, String> {
+    let here: Option<(String, Option<String>, Option<String>)> =
+        data.query_row("SELECT collection, published, draft FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(db)?;
     let Some(row) = row else {
         unhold(data, def, id)?;
         // Only this collection's record leaves the site: a row with the id of another's was held, never live.
-        if here.as_ref().is_some_and(|(c, p)| *c == def.name && p.is_some()) {
+        if here.as_ref().is_some_and(|(c, p, _)| *c == def.name && p.is_some()) {
             data.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
             crate::media::note_uses(data, id, None)?;
         }
-        return Ok(());
+        return Ok(false);
     };
-    if here.as_ref().is_some_and(|(c, _)| *c != def.name) {
-        return hold(data, def, id, &format!("这里编号 {id} 是别的集合的记录"));
-    }
     let theirs = record(def, row);
+    match &here {
+        Some((c, _, _)) if *c != def.name => return hold(data, def, id, &format!("这里编号 {id} 是别的集合的记录"), false),
+        // A draft's id, taken there by a row that is not that draft: never made one record with the draft, whose
+        // release would write over it. Levelling keeps apart only the ids each side gives by itself (`new_id`); the
+        // draft's own row is what a release of this environment stopped between its two commits left (`replay`).
+        Some((_, None, Some(draft))) if !drafted(def, draft, &theirs) => {
+            return hold(data, def, id, &format!("这里编号 {id} 是一条还没发布的草稿，要先在那边给这一行换个编号"), true);
+        }
+        _ => {}
+    }
     let mine = live(data, "id = ?1", crate::db::Value::Integer(id))?.pop();
     if mine.as_ref().is_some_and(|(_, m)| record(def, &cells(def, m)) == theirs) {
-        return unhold(data, def, id);
+        return unhold(data, def, id).map(|()| false);
     }
-    let mut doc = match here.and_then(|(_, p)| p).and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
+    let mut doc = match here.and_then(|(_, p, _)| p).and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
         Some(Value::Object(o)) => o,
         _ => serde_json::Map::new(),
     };
@@ -624,9 +657,13 @@ fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]
         }
     }
     let doc = Value::Object(doc);
-    if let Some(why) = unfit(data, def, id, &doc, &theirs, mine.as_ref().map(|(_, m)| m)) {
-        return hold(data, def, id, &why);
-    }
+    let (doc, cleaned) = match fit(data, def, id, &doc, &theirs, mine.as_ref().map(|(_, m)| m)) {
+        Ok(fitted) => {
+            let cleaned = fitted != doc;
+            (fitted, cleaned)
+        }
+        Err(why) => return hold(data, def, id, &why, false),
+    };
     let text = doc.to_string();
     let (owner, slug, at, updated) = (theirs["_owner"].as_i64(), theirs["_slug"].as_str(), theirs["_submitted_at"].as_str(), theirs["_updated_at"].as_str());
     data.execute(
@@ -636,60 +673,64 @@ fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]
         params![id, def.name, text, owner, slug, at, updated],
     )
     .map_err(db)?;
-    // As the system's database numbers it: data.db's own trigger raised it as the live copy changed.
-    data.execute("UPDATE records SET version = ?2 WHERE id = ?1", params![id, theirs["_version"].as_i64().unwrap_or(0)]).map_err(db)?;
+    // As the system's database numbers it: data.db's own trigger raised it as the live copy changed. One more when
+    // it was cleaned, as the cleaned row is written back there with it.
+    let version = theirs["_version"].as_i64().unwrap_or(0) + i64::from(cleaned);
+    data.execute("UPDATE records SET version = ?2 WHERE id = ?1", params![id, version]).map_err(db)?;
     unhold(data, def, id)?;
-    crate::media::note_uses(data, id, Some(&text))
+    crate::media::note_uses(data, id, Some(&text))?;
+    Ok(cleaned)
 }
 
-/// Why a row another program wrote there cannot go live as it is (`None`: it can), judged as a function's write of
-/// it is: its fields as the definition takes them (`schema::normalize`: types, options, required fields; rich text
-/// and translations sanitised) with nothing changed by that; rich text the row changed with nothing a write from the
-/// site loses either (`access::clean`: pictures), while rich text it left as data.db has it is not judged again by
-/// that rule (the admin's may hold pictures); every record a relation names live here; a slug that is one and no
-/// other record's; an id a script holds exactly. Who owns a file it names is not asked: no member wrote it.
-fn unfit(data: &Connection, def: &CollectionDef, id: i64, doc: &Value, theirs: &Value, mine: Option<&Value>) -> Option<String> {
+/// Whether row `theirs` holds the fields draft `draft` holds: the draft's own row, not another program's.
+fn drafted(def: &CollectionDef, draft: &str, theirs: &Value) -> bool {
+    let Ok(draft) = serde_json::from_str::<Value>(draft) else { return false };
+    let mine = record(def, &cells(def, &draft));
+    def.fields.iter().all(|f| mine.get(&f.name) == theirs.get(&f.name))
+}
+
+/// What a row another program wrote there goes live as (`Ok`), as a function's write of it would: its fields as
+/// the definition takes them (`schema::normalize`: types, options, required fields; rich text and translations
+/// sanitised); rich text the row changed with nothing a write from the site keeps out either (`access::clean`:
+/// pictures), while rich text it left as data.db has it keeps the admin's pictures; every record a relation names
+/// live here; a slug that is one and no other record's; an id a script holds exactly. Why it cannot (`Err`). Who
+/// owns a file it names is not asked: no member wrote it.
+fn fit(data: &Connection, def: &CollectionDef, id: i64, doc: &Value, theirs: &Value, mine: Option<&Value>) -> Result<Value, String> {
+    let said = |e: String| e.trim_end_matches('。').to_string();
     if id > TOP_ID {
-        return Some(format!("编号 {id} 太大：超过 {TOP_ID}，网页里的脚本存不准它"));
+        return Err(format!("编号 {id} 太大：超过 {TOP_ID}，网页里的脚本存不准它"));
     }
-    let fit = match crate::schema::normalize(def, doc, &json!({})) {
-        Ok(fit) => fit,
-        Err(e) => return Some(e.trim_end_matches('。').to_string()),
-    };
+    let mut fit = crate::schema::normalize(def, doc, &json!({})).map_err(said)?;
     let site = crate::access::clean(def, fit.clone());
-    for f in &def.fields {
-        let changed = mine.is_none_or(|m| m.get(&f.name) != theirs.get(&f.name));
-        if (if changed { &site } else { &fit }).get(&f.name) != doc.get(&f.name) {
-            return Some(format!("字段“{}”里有网页上不能放的内容（脚本、样式、事件属性或图片），要先在那边改掉", f.name));
+    for f in def.fields.iter().filter(|f| mine.is_none_or(|m| m.get(&f.name) != theirs.get(&f.name))) {
+        if let Some(v) = site.get(&f.name) {
+            fit[&f.name] = v.clone();
         }
     }
-    if fit.get(crate::langs::KEY) != doc.get(crate::langs::KEY) {
-        return Some("翻译里有网页上不能放的内容，要先在那边改掉".into());
-    }
-    if let Err(e) = crate::access::check_live_relations(data, def, &fit) {
-        return Some(e.trim_end_matches('。').to_string());
-    }
-    let slug = theirs["_slug"].as_str().filter(|s| mine.is_none_or(|m| m["_slug"].as_str() != Some(*s)))?;
-    if let Err(e) = crate::routes::check_slug(slug) {
-        return Some(e.trim_end_matches('。').to_string());
-    }
-    match data.query_row(crate::routes::TAKEN_SQL, params![def.name, id, slug], |r| r.get::<_, bool>(0)) {
-        Ok(false) => None,
-        Ok(true) => Some(format!("网址名“{slug}”已经有别的记录在用")),
-        Err(e) => Some(e.to_string()),
+    crate::access::check_live_relations(data, def, &fit).map_err(said)?;
+    let Some(slug) = theirs["_slug"].as_str().filter(|s| mine.is_none_or(|m| m["_slug"].as_str() != Some(*s))) else { return Ok(fit) };
+    crate::routes::check_slug(slug).map_err(said)?;
+    match data.query_row(crate::routes::TAKEN_SQL, params![def.name, id, slug], |r| r.get::<_, bool>(0)).map_err(db)? {
+        false => Ok(fit),
+        true => Err(format!("网址名“{slug}”已经有别的记录在用")),
     }
 }
 
 /// Row `id` of `def`'s table held back from the live site, and why; said in the server's log when it is new or the
 /// reason changed.
-fn hold(data: &Connection, def: &CollectionDef, id: i64, why: &str) -> Result<(), String> {
+/// `draft`: its id is a draft's here (`copy_in`), which is not published over it.
+fn hold(data: &Connection, def: &CollectionDef, id: i64, why: &str, draft: bool) -> Result<bool, String> {
     let noted = data
-        .execute("INSERT INTO own_held(tbl, id, why) VALUES (?1, ?2, ?3) ON CONFLICT(tbl, id) DO UPDATE SET why = excluded.why WHERE why IS NOT excluded.why", params![def.name, id, why])
+        .execute(
+            "INSERT INTO own_held(tbl, id, why, draft) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(tbl, id) DO UPDATE SET why = excluded.why, draft = excluded.draft WHERE why IS NOT excluded.why",
+            params![def.name, id, why, i64::from(draft)],
+        )
         .map_err(db)?;
     if noted > 0 {
         eprintln!("{} 系统自己的数据库里集合 {} 的记录 {id} 没有放到网站上：{why}。", crate::appdata::utc_now(), def.name);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn unhold(data: &Connection, def: &CollectionDef, id: i64) -> Result<(), String> {
