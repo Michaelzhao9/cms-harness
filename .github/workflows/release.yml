@@ -102,14 +102,15 @@ jobs:
             programs+=("$platform=programs/$platform/cms-harness")
           done
           python3 scripts/upgrade-package.py build "$GITHUB_REF_NAME" "$(git log -1 --format=%cs)" dist "${programs[@]}" --key-in src
-      # Gitee does not follow GitHub by itself, and a release there needs its tag. The tag is forced, so a tag
-      # that was moved after a failed release is moved on Gitee too; main is not.
+      # Gitee does not follow GitHub by itself, and a release there needs its tag. Gitee's copy is a copy: both are
+      # forced, so a tag that was moved after a failed release is moved on Gitee too, and where main's history was
+      # rewritten on GitHub, GitHub's is the one that stays (a plain push of main is refused there from then on).
       - name: Push main and the tag to Gitee
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           git -c credential.helper='!f() { echo username=mr_z1111; echo "password=$GITEE_TOKEN"; }; f' \
-            push https://gitee.com/mr_z1111/cms-harness.git refs/remotes/origin/main:refs/heads/main "+refs/tags/$GITHUB_REF_NAME"
+            push https://gitee.com/mr_z1111/cms-harness.git "+refs/remotes/origin/main:refs/heads/main" "+refs/tags/$GITHUB_REF_NAME"
       - name: Publish on Gitee
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
