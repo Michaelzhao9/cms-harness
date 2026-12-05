@@ -54,6 +54,9 @@ const LONG: Duration = Duration::from_secs(60);
 pub const CARRY: usize = 5_000;
 /// What a write refused for that says (a visitor is answered 503).
 pub const CATCHING_UP: &str = "网站正在追上别的程序在系统自己数据库里做的改动，这次没有写进去：请稍后再试";
+/// What a release refused for that, or for a conflict, says when its own migrations changed rows of a collection's
+/// table (`push_into`): the way out, and nothing a schedule would take for "later" (`CATCHING_UP`'s words).
+pub const MIGRATED: &str = "这次发布的迁移改了集合的表里的行，同一次发布又有记录要发布：先单独发布迁移，网站追上那些行以后，再发布记录";
 /// How long a catch-up in the background waits for it (`settle_soon`), holding the harness's writer meanwhile.
 // ponytail: while another program holds that lock, a try every `FRESH` holds the writer up to this long; look
 // whether the lock is free first (on the kept connection) if that shows in the writes.
@@ -276,7 +279,7 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
     if let Some(until) = sql {
         app.stop_at(Some(until.max(Instant::now() + WAIT)));
     }
-    if let Err(e) = exchange(data, &mut *app, Both::Refuse, i64::MAX, sql.is_some()).and_then(|()| note_release(data, &mut *app, release)) {
+    if let Err(e) = exchange(data, &mut *app, Both::Refuse, sql.is_some()).and_then(|()| note_release(data, &mut *app, release)) {
         app.rollback();
         return Err(e);
     }
@@ -290,13 +293,23 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
 
 /// `push`, into a transaction already open on the system's database `app` (a release's migrations, `appdata::Staged`):
 /// the records go there and are committed with it. Refused, `app`'s transaction is to be undone with data.db's.
-/// `mine_after`: the log's top when the migrations began, under the write lock there since (`logged`): every line
-/// after it is the release's own, not another program's change.
+/// Every line past `own_seen` counts as at any write, the migrations' own included: a conflict, or past `CARRY`.
+/// `mine_after`, the log's top when the migrations began (`logged`, under the write lock there since), only chooses
+/// the words of such a refusal: with lines after it, the migrations changed rows of a collection's table, and the
+/// release is told to publish them alone first (`MIGRATED`), never to try again later, which a schedule would do for
+/// ever.
 pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Release>, mine_after: Option<i64>) -> Result<(), NotPushed> {
     if located(data).map_err(failed)?.is_none() || !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
-    exchange(data, app, Both::Refuse, mine_after.unwrap_or(i64::MAX), false)?;
+    if let Err(mut e) = exchange(data, app, Both::Refuse, false) {
+        if let Some(top) = mine_after.filter(|_| e.changed || e.said.starts_with(CATCHING_UP)) {
+            if logged(app).map_err(failed)? > top {
+                e.said = format!("{MIGRATED}。");
+            }
+        }
+        return Err(e);
+    }
     note_release(data, app, release)
 }
 
@@ -463,7 +476,7 @@ fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Resul
         let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
         app.begin(Begin::Write).map_err(said)?;
         app.stop_at(copy.map(|copy| Instant::now() + copy));
-        if let Err(e) = exchange(data, &mut *app, Both::Theirs, i64::MAX, false) {
+        if let Err(e) = exchange(data, &mut *app, Both::Theirs, false) {
             app.rollback();
             return Err(e.said);
         }
@@ -496,13 +509,12 @@ enum Both {
 
 /// The two brought together, both transactions open (the system's with its write lock): what the system's database
 /// changed since data.db last looked (`own_seen`) is copied into data.db, and the rows held back before are looked at
-/// again; then what is in data.db's outbox is written there. data.db is then even with the system's log, up to
-/// `upto`: the lines after it are this write's own (a release's migrations, `push_into`), not another program's to
-/// copy, count or conflict with; `own_seen` stays before them, and the next catch-up copies them. `sql`: see `push`.
-fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, upto: i64, sql: bool) -> Result<(), NotPushed> {
+/// again; then what is in data.db's outbox is written there. data.db is then even with the system's log. Every line
+/// past `own_seen` counts, whoever wrote it, a release's own migrations included (`push_into`). `sql`: see `push`.
+fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool) -> Result<(), NotPushed> {
     let fail = |e: String| failed(e);
     let seen: i64 = setting(data, SEEN).map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0);
-    let past = format!("SELECT n FROM _hc_changes WHERE n > ? AND n <= {upto} ORDER BY n LIMIT 1 OFFSET {CARRY}");
+    let past = format!("SELECT n FROM _hc_changes WHERE n > ? ORDER BY n LIMIT 1 OFFSET {CARRY}");
     if both == Both::Refuse && !sql && !few(app, &past, &[json!(seen)]).map_err(fail)?.is_empty() {
         return Err(failed(format!("{CATCHING_UP}。")));
     }
@@ -510,7 +522,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, upto: i64, sql:
     // The log's lines a page at a time, each kept only as its (table, id): 1,000,000 of them as rows would hold
     // most of a catch-up's memory.
     let (mut last, mut theirs) = (seen, Vec::<(String, i64)>::new());
-    each(app, &format!("SELECT n, tbl, id FROM _hc_changes WHERE n <= {upto} AND n >= ? ORDER BY n"), "n", seen.saturating_add(1), &mut |page| {
+    each(app, "SELECT n, tbl, id FROM _hc_changes WHERE n >= ? ORDER BY n", "n", seen.saturating_add(1), &mut |page| {
         for r in page {
             last = r["n"].as_i64().unwrap_or(last);
             theirs.push((r["tbl"].as_str().unwrap_or_default().to_string(), r["id"].as_i64().unwrap_or_default()));
@@ -541,13 +553,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, upto: i64, sql:
     }
     // An id the log names is not given again here, the row there gone or not (another program's, used and deleted
     // between two looks).
-    // So is an id this write's own lines name (a migration's new rows), copied in by the next catch-up.
-    let mut tops: Vec<i64> = theirs.iter().map(|(_, id)| *id).filter(|id| *id <= TOP_ID).collect();
-    if upto < i64::MAX {
-        let own = few(app, &format!("SELECT max(id) AS top FROM _hc_changes WHERE n > ? AND id <= {TOP_ID}"), &[json!(upto)]).map_err(fail)?;
-        tops.extend(own.first().and_then(|r| r["top"].as_i64()));
-    }
-    if let Some(top) = tops.into_iter().max() {
+    if let Some(top) = theirs.iter().map(|(_, id)| *id).filter(|id| *id <= TOP_ID).max() {
         keep_ids(data, top).map_err(fail)?;
     }
     let mut copied = HashSet::new();
@@ -626,14 +632,6 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, upto: i64, sql:
     out.retain(|id| !taken.contains(id));
     for id in &out {
         write_out(data, app, &defs, *id)?;
-    }
-    // A row this release's own migration changed had its `_version` raised there (`log_triggers`), and the record
-    // written over it after raised it again: it is set back to the record's version here, alone (no raise for that).
-    if upto < i64::MAX {
-        for (collection, rec) in out.iter().map(|id| live(data, "id = ?1", crate::db::Value::Integer(*id))).collect::<Result<Vec<_>, _>>().map_err(fail)?.into_iter().flatten() {
-            let sql = format!("UPDATE {} SET _version = ? WHERE id = ? AND _version IS NOT ?", Kind::Sqlite.quote(&collection));
-            app.run(&sql, &[rec["_version"].clone(), rec["id"].clone(), rec["_version"].clone()], Want::Run).map_err(|e| failed(said(e)))?;
-        }
     }
     // Every collection table's next id past every id data.db has given.
     let top: i64 = data
@@ -1206,7 +1204,7 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
         // The log as it is before this writes there, which the write lock keeps: what it is again should the
         // commit there fail, and the next move then finds nothing changed since (`leftovers`).
         let left = logged(app)?.to_string();
-        exchange(data, app, Both::Theirs, i64::MAX, false).map_err(String::from)?;
+        exchange(data, app, Both::Theirs, false).map_err(String::from)?;
         let (held, all) = held(data)?;
         if all > 0 {
             let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h["collection"].as_str().unwrap_or_default(), h["id"], h["why"].as_str().unwrap_or_default())).collect();

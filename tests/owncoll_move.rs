@@ -1775,68 +1775,111 @@ fn many_there(app: &Shared, dir: &Path, many: i64) {
     moved::catch_up(&app.system("site").unwrap()).unwrap();
 }
 
-/// Both sides read alike, a read at a time (which asks for the catch-up in the background), within 20 s.
-async fn alike_within(app: &Shared, dir: &Path) -> (Vec<String>, Vec<String>) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        drop(app.site().read());
-        let (here, there) = both(app, dir);
-        if here == there || std::time::Instant::now() > until {
-            return (here, there);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
 /// A release's own migration that writes more rows of a collection's table than a write copies in itself
-/// (`moved::CARRY`), with a record in the same release: its lines are the release's own, not another program's. It
-/// goes through, a scheduled one too, and the catch-up after it brings both sides alike.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_release_whose_migration_writes_more_rows_there_than_a_write_carries_goes_through_a_scheduled_one_too() {
+/// (`moved::CARRY`), with a record in the same release: refused in the release's own words (`moved::MIGRATED`, not
+/// the catching-up ones), nothing changed on either side; a scheduled one fails once with them and is not tried
+/// again. The way out: the migration alone, a catch-up, then the record; both sides alike, and the move back goes
+/// through.
+#[test]
+fn a_release_whose_migration_writes_more_rows_there_than_a_write_carries_is_refused_in_its_own_words_a_scheduled_one_once() {
     let dir = dir();
     let (app, _) = site(&dir);
-    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
     many_there(&app, &dir, moved::CARRY as i64 + 1);
     let one = id_of(&app, "后台一");
-    let migration = |name: &str, stars: i64| {
-        let sql = format!("UPDATE notes SET stars = {stars} WHERE title LIKE '外面 %';");
-        ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/migrations/{name}.sql"), "content": sql, "note": "t"}));
-        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": stars}, "note": "t"}));
-    };
-    migration("001-two", 2);
-    ok(&app, &builder(), "publish", json!({"note": "迁移和记录"}));
-    let (here, there) = alike_within(&app, &dir).await;
-    assert_eq!(here, there);
-    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.stars') = 2"), moved::CARRY as i64 + 2);
-    migration("002-three", 3);
+    let migration = "file:_server/migrations/001-two.sql";
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-two.sql", "content": "UPDATE notes SET stars = 2 WHERE title LIKE '外面 %';", "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 2}, "note": "t"}));
+    let before = both(&app, &dir);
+    let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "迁移和记录"})).unwrap_err();
+    assert!(e.contains(moved::MIGRATED) && !e.contains(moved::CATCHING_UP), "{e}");
+    assert_eq!(both(&app, &dir), before);
+    // Scheduled: failed once, in those words, and not taken for "later".
     cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
     let due = cms_harness::schedule::create(&app.conn(), &builder(), "2000-01-01 00:00:00", None, "定时").unwrap();
+    let state = || app.conn().query_row("SELECT status, result FROM schedules WHERE id = ?1", [due], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).unwrap();
     cms_harness::schedule::run_due(&app.ledger().read(), &app.conn()).unwrap();
-    let (state, why) = app.conn().query_row("SELECT status, result FROM schedules WHERE id = ?1", [due], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).unwrap();
-    assert_eq!(state, "done", "{why:?}");
-    let (here, there) = alike_within(&app, &dir).await;
+    let (status, why) = state();
+    assert!(status == "failed" && why.as_deref().is_some_and(|w| w.contains(moved::MIGRATED)), "{status} {why:?}");
+    cms_harness::schedule::run_due(&app.ledger().read(), &app.conn()).unwrap();
+    assert_eq!(state().0, "failed");
+    assert_eq!(both(&app, &dir), before);
+    // The way out.
+    ok(&app, &builder(), "publish", json!({"targets": [migration], "note": "迁移"}));
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.stars') = 2"), moved::CARRY as i64 + 1);
+    ok(&app, &builder(), "publish", json!({"note": "记录"}));
+    let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
-    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.stars') = 3"), moved::CARRY as i64 + 2);
-    moved::move_out(&app.system("site").unwrap()).unwrap();
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.stars') = 2"), moved::CARRY as i64 + 2);
+    moved::move_out(&sys).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A release whose migration writes the row of a record the same release publishes: the record is written after
-/// the migration and wins on both sides; not a conflict with another program.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_release_whose_migration_writes_a_row_it_also_publishes_goes_through_with_the_published_content_on_both_sides() {
+/// A release whose migration writes the row of a record the same release publishes: refused in the release's own
+/// words, nothing changed on either side; the migration alone, a catch-up, then the record go through, and the
+/// published record is what both sides have.
+#[test]
+fn a_release_whose_migration_writes_a_row_it_also_publishes_is_refused_in_its_own_words_and_the_way_out_goes_through() {
     let dir = dir();
     let (app, _) = site(&dir);
-    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
     let one = id_of(&app, "后台一");
     ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-one.sql", "content": format!("UPDATE notes SET stars = 1 WHERE id = {one};"), "note": "t"}));
     ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 9}, "note": "t"}));
-    ok(&app, &builder(), "publish", json!({"note": "迁移和同一条记录"}));
-    assert_eq!(count(&app_db(&dir), &format!("SELECT stars FROM notes WHERE id = {one}")), 9);
-    let (here, there) = alike_within(&app, &dir).await;
+    let before = both(&app, &dir);
+    let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "迁移和同一条记录"})).unwrap_err();
+    assert!(e.contains(moved::MIGRATED), "{e}");
+    assert_eq!(both(&app, &dir), before);
+    ok(&app, &builder(), "publish", json!({"targets": ["file:_server/migrations/001-one.sql"], "note": "迁移"}));
+    moved::catch_up(&sys).unwrap();
+    assert!(both(&app, &dir).0.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|1|"))), "{:?}", both(&app, &dir).0);
+    // The draft is written again over what is live now, as the release asks of a draft the site changed since.
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 9}, "note": "t"}));
+    ok(&app, &builder(), "publish", json!({"note": "记录"}));
+    let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     assert!(here.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|9|"))), "{here:?}");
-    moved::move_out(&app.system("site").unwrap()).unwrap();
+    moved::move_out(&sys).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The fifth read's Major: a migration that touches a row another program changed there since the last catch-up, in
+/// the same release as that row's record, with nothing reading the system between: the release is refused in its own
+/// words and the other program's change is kept, on both sides; the migration alone, a catch-up and the record then
+/// go through.
+#[test]
+fn a_release_whose_migration_touches_a_row_another_program_changed_keeps_that_change() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let seven = id_of(&app, "后台一");
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-stars.sql", "content": "UPDATE notes SET stars = 2;", "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": seven, "data": {"title": "草稿改的"}, "note": "t"}));
+    app_db(&dir).execute(&format!("UPDATE notes SET title = 'theirs' WHERE id = {seven}"), []).unwrap();
+    let published = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "迁移和记录"}));
+    let title = |c: &Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(title(&app_db(&dir), &format!("SELECT title FROM notes WHERE id = {seven}")), "theirs", "the other program's write is gone there: {published:?}");
+    // Refused in the release's own words; nothing changed there but by the other program, whose write is live here
+    // now (the refusal's catch-up), the draft still a draft.
+    let e = published.unwrap_err();
+    assert!(e.contains(moved::MIGRATED), "{e}");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE stars = 2"), 0);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{seven}|'theirs'|"))), "{here:?}");
+    assert_eq!(title(&app.conn(), &format!("SELECT json_extract(draft, '$.title') FROM records WHERE id = {seven}")), "草稿改的");
+    // The way out: the migration alone, a catch-up, then the record.
+    ok(&app, &builder(), "publish", json!({"targets": ["file:_server/migrations/001-stars.sql"], "note": "迁移"}));
+    moved::catch_up(&sys).unwrap();
+    ok(&app, &builder(), "update_record", json!({"id": seven, "data": {"title": "草稿改的"}, "note": "t"}));
+    ok(&app, &builder(), "publish", json!({"note": "记录"}));
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE stars = 2"), count(&app_db(&dir), "SELECT count(*) FROM notes") - 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

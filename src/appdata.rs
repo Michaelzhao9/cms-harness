@@ -1225,7 +1225,8 @@ pub struct Staged {
     before: Option<Before>,
     /// The system's content is in this database (`owncoll::moved`).
     moved: bool,
-    /// Its log's top when the migrations began, under the write lock: what comes after is the release's own.
+    /// Its log's top when the migrations began, under the write lock: lines after it are the migrations' own, which
+    /// choose the words of a refusal (`owncoll::moved::push_into`) and switch no check off.
     mine_after: Option<i64>,
 }
 
