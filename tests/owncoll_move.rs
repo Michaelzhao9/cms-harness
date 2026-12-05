@@ -768,3 +768,42 @@ fn a_live_restore_whose_own_database_is_ahead_of_its_data_db_is_caught_up_and_pu
     assert_eq!(pending(&app), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `move-content` run as a command beside a live server (another process on the same folder, as the commands may):
+/// the server's next writes, a function run's at the writer and a visitor's, reach the system's database. Nothing
+/// in the server remembers whether the content is moved: each write asks inside the transaction it commits in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_command_moves_the_content_beside_a_live_server_and_the_servers_next_writes_reach_the_systems_database() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
+    publish_all(&app);
+    let run = |n: &str| {
+        // Learnt as a run that writes: it goes straight to the writer.
+        app.site().fn_writes.lock().unwrap().insert("/_fn/one".to_string());
+        app.site().fn_quick.lock().unwrap().insert("/_fn/one".to_string());
+        at_once(&app, vec![format!("/_fn/one?n={n}")])
+    };
+    let (p, status, body) = run("之前").await.remove(0);
+    assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"));
+    c.args(["move-content", "site"]).env("HC_DATA", &dir);
+    for unset in ["HC_DB", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS"] {
+        c.env_remove(unset);
+    }
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(moved::is_moved(&app.conn()).unwrap());
+    let there = || -> Vec<String> { app_db(&dir).prepare("SELECT title FROM notes").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    // Each looked at before the next write, which would carry what an earlier one left behind.
+    let (p, status, body) = run("之后").await.remove(0);
+    assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    assert!(there().contains(&"之后".to_string()), "the run's record is not in the system's database: {:?}", there());
+    access::submit(&app.conn(), "notes", &json!({"title": "访客的", "stars": 2}), &Submitter::Member(member)).unwrap();
+    assert!(there().contains(&"访客的".to_string()) && there().contains(&"之前".to_string()), "{:?}", there());
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
