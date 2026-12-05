@@ -739,6 +739,43 @@ async fn a_second_wrap_is_refused_for_a_template_drafted_beside_the_take_back_of
     assert_eq!(pending(&app), waiting, "nothing was drafted");
 }
 
+/// The same for a template drafted over a page the first wrap left live: the row is live as it came, what waits on
+/// it is a template, and the second wrap does not bring it.
+#[tokio::test]
+async fn a_second_wrap_is_refused_for_a_template_drafted_over_a_page_of_the_first() {
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE), ("about.html", PAGE)]);
+    let first = publish_all(&app)["release_id"].as_i64().unwrap();
+    undo(&app, first);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "about.html", "content": TEMPLATE, "note": "写" }));
+    let waiting = pending(&app);
+    let zip = base64::engine::general_purpose::STANDARD.encode(zip_of(&[("index.html", PAGE)]));
+    let e = err(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip, "note": "包进来" }));
+    assert!(e.contains("about.html") && e.contains("replace"), "{e}");
+    assert_eq!(pending(&app), waiting, "nothing was drafted");
+}
+
+/// A template released without the setting that makes it one: the refusal says to drop that setting's draft only
+/// where a take-back waits. A new 端 laid beside a wrapped site is no take-back: dropping `setting:ends` there would
+/// drop the 端 and send the template as it came.
+#[tokio::test]
+async fn a_refused_template_is_told_to_drop_the_drafts_only_where_a_take_back_waits() {
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE)]);
+    let first = publish_all(&app)["release_id"].as_i64().unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/x.html", "content": TEMPLATE, "note": "写" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["file:shop/x.html"], "note": "写" }));
+    assert!(e.contains("setting:ends") && e.contains("也列进 targets") && !e.contains("丢掉"), "{e}");
+    publish(&app, &["file:shop/x.html", "setting:ends"]);
+    assert!(get_with(&app, "/shop/x", None).await.2.starts_with("<p>2</p>"), "read as a template");
+    // The wrap taken back, and a template written at the site itself: here dropping the draft is a way out.
+    undo(&app, first);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "new.html", "content": TEMPLATE, "note": "写" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["file:new.html"], "note": "写" }));
+    assert!(e.contains("setting:as_is") && e.contains("丢掉 setting:as_is 的草稿"), "{e}");
+}
+
 /// A live page a release does not write, turned only because one of the two settings is left out: the refusal
 /// asks for that setting and nothing else, and with it the release goes and the page is read as before.
 #[tokio::test]

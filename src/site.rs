@@ -562,9 +562,15 @@ pub fn as_is_along(conn: &Connection, list: &[crate::changes::Target]) -> Result
         }
         let file = Target::File(p.to_string());
         let missing = waiting(conn, list).join("、");
+        // Said only where a take-back waits (live it is as it came there, and the drafts no longer say so of that
+        // 端): elsewhere dropping the drafts would drop what the person is making, a new 端 over the folder say.
+        let back = match end(&said, &ends, p).is_some_and(|live| said_seen.get(&live).is_none()) {
+            true => format!("要是并不想撤掉那个原样导入的前端，就丢掉 {missing} 的草稿。"),
+            false => String::new(),
+        };
         return Err(match (seen, next) {
             (Some(_), None) => format!("“{file}”是原样导入的前端里的页面：要和 {missing} 一起发布，不然线上会把它当模板来读。请把它们也列进 targets。"),
-            (None, _) => format!("“{file}”在预览里是按模板读的页面，可线上的设置还把它所在的地方当成原样导入的前端：要和 {missing} 一起发布，不然它的模板写法会原样发给访客。请把它们也列进 targets。要是并不想撤掉那个原样导入的前端，就丢掉 {missing} 的草稿。"),
+            (None, _) => format!("“{file}”在预览里是按模板读的页面，可线上的设置还把它所在的地方当成原样导入的前端：要和 {missing} 一起发布，不然它的模板写法会原样发给访客。请把它们也列进 targets。{back}"),
             (Some(a), Some(b)) => format!("“{file}”是原样导入的前端里的页面，预览里它属于{}：要和 {missing} 一起发布，不然线上会把它算在{}里，它里面的地址就对不上了。请把它们也列进 targets。", at(&a), at(&b)),
         });
     }
@@ -630,7 +636,7 @@ fn read_as_before(conn: &Connection, list: &[crate::changes::Target], now: (&Val
     let unlisted = waiting(conn, list);
     if !unlisted.is_empty() && end(seen.0, seen.1, page) == now {
         return Err(format!(
-            "“{}”现在在线上，这次发布没有动它，可只发布这次列出的设置会改变它的读法（照原样发，还是当模板读）。{} 也在等着发布，和它一起发布，这一页的读法就不变。请把它也列进 targets。",
+            "“{}”现在在线上，是按模板读的页面，这次发布没有动它，可只发布这次列出的设置，线上会把它所在的地方当成原样导入的前端，它的模板写法会原样发给访客。{} 也在等着发布，和它一起发布，这一页的读法就不变。请把它也列进 targets。",
             Target::File(page.clone()),
             unlisted.join("、")
         ));
@@ -638,7 +644,11 @@ fn read_as_before(conn: &Connection, list: &[crate::changes::Target], now: (&Val
     let name = |by: bool, key: &str| by.then(|| Target::Setting(key.to_string()).to_string());
     let changed: Vec<String> = [name(by_said, AS_IS), name(by_ends, crate::ends::KEY)].into_iter().flatten().collect();
     // What goes with the pages: these, and the one of the two that still waits unlisted (an 端 deleted drafts both).
-    let together = changed.iter().cloned().chain(unlisted).collect::<Vec<_>>().join("、");
+    // `setting:ends` waiting for something else (another 端 retitled) is not this page's: named only where the
+    // drafts put the page in another 端 than it is live in.
+    let ends_key = Target::Setting(crate::ends::KEY.to_string()).to_string();
+    let moved = crate::ends::of(ends, page).map(|e| &e.name) != crate::ends::of(seen.1, page).map(|e| &e.name);
+    let together = changed.iter().cloned().chain(unlisted.into_iter().filter(|u| *u != ends_key || moved)).collect::<Vec<_>>().join("、");
     let settings = changed.join("、");
     let file = Target::File(page.clone());
     let at = |end: &str| if end.is_empty() { "网站本身".to_string() } else { format!("端“{end}”") };
