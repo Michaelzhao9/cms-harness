@@ -465,6 +465,10 @@ pub struct Batch {
 /// a password's Argon2 (slow on purpose, the writer held all along).
 const ALONE: [&str; 5] = ["sql", "service", "member_login", "create_member", "set_member_password"];
 
+/// What a run may not do in a batch either on a system whose content lives in its own database
+/// (`owncoll::moved`): there its records are written to that database, as `sql` writes are.
+const ALONE_MOVED: [&str; 3] = ["create", "update", "delete"];
+
 /// What the log says of a run whose own database kept what it wrote there when the harness's commit after it failed.
 pub(crate) const OWN_KEPT: &str = "这次运行写进系统自己数据库的改动已经存下了，没有撤回；其余的改动没有存下";
 
@@ -1652,6 +1656,10 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (call.second.map(String::from).into_iter().collect::<Vec<_>>(), 0, 0, false, 0, Again::No);
     // It did what a run in a batch may not (`ALONE`).
     let mut alone = false;
+    // Whether the system's content lives in its own database, asked at its first write of a record. Not known is
+    // taken as yes: a run stopped for nothing runs again alone.
+    let content_moved = std::cell::OnceCell::new();
+    let not_in_batch = |op: &str| ALONE.contains(&op) || (ALONE_MOVED.contains(&op) && *content_moved.get_or_init(|| crate::owncoll::moved::is_moved(conn).unwrap_or(true)));
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
     let mut signals: Vec<Signal> = vec![];
     let mut refused_logins: Vec<(String, String)> = vec![];
@@ -1669,13 +1677,13 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                 // A run the server has ended is told nothing more.
                 Ask::Data(..) if stopped.is_some() => ENDED.into(),
                 // In a batch past its time, or asking what a batch may not do: undone, run again alone.
-                Ask::Data(op, _) if clock.cut() || (clock.cut.is_some() && ALONE.contains(&op.as_str())) => {
-                    alone |= ALONE.contains(&op.as_str());
+                Ask::Data(op, _) if clock.cut() || (clock.cut.is_some() && not_in_batch(op.as_str())) => {
+                    alone |= not_in_batch(op.as_str());
                     again = Again::Alone;
                     halt(&mut stopped, &clock, CUT.to_string())
                 }
                 Ask::Data(op, args) => {
-                    alone |= ALONE.contains(&op.as_str());
+                    alone |= not_in_batch(op.as_str());
                     // The system's own database needs no turn at the writer: each run has a connection of its own
                     // there (`appdata::Own`). A run that holds a write there and then moves to the writer may meet a
                     // run at the writer that waits for that write: the one at the writer gives up when its time is up.
@@ -2053,6 +2061,28 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         let log_here = log_here && aside("hc_fn_line", &|| log_line(at, call, &out));
         if let Some(then) = then.filter(|_| !trial && again == Again::No && !at.read_only()) {
             aside("hc_then", &|| then(at, &out));
+        }
+        // A system whose content lives in its own database: the run's records go there first, its own database
+        // committing before this file does (`owncoll::moved`). Refused, nothing of the run is kept here.
+        if !trial && again == Again::No && !at.read_only() {
+            if let Err(e) = crate::owncoll::moved::push(at) {
+                drop(moved.take());
+                whole.rollback();
+                out.fail(match own_kept {
+                    true => format!("{}。{OWN_KEPT}", e.said),
+                    false => e.said.clone(),
+                });
+                // In a batch the writer's transaction is still open: then it is settled when the writer is next
+                // handed out with none open.
+                if e.changed {
+                    match at.in_transaction() {
+                        true => sys.own_behind.store(true, std::sync::atomic::Ordering::Relaxed),
+                        false => crate::owncoll::moved::settle(at),
+                    }
+                }
+                out.ms = started.elapsed().as_millis() as u64;
+                return out;
+            }
         }
         let done = noted.and_then(|()| match moved.take() {
             // The reader wrote nothing: ending its view is all there is to do there.

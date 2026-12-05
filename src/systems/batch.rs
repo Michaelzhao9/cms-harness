@@ -180,6 +180,7 @@ impl System {
             eprintln!("{} system {}: the writer was in a transaction with no batch open: undone", crate::appdata::utc_now(), self.name);
             let _ = writer.execute_batch("ROLLBACK");
         }
+        self.catch_up(&writer);
         // Could it not begin (another process holds the file's write lock past the wait), the run begins its own
         // transaction and fails there as it did before batches.
         if writer.execute_batch("BEGIN IMMEDIATE").is_err() {

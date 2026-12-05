@@ -79,6 +79,10 @@ pub struct System {
     /// The environment it is in, as its ledger names it (`App::harness_id`): what the commits it notes in its own
     /// database begin with, so that another environment on the same database leaves them alone (`appdata::settle`).
     pub harness: std::sync::OnceLock<String>,
+    /// Its content lives in its own database and data.db is behind it (a write refused there for a conflict while
+    /// the writer was in a transaction): caught up the next time the writer is handed out with none open
+    /// (`catch_up`).
+    pub own_behind: AtomicBool,
 }
 
 impl System {
@@ -224,6 +228,15 @@ impl System {
             settle_at: Mutex::new(None),
             settle_again: Mutex::new(None),
             harness: Default::default(),
+            own_behind: Default::default(),
+        }
+    }
+
+    /// The writer as it is handed out with no transaction open: when data.db is behind the system's own database
+    /// (`own_behind`), caught up first (`owncoll::moved::settle`).
+    fn catch_up(&self, writer: &Connection) {
+        if self.own_behind.load(std::sync::atomic::Ordering::Relaxed) && self.own_behind.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            crate::owncoll::moved::settle(writer);
         }
     }
 
@@ -331,6 +344,7 @@ impl System {
         cache::would_wait();
         let writer = Writer(self.conn.lock().unwrap_or_else(|e| e.into_inner()), &self.cache);
         self.commit_open(&writer);
+        self.catch_up(&writer);
         writer
     }
 
@@ -351,6 +365,7 @@ impl System {
             };
             let writer = Writer(held, &self.cache);
             self.commit_open(&writer);
+            self.catch_up(&writer);
             return Some(writer);
         }
     }

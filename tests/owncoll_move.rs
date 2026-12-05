@@ -241,3 +241,141 @@ fn a_stop_between_the_two_commits_is_caught_up_at_start() {
     assert_eq!(both(&app, &dir), (here.clone(), here));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A call to a function, from an address of its own: its status and body.
+async fn ask(app: &Shared, path: &str) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    static PEER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let peer: std::net::SocketAddr = format!("10.8.{}.{}:4000", n / 250 % 250, 1 + n % 250).parse().unwrap();
+    let req = axum::http::Request::get(path)
+        .header(axum::http::header::USER_AGENT, "Mozilla/5.0 Chrome/130.0 Safari/537.36")
+        .extension(axum::extract::ConnectInfo(peer))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+/// `paths` asked at once while the test holds the writer, then let go: the runs that wait for it share batches
+/// (as in `tests/batch.rs`).
+async fn at_once(app: &Shared, paths: Vec<String>) -> Vec<(String, axum::http::StatusCode, serde_json::Value)> {
+    let held = app.conn();
+    let tasks: Vec<_> = paths.into_iter().map(|p| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let (s, b) = ask(&app, &p).await;
+            (p, s, b)
+        })
+    }).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(held);
+    let mut out = vec![];
+    for t in tasks {
+        out.push(t.await.unwrap());
+    }
+    out
+}
+
+/// Runs of a function that writes a record, on a moved system, sharing batches: one whose statement ends the whole
+/// transaction (`kill`) undoes the runs before it in its batch. A run that joined a batch is stopped at its write
+/// (rule (a)) and run again alone, so no record reaches the system's database from a batch that is then undone:
+/// every run answered 200 has its record once, here and there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_joined_run_that_writes_a_record_on_a_moved_system_is_run_again_alone_and_kept_once() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
+    // Writes nothing: a batch it begins stays open for the runs waiting behind it.
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/spin.js", "content": "export default function (req) { return 'done' }", "note": "t"}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    app.conn().execute_batch("CREATE TRIGGER killer AFTER INSERT ON records WHEN json_extract(new.published, '$.title') = 'kill' BEGIN SELECT RAISE(ROLLBACK, 'killed on purpose'); END;").unwrap();
+    let alone = |app: &Shared| -> usize {
+        let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 100).unwrap();
+        log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("单独重跑")).count()
+    };
+    let titles = |c: &Connection, sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    let mut again = 0;
+    for round in 0..4 {
+        let before = alone(&app);
+        for path in ["/_fn/one", "/_fn/spin"] {
+            app.site().fn_writes.lock().unwrap().insert(path.to_string());
+            app.site().fn_quick.lock().unwrap().insert(path.to_string());
+        }
+        let paths = (0..24).map(|i| match i {
+            9 => "/_fn/one?n=kill".to_string(),
+            _ if i % 3 == 0 => format!("/_fn/spin?n={i}"),
+            _ => format!("/_fn/one?n=r{round}-{i}"),
+        }).collect();
+        for (p, status, body) in at_once(&app, paths).await {
+            if p.contains("spin") {
+                assert_eq!(status.as_u16(), 200, "{p}: {body}");
+                continue;
+            }
+            let title = p.split("n=").nth(1).unwrap();
+            let want = if title == "kill" { 500 } else { 200 };
+            assert_eq!(status.as_u16(), want, "{p}: {body}");
+        }
+        again += alone(&app) - before;
+    }
+    println!("runs stopped in a batch and run again alone: {again}");
+    assert!(again >= 1, "in 4 rounds no run that wrote a record joined a batch");
+    // Nothing waits to be copied either way, and each record is there once on both sides.
+    moved::catch_up(&sys).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let here = titles(&app.conn(), "SELECT json_extract(published, '$.title') FROM records WHERE collection = 'notes' AND published IS NOT NULL");
+    let there = titles(&app_db(&dir), "SELECT title FROM notes");
+    for round in 0..4 {
+        for i in (0..24).filter(|i| *i != 9 && i % 3 != 0) {
+            let t = format!("r{round}-{i}");
+            assert_eq!((here.iter().filter(|h| **h == t).count(), there.iter().filter(|h| **h == t).count()), (1, 1), "{t}");
+        }
+    }
+    assert!(!here.contains(&"kill".to_string()) && !there.contains(&"kill".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a function run does on a moved system besides being batched: a trial (a visit tried with `try_requests`,
+/// whose runs each keep what they wrote for the next) leaves the system's database as it was; a run whose record
+/// another program changed meanwhile fails, nothing of it kept, and the same run asked again is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trial_on_a_moved_system_writes_nothing_there_and_a_run_refused_there_fails_whole() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/up.js", "content": "export default function (req) { db.update('notes', Number(req.query.id), { stars: 9 }); return db.create('notes', { title: req.query.n }) }", "note": "t"}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let before = both(&app, &dir);
+
+    let tried = ok(&app, &builder(), "try_requests", json!({"requests": [{"path": "/_fn/one?n=试一"}, {"path": "/_fn/one?n=试二"}]}));
+    let statuses: Vec<u64> = tried["answers"].as_array().unwrap().iter().map(|a| a["status"].as_u64().unwrap()).collect();
+    assert_eq!(statuses, [200, 200], "{tried}");
+    assert_eq!(both(&app, &dir), before, "a trial keeps nothing on either side");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE '试%'"), 0);
+
+    let id: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    app_db(&dir).execute("UPDATE notes SET title = '外面改的' WHERE id = ?1", [id]).unwrap();
+    let (status, body) = ask(&app, &format!("/_fn/up?id={id}&n=跟着写的")).await;
+    assert_eq!(status.as_u16(), 500, "{body}");
+    let line = cms_harness::func::log(&app.conn(), Some("/_fn/up"), 1).unwrap()[0].clone();
+    assert!(line["error"].as_str().is_some_and(|e| e.contains("别的程序改过")), "{line}");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') = '跟着写的'"), 0);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title = '跟着写的'"), 0);
+    // Settled: the other program's change is here, and the run asked again is kept on both sides.
+    let (status, body) = ask(&app, &format!("/_fn/up?id={id}&n=跟着写的")).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{id}|'外面改的'|9|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
