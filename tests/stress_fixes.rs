@@ -632,8 +632,12 @@ fn a_detail_template_is_checked_as_a_records_page_or_not_at_all() {
 fn a_publish_check_draws_only_the_files_a_release_moved() {
     let app = pooled_app();
     site_file(&app, "layout.html", "<main>{% block main %}{% endblock %}</main>");
+    // A fragment three of the pages include: pulled in, so not a page of its own.
+    let fragment = "<i>f</i>";
+    site_file(&app, "frag.html", fragment);
     for i in 0..40 {
-        site_file(&app, &format!("p{i}.html"), &format!("{{% extends 'layout.html' %}}{{% block main %}}{i}{{% endblock %}}"));
+        let include = if i < 3 { "{% include 'frag.html' %}" } else { "" };
+        site_file(&app, &format!("p{i}.html"), &format!("{{% extends 'layout.html' %}}{{% block main %}}{i}{include}{{% endblock %}}"));
     }
     publish_all(&app);
     let sys = app.site();
@@ -677,9 +681,19 @@ fn a_publish_check_draws_only_the_files_a_release_moved() {
     assert!(drawn("p3.html").contains("<b data-hc=\""), "{}", drawn("p3.html"));
     setting("canvas", edit(&one, "p3.html", page, "#00ff00"));
     assert_eq!(check("another look for the element already marked"), 0);
+    // The fingerprint an edit follows decides which element is marked: another one is another drawing.
+    let mut follows = one.clone();
+    follows["els"]["p3.html#1"]["fp"] = json!("b||elsewhere");
+    setting("canvas", follows);
+    assert_eq!(check("the same element's edit following another fingerprint"), 1);
+    assert!(!drawn("p3.html").contains("data-hc="), "no element has that fingerprint");
+    setting("canvas", one.clone());
+    assert_eq!(check("and back"), 1);
+    setting("canvas", edit(&one, "frag.html", fragment, "#ff00ff"));
+    assert_eq!(check("a hand edit on a fragment three pages include"), 3);
     let two = edit(&one, "layout.html", layout, "#0000ff");
     setting("canvas", two.clone());
-    assert_eq!(check("a hand edit on the layout"), 40);
+    assert_eq!(check("a hand edit on the layout, the fragment's gone"), 40);
     setting("timers", json!([]));
     setting("routines", json!([]));
     assert_eq!(check("a timer and a routine"), 0);
@@ -691,6 +705,20 @@ fn a_publish_check_draws_only_the_files_a_release_moved() {
     assert_eq!(check("the hand edit of one page gone"), 1);
     setting("site_name", json!("另一个名字"));
     assert_eq!(check("any other setting"), 40);
+    // One that leaves, taken off or its row gone, is a setting changed too.
+    conn.execute("UPDATE options SET published = NULL WHERE key = 'site_name'", []).unwrap();
+    assert_eq!(check("a setting taken off"), 40);
+    setting("site_name", json!("又一个名字"));
+    assert_eq!(check("and set again"), 40);
+    conn.execute("DELETE FROM options WHERE key = 'site_name'", []).unwrap();
+    assert_eq!(check("a setting's row gone"), 40);
+    // Pages sent as they came (here: the whole site said to be) are marked the same way, each by its own file.
+    setting("as_is", json!({ "": { "routes_itself": false } }));
+    assert_eq!(check("the site said to have come as it is"), 40);
+    assert!(drawn("p3.html").starts_with("{% extends"), "sent as it came: {}", drawn("p3.html"));
+    setting("canvas", edit(&cms_harness::canvas::without_file(&two, "p3.html"), "p3.html", page, "#ff0000"));
+    assert_eq!(check("a hand edit on one page that came as it is"), 1);
+    assert!(drawn("p3.html").contains("<b data-hc=\""), "{}", drawn("p3.html"));
     assert_eq!(check("nothing moved since"), 0);
 }
 
@@ -808,6 +836,23 @@ fn a_publish_that_draws_only_what_changed_stops_for_what_drawing_everything_does
         cms_harness::changes::save_draft(&conn, &builder(), &cms_harness::changes::Target::Setting(cms_harness::canvas::KEY.into()), &doc, "x").unwrap();
         Value::Null
     });
+    publish("");
+    // A dry run of hand edits (written into the file and taken out of the setting, all rolled back), then another
+    // edit published: what the dry run kept is not taken for what the real release draws.
+    let by_hand = |colour: &'static str, dry: bool| move |app: &Shared| {
+        let sys = app.site();
+        let conn = sys.conn();
+        let src = cms_harness::site::file(&conn, cms_harness::site::Mode::Preview, "frag.html").unwrap().unwrap();
+        let fp = cms_harness::canvas::fingerprint(&src, &cms_harness::canvas::tags(&src)[0]);
+        let doc = cms_harness::canvas::set_style(&json!({}), "frag.html#1", &fp, None, "all", "color", Some(colour)).unwrap();
+        cms_harness::changes::save_draft(&conn, &builder(), &cms_harness::changes::Target::Setting(cms_harness::canvas::KEY.into()), &doc, "x").unwrap();
+        if dry {
+            cms_harness::changes::dry_run_publish(&conn, &app.ledger().conn(), &builder(), None).unwrap();
+        }
+        Value::Null
+    };
+    both(&by_hand("#00ff00", true));
+    both(&by_hand("#0000ff", false));
     publish("");
     both(&file("_fn/_jobs/tick.js", "export default () => ({});"));
     publish("");

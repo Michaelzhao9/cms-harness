@@ -2210,7 +2210,7 @@ pub fn counters(conn: &Connection) -> Result<HashMap<String, i64>, String> {
     use std::hash::{Hash, Hasher};
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut all: HashMap<String, i64> = conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(fail)?;
-    let mut stmt = conn.prepare("SELECT key, published FROM options WHERE published IS NOT NULL ORDER BY key").map_err(fail)?;
+    let mut stmt = conn.prepare("SELECT key, CAST(published AS TEXT) FROM options WHERE published IS NOT NULL ORDER BY key").map_err(fail)?;
     let live: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     let mut settings = std::collections::hash_map::DefaultHasher::new();
     for (key, doc) in live {
