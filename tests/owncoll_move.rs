@@ -1420,3 +1420,31 @@ fn a_row_deleted_there_that_a_live_record_points_at_stays_live_and_is_held() {
     moved::move_out(&sys).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// More rows than the driver answers to one statement (`appdata::MAX_ROWS`, a function's cap): 1,500 live records move
+/// in and read back equal, 1,500 changes another program makes in one go are all live after one catch-up, and the
+/// move back reads every row equal.
+#[test]
+fn more_rows_than_one_statement_answers_move_in_are_caught_up_and_move_back() {
+    let dir = dir();
+    let app = open(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    publish_all(&app);
+    let n = 1500;
+    app.conn()
+        .execute_batch(&format!(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {n}) \
+             INSERT INTO records(collection, published, slug) SELECT 'posts', json_object('title', 'post ' || i), 'post-' || i FROM k"
+        ))
+        .unwrap();
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    assert_eq!(count(&c, "SELECT count(*) FROM posts"), n);
+    c.execute("UPDATE posts SET title = title || '!'", []).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') LIKE '%!'"), n);
+    moved::move_out(&sys).unwrap();
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') LIKE '%!'"), n);
+    let _ = std::fs::remove_dir_all(&dir);
+}

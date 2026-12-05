@@ -457,8 +457,8 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
     let fail = |e: String| failed(e);
     let seen: i64 = setting(data, SEEN).map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0);
     let defs = moved_defs(app).map_err(fail)?;
-    let (rows, _) = app.run("SELECT n, tbl, id FROM _hc_changes WHERE n > ? ORDER BY n", &[json!(seen)], Want::All).map_err(|e| failed(said(e)))?;
-    let theirs: Vec<(String, i64)> = rows.as_array().into_iter().flatten().map(|r| (r["tbl"].as_str().unwrap_or_default().to_string(), r["id"].as_i64().unwrap_or_default())).collect();
+    let rows = every(app, "SELECT n, tbl, id FROM _hc_changes WHERE n >= ? ORDER BY n", "n", seen.saturating_add(1)).map_err(fail)?;
+    let theirs: Vec<(String, i64)> = rows.iter().map(|r| (r["tbl"].as_str().unwrap_or_default().to_string(), r["id"].as_i64().unwrap_or_default())).collect();
     let mut out: Vec<i64> = {
         let mut st = data.prepare("SELECT id FROM own_out ORDER BY id").map_err(|e| failed(db(e)))?;
         st.query_map([], |r| r.get(0)).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))?
@@ -561,6 +561,22 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
     set(data, SEEN, &top[0]["n"].as_i64().unwrap_or(0).to_string()).map_err(fail)
 }
 
+/// Every row `sql` reads (it ends `WHERE … <key> >= ? ORDER BY <key>`), from `key` = `from` on, a page of
+/// `appdata::MAX_ROWS` at a time: the driver answers no more to one statement, as it does a function's `sql`.
+fn every(app: &mut dyn Driver, sql: &str, key: &str, from: i64) -> Result<Vec<Value>, String> {
+    let (mut out, mut from) = (vec![], Some(from));
+    while let Some(at) = from {
+        let (rows, _) = app.run(&format!("{sql} LIMIT {}", crate::appdata::MAX_ROWS), &[json!(at)], Want::All).map_err(said)?;
+        let Value::Array(page) = rows else { break };
+        from = match page.len() < crate::appdata::MAX_ROWS {
+            true => None,
+            false => page.last().and_then(|r| r[key].as_i64()).and_then(|k| k.checked_add(1)),
+        };
+        out.extend(page);
+    }
+    Ok(out)
+}
+
 /// Row `id` of `def`'s table there, in `columns` order; `None` when there is none.
 fn row_of(app: &mut dyn Driver, def: &CollectionDef, id: i64) -> Result<Option<Vec<Value>>, NotPushed> {
     let (rows, _) = app.run(&format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(&def.name)), &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
@@ -609,7 +625,7 @@ fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, Co
     let q = |n: &str| Kind::Sqlite.quote(n);
     // Where the id may be there: wherever the log has seen it, and its collection here (a row that came over at the
     // move and was never changed since is not in the log).
-    let (there, _) = app.run("SELECT tbl FROM _hc_changes WHERE id = ?", &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
+    let (there, _) = app.run("SELECT DISTINCT tbl FROM _hc_changes WHERE id = ?", &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
     let mut there: Vec<String> = there.as_array().into_iter().flatten().filter_map(|r| r["tbl"].as_str().map(String::from)).collect();
     let here: Option<String> = data.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| failed(db(e)))?;
     there.extend(here.filter(|c| !there.contains(c)));
@@ -918,8 +934,8 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
             app.run("DELETE FROM sqlite_sequence WHERE name = ?", &[json!(cname)], Want::Run).map_err(said)?;
             app.run("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", &[json!(cname), json!(top)], Want::Run).map_err(said)?;
             // Every row back as it went in.
-            let (rows, _) = app.run(&format!("SELECT * FROM {} ORDER BY id", q(cname)), &[], Want::All).map_err(said)?;
-            let there: Vec<Value> = rows.as_array().into_iter().flatten().map(|r| record(def, &cols.iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
+            let rows = every(app, &format!("SELECT * FROM {} WHERE id >= ? ORDER BY id", q(cname)), "id", i64::MIN)?;
+            let there: Vec<Value> = rows.iter().map(|r| record(def, &cols.iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
             let here: Vec<Value> = records.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
             if there != here {
                 return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样：没有搬。"));
@@ -1048,8 +1064,8 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
         }
         // Every live row read back equal: what data.db has of each collection is what its table there has.
         for (cname, def) in &moved_defs(app)? {
-            let (rows, _) = app.run(&format!("SELECT * FROM {} ORDER BY id", Kind::Sqlite.quote(cname)), &[], Want::All).map_err(said)?;
-            let there: Vec<Value> = rows.as_array().into_iter().flatten().map(|r| record(def, &columns(def).iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
+            let rows = every(app, &format!("SELECT * FROM {} WHERE id >= ? ORDER BY id", Kind::Sqlite.quote(cname)), "id", i64::MIN)?;
+            let there: Vec<Value> = rows.iter().map(|r| record(def, &columns(def).iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
             let here: Vec<Value> = live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
             if there != here {
                 return Err(format!("集合 {cname} 在这里和在系统自己的数据库里读出来不一样（{}）：没有搬回。", differs(def, &here, &there)));
