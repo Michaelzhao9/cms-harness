@@ -251,7 +251,76 @@ async fn a_moved_system_against_one_not_moved() {
                 let there: i64 = Connection::open(dir.join("systems/site/app.db")).unwrap().query_row("SELECT count(*) FROM posts", [], |r| r.get(0)).unwrap();
                 assert_eq!(there, records(&app), "every record there too");
             }
+            // A new draft: on a moved system its id is kept there too, under the system's write lock (`moved::new_id`).
+            let mut took: Vec<u128> = (0..200)
+                .map(|i| {
+                    let t = Instant::now();
+                    ok(&app, &who, "create_record", json!({ "collection": "posts", "data": { "title": format!("draft {i}"), "body": "b" }, "note": "bench" }));
+                    t.elapsed().as_micros()
+                })
+                .collect();
+            took.sort_unstable();
+            let content = if moved { "moved" } else { "not moved" };
+            println!("  {round}    {content:<10} new draft  median µs {:>8}   p99 µs {:>8}", took[took.len() / 2], took[took.len() * 99 / 100]);
             drop(app);
         }
     }
+}
+
+/// The command moving a system of many live rows (`HC_BENCH_ROWS`, 100,000 by default) into its own database, run
+/// beside the server as another process: how long the move takes, and what a visitor's write sent every 200 ms
+/// meanwhile gets (each write's wait; kept, or refused and in which words). Run alone:
+/// `cargo test --release --test bench_commit a_move_of_many_rows -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn a_move_of_many_rows_and_the_writes_meanwhile() {
+    let rows: usize = std::env::var("HC_BENCH_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let folder = Folder(base.join(format!("hc-bench-move-{}-{nanos}", std::process::id())));
+    let dir = folder.0.clone();
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+    cms_harness::systems::open_all(&app).unwrap();
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    let who = builder();
+    ok(&app, &who, "create_collection", json!({ "name": "posts", "title": "Posts", "read": "public", "create": "public",
+        "fields": [{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }], "note": "bench" }));
+    ok(&app, &who, "publish", json!({ "note": "bench" }));
+    app.conn()
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+             INSERT INTO records(collection, published, slug) SELECT 'posts', json_object('title', 'post ' || i, 'body', 'a body of a few words, ' || i), 'post-' || i FROM n"
+        ))
+        .unwrap();
+    println!();
+    println!("{} {}: {rows} live rows", std::env::consts::OS, std::env::consts::ARCH);
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"));
+    c.args(["move-content", "site"]).env("HC_DATA", &dir);
+    for unset in ["HC_DB", "HC_ORIGIN", "HC_DATABASE_URL", "HC_ADMIN_PASSWORD", "HC_TLS", "HC_READERS", "HC_TEST_OWNCOLL_HOLD"] {
+        c.env_remove(unset);
+    }
+    let started = Instant::now();
+    let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut n = 0;
+    while child.try_wait().unwrap().is_none() {
+        n += 1;
+        let at = started.elapsed();
+        let t = Instant::now();
+        let app = app.clone();
+        let got = tokio::task::spawn_blocking(move || cms_harness::access::submit(&app.conn(), "posts", &json!({ "title": format!("meanwhile {n}") }), &cms_harness::access::Submitter::Public(format!("bench {n}"))))
+            .await
+            .unwrap();
+        let waited = t.elapsed();
+        match got {
+            Ok(_) if waited > Duration::from_millis(50) => println!("  write at {:>6.2} s: kept after {:>6.2} s", at.as_secs_f64(), waited.as_secs_f64()),
+            Ok(_) => {}
+            Err(e) => println!("  write at {:>6.2} s: refused after {:>6.2} s: {e}", at.as_secs_f64(), waited.as_secs_f64()),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let out = child.wait_with_output().unwrap();
+    println!("  the move: {:.2} s, {} writes sent meanwhile; {}{}", started.elapsed().as_secs_f64(), n, String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim());
+    assert!(out.status.success());
 }
