@@ -1305,6 +1305,13 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     // Whoever starts it (the publish page, a schedule, an approved request, a publish with no list), a front end's
     // page that came in as it was goes live with the setting that says so, or the release is refused whole.
     crate::site::as_is_along(conn, &chosen)?;
+    // A system whose content lives in its own database keeps its collections' tables there as they were made at the
+    // move (`owncoll::moved`): a collection's definition does not change while it is there.
+    if let Some(c) = chosen.iter().find(|t| matches!(t, Target::Collection(_))) {
+        if crate::owncoll::moved::is_moved(conn)? {
+            return Err(format!("发布被拦下，什么都没有上线：这个系统的内容在它自己的数据库里，集合的结构（{c}）现在不能改。先用 cms-harness move-content <系统> --back 搬回 harness，改完再搬过去。"));
+        }
+    }
 
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
@@ -1580,8 +1587,25 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     if commit {
         let text = format!("{} 发布了 {} 处修改：{note}", actor.name, published.len());
         crate::hooks::fire(&tx, "publish", &text, serde_json::json!({ "release_id": release, "published": published, "note": note, "by": actor.name }));
+        // A system whose content lives in its own database: the release's records go there, committed before this
+        // file is, with the migrations when there are any (`owncoll::moved`). Nothing that can refuse comes between
+        // that commit and this file's.
         // The tables first: until the files follow, the code that is live has tables and columns it does not use.
         // The other way round it would ask for ones that are not there.
+        let pushed = match own {
+            Some(mut own) => own.push(conn).map(|()| Some(own)),
+            None => crate::owncoll::moved::push(conn).map(|()| None),
+        };
+        let own = match pushed {
+            Ok(own) => own,
+            Err(e) => {
+                drop(tx);
+                if e.changed {
+                    crate::owncoll::moved::settle(conn);
+                }
+                return Err(format!("发布被拦下，什么都没有上线：{}", e.said));
+            }
+        };
         if let Some(own) = own {
             migrations = own.keep()?;
         }

@@ -379,3 +379,101 @@ async fn a_trial_on_a_moved_system_writes_nothing_there_and_a_run_refused_there_
     assert!(here.iter().any(|l| l.starts_with(&format!("{id}|'外面改的'|9|"))), "{here:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A release on a moved system: its records go to the system's database first. A release refused inside the
+/// publish (here a unique title repeated, as two writers racing leave it) changes neither side; one refused because
+/// another program changed a record it puts live changes neither side's live content beyond what that program did,
+/// keeps the draft, and goes live when published again; a change of a collection's definition is refused while
+/// moved. A scheduled publish refused that way is marked failed with the reason, which the Publish page lists.
+#[test]
+fn a_release_on_a_moved_system_goes_there_first_and_one_refused_changes_neither_side() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let id_of = |slug: &str| -> i64 { app.conn().query_row("SELECT id FROM records WHERE slug = ?1", [slug], |r| r.get(0)).unwrap() };
+    let (one, two) = (id_of("后台一"), id_of("后台二"));
+
+    // A draft, a new record and a deletion, published: each there as here.
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 3}, "note": "x"}));
+    ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "新的", "stars": 2}, "note": "x"}));
+    ok(&app, &builder(), "delete_record", json!({"id": two, "note": "x"}));
+    publish_all(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|3|"))) && here.iter().any(|l| l.contains("'新的'")) && !here.iter().any(|l| l.contains("后台二")), "{here:?}");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+
+    // Refused inside the release: nothing goes live on either side.
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 1}, "note": "x"}));
+    app.conn().execute("INSERT INTO records(collection, draft) VALUES('notes', '{\"title\":\"新的\"}')", []).unwrap();
+    let before = both(&app, &dir);
+    let e = err(&app, &builder(), "publish", json!({"note": "n"}));
+    assert!(e.contains("title") || e.contains("标题"), "{e}");
+    assert_eq!(both(&app, &dir), before, "a release refused inside the publish changes neither side");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    app.conn().execute("DELETE FROM records WHERE published IS NULL AND json_extract(draft, '$.title') = '新的'", []).unwrap();
+
+    // Refused for a conflict: the other program's change is here, the draft waits, and published again it is live.
+    app_db(&dir).execute("UPDATE notes SET title = '外面改的' WHERE id = ?1", [one]).unwrap();
+    let e = err(&app, &builder(), "publish", json!({"note": "n"}));
+    assert!(e.contains("发布被拦下") && e.contains("别的程序改过"), "{e}");
+    let (live, draft): (String, String) = app.conn().query_row("SELECT published, draft FROM records WHERE id = ?1", [one], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(live.contains("外面改的") && draft.contains("\"stars\":1"), "{live} / {draft}");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    publish_all(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{one}|")) && l.contains("|1|")), "{here:?}");
+
+    // A scheduled publish refused for a conflict: failed, with the reason; the draft still waits.
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 5}, "note": "x"}));
+    app_db(&dir).execute("UPDATE notes SET stars = 4 WHERE id = ?1", [one]).unwrap();
+    let at: String = app.conn().query_row("SELECT datetime('now', '+1 hour')", [], |r| r.get(0)).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "ed@test", "builder", Some("secret-pass")).unwrap();
+    let ed = cms_harness::auth::Actor { name: "ed@test".into(), scopes: cms_harness::auth::role_scopes("builder"), admin: true, ends: None };
+    let later = cms_harness::schedule::create(&app.conn(), &ed, &at, None, "到点").unwrap();
+    app.conn().execute("UPDATE schedules SET at = datetime('now', '-1 second') WHERE id = ?1", [later]).unwrap();
+    cms_harness::schedule::run_due(&app.ledger().read(), &app.conn()).unwrap();
+    let (status, result): (String, Option<String>) = app.conn().query_row("SELECT status, result FROM schedules WHERE id = ?1", [later], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(status, "failed");
+    assert!(result.as_deref().is_some_and(|r| r.contains("别的程序改过")), "{result:?}");
+    assert_eq!(ok(&app, &reader(), "get_record", json!({"id": one}))["status"], "changed", "the draft waits");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+
+    // A collection's definition does not change while moved.
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "delete": "none", "note": "改规则"}));
+    let e = err(&app, &builder(), "publish", json!({"note": "n", "targets": ["collection:notes"]}));
+    assert!(e.contains("集合的结构"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A release with a migration on a moved system: its records go into the migrations' transaction there, one commit
+/// for both. A migration the data cannot take stops the release, and nothing of its records is there or here.
+#[test]
+fn a_release_with_a_migration_puts_its_records_in_the_same_commit_there() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let one: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-extra.sql", "content": "CREATE TABLE extra(n INTEGER);", "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 2}, "note": "x"}));
+    publish_all(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(there.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|2|"))), "{there:?}");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name = 'extra'"), 1);
+
+    // One the data cannot take (a table that is there already): nothing of the release on either side.
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/002-again.sql", "content": "CREATE TABLE extra(n INTEGER);", "note": "t"}));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 1}, "note": "x"}));
+    let before = both(&app, &dir);
+    let e = err(&app, &builder(), "publish", json!({"note": "n"}));
+    assert!(e.contains("extra"), "{e}");
+    assert_eq!(both(&app, &dir), before);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

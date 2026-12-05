@@ -1214,6 +1214,12 @@ pub struct Staged {
 }
 
 impl Staged {
+    /// A release's records, for a system whose content lives in its own database: written in this transaction, so
+    /// that `keep` commits them with the migrations (`owncoll::moved::push_into`).
+    pub fn push(&mut self, data: &Connection) -> Result<(), crate::owncoll::moved::NotPushed> {
+        crate::owncoll::moved::push_into(data, &mut *self.app)
+    }
+
     /// Keeps what was applied: the tables are changed for good.
     pub fn keep(mut self) -> Result<Vec<Change>, String> {
         if !self.later.is_empty() {

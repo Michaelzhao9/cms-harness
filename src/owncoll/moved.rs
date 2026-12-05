@@ -198,6 +198,15 @@ pub fn push(data: &Connection) -> Result<(), NotPushed> {
     Ok(())
 }
 
+/// `push`, into a transaction already open on the system's database `app` (a release's migrations, `appdata::Staged`):
+/// the records go there and are committed with it. Refused, `app`'s transaction is to be undone with data.db's.
+pub fn push_into(data: &Connection, app: &mut dyn Driver) -> Result<(), NotPushed> {
+    if located(data).map_err(failed)?.is_none() || !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+        return Ok(());
+    }
+    exchange(data, app, Both::Refuse, true)
+}
+
 /// At start: what the system's own database has that data.db lacks is copied in, and what data.db's outbox still
 /// holds (a writer that did not push, a previous program after a fallback) is written there, late. A record both
 /// changed keeps the system's, and data.db's becomes its draft.
@@ -332,8 +341,12 @@ fn live(data: &Connection, which: &str, value: crate::db::Value) -> Result<Vec<(
 /// Writes record `id` as data.db has it to the system's database: its row, or none when it is no longer live.
 fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, CollectionDef>, id: i64) -> Result<(), NotPushed> {
     let q = |n: &str| Kind::Sqlite.quote(n);
+    // Where the id may be there: wherever the log has seen it, and its collection here (a row that came over at the
+    // move and was never changed since is not in the log).
     let (there, _) = app.run("SELECT tbl FROM _hc_changes WHERE id = ?", &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
-    let there: Vec<String> = there.as_array().into_iter().flatten().filter_map(|r| r["tbl"].as_str().map(String::from)).collect();
+    let mut there: Vec<String> = there.as_array().into_iter().flatten().filter_map(|r| r["tbl"].as_str().map(String::from)).collect();
+    let here: Option<String> = data.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| failed(db(e)))?;
+    there.extend(here.filter(|c| !there.contains(c)));
     let now = live(data, "id = ?1", crate::db::Value::Integer(id)).map_err(failed)?.pop();
     for tbl in there.iter().filter(|t| defs.contains_key(*t) && now.as_ref().is_none_or(|(c, _)| c != *t)) {
         let (rows, _) = app.run(&format!("SELECT id FROM {} WHERE id = ?", q(tbl)), &[json!(id)], Want::All).map_err(|e| failed(said(e)))?;
