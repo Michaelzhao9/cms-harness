@@ -467,6 +467,10 @@ struct Call {
 /// folder beside `dir` and put in its place when all of it is there: a take-out that fails half-way leaves nothing
 /// that looks done.
 pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<TakenOut, String> {
+    // Content kept in the system's own database (`owncoll::moved`) would go out twice: as records and as its tables.
+    if crate::owncoll::moved::is_moved(&sys.read())? {
+        return Err(format!("没有拿出去：系统“{0}”的内容在它自己的数据库里。先用 cms-harness move-content {0} --back 搬回 harness，再拿出去。", sys.name));
+    }
     if dir.exists() && std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
         return Err(format!("{} 不是空的：拿出去的东西要放进一个空文件夹。", dir.display()));
     }

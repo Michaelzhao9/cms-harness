@@ -477,3 +477,30 @@ fn a_release_with_a_migration_puts_its_records_in_the_same_commit_there() {
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn an_end_move_and_a_take_out_are_refused_while_the_content_is_in_its_own_database() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    // The first admin of the environment: only they make systems and move 端 between them.
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({"name": "b", "title": "b 端", "note": "x"}));
+    publish_all(&app);
+    // System `staff`, with a collection of its own, moved; `site` (no tables of its own, so nothing else stops a move
+    // out of it) not.
+    ok(&app, &builder(), "create_system", json!({"name": "staff", "title": "员工", "note": "x"}));
+    ok(&app, &builder(), "create_collection", json!({"system": "staff", "name": "tasks", "title": "任务", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    ok(&app, &builder(), "create_record", json!({"system": "staff", "collection": "tasks", "data": {"title": "一"}, "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
+    let staff = app.system("staff").unwrap();
+    moved::move_in(&staff).unwrap();
+    let tasks = |sys: &str| count(&app.system(sys).unwrap().conn(), "SELECT count(*) FROM records WHERE collection = 'tasks'");
+    let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert!(e.contains("move-content staff --back"), "{e}");
+    assert_eq!(ok(&app, &reader(), "list_ends", json!({"system": "staff"})).as_array().map(Vec::len), Some(0));
+    let out = dir.join("out");
+    let e = cms_harness::export::take_out(&app, &staff, &out).await.err().unwrap();
+    assert!(e.contains("move-content staff --back"), "{e}");
+    assert!(!out.exists());
+    assert_eq!(tasks("staff"), 1);
+}

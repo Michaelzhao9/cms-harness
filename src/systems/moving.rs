@@ -73,6 +73,13 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
 }
 
 fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_target: bool) -> Result<Value, String> {
+    // Content kept in a system's own database (`owncoll::moved`) does not go with an 端 yet: its records would be
+    // in one system's data.db and the other's tables.
+    for s in [from, target] {
+        if crate::owncoll::moved::is_moved(&s.read())? {
+            return Err(format!("没有挪：系统“{0}”的内容在它自己的数据库里，挪端会让两边对不上。先用 cms-harness move-content {0} --back 搬回 harness，挪完再搬过去。两个系统都和之前一样。", s.name));
+        }
+    }
     // Refused on what is there now, before a backup is taken for nothing.
     let early = plan(from, target, &from.read(), &target.read(), end)?;
     let backed_up = |s: &System| crate::backup::save_system(app, s).map_err(|e| format!("没有挪：挪之前要先备份系统“{}”，这份备份没有写成（{e}）。两个系统都和之前一样。", s.name));
