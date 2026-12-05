@@ -2063,8 +2063,11 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             aside("hc_then", &|| then(at, &out));
         }
         // A system whose content lives in its own database: the run's records go there first, its own database
-        // committing before this file does (`owncoll::moved`). Refused, nothing of the run is kept here.
-        if !trial && again == Again::No && !at.read_only() {
+        // committing before this file does (`owncoll::moved`). Refused, nothing of the run is kept here. Not asked
+        // again of a run at the writer that found it not moved at its first write of a record: inside the one
+        // transaction its writes commit in, no other connection can have moved it since.
+        let not_moved = reading.is_none() && content_moved.get() == Some(&false);
+        if !trial && again == Again::No && !at.read_only() && !not_moved {
             if let Err(e) = crate::owncoll::moved::push(at, None) {
                 drop(moved.take());
                 whole.rollback();
