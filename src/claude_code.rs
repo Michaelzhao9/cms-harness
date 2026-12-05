@@ -91,13 +91,17 @@ struct Run {
     /// Results the chat brought, by tool call: (text, is an error).
     results: HashMap<String, (String, bool)>,
     /// The private folder with the socket and the prompt, removed with the run.
-    folder: PathBuf,
+    _folder: Folder,
     touched: Instant,
 }
 
-impl Drop for Run {
+/// A run's private folder, removed when it is let go: with the run, or by a start that fails after making it (no
+/// Claude Code on this machine, a channel that will not open), which used to leave it and the prompt in it behind.
+struct Folder(PathBuf);
+
+impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -130,7 +134,7 @@ fn uuid() -> String {
 }
 
 /// A folder only this user can open, with a path short enough to hold a socket.
-fn private_folder() -> Result<PathBuf, String> {
+fn private_folder() -> Result<Folder, String> {
     let name = format!("hc-cc-{}", hex(8));
     let mut dir = std::env::temp_dir().join(&name);
     if dir.as_os_str().len() > 80 {
@@ -140,7 +144,7 @@ fn private_folder() -> Result<PathBuf, String> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
     make.create(&dir).map_err(|e| format!("建不了临时目录：{e}"))?;
-    Ok(dir)
+    Ok(Folder(dir))
 }
 
 /// The tools' side of the socket: answers what Claude Code asks about the tools and passes on each call.
@@ -230,7 +234,7 @@ impl Run {
     /// Starts Claude Code on `content` (a user message): in the session `resume` names, or a new one.
     async fn start(model: &str, data_dir: &Path, system: &str, tools: &[ToolDef], resume: Option<String>, content: Vec<Value>) -> Result<Run, String> {
         let folder = private_folder()?;
-        let socket = folder.join("s");
+        let socket = folder.0.join("s");
         let listener = tokio::net::UnixListener::bind(&socket).map_err(|e| format!("开不了给 Claude Code 的通道：{e}"))?;
         // The same folder every time: Claude Code keeps a session under the folder it was started in.
         let home = data_dir.join("claude-code");
@@ -253,7 +257,7 @@ impl Run {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         if !system.is_empty() {
-            let prompt = folder.join("system.txt");
+            let prompt = folder.0.join("system.txt");
             std::fs::write(&prompt, system).map_err(|e| format!("写不了给 Claude Code 的说明：{e}"))?;
             cmd.arg("--system-prompt-file").arg(prompt);
         }
@@ -276,7 +280,7 @@ impl Run {
         let mut stdin = child.stdin.take().ok_or("写不进 Claude Code。")?;
         let line = json!({"type": "user", "message": {"role": "user", "content": content}});
         stdin.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| format!("写不进 Claude Code：{e}"))?;
-        Ok(Run { _child: child, stdin: Some(stdin), events, answer, session, asked: vec![], waiting: vec![], results: HashMap::new(), folder, touched: Instant::now() })
+        Ok(Run { _child: child, stdin: Some(stdin), events, answer, session, asked: vec![], waiting: vec![], results: HashMap::new(), _folder: folder, touched: Instant::now() })
     }
 
     /// Answers every waiting call whose result the chat has brought.
@@ -489,4 +493,18 @@ pub fn bridge(socket: &str) -> std::io::Result<()> {
         let _ = to_server.shutdown(std::net::Shutdown::Write);
     });
     std::io::copy(&mut &stream, &mut std::io::stdout().lock()).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    /// The private folder goes when it is let go, with what was written in it: a start that fails drops it.
+    #[test]
+    fn a_private_folder_let_go_is_removed_with_the_prompt_in_it() {
+        let at = {
+            let folder = super::private_folder().unwrap();
+            std::fs::write(folder.0.join("system.txt"), "prompt").unwrap();
+            folder.0.clone()
+        };
+        assert!(!at.exists(), "{} is left behind", at.display());
+    }
 }
