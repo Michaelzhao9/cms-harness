@@ -507,9 +507,16 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, upto: i64, sql:
         return Err(failed(format!("{CATCHING_UP}。")));
     }
     let defs = moved_defs(app).map_err(fail)?;
-    let rows = every(app, &format!("SELECT n, tbl, id FROM _hc_changes WHERE n <= {upto} AND n >= ? ORDER BY n"), "n", seen.saturating_add(1)).map_err(fail)?;
-    let mut last = rows.last().and_then(|r| r["n"].as_i64()).unwrap_or(seen);
-    let theirs: Vec<(String, i64)> = rows.iter().map(|r| (r["tbl"].as_str().unwrap_or_default().to_string(), r["id"].as_i64().unwrap_or_default())).collect();
+    // The log's lines a page at a time, each kept only as its (table, id): 1,000,000 of them as rows would hold
+    // most of a catch-up's memory.
+    let (mut last, mut theirs) = (seen, Vec::<(String, i64)>::new());
+    each(app, &format!("SELECT n, tbl, id FROM _hc_changes WHERE n <= {upto} AND n >= ? ORDER BY n"), "n", seen.saturating_add(1), &mut |page| {
+        for r in page {
+            last = r["n"].as_i64().unwrap_or(last);
+            theirs.push((r["tbl"].as_str().unwrap_or_default().to_string(), r["id"].as_i64().unwrap_or_default()));
+        }
+    })
+    .map_err(fail)?;
     let mut out: Vec<i64> = {
         let mut st = data.prepare("SELECT id FROM own_out ORDER BY id").map_err(|e| failed(db(e)))?;
         st.query_map([], |r| r.get(0)).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))?
@@ -662,12 +669,19 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, upto: i64, sql:
 /// Every page in one transaction there, so no row moves from one page to another between two reads: the caller's,
 /// or one of its own.
 fn every(app: &mut dyn Driver, sql: &str, key: &str, from: i64) -> Result<Vec<Value>, String> {
+    let mut out = vec![];
+    each(app, sql, key, from, &mut |page| out.extend(page))?;
+    Ok(out)
+}
+
+/// `every`, each page handed to `take` as it is read, and not kept.
+fn each(app: &mut dyn Driver, sql: &str, key: &str, from: i64, take: &mut dyn FnMut(Vec<Value>)) -> Result<(), String> {
     let own = !app.in_transaction();
     if own {
         app.begin(Begin::Read).map_err(said)?;
     }
     let read = (|| {
-        let (mut out, mut from) = (vec![], Some(from));
+        let mut from = Some(from);
         while let Some(at) = from {
             let page = few(app, &format!("{sql} LIMIT {}", crate::appdata::MAX_ROWS), &[json!(at)])?;
             from = match page.len() < crate::appdata::MAX_ROWS {
@@ -677,9 +691,9 @@ fn every(app: &mut dyn Driver, sql: &str, key: &str, from: i64) -> Result<Vec<Va
                     None => return Err(format!("系统自己的数据库答的一页没有 {key}，读不到下一页：{sql}")),
                 },
             };
-            out.extend(page);
+            take(page);
         }
-        Ok(out)
+        Ok(())
     })();
     if own {
         app.rollback();
