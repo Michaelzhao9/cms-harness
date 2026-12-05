@@ -1464,6 +1464,10 @@ async fn rows_deleted_there_leave_the_site_whatever_points_at_them_records_point
     assert!(items.iter().any(|i| i["about"] == one), "{list}");
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
+    // The next release that touches the pointing record is refused, naming both.
+    ok(&app, &builder(), "update_record", json!({"id": post, "data": {"name": "改过"}, "note": "x"}));
+    let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+    assert!(e.contains(&format!("record:{post} ")) && e.contains(&format!("record:{one}，")), "{e}");
     moved::move_out(&sys).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
