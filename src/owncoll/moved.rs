@@ -493,7 +493,12 @@ fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Resul
 }
 
 /// Why the last catch-up failed, with when (`own_failed`), while no pass has copied since: for the publish page.
+/// Nothing for a system whose content is in data.db: a catch-up that began before the command moved it back and
+/// failed after, waiting for its lock, writes its failure after the command cleared it, and none runs to clear it.
 pub fn stuck(data: &Connection) -> Result<Option<String>, String> {
+    if !is_moved(data)? {
+        return Ok(None);
+    }
     setting(data, FAILED)
 }
 

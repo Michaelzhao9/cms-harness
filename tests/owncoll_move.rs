@@ -1809,6 +1809,25 @@ async fn a_catch_up_that_fails_every_time_says_why_on_the_publish_page() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A catch-up that began before `move-content --back` (run beside the server) and failed after it, waiting for the
+/// command's lock, writes its failure when the content is back in data.db, where no catch-up runs again to clear it.
+/// The publish page of a system not moved shows no such note, and asks for no catch-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_up_failure_written_after_the_move_back_is_not_shown() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    moved::move_out(&sys).unwrap();
+    // What that late catch-up writes (`caught_up`, out of time once it got data.db's lock from the command).
+    app.conn().execute("INSERT INTO site_settings(key, value) VALUES ('own_failed', '2026-12-05T12:00:00Z 这次运行的时间用完了')", []).unwrap();
+    assert_eq!(moved::stuck(&app.conn()).unwrap(), None);
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert!(!page.contains("上一次没能抄到这里"), "{page}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `many` rows written there by another program and caught up: "外面 1" and on, stars 1.
 fn many_there(app: &Shared, dir: &Path, many: i64) {
     app_db(dir)
