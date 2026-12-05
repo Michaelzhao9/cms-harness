@@ -1261,7 +1261,7 @@ fn rows_another_program_writes_without_a_default_or_a_time_read_alike_on_both_si
         ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": name}, "note": "x"}));
     }
     publish_all(&app);
-    // A field with a default added after: the old records' live copies hold no value of it.
+    // A field with a default added after: its release writes the default into the old records' live copies.
     ok(&app, &builder(), "update_collection", json!({"name": "posts", "note": "x", "add_fields": [{"name": "rank", "title": "排序", "type": "number", "default": 3}]}));
     publish_all(&app);
     let named = |name: &str| -> i64 { app.conn().query_row("SELECT id FROM records WHERE json_extract(published, '$.name') = ?1", [name], |r| r.get(0)).unwrap() };
@@ -1284,6 +1284,33 @@ fn rows_another_program_writes_without_a_default_or_a_time_read_alike_on_both_si
         .query_row("SELECT json_extract(published, '$.rank'), (SELECT json_extract(published, '$.rank') FROM records WHERE id = ?2) FROM records WHERE id = ?1", [one, new], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     assert_eq!((rank_here, rank_new), (None, Some(3.0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record put back from a version older than a field with a default has no key of it in its live copy (a restore
+/// fills no default) and reads the default. Set to NULL there, it reads NULL here too, and the move back goes
+/// through.
+#[test]
+fn a_record_restored_from_before_a_field_with_a_default_reads_alike_once_that_field_is_null_there() {
+    let dir = dir();
+    let app = open(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
+    let old = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "旧"}, "note": "x"}))["id"].as_i64().unwrap();
+    publish_all(&app);
+    let first = ok(&app, &builder(), "list_versions", json!({"target": format!("record:{old}")})).as_array().unwrap().last().unwrap()["id"].clone();
+    ok(&app, &builder(), "update_collection", json!({"name": "posts", "note": "x", "add_fields": [{"name": "rank", "title": "排序", "type": "number", "default": 3}]}));
+    publish_all(&app);
+    ok(&app, &builder(), "restore_version", json!({"target": format!("record:{old}"), "version_id": first, "note": "恢复"}));
+    publish_all(&app);
+    let keyed: bool = app.conn().query_row("SELECT json_type(published, '$.rank') IS NOT NULL FROM records WHERE id = ?1", [old], |r| r.get(0)).unwrap();
+    assert!(!keyed, "the restored live copy holds no rank");
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    app_db(&dir).execute("UPDATE posts SET rank = NULL WHERE id = ?1", [old]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    moved::move_out(&sys).unwrap();
+    let rank: Option<f64> = app.conn().query_row("SELECT json_extract(published, '$.rank') FROM records WHERE id = ?1", [old], |r| r.get(0)).unwrap();
+    assert_eq!(rank, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1354,18 +1381,28 @@ fn a_record_with_a_draft_deleted_there_and_added_again_is_held_with_the_way_out(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A new draft while another program holds the write lock there is refused in words of its own, not a run's.
+/// A new draft, a release and a visitor's save while another program holds the write lock there are refused in words
+/// of their own, not a run's.
 #[test]
 fn a_new_draft_while_another_program_holds_the_lock_there_is_refused_in_its_own_words() {
     let dir = dir();
-    let (app, _) = site(&dir);
+    let (app, member) = site(&dir);
     moved::move_in(&app.system("site").unwrap()).unwrap();
     let c = app_db(&dir);
     c.execute_batch("BEGIN IMMEDIATE").unwrap();
     let e = cms_harness::tools::call(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "等锁"}, "note": "x"})).unwrap_err();
     assert!(!e.contains("这次运行") && e.contains("没有建"), "{e}");
+    // A release and a visitor's save, the same: words of their own, a visitor answered 503.
     c.execute_batch("ROLLBACK").unwrap();
     ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "等锁"}, "note": "x"}));
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+    assert!(!e.contains("这次运行") && e.contains(cms_harness::db::BUSY), "{e}");
+    let one = id_of(&app, "会员的");
+    let (refusal, e) = access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap_err();
+    assert!(matches!(refusal, Refusal::Broken) && !e.contains("这次运行") && e.contains(cms_harness::db::BUSY), "{e}");
+    c.execute_batch("ROLLBACK").unwrap();
+    publish_all(&app);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1393,28 +1430,38 @@ fn a_write_here_looks_again_only_at_held_rows_the_log_names() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A row deleted there that a live record here still points at stays live, held and listed (deleted there, still
-/// pointed at); once nothing points at it, it leaves the site.
-#[test]
-fn a_row_deleted_there_that_a_live_record_points_at_stays_live_and_is_held() {
+/// A row deleted there leaves the site even while something here points at it: the system's database is what is
+/// live. Two records that point at each other, deleted there together, both leave; nothing is held, and the move
+/// back goes through. A list that expands the pointer of a record whose target is gone still answers, with the id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_deleted_there_leave_the_site_whatever_points_at_them_records_pointing_at_each_other_too() {
     let dir = dir();
     let (app, _) = site(&dir);
     ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [
         {"name": "name", "title": "名字", "type": "text"}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    publish_all(&app);
+    ok(&app, &builder(), "update_collection", json!({"name": "posts", "note": "x", "add_fields": [{"name": "next", "title": "相关", "type": "relation", "target": "posts"}]}));
     let one = id_of(&app, "后台一");
     let post = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "指着", "about": one}, "note": "x"}))["id"].as_i64().unwrap();
+    let a = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "甲"}, "note": "x"}))["id"].as_i64().unwrap();
+    let b = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "乙", "next": a}, "note": "x"}))["id"].as_i64().unwrap();
+    let me = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "自己"}, "note": "x"}))["id"].as_i64().unwrap();
+    ok(&app, &builder(), "update_record", json!({"id": a, "data": {"next": b}, "note": "x"}));
+    ok(&app, &builder(), "update_record", json!({"id": me, "data": {"next": me}, "note": "x"}));
     publish_all(&app);
     let sys = app.system("site").unwrap();
     moved::move_in(&sys).unwrap();
     let c = app_db(&dir);
     c.execute("DELETE FROM notes WHERE id = ?1", [one]).unwrap();
+    c.execute(&format!("DELETE FROM posts WHERE id IN ({a}, {b}, {me})"), []).unwrap();
     moved::catch_up(&sys).unwrap();
     let live = |id: i64| count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {id} AND published IS NOT NULL")) == 1;
-    let held = moved::held(&app.conn()).unwrap().0;
-    assert!(live(one) && held.len() == 1 && held[0]["id"] == one && held[0]["why"].as_str().unwrap().contains("指着"), "{held:?}");
-    c.execute("UPDATE posts SET about = NULL WHERE id = ?1", [post]).unwrap();
-    moved::catch_up(&sys).unwrap();
-    assert!(!live(one) && held_ids(&app).is_empty());
+    assert!(!live(one) && !live(a) && !live(b) && !live(me) && live(post), "{:?}", held_ids(&app));
+    assert!(held_ids(&app).is_empty(), "{:?}", held_ids(&app));
+    let (status, _, list) = get(&app, "/api/v1/content/posts?expand=about", None).await;
+    assert_eq!(status, 200, "{list}");
+    let items = list["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["about"] == one), "{list}");
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     moved::move_out(&sys).unwrap();
@@ -1485,5 +1532,154 @@ async fn more_rows_held_than_the_publish_page_lists_are_counted_there_and_by_the
     assert!(page.contains("另有 5 项"), "{page}");
     let refused = moved::move_out(&sys).unwrap_err();
     assert!(refused.contains("有 205 条记录没有放到网站上"), "{refused}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record whose row there is held, written here by a writer that did not push (data.db alone, as a previous
+/// program after a fallback writes it: the outbox keeps it), at a start: the write is not written over the held
+/// row, and it is not lost once the row is put right there and copied in: it waits as the record's draft.
+#[test]
+fn a_write_left_in_the_outbox_for_a_record_whose_row_there_is_held_waits_as_its_draft() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let one = id_of(&app, "后台一");
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    c.execute(r#"UPDATE notes SET tags = '["丙"]' WHERE id = ?1"#, [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app), [one]);
+    app.conn().execute("UPDATE records SET published = json_set(published, '$.stars', 1) WHERE id = ?1", [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let stars_there = || -> f64 { c.query_row("SELECT stars FROM notes WHERE id = ?1", [one], |r| r.get(0)).unwrap() };
+    assert_eq!(stars_there(), 5.0, "not written over the held row");
+    c.execute(r#"UPDATE notes SET tags = '["乙"]' WHERE id = ?1"#, [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert!(held_ids(&app).is_empty());
+    let draft: Option<f64> = app.conn().query_row("SELECT json_extract(draft, '$.stars') FROM records WHERE id = ?1", [one], |r| r.get(0)).unwrap();
+    assert_eq!(draft, Some(1.0), "the write here waits as the record's draft");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A delete here of a record whose id another collection's row there has, held (an import that wrote its own ids),
+/// leaves that row: only the record's own is deleted there.
+#[test]
+fn a_delete_here_leaves_another_collections_held_row_with_the_same_id() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
+    publish_all(&app);
+    let one = id_of(&app, "后台一");
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    c.execute("INSERT INTO posts(id, name) VALUES (?1, '导入的')", [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app), [one]);
+    ok(&app, &builder(), "delete_record", json!({"id": one, "note": "x"}));
+    publish_all(&app);
+    assert_eq!(count(&c, &format!("SELECT count(*) FROM notes WHERE id = {one}")), 0);
+    assert_eq!(count(&c, &format!("SELECT count(*) FROM posts WHERE id = {one}")), 1, "the other collection's row stays");
+    assert_eq!(held_ids(&app), [one]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The publish page, listing held rows, has them looked at again in the background: a row held for a relation to a
+/// draft here goes live once that record is published and the page is opened, with no change there since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_publish_page_listing_held_rows_has_them_looked_at_again() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [
+        {"name": "name", "title": "名字", "type": "text"}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let draft = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "草稿"}, "note": "x"}))["id"].as_i64().unwrap();
+    let post: i64 = app_db(&dir).query_row("INSERT INTO posts(name, about) VALUES ('指着草稿', ?1) RETURNING id", [draft], |r| r.get(0)).unwrap();
+    moved::catch_up(&sys).unwrap();
+    publish_all(&app);
+    assert_eq!(held_ids(&app), [post]);
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert!(page.contains("没有放到网站上的记录"), "{page}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !held_ids(&app).is_empty() && std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(held_ids(&app).is_empty());
+    assert_eq!(count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {post} AND published IS NOT NULL")), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An id above 2^52 written there is held, and ids here go on from where they were: one row near what a script holds
+/// does not take every later id up there.
+#[test]
+fn an_id_near_the_top_written_there_is_held_and_the_next_ids_here_go_on_below() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let near = (1i64 << 53) - 10;
+    app_db(&dir).execute("INSERT INTO notes(id, title, stars) VALUES (?1, '高', 1)", [near]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app), [near]);
+    let next = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "下一个"}, "note": "x"}))["id"].as_i64().unwrap();
+    assert!(next < 1000, "{next}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An id another program used and deleted there between two looks is not given again by a live create here.
+#[test]
+fn an_id_used_and_deleted_there_between_two_looks_is_not_given_again_here() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    let gone: i64 = c.query_row("INSERT INTO notes(title, stars) VALUES ('一下', 1) RETURNING id", [], |r| r.get(0)).unwrap();
+    c.execute("DELETE FROM notes WHERE id = ?1", [gone]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let id = access::submit(&app.conn(), "notes", &json!({"title": "会员新的", "stars": 2}), &Submitter::Member(member)).unwrap();
+    assert!(id > gone, "{id} {gone}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write refused because its record's row there is held does not set off a catch-up (a try again finds it held
+/// still): another held row whose reason went away here waits for the next look, as it does after any write.
+#[test]
+fn a_write_refused_for_a_held_row_sets_off_no_catch_up() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [
+        {"name": "name", "title": "名字", "type": "text"}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    publish_all(&app);
+    let one = id_of(&app, "后台一");
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let draft = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "草稿"}, "note": "x"}))["id"].as_i64().unwrap();
+    let c = app_db(&dir);
+    let post: i64 = c.query_row("INSERT INTO posts(name, about) VALUES ('指着草稿', ?1) RETURNING id", [draft], |r| r.get(0)).unwrap();
+    c.execute(r#"UPDATE notes SET tags = '["丙"]' WHERE id = ?1"#, [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    publish_all(&app);
+    assert_eq!(held_ids(&app), [one, post]);
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 1}, "note": "x"}));
+    let refused = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+    assert!(refused.contains("先在那边把它改好"), "{refused}");
+    assert_eq!(held_ids(&app), [one, post], "the refusal set off a catch-up");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record that does not read back as it went in refuses the move, naming the record and the field.
+#[test]
+fn a_move_whose_rows_do_not_read_back_equal_names_the_record_and_the_field() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let one = id_of(&app, "后台一");
+    // A number field holding text in data.db: the table there takes it as a number.
+    app.conn().execute("UPDATE records SET published = json_set(published, '$.stars', '5') WHERE id = ?1", [one]).unwrap();
+    let refused = moved::move_in(&app.system("site").unwrap()).unwrap_err();
+    assert!(refused.contains(&format!("记录 {one} 的 stars")), "{refused}");
     let _ = std::fs::remove_dir_all(&dir);
 }

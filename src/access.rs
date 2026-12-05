@@ -362,12 +362,12 @@ fn broken(e: String) -> Refused {
 fn pushed(conn: &Connection, whole: crate::db::Savepoint<'_>) -> Result<(), crate::owncoll::moved::NotPushed> {
     if let Err(e) = crate::owncoll::moved::push(conn, None) {
         whole.rollback();
-        if e.changed {
+        if e.settle {
             crate::owncoll::moved::settle(conn);
         }
         return Err(e);
     }
-    whole.release().map_err(|e| crate::owncoll::moved::NotPushed { changed: false, said: db(e) })
+    whole.release().map_err(|e| crate::owncoll::moved::NotPushed { changed: false, settle: false, said: db(e) })
 }
 
 /// A write the system's own database did not take (`owncoll::moved::push`): a conflict when it changed the same
@@ -520,7 +520,7 @@ pub fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, 
 /// Whether a live site file or another live record links to record `id` (`/_r/<id>`).
 // ponytail: reads every live copy that links to some record (`routes::LINKING`), however few link to this one;
 // keep a table of who links to whom if a site where most records hold links ever removes them often.
-pub(crate) fn linked(conn: &Connection, id: i64) -> Result<bool, String> {
+fn linked(conn: &Connection, id: i64) -> Result<bool, String> {
     let l = crate::routes::LINKING;
     let sql = format!(
         "SELECT published FROM records WHERE {l} AND published LIKE ?1 ESCAPE '\\' AND id <> ?2 \

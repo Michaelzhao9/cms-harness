@@ -883,6 +883,10 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
     // Rows another program wrote in the system's own database that are not on the site, and why (`owncoll::moved`).
     let (held, held_all) = crate::owncoll::moved::held(&conn).map_err(content::internal)?;
     drop(conn);
+    // What the page lists is looked at again (a held row whose reason went away here, with no change there since).
+    if held_all > 0 {
+        app.sys.catch_up_soon();
+    }
     let ctx = json!({ "items": items, "check": check, "publishable": publishable.len(), "note": note, "error": error,
         "schedules": schedules, "can_publish": can_publish, "requests": requests, "rest": rest, "rest_print": rest_print, "rest_kinds": rest_kinds,
         "held_more": held_all - held.len() as i64, "held": held });

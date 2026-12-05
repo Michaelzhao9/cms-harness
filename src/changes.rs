@@ -1616,7 +1616,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
             Ok(own) => own,
             Err(e) => {
                 drop(tx);
-                if e.changed {
+                if e.settle {
                     crate::owncoll::moved::settle(conn);
                 }
                 return Err(format!("发布被拦下，什么都没有上线：{}", e.said));

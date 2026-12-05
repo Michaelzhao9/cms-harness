@@ -2077,7 +2077,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                 });
                 // In a batch the writer's transaction is still open: then it is settled in the background, once the
                 // batch has let the writer go (`System::catch_up_soon`).
-                if e.changed {
+                if e.settle {
                     match at.in_transaction() {
                         true => sys.catch_up_soon(),
                         false => crate::owncoll::moved::settle(at),

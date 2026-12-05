@@ -34,10 +34,10 @@ const LEFT: &str = "own_left";
 /// The last release data.db committed that wrote to the system's database (`_hc_releases`): its token.
 const RELEASE: &str = "own_release";
 
-/// The highest id a row of the system's database is taken in with, and that levels the next ids: 2^53 − 1, the
-/// largest whole number a script (a function, a page) holds exactly. Above it a row would end AUTOINCREMENT here
-/// (9223372036854775807 is the last id SQLite gives) and could not be read back as itself by a script.
-pub const TOP_ID: i64 = 9_007_199_254_740_991;
+/// The highest id a row of the system's database is taken in with, and that levels the next ids: 2^52, half of what a
+/// script (a function, a page) holds exactly (2^53 − 1). One row there at the top then leaves the other half for the
+/// ids after it, which a script still holds; above the top a row is held, and the next ids go on from below it.
+pub const TOP_ID: i64 = 1 << 52;
 
 /// How long a write waits for the system's database (another program writing there) before it gives up: below
 /// data.db's own wait for another process (5 s), so the writes queued behind this one do not time out because of it.
@@ -106,11 +106,13 @@ fn names(app: &mut dyn Driver) -> Result<Vec<String>, String> {
     Ok(rows.iter().filter_map(|r| r["name"].as_str().map(String::from)).collect())
 }
 
-/// Why a write was not kept: the system's database changed the same record meanwhile (`changed`), or could not
-/// take it.
+/// Why a write was not kept: a conflict with the system's database (`changed`), or it could not take it. `settle`:
+/// what it changed meanwhile is to be copied in, so that a try again is not refused for the same change (not for a
+/// record whose row there is held, which a try again finds held still).
 #[derive(Debug)]
 pub struct NotPushed {
     pub changed: bool,
+    pub settle: bool,
     pub said: String,
 }
 
@@ -121,7 +123,7 @@ impl From<NotPushed> for String {
 }
 
 fn failed(said: impl Into<String>) -> NotPushed {
-    NotPushed { changed: false, said: said.into() }
+    NotPushed { changed: false, settle: false, said: said.into() }
 }
 
 fn db(e: crate::db::Error) -> String {
@@ -223,6 +225,14 @@ fn located(data: &Connection) -> Result<Option<(PathBuf, String)>, String> {
     Ok(Some((home, name)))
 }
 
+/// `words` for the driver's when the write lock there did not come in time (`e`).
+fn busy(e: String, words: String) -> String {
+    match e.contains("占着写") {
+        true => words,
+        false => e,
+    }
+}
+
 fn sqlite_only(name: &str) -> Result<(), String> {
     match crate::appdata::kind(name) {
         "SQLite" => Ok(()),
@@ -246,8 +256,10 @@ pub fn push(data: &Connection, release: Option<&Release>) -> Result<(), NotPushe
     if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
-    let mut app = open(&home, &name, WAIT).map_err(failed)?;
-    app.begin(Begin::Write).map_err(|e| failed(said(e)))?;
+    // Words of its own, as the content API answers a busy file (503): the driver's speak of a function run.
+    let busy = |e: String| failed(busy(e, format!("系统自己的{}。", crate::db::BUSY)));
+    let mut app = open(&home, &name, WAIT).map_err(busy)?;
+    app.begin(Begin::Write).map_err(|e| busy(said(e)))?;
     if let Err(e) = exchange(data, &mut *app, Both::Refuse).and_then(|()| note_release(data, &mut *app, release)) {
         app.rollback();
         return Err(e);
@@ -279,10 +291,7 @@ pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Relea
 pub fn new_id(data: &Connection, insert: impl FnOnce() -> Result<i64, String>) -> Result<i64, String> {
     let Some((home, name)) = located(data)? else { return insert() };
     // Words of its own: the driver's speak of a function run.
-    let busy = |e: String| match e.contains("占着写") {
-        true => format!("系统自己的数据库正被别的程序占着写，等了 {} 秒也没轮到，这条记录没有建：请稍后再试。", WAIT.as_secs()),
-        false => e,
-    };
+    let busy = |e: String| busy(e, format!("系统自己的数据库正被别的程序占着写，等了 {} 秒也没轮到，这条记录没有建：请稍后再试。", WAIT.as_secs()));
     let mut app = open(&home, &name, WAIT).map_err(busy)?;
     app.begin(Begin::Write).map_err(|e| busy(said(e)))?;
     let done = (|| {
@@ -471,7 +480,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
     for (tbl, id) in theirs.iter().filter(|(_, id)| ours.contains(id)) {
         match both {
             Both::Refuse => {
-                return Err(NotPushed { changed: true, said: format!("记录 {id} 刚刚在系统自己的数据库里被别的程序改过（集合 {tbl}），这次的改动没有存下：请重新读一遍再改。") });
+                return Err(NotPushed { changed: true, settle: true, said: format!("记录 {id} 刚刚在系统自己的数据库里被别的程序改过（集合 {tbl}），这次的改动没有存下：请重新读一遍再改。") });
             }
             Both::Theirs => {
                 // What data.db had live waits as the record's draft, unless a draft is there already.
@@ -480,6 +489,11 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
                 out.retain(|o| o != id);
             }
         }
+    }
+    // An id the log names is not given again here, the row there gone or not (another program's, used and deleted
+    // between two looks).
+    if let Some(top) = theirs.iter().map(|(_, id)| *id).filter(|id| *id <= TOP_ID).max() {
+        keep_ids(data, top).map_err(fail)?;
     }
     let mut copied = HashSet::new();
     for (tbl, id) in &theirs {
@@ -541,11 +555,15 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
             (Both::Refuse, false) => {
                 return Err(NotPushed {
                     changed: true,
+                    settle: false,
                     said: format!("记录 {id}（集合 {tbl}）的改动没有存下，免得写掉别的程序在系统自己数据库里对它的改动：那一行放不到网站上（{why}）。先在那边把它改好，它上了网站以后再改这条记录。"),
                 });
             }
             (Both::Theirs, _) => {
-                eprintln!("{} 记录 {id}（集合 {tbl}）在系统自己数据库里的那一行没有放到网站上（{why}）：这里的没有写过去。", crate::appdata::utc_now());
+                // What data.db has live waits as the record's draft, as in a conflict (above): the row there, once
+                // put right and copied in, is not written over it.
+                data.execute("UPDATE records SET draft = published WHERE id = ?1 AND draft IS NULL AND draft_deleted = 0 AND published IS NOT NULL", [id]).map_err(|e| failed(db(e)))?;
+                eprintln!("{} 记录 {id}（集合 {tbl}）在系统自己数据库里的那一行没有放到网站上（{why}）：这里的没有写过去，成了它的草稿。", crate::appdata::utc_now());
                 taken.push(*id);
             }
         }
@@ -578,20 +596,32 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both) -> Result<(), N
 /// its nature, refused should it not be.
 ///
 /// Every row `sql` reads (it ends `WHERE … <key> >= ? ORDER BY <key>`, `key` an integer), from `key` = `from` on.
+/// Every page in one transaction there, so no row moves from one page to another between two reads: the caller's,
+/// or one of its own.
 fn every(app: &mut dyn Driver, sql: &str, key: &str, from: i64) -> Result<Vec<Value>, String> {
-    let (mut out, mut from) = (vec![], Some(from));
-    while let Some(at) = from {
-        let page = few(app, &format!("{sql} LIMIT {}", crate::appdata::MAX_ROWS), &[json!(at)])?;
-        from = match page.len() < crate::appdata::MAX_ROWS {
-            true => None,
-            false => match page.last().and_then(|r| r[key].as_i64()) {
-                Some(k) => k.checked_add(1),
-                None => return Err(format!("系统自己的数据库答的一页没有 {key}，读不到下一页：{sql}")),
-            },
-        };
-        out.extend(page);
+    let own = !app.in_transaction();
+    if own {
+        app.begin(Begin::Read).map_err(said)?;
     }
-    Ok(out)
+    let read = (|| {
+        let (mut out, mut from) = (vec![], Some(from));
+        while let Some(at) = from {
+            let page = few(app, &format!("{sql} LIMIT {}", crate::appdata::MAX_ROWS), &[json!(at)])?;
+            from = match page.len() < crate::appdata::MAX_ROWS {
+                true => None,
+                false => match page.last().and_then(|r| r[key].as_i64()) {
+                    Some(k) => k.checked_add(1),
+                    None => return Err(format!("系统自己的数据库答的一页没有 {key}，读不到下一页：{sql}")),
+                },
+            };
+            out.extend(page);
+        }
+        Ok(out)
+    })();
+    if own {
+        app.rollback();
+    }
+    read
 }
 
 /// The rows of `sql`, a read short by its nature (an aggregate, one id, a `LIMIT`; see `every`).
@@ -663,6 +693,11 @@ fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, Co
     there.extend(here.filter(|c| !there.contains(c)));
     let now = live(data, "id = ?1", crate::db::Value::Integer(id)).map_err(failed)?.pop();
     for tbl in there.iter().filter(|t| defs.contains_key(*t) && now.as_ref().is_none_or(|(c, _)| c != *t)) {
+        // Another collection's row there that is held under this id (`copy_in`: another program's, never live) is
+        // not this record's.
+        if data.query_row("SELECT EXISTS (SELECT 1 FROM own_held WHERE tbl = ?1 AND id = ?2)", params![tbl, id], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+            continue;
+        }
         if !few(app, &format!("SELECT id FROM {} WHERE id = ?", q(tbl)), &[json!(id)]).map_err(failed)?.is_empty() {
             if now.is_some() {
                 return Err(failed(format!("系统自己的数据库里，集合 {tbl} 已经有一条编号 {id} 的记录（别的程序写的）：这次的改动没有存下。")));
@@ -690,8 +725,9 @@ fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, Co
 /// definition no longer declares stay; a row equal to what data.db has is left alone. What goes live is the row as
 /// a function's write of it would be (`fit`): when that cleaned it, true, and it is to be written back there. A row
 /// that cannot go live (`fit`), or whose id another collection's record or a draft has here, is held back
-/// (`own_held`, listed on the publish page): what data.db had of it stays live; so is a row gone there whose record
-/// something live here points at.
+/// (`own_held`, listed on the publish page): what data.db had of it stays live. A row gone there takes its record off
+/// the site, whatever here points at it: the system's database is what is live, and a pointer then names nothing (a
+/// release that touches the pointing record is refused, naming both).
 fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]>) -> Result<bool, String> {
     let here: Option<(String, Option<String>, Option<String>, i64)> = data
         .query_row("SELECT collection, published, draft, version FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -700,10 +736,6 @@ fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]
     let Some(row) = row else {
         // Only this collection's record leaves the site: a row with the id of another's was held, never live.
         if here.as_ref().is_some_and(|(c, p, ..)| *c == def.name && p.is_some()) {
-            // Not while something live points at it, as a delete here of it is refused: it stays, held.
-            if crate::access::pointed_at(data, &def.name, id)? || crate::access::linked(data, id)? {
-                return hold(data, def, id, "那边删掉了，可这里还有线上的内容指着它（关联或者链接）：去掉指着它的，它就从网站上拿下来", false);
-            }
             data.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
             crate::media::note_uses(data, id, None)?;
         }
@@ -738,8 +770,10 @@ fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]
     };
     for f in &def.fields {
         match &theirs[&f.name] {
-            // Left out of a record new here, a field with a default gets it (`fit`).
-            Value::Null if !doc.contains_key(&f.name) => {}
+            // Left out of a record new here, a field with a default gets it (`fit`). A record here whose live copy
+            // has no key of such a field (put back from a version older than the field: a restore fills no default)
+            // reads the default; a NULL there is kept as one.
+            Value::Null if !doc.contains_key(&f.name) && (f.default.is_none() || mine.is_none()) => {}
             v => drop(doc.insert(f.name.clone(), v.clone())),
         }
     }
@@ -817,7 +851,7 @@ fn fit(data: &Connection, def: &CollectionDef, id: i64, doc: &Value, theirs: &Va
     let said = |e: String| e.trim_end_matches('。').to_string();
     if id > TOP_ID {
         // ponytail: SQLite's own next id for that table stays past it once the row is gone; said, not put back.
-        return Err(format!("编号 {id} 太大：超过 {TOP_ID}，网页里的脚本存不准它；那边这张表以后自己给的编号也会比它大（删掉这一行也一样），要在那边把 sqlite_sequence 里这张表的数改小"));
+        return Err(format!("编号 {id} 太大：这里只收 {TOP_ID}（2^52）以内的编号，免得一行就把以后的编号都推到网页里的脚本存不准的地方；那边这张表以后自己给的编号也会比它大（删掉这一行也一样），要在那边把 sqlite_sequence 里这张表的数改小"));
     }
     let doc = match mine {
         None => crate::schema::fill_defaults(def, doc.clone()).map_err(said)?,
@@ -970,7 +1004,7 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
             let there: Vec<Value> = rows.iter().map(|r| record(def, &cols.iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
             let here: Vec<Value> = records.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
             if there != here {
-                return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样：没有搬。"));
+                return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样（{}）：没有搬。", differs(def, &here, &there)));
             }
         }
         app.batch(DEFS_FIXED).map_err(said)?;
@@ -1130,6 +1164,7 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use crate::appdata::MAX_ROWS;
+    use crate::owndb::{Begin, Driver};
 
     /// A read of more rows than the driver answers to one statement: `few` refuses it rather than use the rows it
     /// got, `every` reads them all.
@@ -1142,5 +1177,11 @@ mod tests {
         assert_eq!(super::few(&mut app, &format!("{many} LIMIT {MAX_ROWS}"), &[]).unwrap().len(), MAX_ROWS);
         let all = super::every(&mut app, &format!("SELECT x FROM ({many}) WHERE x >= ? ORDER BY x"), "x", 1).unwrap();
         assert_eq!(all.iter().map(|r| r["x"].as_i64().unwrap()).collect::<Vec<_>>(), (1..=MAX_ROWS as i64 + 1).collect::<Vec<_>>());
+        // Its pages are read in one transaction: its own, ended after, or the one already open, left open.
+        assert!(!app.in_transaction());
+        app.begin(Begin::Write).unwrap();
+        assert_eq!(super::every(&mut app, &format!("SELECT x FROM ({many}) WHERE x >= ? ORDER BY x"), "x", 1).unwrap().len(), MAX_ROWS + 1);
+        assert!(app.in_transaction());
+        app.rollback();
     }
 }
