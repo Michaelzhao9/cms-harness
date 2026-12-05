@@ -760,7 +760,7 @@ pub fn starting(app: &App) {
         crate::appdata::sweep(&sys.home, &sys.name);
         // Content in the system's own database: what it has that data.db lacks (a stop between the two commits,
         // another program's writes) is copied in before anything is served.
-        if let Err(e) = crate::owncoll::moved::catch_up(&sys) {
+        if let Err(e) = crate::owncoll::moved::catch_up(&sys).and_then(|()| crate::owncoll::moved::replay(app, &sys)) {
             eprintln!("{} system {}: {e}", crate::appdata::utc_now(), sys.name);
         }
         sys.settle_soon();

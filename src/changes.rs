@@ -1313,6 +1313,19 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         }
     }
 
+    // A system whose content lives in its own database: what a start needs to publish this again if that database
+    // keeps its records and this file does not (`owncoll::moved::replay`), with the drafts as they are before it.
+    let again = match commit && crate::owncoll::moved::is_moved(conn)? {
+        true => Some(crate::owncoll::moved::Release {
+            harness: ledger.query_row("SELECT value FROM site_settings WHERE key = 'harness_id'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default(),
+            actor: actor.name.clone(),
+            note: note.to_string(),
+            targets: chosen.iter().map(Target::to_string).collect(),
+            fingerprint: fingerprint(conn, &chosen)?,
+        }),
+        false => None,
+    };
+
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     // Hand edits go live written into the files they are on: the live site needs nothing kept apart for them.
@@ -1593,8 +1606,8 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         // The tables first: until the files follow, the code that is live has tables and columns it does not use.
         // The other way round it would ask for ones that are not there.
         let pushed = match own {
-            Some(mut own) => own.push(conn).map(|()| Some(own)),
-            None => crate::owncoll::moved::push(conn).map(|()| None),
+            Some(mut own) => own.push(conn, again.as_ref()).map(|()| Some(own)),
+            None => crate::owncoll::moved::push(conn, again.as_ref()).map(|()| None),
         };
         let own = match pushed {
             Ok(own) => own,

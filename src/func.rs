@@ -2065,7 +2065,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         // A system whose content lives in its own database: the run's records go there first, its own database
         // committing before this file does (`owncoll::moved`). Refused, nothing of the run is kept here.
         if !trial && again == Again::No && !at.read_only() {
-            if let Err(e) = crate::owncoll::moved::push(at) {
+            if let Err(e) = crate::owncoll::moved::push(at, None) {
                 drop(moved.take());
                 whole.rollback();
                 out.fail(match own_kept {

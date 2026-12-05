@@ -31,6 +31,8 @@ const SEEN: &str = "own_seen";
 /// After a move back: the last change there was then. What a move back left in the system's database (it stopped
 /// between its two commits) is taken away by the next move only when nothing changed there since.
 const LEFT: &str = "own_left";
+/// The last release data.db committed that wrote to the system's database (`_hc_releases`): its token.
+const RELEASE: &str = "own_release";
 
 /// How long a write waits for the system's database (another program writing there) before it gives up: below
 /// data.db's own wait for another process (5 s), so the writes queued behind this one do not time out because of it.
@@ -64,10 +66,12 @@ DROP TABLE IF EXISTS own_out; DROP TABLE IF EXISTS own_held;";
 /// The system's log of changes to its collection tables. No conflict clause in the triggers that write it: a
 /// statement's own (`INSERT OR IGNORE`) would replace it, and the change would not be logged.
 const CHANGES: &str = "CREATE TABLE _hc_changes( -- CMS Harness: which records of the collection tables changed. To stop the harness for good: \
-DROP TABLE _hc_changes, and each trigger whose name begins _hc_ (DROP TRIGGER ...).
+DROP TABLE _hc_changes, _hc_releases, and each trigger whose name begins _hc_ (DROP TRIGGER ...).
   n INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, id INTEGER NOT NULL);
 CREATE UNIQUE INDEX _hc_changes_row ON _hc_changes(tbl, id);
-CREATE INDEX _hc_changes_id ON _hc_changes(id);";
+CREATE INDEX _hc_changes_id ON _hc_changes(id);
+CREATE TABLE _hc_releases( -- CMS Harness: each environment's last release that wrote here, published again at its start if it did not finish.
+  harness TEXT PRIMARY KEY, token TEXT NOT NULL, actor TEXT NOT NULL, note TEXT NOT NULL, targets TEXT NOT NULL, fingerprint TEXT NOT NULL);";
 
 /// Why a write was not kept: the system's database changed the same record meanwhile (`changed`), or could not
 /// take it.
@@ -179,14 +183,15 @@ fn open(home: &std::path::Path, name: &str, wait: Duration) -> Result<Box<dyn Dr
 /// outbox held from before, are written to the system's own database, which commits first. Refused (nothing
 /// written there, and data.db's transaction is to be undone) when the system's database changed one of the same
 /// records since data.db last looked. Nothing for a system whose content is in data.db.
-pub fn push(data: &Connection) -> Result<(), NotPushed> {
+/// `release`: what a release that writes here needs to be published again (`replay`).
+pub fn push(data: &Connection, release: Option<&Release>) -> Result<(), NotPushed> {
     let Some((home, name)) = located(data).map_err(failed)? else { return Ok(()) };
     if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
     let mut app = open(&home, &name, WAIT).map_err(failed)?;
     app.begin(Begin::Write).map_err(|e| failed(said(e)))?;
-    if let Err(e) = exchange(data, &mut *app, Both::Refuse, true) {
+    if let Err(e) = exchange(data, &mut *app, Both::Refuse, true).and_then(|()| note_release(data, &mut *app, release)) {
         app.rollback();
         return Err(e);
     }
@@ -200,11 +205,69 @@ pub fn push(data: &Connection) -> Result<(), NotPushed> {
 
 /// `push`, into a transaction already open on the system's database `app` (a release's migrations, `appdata::Staged`):
 /// the records go there and are committed with it. Refused, `app`'s transaction is to be undone with data.db's.
-pub fn push_into(data: &Connection, app: &mut dyn Driver) -> Result<(), NotPushed> {
+pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Release>) -> Result<(), NotPushed> {
     if located(data).map_err(failed)?.is_none() || !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
-    exchange(data, app, Both::Refuse, true)
+    exchange(data, app, Both::Refuse, true)?;
+    note_release(data, app, release)
+}
+
+/// A release whose records go to the system's database (`changes::run_publish`): what a start needs to publish it
+/// again when the system's database kept them and data.db did not (`replay`).
+pub struct Release {
+    /// The environment's name (`App::harness_id`): a start replays only its own.
+    pub harness: String,
+    pub actor: String,
+    pub note: String,
+    pub targets: Vec<String>,
+    /// `changes::fingerprint` of the targets' drafts before the release: replayed only while they are still so.
+    pub fingerprint: String,
+}
+
+/// A release's line in the system's database, written in its transaction, and its token in data.db's: a start that
+/// finds the two different publishes it again (`replay`). One line an environment; none for one with no name.
+fn note_release(data: &Connection, app: &mut dyn Driver, release: Option<&Release>) -> Result<(), NotPushed> {
+    let Some(r) = release.filter(|r| !r.harness.is_empty()) else { return Ok(()) };
+    let token = format!("{:016x}", rand::random::<u64>());
+    set(data, RELEASE, &token).map_err(failed)?;
+    let targets = json!(r.targets).to_string();
+    let args = [json!(r.harness), json!(token), json!(r.actor), json!(r.note), json!(targets), json!(r.fingerprint)];
+    app.run("INSERT OR REPLACE INTO _hc_releases(harness, token, actor, note, targets, fingerprint) VALUES (?, ?, ?, ?, ?, ?)", &args, Want::Run)
+        .map(drop)
+        .map_err(|e| failed(said(e)))
+}
+
+/// At start, after `catch_up`: this environment's last release that the system's database kept and data.db did not
+/// (a stop between the two commits) is published again, as the person who made it, while its drafts are as they
+/// were. Otherwise it is said here, and what it held besides the records waits on the publish page. Looked at once.
+pub fn replay(app: &crate::App, sys: &crate::System) -> Result<(), String> {
+    let data = sys.conn();
+    let Some((home, name)) = located(&data)? else { return Ok(()) };
+    let Some(harness) = sys.harness.get().filter(|h| !h.is_empty()) else { return Ok(()) };
+    let (rows, _) = open(&home, &name, LONG)?
+        .run("SELECT token, actor, note, targets, fingerprint FROM _hc_releases WHERE harness = ?", &[json!(harness)], Want::All)
+        .map_err(said)?;
+    let Some(r) = rows.as_array().and_then(|r| r.first()) else { return Ok(()) };
+    let s = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+    if setting(&data, RELEASE)?.is_some_and(|t| t == s("token")) {
+        return Ok(());
+    }
+    set(&data, RELEASE, &s("token"))?;
+    let targets = serde_json::from_str::<Vec<String>>(&s("targets")).map_err(|e| e.to_string())?.iter().map(|t| crate::changes::Target::parse(t)).collect::<Result<Vec<_>, _>>()?;
+    let ledger = app.ledger().read();
+    let why = if crate::changes::fingerprint(&data, &targets)? != s("fingerprint") {
+        "它们的草稿之后又改过".to_string()
+    } else {
+        match crate::schedule::actor_now(&ledger, &s("actor")).filter(|a| a.can(crate::auth::Scope::Publish)) {
+            None => format!("“{}”已经不在了或没有发布权限了", s("actor")),
+            Some(who) => match crate::changes::publish(&data, &ledger, &who, Some(&targets), &s("note")) {
+                Ok(_) => return Ok(()),
+                Err(e) => e,
+            },
+        }
+    };
+    Err(format!("上一次发布没有做完（系统自己的数据库存下了，这里没有）：记录已经是那次的样子，其余的改动还在待发布里，没有重新发布，因为{why}。"))
 }
 
 /// At start: what the system's own database has that data.db lacks is copied in, and what data.db's outbox still
@@ -556,7 +619,7 @@ fn leftovers(data: &Connection, app: &mut dyn Driver) -> Result<(), String> {
 fn drop_all(app: &mut dyn Driver) -> Result<(), String> {
     let (names, _) = app.run("SELECT name FROM _collections", &[], Want::All).map_err(said)?;
     let mut ddl: Vec<String> = names.as_array().into_iter().flatten().filter_map(|n| n["name"].as_str()).map(|n| format!("DROP TABLE IF EXISTS {}", Kind::Sqlite.quote(n))).collect();
-    ddl.extend(["DROP TABLE _collections".to_string(), "DROP TABLE _hc_changes".to_string()]);
+    ddl.extend(["DROP TABLE _collections", "DROP TABLE _hc_changes", "DROP TABLE IF EXISTS _hc_releases"].map(String::from));
     app.batch(&ddl.join(";\n")).map_err(said)
 }
 
@@ -579,6 +642,7 @@ pub fn move_out(sys: &crate::System) -> Result<String, String> {
         data.execute_batch(OUTBOX_GONE).map_err(db)?;
         unset(&data, HOME)?;
         unset(&data, SEEN)?;
+        unset(&data, RELEASE)?;
         set(&data, LEFT, &left)?;
         let count: i64 = data.query_row("SELECT count(*) FROM records WHERE published IS NOT NULL", [], |r| r.get(0)).map_err(db)?;
         // data.db first: from here it is what is live.

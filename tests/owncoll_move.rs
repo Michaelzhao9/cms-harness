@@ -104,7 +104,7 @@ fn a_system_moves_its_content_in_and_back_and_every_write_reaches_its_own_databa
         let conn = app.conn();
         let tx = conn.savepoint("t").unwrap();
         conn.execute("UPDATE records SET slug = 'renamed' WHERE id = ?1", [id]).unwrap();
-        moved::push(&conn).unwrap();
+        moved::push(&conn, None).unwrap();
         tx.release().unwrap();
     }
     let (here, there) = both(&app, &dir);
@@ -239,6 +239,99 @@ fn a_stop_between_the_two_commits_is_caught_up_at_start() {
     // Started again: nothing more to do.
     systems::starting(&app);
     assert_eq!(both(&app, &dir), (here.clone(), here));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child of `a_release_stopped_between_the_two_commits_is_published_again_at_start`: a change, a new record, a
+/// deletion and a page in one release, stopped by `HC_TEST_OWNCOLL_CRASH` right after the system's database committed.
+#[test]
+#[ignore]
+fn child_publishes_a_release() {
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let app = open(Path::new(&dir));
+    let id_of = |slug: &str| -> i64 { app.conn().query_row("SELECT id FROM records WHERE slug = ?1", [slug], |r| r.get(0)).unwrap() };
+    let (one, two) = (id_of("后台一"), id_of("后台二"));
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 3}, "note": "x"}));
+    ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "新的", "stars": 2}, "note": "x"}));
+    ok(&app, &builder(), "delete_record", json!({"id": two, "note": "x"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "index.html", "content": "<h1>新的</h1>", "note": "x"}));
+    let _ = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "半路的发布"}));
+    unreachable!("stopped between the two commits");
+}
+
+/// A moved site whose release stopped between the two commits; `other`: its line in the system's database is
+/// another environment's. The app opened again, before its start.
+fn a_release_stopped(dir: &Path, other: bool) -> Shared {
+    {
+        let (app, _) = site(dir);
+        // The person the release is published again as, at start.
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        moved::move_in(&app.system("site").unwrap()).unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_publishes_a_release", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", dir)
+        .env("HC_TEST_OWNCOLL_CRASH", "between")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the child was to stop: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unreachable"), "it stopped inside the release: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(count(&app_db(dir), "SELECT count(*) FROM notes WHERE title = '新的'"), 1);
+    assert_eq!(count(&app_db(dir), "SELECT count(*) FROM _hc_releases"), 1);
+    if other {
+        app_db(dir).execute("UPDATE _hc_releases SET harness = 'another'", []).unwrap();
+    }
+    let app = open(dir);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的发布'"), 0);
+    app
+}
+
+fn pending(app: &Shared) -> Vec<String> {
+    let items = ok(app, &builder(), "list_pending", json!({}))["items"].clone();
+    items.as_array().unwrap().iter().map(|i| i["target"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+#[test]
+fn a_release_stopped_between_the_two_commits_is_published_again_at_start() {
+    let dir = dir();
+    let app = a_release_stopped(&dir, false);
+    assert_eq!(pending(&app).len(), 4, "{:?}", pending(&app));
+    systems::starting(&app);
+    // All of it is live, once, on both sides, with its line in the history.
+    assert_eq!(pending(&app), Vec::<String>::new());
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.contains("|'后台一'|3|")) && here.iter().any(|l| l.contains("'新的'")) && !here.iter().any(|l| l.contains("后台二")), "{here:?}");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') = '新的'"), 1);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的发布'"), 1);
+    assert_eq!(ok(&app, &reader(), "get_site_file", json!({"path": "index.html"}))["content"], "<h1>新的</h1>");
+    // Started again: nothing more.
+    let releases = count(&app.conn(), "SELECT count(*) FROM releases");
+    systems::starting(&app);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases"), releases);
+    assert_eq!(both(&app, &dir), (here.clone(), here));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Another environment's line: its records are copied in as another program's writes, nothing is published.
+    let dir = self::dir();
+    let app = a_release_stopped(&dir, true);
+    systems::starting(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.contains("'新的'")), "{here:?}");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的发布'"), 0);
+    assert!(pending(&app).contains(&"file:index.html".to_string()), "{:?}", pending(&app));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A draft of it changed before the start: not published as the person did not see it; the rest waits.
+    let dir = self::dir();
+    let app = a_release_stopped(&dir, false);
+    ok(&app, &builder(), "write_site_file", json!({"path": "index.html", "content": "<h1>又改了</h1>", "note": "x"}));
+    systems::starting(&app);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的发布'"), 0);
+    assert!(pending(&app).contains(&"file:index.html".to_string()), "{:?}", pending(&app));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
