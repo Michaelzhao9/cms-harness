@@ -520,7 +520,7 @@ pub fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, 
 /// Whether a live site file or another live record links to record `id` (`/_r/<id>`).
 // ponytail: reads every live copy that links to some record (`routes::LINKING`), however few link to this one;
 // keep a table of who links to whom if a site where most records hold links ever removes them often.
-fn linked(conn: &Connection, id: i64) -> Result<bool, String> {
+pub(crate) fn linked(conn: &Connection, id: i64) -> Result<bool, String> {
     let l = crate::routes::LINKING;
     let sql = format!(
         "SELECT published FROM records WHERE {l} AND published LIKE ?1 ESCAPE '\\' AND id <> ?2 \

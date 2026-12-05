@@ -707,7 +707,8 @@ fn a_move_back_whose_rows_do_not_read_back_equal_is_refused_on_the_copies_and_no
     app_db(&dir).execute_batch("UPDATE notes SET stars = 99 WHERE title = '后台一'; DELETE FROM _hc_changes WHERE tbl = 'notes' AND id = (SELECT id FROM notes WHERE title = '后台一');").unwrap();
     let before = both(&app, &dir);
     let e = moved::move_out(&sys).unwrap_err();
-    assert!(e.contains("先在副本上试着搬回") && e.contains("读出来不一样"), "{e}");
+    let one: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
+    assert!(e.contains("先在副本上试着搬回") && e.contains("读出来不一样") && e.contains(&format!("记录 {one}")) && e.contains("stars"), "{e}");
     assert!(moved::is_moved(&app.conn()).unwrap());
     assert_eq!(both(&app, &dir), before);
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name = 'notes'"), 1);
@@ -1184,5 +1185,238 @@ async fn rows_another_program_writes_go_live_as_a_function_could_write_them_or_a
     moved::move_out(&sys).unwrap();
     let page = get_text(&app, "/").await;
     assert!(page.contains("<p>hi</p>;") && !page.contains("<script"), "{page}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn held_ids(app: &Shared) -> Vec<i64> {
+    moved::held(&app.conn()).unwrap().iter().map(|h| h["id"].as_i64().unwrap()).collect()
+}
+
+fn id_of(app: &Shared, title: &str) -> i64 {
+    app.conn().query_row("SELECT id FROM records WHERE json_extract(coalesce(published, draft), '$.title') = ?1", [title], |r| r.get(0)).unwrap()
+}
+
+/// A new row another program writes there that is held keeps its id: the next live record made here (a member's form)
+/// takes another, and the row there is left as it was, still held.
+#[test]
+fn a_new_row_held_there_keeps_its_id_from_the_next_live_record_made_here() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    let outside: i64 = c.query_row("INSERT INTO notes(title, tags) VALUES ('外面的', '[\"丙\"]') RETURNING id", [], |r| r.get(0)).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app), [outside]);
+    let mine = access::submit(&app.conn(), "notes", &json!({"title": "会员新的", "stars": 1}), &Submitter::Member(member)).unwrap();
+    assert_ne!(mine, outside, "the member's record took the held row's id");
+    assert_eq!(c.query_row("SELECT title FROM notes WHERE id = ?1", [outside], |r| r.get::<_, String>(0)).unwrap(), "外面的");
+    assert_eq!(held_ids(&app), [outside]);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there.into_iter().filter(|l| !l.starts_with(&format!("{outside}|"))).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write here to a record whose row there is held (another program made it what cannot go live) is refused, saying
+/// why and how it gets out, and changes neither side; once the row is put right there, it is live and the write goes
+/// through.
+#[test]
+fn a_write_here_to_a_record_whose_row_there_is_held_is_refused_and_says_why() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let mine = id_of(&app, "会员的");
+    let c = app_db(&dir);
+    c.execute("UPDATE notes SET tags = '[\"丙\"]', stars = 1 WHERE id = ?1", [mine]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let held = moved::held(&app.conn()).unwrap();
+    assert_eq!(held_ids(&app), [mine]);
+    let before = both(&app, &dir);
+    let e = access::update(&app.conn(), "notes", mine, &json!({"stars": 2}), &Submitter::Member(member), None).unwrap_err();
+    assert_eq!(e.0, Refusal::Conflict, "{}", e.1);
+    assert!(e.1.contains(held[0]["why"].as_str().unwrap()) && e.1.contains("改好"), "{}", e.1);
+    assert_eq!(both(&app, &dir), before);
+    assert_eq!(count(&c, &format!("SELECT count(*) FROM notes WHERE id = {mine} AND stars = 1 AND tags = '[\"丙\"]'")), 1);
+    assert_eq!(held_ids(&app), [mine]);
+    c.execute("UPDATE notes SET tags = '[\"乙\"]' WHERE id = ?1", [mine]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert!(held_ids(&app).is_empty());
+    access::update(&app.conn(), "notes", mine, &json!({"stars": 2}), &Submitter::Member(member), None).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{mine}|'会员的'|2|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row another program adds without a field that has a default goes live with the default, written back there; a
+/// record whose field with a default, or whose time, is set to NULL there reads the same on both sides; the move back
+/// goes through.
+#[test]
+fn rows_another_program_writes_without_a_default_or_a_time_read_alike_on_both_sides() {
+    let dir = dir();
+    let app = open(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
+    for name in ["旧一", "旧二"] {
+        ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": name}, "note": "x"}));
+    }
+    publish_all(&app);
+    // A field with a default added after: the old records' live copies hold no value of it.
+    ok(&app, &builder(), "update_collection", json!({"name": "posts", "note": "x", "add_fields": [{"name": "rank", "title": "排序", "type": "number", "default": 3}]}));
+    publish_all(&app);
+    let named = |name: &str| -> i64 { app.conn().query_row("SELECT id FROM records WHERE json_extract(published, '$.name') = ?1", [name], |r| r.get(0)).unwrap() };
+    let (one, two) = (named("旧一"), named("旧二"));
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    let new: i64 = c.query_row("INSERT INTO posts(name) VALUES ('外面的') RETURNING id", [], |r| r.get(0)).unwrap();
+    c.execute("UPDATE posts SET rank = NULL WHERE id = ?1", [one]).unwrap();
+    c.execute("UPDATE posts SET _updated_at = NULL WHERE id = ?1", [two]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let rank = |id: i64| -> Option<f64> { c.query_row("SELECT rank FROM posts WHERE id = ?1", [id], |r| r.get(0)).unwrap() };
+    assert_eq!((rank(new), rank(one)), (Some(3.0), None));
+    let here: Option<String> = app.conn().query_row("SELECT updated_at FROM records WHERE id = ?1", [two], |r| r.get(0)).unwrap();
+    let there: Option<String> = c.query_row("SELECT _updated_at FROM posts WHERE id = ?1", [two], |r| r.get(0)).unwrap();
+    assert!(here.is_some() && here == there, "{here:?} {there:?}");
+    moved::move_out(&sys).unwrap();
+    let (rank_here, rank_new): (Option<f64>, Option<f64>) = app
+        .conn()
+        .query_row("SELECT json_extract(published, '$.rank'), (SELECT json_extract(published, '$.rank') FROM records WHERE id = ?2) FROM records WHERE id = ?1", [one, new], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((rank_here, rank_new), (None, Some(3.0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child of `a_release_stopped_between_its_two_commits_keeps_its_pictures_at_start`.
+#[test]
+#[ignore]
+fn child_publishes_a_picture() {
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let app = open(Path::new(&dir));
+    let id: i64 = app.conn().query_row("SELECT id FROM records WHERE collection = 'posts'", [], |r| r.get(0)).unwrap();
+    ok(&app, &builder(), "update_record", json!({"id": id, "data": {"body": "<p>新的</p><img src=\"/uploads/a.png\">"}, "note": "x"}));
+    let _ = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "带图的发布"}));
+    unreachable!("stopped between the two commits");
+}
+
+/// A release stopped between its two commits and not published again at start (its line is another environment's):
+/// its rows are copied in as the release wrote them, the admin's picture in rich text kept, not cleaned as another
+/// program's.
+#[test]
+fn a_release_stopped_between_its_two_commits_keeps_its_pictures_at_start() {
+    let dir = dir();
+    {
+        let app = open(&dir);
+        ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "body", "title": "正文", "type": "richtext"}]}));
+        ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"body": "<p>旧的</p>"}, "note": "x"}));
+        publish_all(&app);
+        moved::move_in(&app.system("site").unwrap()).unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_publishes_a_picture", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", &dir)
+        .env("HC_TEST_OWNCOLL_CRASH", "between")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("unreachable"), "{}", String::from_utf8_lossy(&out.stderr));
+    app_db(&dir).execute("UPDATE _hc_releases SET harness = 'another'", []).unwrap();
+    let app = open(&dir);
+    systems::starting(&app);
+    let here: String = app.conn().query_row("SELECT json_extract(published, '$.body') FROM records WHERE collection = 'posts'", [], |r| r.get(0)).unwrap();
+    let there: String = app_db(&dir).query_row("SELECT body FROM posts", [], |r| r.get(0)).unwrap();
+    assert!(here.contains("新的") && here.contains("<img") && here == there, "{here} / {there}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A live record with a pending draft, deleted there and added there again under its own id: held, saying it is the
+/// same record coming back and that dropping the draft lets it in; once the draft is dropped, it is live again.
+#[test]
+fn a_record_with_a_draft_deleted_there_and_added_again_is_held_with_the_way_out() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let one = id_of(&app, "后台一");
+    ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 1}, "note": "x"}));
+    let c = app_db(&dir);
+    c.execute("DELETE FROM notes WHERE id = ?1", [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    c.execute("INSERT INTO notes(id, title, stars) VALUES (?1, '后台一', 7)", [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let held = moved::held(&app.conn()).unwrap();
+    assert!(held.len() == 1 && held[0]["why"].as_str().unwrap().contains("草稿") && !held[0]["why"].as_str().unwrap().contains("换个编号"), "{held:?}");
+    ok(&app, &builder(), "discard_draft", json!({"target": format!("record:{one}")}));
+    moved::catch_up(&sys).unwrap();
+    assert!(held_ids(&app).is_empty());
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{one}|'后台一'|7|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new draft while another program holds the write lock there is refused in words of its own, not a run's.
+#[test]
+fn a_new_draft_while_another_program_holds_the_lock_there_is_refused_in_its_own_words() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let c = app_db(&dir);
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let e = cms_harness::tools::call(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "等锁"}, "note": "x"})).unwrap_err();
+    assert!(!e.contains("这次运行") && e.contains("没有建"), "{e}");
+    c.execute_batch("ROLLBACK").unwrap();
+    ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "等锁"}, "note": "x"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write here looks again only at the held rows the log names; the rest wait for the next catch-up (a start, the
+/// background one): a row held for a relation to a record that is a draft here stays held as that record is published,
+/// and goes live at the catch-up.
+#[test]
+fn a_write_here_looks_again_only_at_held_rows_the_log_names() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [
+        {"name": "name", "title": "名字", "type": "text"}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let draft = ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "草稿"}, "note": "x"}))["id"].as_i64().unwrap();
+    let post: i64 = app_db(&dir).query_row("INSERT INTO posts(name, about) VALUES ('指着草稿', ?1) RETURNING id", [draft], |r| r.get(0)).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app), [post]);
+    publish_all(&app);
+    assert_eq!(held_ids(&app), [post], "a write here looked again at a held row the log does not name");
+    moved::catch_up(&sys).unwrap();
+    assert!(held_ids(&app).is_empty());
+    assert_eq!(count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {post} AND published IS NOT NULL")), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row deleted there that a live record here still points at stays live, held and listed (deleted there, still
+/// pointed at); once nothing points at it, it leaves the site.
+#[test]
+fn a_row_deleted_there_that_a_live_record_points_at_stays_live_and_is_held() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [
+        {"name": "name", "title": "名字", "type": "text"}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    let one = id_of(&app, "后台一");
+    let post = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "指着", "about": one}, "note": "x"}))["id"].as_i64().unwrap();
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let c = app_db(&dir);
+    c.execute("DELETE FROM notes WHERE id = ?1", [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let live = |id: i64| count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {id} AND published IS NOT NULL")) == 1;
+    let held = moved::held(&app.conn()).unwrap();
+    assert!(live(one) && held.len() == 1 && held[0]["id"] == one && held[0]["why"].as_str().unwrap().contains("指着"), "{held:?}");
+    c.execute("UPDATE posts SET about = NULL WHERE id = ?1", [post]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert!(!live(one) && held_ids(&app).is_empty());
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    moved::move_out(&sys).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
