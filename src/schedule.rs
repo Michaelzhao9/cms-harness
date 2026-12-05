@@ -136,6 +136,9 @@ pub fn run_due(ledger: &Connection, conn: &Connection) -> Result<usize, String> 
         })();
         let (status, result, release) = match outcome {
             Ok(rid) => ("done", None, Some(rid)),
+            // The site is catching up with another program's changes in the system's own database: it stays waiting
+            // and is tried at the next tick, by when the catch-up a read asked for has run (`owncoll::moved::CARRY`).
+            Err(e) if e.contains(crate::owncoll::moved::CATCHING_UP) => continue,
             Err(e) => ("failed", Some(e), None),
         };
         // Only over one still waiting: of two servers on one database that both found it due, the second finds

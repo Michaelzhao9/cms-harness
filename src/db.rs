@@ -68,11 +68,17 @@ fn refused(sql: &str, e: Error) -> Error {
     e
 }
 
+/// What a write is told when another program held the file's write lock for longer than it waits (a command moving
+/// a system's content, a backup).
+pub const BUSY: &str = "数据库正被另一个程序写着（比如正在运行的命令），等了一会儿也没轮到，这次没有写进去：请稍后再试";
+
 // Not a `From` impl: that would put a rusqlite type in the public surface.
 fn wrap(e: rusqlite::Error) -> Error {
     match &e {
         rusqlite::Error::QueryReturnedNoRows => Error::QueryReturnedNoRows,
         rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => Error::Constraint(e.to_string()),
+        // SQLite's own words kept after it, for what looks for them (`owndb::sqlite`).
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy => Error::Other(format!("{BUSY}。（{e}）")),
         _ => Error::Other(e.to_string()),
     }
 }
@@ -586,18 +592,14 @@ impl Connection {
     /// Marks a point the work after it can be undone to, leaving what came before. With no transaction open it is
     /// one of its own: `release` keeps the work for good, `rollback` (or dropping it) undoes it.
     pub fn savepoint(&self, name: &'static str) -> Result<Savepoint<'_>> {
-        // With none around it, it begins one as `unchecked_transaction` does: the one SQLite would begin for it by
-        // itself takes no write lock.
+        // With none around it, it begins one as `unchecked_transaction` does (the one SQLite would begin for it by
+        // itself takes no write lock), and is that transaction, with no SQLite savepoint of its own: nothing goes
+        // back to it but the whole transaction. A named one there would keep every page the transaction touches in
+        // the sub-journal, in memory (`temp_store`), which SQLite walks from its start each time a statement inside
+        // ends: a transaction of many statements would cost the square of their number.
         let outermost = self.inner.is_autocommit();
         match outermost {
-            true => {
-                let begun = self.execute_batch(&format!("{}; SAVEPOINT {name}", self.begin()));
-                // Begun, but the savepoint failed (out of memory): no transaction stays open with nothing to end it.
-                if begun.is_err() && !self.inner.is_autocommit() {
-                    let _ = self.execute_batch("ROLLBACK");
-                }
-                begun?
-            }
+            true => self.execute_batch(self.begin())?,
             false => self.execute_batch(&format!("SAVEPOINT {name}"))?,
         }
         Ok(Savepoint { conn: self, name, outermost, ended: false })
@@ -803,7 +805,7 @@ pub struct Savepoint<'conn> {
 impl Savepoint<'_> {
     pub fn release(mut self) -> Result<()> {
         let done = self.conn.execute_batch(&match self.outermost {
-            true => format!("RELEASE {}; COMMIT", self.name),
+            true => "COMMIT".to_string(),
             false => format!("RELEASE {}", self.name),
         });
         self.ended = done.is_ok();
@@ -834,6 +836,54 @@ impl Drop for Savepoint<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The outermost savepoint is the transaction: kept by `release`, undone by `rollback` and by being dropped; one
+    /// inside it undoes only its own work, which the outermost then keeps; asked for again while one is open, it is
+    /// one inside it, and a transaction cannot begin there.
+    #[test]
+    fn the_outermost_savepoint_is_the_transaction_and_those_inside_it_undo_their_own_work() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(v)").unwrap();
+        let all = |c: &Connection| -> Vec<i64> {
+            let mut st = c.prepare("SELECT v FROM t ORDER BY v").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().collect::<std::result::Result<_, _>>().unwrap()
+        };
+        assert!(!conn.in_transaction());
+        let kept = conn.savepoint("outer").unwrap();
+        assert!(conn.in_transaction());
+        conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        kept.release().unwrap();
+        assert!(!conn.in_transaction());
+        assert_eq!(all(&conn), [1]);
+
+        let dropped = conn.savepoint("outer").unwrap();
+        conn.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        drop(dropped);
+        assert!(!conn.in_transaction());
+        let undone = conn.savepoint("outer").unwrap();
+        conn.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        undone.rollback();
+        assert!(!conn.in_transaction());
+        assert_eq!(all(&conn), [1]);
+
+        let outer = conn.savepoint("outer").unwrap();
+        conn.execute("INSERT INTO t VALUES (4)", []).unwrap();
+        let inner = conn.savepoint("inner").unwrap();
+        conn.execute("INSERT INTO t VALUES (5)", []).unwrap();
+        inner.rollback();
+        assert!(conn.in_transaction());
+        let again = conn.savepoint("outer").unwrap();
+        conn.execute("INSERT INTO t VALUES (6)", []).unwrap();
+        assert!(conn.unchecked_transaction().is_err());
+        again.release().unwrap();
+        assert!(conn.in_transaction(), "a second one asked for inside is not the transaction");
+        let kept_inner = conn.savepoint("inner").unwrap();
+        conn.execute("INSERT INTO t VALUES (7)", []).unwrap();
+        kept_inner.release().unwrap();
+        outer.release().unwrap();
+        assert!(!conn.in_transaction());
+        assert_eq!(all(&conn), [1, 4, 6, 7]);
+    }
 
     #[test]
     fn values_round_trip_and_errors_read_as_before() {
@@ -878,10 +928,14 @@ mod tests {
     }
 
     #[test]
-    fn a_savepoint_that_fails_after_its_transaction_began_leaves_none_open() {
+    fn a_savepoint_inside_that_fails_leaves_the_transaction_to_the_outermost() {
         let conn = &Connection::open_in_memory().unwrap();
-        // `BEGIN` runs, then the savepoint fails (here its name; in use, memory).
+        // The outermost runs no `SAVEPOINT` (its name is not used); one inside that SQLite refuses (here its name;
+        // in use, memory) fails and leaves the transaction open, which the outermost then ends.
+        let outer = conn.savepoint("not a name").unwrap();
         assert!(conn.savepoint("not a name").is_err());
+        assert!(conn.in_transaction());
+        drop(outer);
         assert!(!conn.in_transaction());
     }
 

@@ -897,14 +897,22 @@ fn told(text: &str, before: &[(String, Vec<String>, i64)], after: &[(String, Vec
 /// publish's problems); the caller undoes the transaction. None of them can end it: SQLite refuses a `COMMIT` of
 /// theirs (`Connection::confine_inside_transaction`), the others are asked whether it is still open.
 /// `until`: the end set for them on a server (`stop_at`), past which one stopped, or a count cut short, is said as
-/// that and not as what the data cannot take.
-fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::time::Instant>) -> Result<Vec<Change>, String> {
+/// that and not as what the data cannot take. `moved`: the system's content is in this database (`owncoll::moved`).
+fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::time::Instant>, moved: bool) -> Result<Vec<Change>, String> {
     let late = |name: &str| until.is_some_and(|u| std::time::Instant::now() >= u).then(|| format!("迁移 {name} 没有在时限里做完，停下了（表很大，或者有别的会话正占着要改的表）"));
     let mut out = vec![];
     let mut before = shape(app)?;
     if let Some(first) = pending.first().and_then(|(name, _)| late(name)) {
         return Err(first);
     }
+    // A system whose content lives here (`owncoll::moved`): its collections' tables change only with their
+    // definitions, which the harness makes.
+    let names: Vec<String> = before.iter().map(|(t, _, _)| t.clone()).collect();
+    let mut held = crate::owncoll::moved::collection_tables(app, &names, moved)?;
+    if !held.is_empty() {
+        held.push("_collections".into());
+    }
+    let columns = |of: &[(String, Vec<String>, i64)], t: &str| of.iter().find(|(n, _, _)| n == t).map(|(_, c, _)| c.clone());
     let kept_as_made = (!app.transactional_ddl()).then(|| app.kind());
     for (name, text) in pending {
         let at = json!(now("%Y-%m-%d %H:%M:%S"));
@@ -949,6 +957,9 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
         // A count the end cut short reads as no rows: not said as rows lost.
         if let Some(e) = cut {
             return Err(e);
+        }
+        if let Some(t) = held.iter().find(|t| columns(&before, t) != columns(&after, t)) {
+            return Err(format!("迁移 {name} 改了集合的表 {t}：这个系统的内容在它自己的数据库里，集合的表只跟着集合的定义变，迁移不能改它；没有做"));
         }
         let (did, lost) = told(text, &before, &after);
         out.push(Change { name: name.clone(), did, lost });
@@ -1167,6 +1178,7 @@ pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() ->
     if pending.is_empty() {
         return Ok(vec![]);
     }
+    let moved = crate::owncoll::moved::is_moved(conn)?;
     before()?;
     // What to do was found in time: done within `MIGRATING` on a server, as at a publish (every run of the system
     // waits for this); a SQLite file's as long as it takes.
@@ -1178,7 +1190,7 @@ pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() ->
     if app.transactional_ddl() {
         app.begin(Begin::Write).map_err(|e| e.said)?;
     }
-    let done = match apply(app, &pending, until) {
+    let done = match apply(app, &pending, until, moved) {
         Ok(done) => done,
         Err(e) if !app.transactional_ddl() => {
             app.rollback();
@@ -1211,9 +1223,20 @@ pub struct Staged {
     later: Vec<(String, String)>,
     /// The data as it was before, copied aside once they are kept.
     before: Option<Before>,
+    /// The system's content is in this database (`owncoll::moved`).
+    moved: bool,
+    /// Its log's top when the migrations began, under the write lock: lines after it are the migrations' own, which
+    /// choose the words of a refusal (`owncoll::moved::push_into`) and switch no check off.
+    mine_after: Option<i64>,
 }
 
 impl Staged {
+    /// A release's records, for a system whose content lives in its own database: written in this transaction, so
+    /// that `keep` commits them with the migrations (`owncoll::moved::push_into`).
+    pub fn push(&mut self, data: &Connection, release: Option<&crate::owncoll::moved::Release>) -> Result<(), crate::owncoll::moved::NotPushed> {
+        crate::owncoll::moved::push_into(data, &mut *self.app, release, self.mine_after)
+    }
+
     /// Keeps what was applied: the tables are changed for good.
     pub fn keep(mut self) -> Result<Vec<Change>, String> {
         if !self.later.is_empty() {
@@ -1222,7 +1245,7 @@ impl Staged {
             let until = Some(std::time::Instant::now() + MIGRATING);
             self.app.stop_at(until);
             for one in later.chunks(1) {
-                match apply(&mut *self.app, one, until) {
+                match apply(&mut *self.app, one, until, self.moved) {
                     Ok(mut done) => did.append(&mut done),
                     Err(e) => {
                         let kept: Vec<&str> = did.iter().map(|c: &Change| c.name.as_str()).collect();
@@ -1298,12 +1321,13 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     if pending.is_empty() {
         return Ok(None);
     }
+    let moved = crate::owncoll::moved::is_moved(conn)?;
     // MySQL changes a table outside any transaction: nothing can be tried and undone, so the release applies them
     // when it is kept, and says what each did then.
     if !app.transactional_ddl() {
         let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![] }).collect();
         // Applied at `keep`, within `MIGRATING`.
-        return Ok(Some(Staged { app, did, later: pending, before: None }));
+        return Ok(Some(Staged { app, did, later: pending, before: None, moved, mine_after: None }));
     }
     // A release to be kept copies the data as it was aside: one with no room for the copy is stopped first.
     let to = match (keep, file(home, name)) {
@@ -1318,11 +1342,15 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     };
     // The write lock from the start: whoever else writes this data waits, or is waited for, here and not half-way.
     app.begin(Begin::Write).map_err(|e| format!("系统 {name} 自己的数据正在被别的运行改着，这次没有发布：稍后再试。（{}）", e.said))?;
+    let mine_after = match moved {
+        true => Some(crate::owncoll::moved::logged(&mut *app)?),
+        false => None,
+    };
     let before = match to {
         Some((from, to)) => Before::take(home, name, &from, to)?,
         None => None,
     };
-    let mut staged = Staged { app, did: vec![], later: vec![], before };
+    let mut staged = Staged { app, did: vec![], later: vec![], before, moved, mine_after };
     // Only tried, they hold the live tables no longer than the wait around them. Kept, a server's within
     // `MIGRATING`; a SQLite file's as long as they take.
     let end = match (trying, staged.app.kind()) {
@@ -1331,7 +1359,7 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
         (false, _) => Some(std::time::Instant::now() + MIGRATING),
     };
     staged.app.stop_at(end);
-    match apply(&mut *staged.app, &pending, end) {
+    match apply(&mut *staged.app, &pending, end, staged.moved) {
         Ok(did) => staged.did = did,
         // Only tried, and not in time (a big table, or another session holding one): said so, and nothing stopped
         // by it. The publish does them, as on MySQL.
@@ -1419,10 +1447,13 @@ pub fn describe(app: &Connection) -> Result<Value, String> {
 }
 
 /// The tables of `app` (its own, not the migrations' record) and their columns, and which kind of database it is
-/// (its migrations are written in its own SQL), for the AI and the back office.
-pub fn describe_in(app: &mut dyn Driver) -> Result<Value, String> {
-    let mut out = vec![];
-    for (t, columns) in app.tables().map_err(|e| e.said)? {
+/// (its migrations are written in its own SQL), for the AI and the back office. `moved`: the system's content is in
+/// this database (`owncoll::moved::is_moved`).
+pub fn describe_in(app: &mut dyn Driver, moved: bool) -> Result<Value, String> {
+    let (mut out, mut collections) = (vec![], vec![]);
+    let tables = app.tables().map_err(|e| e.said)?;
+    let held = crate::owncoll::moved::collection_tables(app, &tables.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(), moved)?;
+    for (t, columns) in tables.into_iter().filter(|(t, _)| t != "_collections" || held.is_empty()) {
         let rows = count(app, &t);
         // Each column's type as the database names it, and the kind of field it reads as in `forms.json`
         // (`appforms::kind_of`; `binary`: shown as its size, never changed by hand).
@@ -1433,11 +1464,20 @@ pub fn describe_in(app: &mut dyn Driver) -> Result<Value, String> {
         key.sort_by_key(|c| c.key);
         let key: Vec<&str> = key.iter().map(|c| c.name.as_str()).collect();
         let generated: Vec<&str> = typed.iter().filter(|c| c.generated).map(|c| c.name.as_str()).collect();
-        out.push(json!({ "table": t, "columns": columns, "rows": rows, "types": types, "kinds": kinds, "key": key, "generated": generated }));
+        let entry = json!({ "table": t, "columns": columns, "rows": rows, "types": types, "kinds": kinds, "key": key, "generated": generated });
+        match held.contains(&t) {
+            true => collections.push(entry),
+            false => out.push(entry),
+        }
     }
     let (applied, _) = app.run("SELECT name FROM _hc_migrations WHERE sha IS NULL OR sha <> ? ORDER BY name", &[json!(STARTED)], Want::All).map_err(|e| e.said)?;
     let applied: Vec<Value> = applied.as_array().into_iter().flatten().map(|r| r["name"].clone()).collect();
-    Ok(json!({ "database": app.kind(), "tables": out, "migrations": applied }))
+    let mut said = json!({ "database": app.kind(), "tables": out, "migrations": applied });
+    if !collections.is_empty() {
+        said["collections"] = json!(collections);
+        said["collections_note"] = json!("collections 里的表是这个系统各个集合的线上内容（内容在系统自己的数据库里）：sql 可以读写它们的行，写了的 harness 会抄回去；表的结构只跟着集合的定义变，迁移不能改，_collections 谁都不能改。");
+    }
+    Ok(said)
 }
 
 /// The interface description: what the front end may call. Leaves with a system taken out.

@@ -186,6 +186,7 @@ impl App {
             eprintln!("没能把系统 site 记进系统列表：{e}");
         }
         let site = Arc::new(System::new("site", data_dir.clone(), data_dir.clone(), site));
+        let _ = site.me.set(Arc::downgrade(&site));
         let harness_id = harness_id(&ledger);
         let _ = site.harness.set(harness_id.clone());
         Arc::new_cyclic(|me| App {
@@ -247,6 +248,7 @@ impl App {
     /// Holds `system` from now on (`systems::create`, `systems::open_all`).
     pub(crate) fn add_system(&self, system: Arc<System>) {
         let _ = system.harness.set(self.harness_id.clone());
+        let _ = system.me.set(Arc::downgrade(&system));
         self.systems.write().unwrap_or_else(|e| e.into_inner()).insert(system.name.clone(), system);
     }
 

@@ -467,6 +467,10 @@ struct Call {
 /// folder beside `dir` and put in its place when all of it is there: a take-out that fails half-way leaves nothing
 /// that looks done.
 pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<TakenOut, String> {
+    // Content kept in the system's own database (`owncoll::moved`) would go out twice: as records and as its tables.
+    if crate::owncoll::moved::is_moved(&sys.read())? {
+        return Err(format!("没有拿出去：系统“{0}”的内容在它自己的数据库里。先用 cms-harness move-content {0} --back 搬回 harness，再拿出去。", sys.name));
+    }
     if dir.exists() && std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
         return Err(format!("{} 不是空的：拿出去的东西要放进一个空文件夹。", dir.display()));
     }
@@ -591,7 +595,15 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         Some(_) => {
             let held = sys.app(&conn)?;
             let app_db = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
+            // Asked again under data.db's write lock, which the command holds through a whole move
+            // (`owncoll::moved::fill`): not moved now, so not when the copy of data.db above was taken either, and
+            // its database copied here holds no collection's tables.
+            let lock = conn.savepoint("hc_take_out").map_err(|e| e.to_string())?;
+            if crate::owncoll::moved::is_moved(&conn)? {
+                return Err(format!("没有拿出去：系统“{0}”的内容刚搬进了它自己的数据库。先用 cms-harness move-content {0} --back 搬回 harness，再拿出去。", sys.name));
+            }
             crate::appdata::copy(&sys.home, &sys.name, &data.join("app.db"))?;
+            drop(lock);
             // The record of which migrations were applied is the harness's own bookkeeping: it stays behind.
             crate::appdata::without_record(&data.join("app.db"))?;
             Some(crate::appdata::describe(app_db)?["tables"].as_array().map_or(0, Vec::len))
@@ -1018,7 +1030,7 @@ fn limits() -> Vec<(String, &'static dyn Limit)> {
         schema::MAX_ITEMS, schema::MAX_RICHTEXT, schema::MAX_TEXT,
         search::NEWEST, shield::RECORDS_PER_MINUTE,
         site::FUEL, site::MAX_ASKS, site::MAX_PATH,
-        appdata::MAX_MANY, appdata::MAX_ROUTES, appdata::MAX_ROWS, appdata::MAX_TIME_MS, attach::MAX_FILES, calls::SHARE,
+        appdata::MAX_MANY, appdata::MAX_ROUTES, appdata::MAX_ROWS, appdata::MAX_TIME_MS, attach::MAX_FILES, calls::SHARE, owncoll::moved::CARRY,
         func::BODY, func::LOG_ROWS, func::MAX_BODY, func::MAX_CALLS, func::MAX_CHAIN, func::MAX_DEPTH, func::MAX_FILE_TEXT,
         func::MAX_LOG_LINES, func::MAX_MODULES, func::MAX_MODULE_BYTES, func::MAX_NOTIFY, func::MAX_REPLY,
         func::MAX_SERVICE_CALLS, func::MAX_SET_BODY, func::MAX_SIGNALS, func::MAX_SIGNAL_BYTES, func::MEMORY, func::STACK, func::TIME,

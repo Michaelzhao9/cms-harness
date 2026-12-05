@@ -1,0 +1,1287 @@
+//! A system whose collections live in its own database (D1 of the design in the notes): their tables there are what
+//! is live, and data.db keeps a copy that every read goes on reading. SQLite only (stage S2); `move_in` refuses any
+//! other kind, and so does every step after it, should the environment name another database later.
+//!
+//! One order for every write: the system's own database commits first, then data.db. data.db's triggers put every
+//! live record a statement changed in its outbox (`own_out`); `push`, just before a writer's outermost commit, writes
+//! them to the system's tables and commits there. A writer that does not call it leaves them in the outbox,
+//! committed: the next `push`, or the next start, writes them late. Late, never lost.
+//!
+//! The system's tables log every change made to them, whoever made it (`_hc_changes`, one row a record, numbered in
+//! the order the changes were committed: one writer at a time on SQLite). What data.db has not copied yet, past
+//! `own_seen`, is copied by `exchange`: at start, at every push, and before a move back. A crash between the two
+//! commits leaves the system's database ahead, and the next start copies what it has.
+//!
+//! ponytail: a push opens a connection of its own to the system's database (the run's pool needs the `System`); a
+//! system that writes often would take one from `System::own_pool` instead.
+
+use super::{cells, columns, create, definitions_table, record, Kind};
+use crate::db::{params, Connection, OptionalExtension};
+use crate::owndb::{Begin, Driver, Want};
+use crate::schema::CollectionDef;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// data.db's `site_settings`: the system whose content lives in its own database, while it does.
+const HOME: &str = "content_home";
+/// The last change of the system's `_hc_changes` data.db has.
+const SEEN: &str = "own_seen";
+/// After a move back: the last change there was then. What a move back left in the system's database (it stopped
+/// between its two commits) is taken away by the next move only when nothing changed there since.
+const LEFT: &str = "own_left";
+/// The last release data.db committed that wrote to the system's database (`_hc_releases`): its token.
+const RELEASE: &str = "own_release";
+/// Why the harness's last catch-up failed (not a wait for the lock), with when: shown on the publish page until a
+/// pass copies again, so that the owner sees why writes are told to try again.
+const FAILED: &str = "own_failed";
+
+/// The highest id a row of the system's database is taken in with, and that levels the next ids: 2^52, half of what a
+/// script (a function, a page) holds exactly (2^53 − 1). One row there at the top then leaves the other half for the
+/// ids after it, which a script still holds; above the top a row is held, and the next ids go on from below it.
+pub const TOP_ID: i64 = 1 << 52;
+
+/// How long a write waits for the system's database (another program writing there) before it gives up: below
+/// data.db's own wait for another process (5 s), so the writes queued behind this one do not time out because of it.
+const WAIT: Duration = Duration::from_secs(2);
+/// How long a move, a move back or a start waits for it; a move and a move back have it for the whole of their work.
+const LONG: Duration = Duration::from_secs(60);
+/// The most changes another program made in the system's database (lines of its log past `own_seen`) that a write
+/// here copies in itself (`exchange`): about 77 µs each, so under half a second. With more it is refused at once in
+/// words of its own (`CATCHING_UP`), and the catch-up in the background (`System::catch_up_soon`, asked by the next
+/// look: a read, or the server's tick) copies them all, with no time limit, holding the harness's writer meanwhile.
+pub const CARRY: usize = 5_000;
+/// What a write refused for that says (a visitor is answered 503).
+pub const CATCHING_UP: &str = "网站正在追上别的程序在系统自己数据库里做的改动，这次没有写进去：请稍后再试";
+/// What a release refused for that (in place of its words), or for a conflict (after them), says when its own
+/// migrations changed rows of a collection's table (`push_into`): the way out, and nothing a schedule would take for
+/// "later" (`CATCHING_UP`'s words).
+pub const MIGRATED: &str = "这次发布的迁移改了集合的表里的行，同一次发布又有记录要发布：先单独发布迁移，网站追上那些行以后，再发布记录";
+/// How long a catch-up in the background waits for it (`settle_soon`), holding the harness's writer meanwhile.
+// ponytail: while another program holds that lock, a try every `FRESH` holds the writer up to this long; look
+// whether the lock is free first (on the kept connection) if that shows in the writes.
+const SHORT: Duration = Duration::from_millis(20);
+
+/// data.db's half, made at the move and taken away at the move back: the outbox, and the records the system's
+/// database has that data.db could not take (an id another collection's record has here). Plain SQL, so a previous
+/// program that runs on data.db after a fallback fills the outbox too.
+const OUTBOX: &str = "
+CREATE TABLE IF NOT EXISTS own_out(id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS own_held(tbl TEXT NOT NULL, id INTEGER NOT NULL, why TEXT NOT NULL DEFAULT '', draft INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tbl, id));
+CREATE TRIGGER IF NOT EXISTS own_out_new AFTER INSERT ON records WHEN new.published IS NOT NULL BEGIN
+  INSERT INTO own_out(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM own_out WHERE id = new.id);
+END;
+CREATE TRIGGER IF NOT EXISTS own_out_change AFTER UPDATE ON records
+  WHEN (new.published IS NOT NULL OR old.published IS NOT NULL) AND (new.published IS NOT old.published OR new.slug IS NOT old.slug
+    OR new.owner IS NOT old.owner OR new.submitted_at IS NOT old.submitted_at OR new.version IS NOT old.version
+    OR new.updated_at IS NOT old.updated_at OR new.collection IS NOT old.collection OR new.id IS NOT old.id) BEGIN
+  INSERT INTO own_out(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM own_out WHERE id = new.id);
+  INSERT INTO own_out(id) SELECT old.id WHERE old.id <> new.id AND NOT EXISTS (SELECT 1 FROM own_out WHERE id = old.id);
+END;
+CREATE TRIGGER IF NOT EXISTS own_out_gone AFTER DELETE ON records WHEN old.published IS NOT NULL BEGIN
+  INSERT INTO own_out(id) SELECT old.id WHERE NOT EXISTS (SELECT 1 FROM own_out WHERE id = old.id);
+END;";
+
+const OUTBOX_GONE: &str = "DROP TRIGGER IF EXISTS own_out_new; DROP TRIGGER IF EXISTS own_out_change; DROP TRIGGER IF EXISTS own_out_gone;
+DROP TABLE IF EXISTS own_out; DROP TABLE IF EXISTS own_held;";
+
+/// The system's log of changes to its collection tables. No conflict clause in the triggers that write it: a
+/// statement's own (`INSERT OR IGNORE`) would replace it, and the change would not be logged.
+const CHANGES: &str = "CREATE TABLE _hc_changes( -- CMS Harness: which records of the collection tables changed. To stop the harness for good: \
+DROP TABLE _hc_changes, _hc_releases, and each trigger whose name begins _hc_ (DROP TRIGGER ...).
+  n INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, id INTEGER NOT NULL);
+CREATE UNIQUE INDEX _hc_changes_row ON _hc_changes(tbl, id);
+CREATE INDEX _hc_changes_id ON _hc_changes(id);
+CREATE TABLE _hc_releases( -- CMS Harness: each environment's last release that wrote here, published again at its start if it did not finish.
+  harness TEXT PRIMARY KEY, token TEXT NOT NULL, actor TEXT NOT NULL, note TEXT NOT NULL, targets TEXT NOT NULL, fingerprint TEXT NOT NULL);";
+
+/// The collections' definitions in the system's database are the harness's, made by the move: no one writes them,
+/// whatever program it is. Gone with the table at the move back.
+const DEFS_FIXED: &str = "
+CREATE TRIGGER _hc_collections_in BEFORE INSERT ON _collections BEGIN SELECT RAISE(ABORT, '_collections 是 harness 搬内容时记下的集合定义，不能改'); END;
+CREATE TRIGGER _hc_collections_up BEFORE UPDATE ON _collections BEGIN SELECT RAISE(ABORT, '_collections 是 harness 搬内容时记下的集合定义，不能改'); END;
+CREATE TRIGGER _hc_collections_out BEFORE DELETE ON _collections BEGIN SELECT RAISE(ABORT, '_collections 是 harness 搬内容时记下的集合定义，不能改'); END;";
+
+/// The tables that hold a system's collections while its content lives in its database (`_collections` names them),
+/// of the tables `tables` it has (`Driver::tables`). None when data.db says the content is not there (`moved`, from
+/// `is_moved`), whatever the database has: a table of the system's own that happens to be called `_collections`, or
+/// what a move that stopped half-way left behind, is the system's like any other.
+pub fn collection_tables(app: &mut dyn Driver, tables: &[String], moved: bool) -> Result<Vec<String>, String> {
+    if !moved || !tables.iter().any(|t| t == "_collections") {
+        return Ok(vec![]);
+    }
+    names(app)
+}
+
+/// The collections `_collections` names, every one (`every`).
+fn names(app: &mut dyn Driver) -> Result<Vec<String>, String> {
+    let rows = every(app, "SELECT rowid AS k, name FROM _collections WHERE rowid >= ? ORDER BY rowid", "k", i64::MIN)?;
+    Ok(rows.iter().filter_map(|r| r["name"].as_str().map(String::from)).collect())
+}
+
+/// Why a write was not kept: a conflict with the system's database (`changed`), or it could not take it. `settle`:
+/// what it changed meanwhile is to be copied in, so that a try again is not refused for the same change (not for a
+/// record whose row there is held, which a try again finds held still).
+#[derive(Debug)]
+pub struct NotPushed {
+    pub changed: bool,
+    pub settle: bool,
+    pub said: String,
+}
+
+impl From<NotPushed> for String {
+    fn from(n: NotPushed) -> String {
+        n.said
+    }
+}
+
+fn failed(said: impl Into<String>) -> NotPushed {
+    NotPushed { changed: false, settle: false, said: said.into() }
+}
+
+fn db(e: crate::db::Error) -> String {
+    e.to_string()
+}
+
+fn said(e: crate::owndb::Fail) -> String {
+    e.said
+}
+
+/// The log triggers of `def`'s table, and the one that raises `_version` when another program changes what the record
+/// holds and leaves `_version` as it was (as data.db's version moves when the live copy does: not for a slug or an
+/// owner alone). An insert levels every collection table's next id with the highest one there, so a row another
+/// program adds takes an id no collection has. A row added without `_updated_at` gets the time it was added, as
+/// data.db gives a record (and as it then has it: the two read back equal).
+fn log_triggers(def: &CollectionDef) -> String {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let t = q(&def.name);
+    let lit = format!("'{}'", def.name.replace('\'', "''"));
+    let named = |what: &str| q(&format!("_hc_{what}_{}", def.name));
+    let content: Vec<String> = def.fields.iter().map(|f| f.name.as_str()).chain([crate::langs::KEY, crate::canvas::PAGE]).map(|c| format!("new.{c} IS NOT old.{c}", c = q(c))).collect();
+    format!(
+        "CREATE TRIGGER {ins} AFTER INSERT ON {t} BEGIN
+  UPDATE {t} SET _updated_at = datetime('now') WHERE id = new.id AND new._updated_at IS NULL;
+  DELETE FROM _hc_changes WHERE tbl = {lit} AND id = new.id;
+  INSERT INTO _hc_changes(tbl, id) VALUES ({lit}, new.id);
+  UPDATE sqlite_sequence SET seq = new.id WHERE seq < new.id AND new.id <= {TOP_ID} AND name IN (SELECT name FROM _collections);
+END;
+CREATE TRIGGER {upd} AFTER UPDATE ON {t} BEGIN
+  DELETE FROM _hc_changes WHERE tbl = {lit} AND id IN (old.id, new.id);
+  INSERT INTO _hc_changes(tbl, id) VALUES ({lit}, new.id);
+  INSERT INTO _hc_changes(tbl, id) SELECT {lit}, old.id WHERE old.id <> new.id;
+END;
+CREATE TRIGGER {ver} AFTER UPDATE ON {t} WHEN new._version IS old._version AND ({content}) BEGIN
+  UPDATE {t} SET _version = old._version + 1 WHERE id = new.id;
+END;
+CREATE TRIGGER {del} AFTER DELETE ON {t} BEGIN
+  DELETE FROM _hc_changes WHERE tbl = {lit} AND id = old.id;
+  INSERT INTO _hc_changes(tbl, id) VALUES ({lit}, old.id);
+END;",
+        ins = named("in"),
+        upd = named("up"),
+        ver = named("v"),
+        del = named("out"),
+        content = content.join(" OR "),
+    ) + &displaced(def)
+}
+
+/// For a table with unique fields: a row that `REPLACE` takes away to make room for another's value (`INSERT OR
+/// REPLACE`, `REPLACE INTO`, `UPDATE OR REPLACE`) is logged as changed, so the catch-up finds it gone. SQLite fires
+/// no delete trigger for it (`recursive_triggers` is off). Logged before the write, which a conflict that is not
+/// replaced undoes with the statement; one ignored (`OR IGNORE`) leaves a row logged that did not change, which the
+/// catch-up finds as it was.
+fn displaced(def: &CollectionDef) -> String {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let unique: Vec<&str> = def.fields.iter().filter(|f| f.unique).map(|f| f.name.as_str()).collect();
+    if unique.is_empty() {
+        return String::new();
+    }
+    let (t, lit) = (q(&def.name), format!("'{}'", def.name.replace('\'', "''")));
+    let matching = format!("SELECT id FROM {t} WHERE id IS NOT new.id AND ({})", unique.iter().map(|c| format!("{c} = new.{c}", c = q(c))).collect::<Vec<_>>().join(" OR "));
+    let body = format!("BEGIN\n  DELETE FROM _hc_changes WHERE tbl = {lit} AND id IN ({matching});\n  INSERT INTO _hc_changes(tbl, id) SELECT {lit}, id FROM ({matching});\nEND;");
+    format!(
+        "\nCREATE TRIGGER {} BEFORE INSERT ON {t} {body}\nCREATE TRIGGER {} BEFORE UPDATE OF {} ON {t} {body}",
+        q(&format!("_hc_roomin_{}", def.name)),
+        q(&format!("_hc_roomup_{}", def.name)),
+        unique.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "),
+    )
+}
+
+fn setting(data: &Connection, key: &str) -> Result<Option<String>, String> {
+    data.query_row("SELECT value FROM site_settings WHERE key = ?1", [key], |r| r.get(0)).optional().map_err(db)
+}
+
+fn set(data: &Connection, key: &str, value: &str) -> Result<(), String> {
+    data.execute("INSERT INTO site_settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value]).map(drop).map_err(db)
+}
+
+fn unset(data: &Connection, key: &str) -> Result<(), String> {
+    data.execute("DELETE FROM site_settings WHERE key = ?1", [key]).map(drop).map_err(db)
+}
+
+/// Whether system `name`'s content lives in its own database, as its data.db says.
+pub fn is_moved(data: &Connection) -> Result<bool, String> {
+    Ok(setting(data, HOME)?.is_some())
+}
+
+/// Where the system data.db `data` belongs to keeps its content, when that is its own database: its data folder and
+/// name. A data.db that says so and is not where that system's data.db is (a copy elsewhere), or a system whose own
+/// database is no longer a SQLite file, is an error: its writes would go to the wrong database.
+fn located(data: &Connection) -> Result<Option<(PathBuf, String)>, String> {
+    let Some(name) = setting(data, HOME)? else { return Ok(None) };
+    let path = PathBuf::from(data.path().unwrap_or_default());
+    let home = path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(PathBuf::from).unwrap_or_default();
+    if !path.ends_with(std::path::Path::new("systems").join(&name).join("data.db")) {
+        return Err(format!("这份数据（{}）记着系统“{name}”的内容在它自己的数据库里，可它不在这个系统的位置上：没有写。", path.display()));
+    }
+    sqlite_only(&name)?;
+    Ok(Some((home, name)))
+}
+
+/// `words` for the driver's when the write lock there did not come in time (`e`).
+fn busy(e: String, words: String) -> String {
+    match e.contains("占着写") {
+        true => words,
+        false => e,
+    }
+}
+
+fn sqlite_only(name: &str) -> Result<(), String> {
+    match crate::appdata::kind(name) {
+        "SQLite" => Ok(()),
+        kind => Err(format!("系统“{name}”自己的数据库现在是 {kind}：内容搬进它自己的数据库，目前只做 SQLite。")),
+    }
+}
+
+fn open(home: &std::path::Path, name: &str, wait: Duration) -> Result<Box<dyn Driver>, String> {
+    let mut app = crate::appdata::connect_until(home, name, Some(Instant::now() + wait))?;
+    app.stop_at(Some(Instant::now() + wait));
+    Ok(app)
+}
+
+/// Just before a writer's outermost commit to data.db `data`: the records its transaction changed, and any the
+/// outbox held from before, are written to the system's own database, which commits first. Refused (nothing
+/// written there, and data.db's transaction is to be undone) when the system's database changed one of the same
+/// records since data.db last looked. Nothing for a system whose content is in data.db.
+/// `release`: what a release that writes here needs to be published again (`replay`). `sql`: the write wrote there
+/// itself before, committed apart (a function's run by `sql`), so its own lines in the log are not told from another
+/// program's: it copies them in whatever their number (`CARRY` is not asked), until the run's own deadline given here
+/// (`WAIT` at least).
+pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) -> Result<(), NotPushed> {
+    let Some((home, name)) = located(data).map_err(failed)? else { return Ok(()) };
+    if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+        return Ok(());
+    }
+    // The content API's words for a busy file (503, CONTENT-API.md section 9): the driver's speak of a function run.
+    let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY)));
+    let mut app = open(&home, &name, WAIT).map_err(busy)?;
+    app.begin(Begin::Write).map_err(|e| busy(said(e)))?;
+    if let Some(until) = sql {
+        app.stop_at(Some(until.max(Instant::now() + WAIT)));
+    }
+    if let Err(e) = exchange(data, &mut *app, Both::Refuse, sql.is_some()).and_then(|()| note_release(data, &mut *app, release)) {
+        app.rollback();
+        return Err(e);
+    }
+    app.commit().map_err(|e| failed(said(e)))?;
+    // The test of a crash between the two commits: the system's database has it, data.db does not.
+    if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "between") {
+        std::process::abort();
+    }
+    Ok(())
+}
+
+/// `push`, into a transaction already open on the system's database `app` (a release's migrations, `appdata::Staged`):
+/// the records go there and are committed with it. Refused, `app`'s transaction is to be undone with data.db's.
+/// Every line past `own_seen` counts as at any write, the migrations' own included: a conflict, or past `CARRY`.
+/// `mine_after`, the log's top when the migrations began (`logged`, under the write lock there since), only chooses
+/// the words of a conflict or of the catching-up refusal: with lines after it, the migrations changed rows of a
+/// collection's table, and the release is told to publish them alone first (`MIGRATED`, after a conflict's own
+/// words; in place of the catching-up ones, never to try again later, which a schedule would do for ever).
+pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Release>, mine_after: Option<i64>) -> Result<(), NotPushed> {
+    if located(data).map_err(failed)?.is_none() || !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+        return Ok(());
+    }
+    if let Err(mut e) = exchange(data, app, Both::Refuse, false) {
+        // Only a conflict (`settle`) or the catching-up refusal can be the migrations' doing; a held row's words
+        // stand alone. A conflict keeps its words, naming the record, with the way out after them; the catching-up
+        // words go, so that a schedule does not wait again and again for lines that are the release's own.
+        let catching_up = e.said.starts_with(CATCHING_UP);
+        if let Some(top) = mine_after.filter(|_| e.settle || catching_up) {
+            if logged(app).is_ok_and(|n| n > top) {
+                e.said = match catching_up {
+                    true => format!("{MIGRATED}。"),
+                    false => format!("{}{MIGRATED}。", e.said),
+                };
+            }
+        }
+        return Err(e);
+    }
+    note_release(data, app, release)
+}
+
+/// A new record's id, given by `insert` (data.db's AUTOINCREMENT), kept from both sides on a moved system: a draft is
+/// not pushed, so the id would otherwise be free in the system's database for another program's next row, and the two
+/// would become one record. Under the system's write lock: data.db's next id is raised to the highest one there
+/// (rows, and ids given out and deleted), the record is inserted, and the system's next ids are raised to it. A
+/// rollback of data.db's transaction after that leaves a gap in the ids, nothing more. For a system not moved:
+/// `insert` alone.
+pub fn new_id(data: &Connection, insert: impl FnOnce() -> Result<i64, String>) -> Result<i64, String> {
+    let Some((home, name)) = located(data)? else { return insert() };
+    // Words of its own: the driver's speak of a function run.
+    let busy = |e: String| busy(e, format!("系统自己的数据库正被别的程序占着写，等了 {} 秒也没轮到，这条记录没有建：请稍后再试。", WAIT.as_secs()));
+    let mut app = open(&home, &name, WAIT).map_err(busy)?;
+    app.begin(Begin::Write).map_err(|e| busy(said(e)))?;
+    let done = (|| {
+        let q = |n: &str| Kind::Sqlite.quote(n);
+        let mut tops = vec![format!("SELECT seq AS top FROM sqlite_sequence WHERE seq <= {TOP_ID} AND name IN (SELECT name FROM _collections)")];
+        tops.extend(moved_defs(&mut *app)?.keys().map(|t| format!("SELECT max(id) FROM {} WHERE id <= {TOP_ID}", q(t))));
+        let rows = few(&mut *app, &format!("SELECT coalesce(max(top), 0) AS top FROM ({})", tops.join(" UNION ALL ")), &[])?;
+        keep_ids(data, rows.first().and_then(|r| r["top"].as_i64()).unwrap_or(0))?;
+        let id = insert()?;
+        app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(id), json!(id)], Want::Run).map_err(said)?;
+        Ok(id)
+    })();
+    match done {
+        Ok(id) => app.commit().map(|()| id).map_err(said),
+        Err(e) => {
+            app.rollback();
+            Err(e)
+        }
+    }
+}
+
+/// data.db's next record id past `top`: no record made here (`insert_record`, `access::insert_live`) takes one up to it.
+fn keep_ids(data: &Connection, top: i64) -> Result<(), String> {
+    data.execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'records' AND seq < ?1", [top]).map_err(db)?;
+    data.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'records', ?1 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'records')", [top]).map(drop).map_err(db)
+}
+
+/// A release whose records go to the system's database (`changes::run_publish`): what a start needs to publish it
+/// again when the system's database kept them and data.db did not (`replay`).
+pub struct Release {
+    /// The environment's name (`App::harness_id`): a start replays only its own.
+    pub harness: String,
+    pub actor: String,
+    pub note: String,
+    pub targets: Vec<String>,
+    /// `changes::fingerprint` of the targets' drafts before the release: replayed only while they are still so.
+    pub fingerprint: String,
+}
+
+/// A release's line in the system's database, written in its transaction, and its token in data.db's: a start that
+/// finds the two different publishes it again (`replay`). One line an environment; none for one with no name.
+fn note_release(data: &Connection, app: &mut dyn Driver, release: Option<&Release>) -> Result<(), NotPushed> {
+    let Some(r) = release.filter(|r| !r.harness.is_empty()) else { return Ok(()) };
+    let token = format!("{:016x}", rand::random::<u64>());
+    set(data, RELEASE, &token).map_err(failed)?;
+    let targets = json!(r.targets).to_string();
+    let args = [json!(r.harness), json!(token), json!(r.actor), json!(r.note), json!(targets), json!(r.fingerprint)];
+    app.run("INSERT OR REPLACE INTO _hc_releases(harness, token, actor, note, targets, fingerprint) VALUES (?, ?, ?, ?, ?, ?)", &args, Want::Run)
+        .map(drop)
+        .map_err(|e| failed(said(e)))
+}
+
+/// At start, and after a live restore put both of a system's files back (`backup`): `catch_up`, then `replay`.
+/// Refused, it is said in the server's log, and what was not published waits on the publish page.
+pub fn catch_up_and_replay(app: &crate::App, sys: &crate::System) {
+    if let Err(e) = catch_up(sys).and_then(|()| replay(app, sys)) {
+        eprintln!("{} system {}: {e}", crate::appdata::utc_now(), sys.name);
+    }
+}
+
+/// At start, after `catch_up`: this environment's last release that the system's database kept and data.db did not
+/// (a stop between the two commits) is published again, as the person who made it, while its drafts are as they
+/// were. Otherwise it is said here, and what it held besides the records waits on the publish page. Looked at once.
+pub fn replay(app: &crate::App, sys: &crate::System) -> Result<(), String> {
+    let data = sys.conn();
+    let Some((home, name)) = located(&data)? else { return Ok(()) };
+    let Some(harness) = sys.harness.get().filter(|h| !h.is_empty()) else { return Ok(()) };
+    let rows = few(&mut *open(&home, &name, LONG)?, "SELECT token, actor, note, targets, fingerprint FROM _hc_releases WHERE harness = ?", &[json!(harness)])?;
+    let Some(r) = rows.first() else { return Ok(()) };
+    let s = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+    if setting(&data, RELEASE)?.is_some_and(|t| t == s("token")) {
+        return Ok(());
+    }
+    set(&data, RELEASE, &s("token"))?;
+    let targets = serde_json::from_str::<Vec<String>>(&s("targets")).map_err(|e| e.to_string())?.iter().map(|t| crate::changes::Target::parse(t)).collect::<Result<Vec<_>, _>>()?;
+    let ledger = app.ledger().read();
+    let why = if crate::changes::fingerprint(&data, &targets)? != s("fingerprint") {
+        "它们的草稿之后又改过".to_string()
+    } else {
+        match crate::schedule::actor_now(&ledger, &s("actor")).filter(|a| a.can(crate::auth::Scope::Publish)) {
+            None => format!("“{}”已经不在了或没有发布权限了", s("actor")),
+            Some(who) => match crate::changes::publish(&data, &ledger, &who, Some(&targets), &s("note")) {
+                Ok(_) => return Ok(()),
+                Err(e) => e,
+            },
+        }
+    };
+    Err(format!("上一次发布没有做完（系统自己的数据库存下了，这里没有）：记录已经是那次的样子，其余的改动还在待发布里，没有重新发布，因为{why}。"))
+}
+
+/// Whether the system's database has a change data.db has not looked at (`own_seen`): another program's write, or a
+/// stop between the two commits. Asked by a reader (`System::look_outside`) on `kept`, a connection kept for it from
+/// one look to the next (opened when there is none, dropped when it fails): false when the content is in data.db,
+/// and when it cannot tell.
+pub fn behind(data: &Connection, kept: &mut Option<Box<dyn Driver>>) -> bool {
+    let Ok(Some((home, name))) = located(data) else { return false };
+    let seen: i64 = setting(data, SEEN).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if kept.is_none() {
+        *kept = open(&home, &name, crate::cache::FRESH).ok();
+    }
+    let Some(app) = kept.as_mut() else { return false };
+    app.stop_at(Some(Instant::now() + crate::cache::FRESH));
+    match logged(app.as_mut()) {
+        Ok(top) => top > seen,
+        Err(_) => {
+            *kept = None;
+            false
+        }
+    }
+}
+
+/// At start: what the system's own database has that data.db lacks is copied in, and what data.db's outbox still
+/// holds (a writer that did not push, a previous program after a fallback) is written there, late. A record both
+/// changed keeps the system's, and data.db's becomes its draft.
+pub fn catch_up(sys: &crate::System) -> Result<(), String> {
+    caught_up(&sys.conn(), LONG, None)
+}
+
+/// A write here refused for a conflict (`push`), once it is undone: caught up as at start, so that a try again
+/// reads what the system's database has and is not refused for the same change, and outbox rows left from before
+/// (a writer that did not push) do not refuse every write after them.
+pub fn settle(data: &Connection) {
+    if !data.in_transaction() {
+        if let Err(e) = caught_up(data, WAIT, Some(LONG)) {
+            eprintln!("{} {e}", crate::appdata::utc_now());
+        }
+    }
+}
+
+/// `settle` on a thread of its own (`System::catch_up_soon`): the system's write lock waited for `SHORT` at most.
+/// Whether data.db caught up. Not when another program holds that lock: then it is tried again later, and only
+/// another failure is said in the log.
+pub fn settle_soon(data: &Connection) -> bool {
+    match caught_up(data, SHORT, None) {
+        Ok(()) => true,
+        Err(e) => {
+            if !e.contains("占着写") {
+                eprintln!("{} {e}", crate::appdata::utc_now());
+            }
+            false
+        }
+    }
+}
+
+/// data.db caught up with the system's database, whose write lock is waited for `wait` at most; the copy itself has
+/// `copy`, none for the harness's own (a start, the background one): as long as the log is.
+fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Result<(), String> {
+    let Some((home, name)) = located(data)? else { return Ok(()) };
+    let tried = (|| {
+        let mut app = open(&home, &name, wait)?;
+        let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
+        app.begin(Begin::Write).map_err(said)?;
+        app.stop_at(copy.map(|copy| Instant::now() + copy));
+        if let Err(e) = exchange(data, &mut *app, Both::Theirs, false) {
+            app.rollback();
+            return Err(e.said);
+        }
+        app.commit().map_err(said)?;
+        tx.release().map_err(db)
+    })();
+    // Undone by now (the savepoint dropped): kept for the publish page, but not a wait for the lock there.
+    if let Err(e) = &tried {
+        if !e.contains("占着写") {
+            let _ = set(data, FAILED, &format!("{} {e}", crate::appdata::utc_now()));
+        }
+    }
+    tried
+}
+
+/// Why the last catch-up failed, with when (`own_failed`), while no pass has copied since: for the publish page.
+/// Nothing for a system whose content is in data.db: a catch-up that began before the command moved it back and
+/// failed after, waiting for its lock, writes its failure after the command cleared it, and none runs to clear it.
+pub fn stuck(data: &Connection) -> Result<Option<String>, String> {
+    if !is_moved(data)? {
+        return Ok(None);
+    }
+    setting(data, FAILED)
+}
+
+/// What to do with a record data.db changed (it is in the outbox) that the system's database changed too, since
+/// data.db last looked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Both {
+    /// The write is refused: the person is told to try again.
+    Refuse,
+    /// The system's is kept, data.db's becomes the record's draft (start, move back).
+    Theirs,
+}
+
+/// The two brought together, both transactions open (the system's with its write lock): what the system's database
+/// changed since data.db last looked (`own_seen`) is copied into data.db, and the rows held back before are looked at
+/// again; then what is in data.db's outbox is written there. data.db is then even with the system's log. Every line
+/// past `own_seen` counts, whoever wrote it, a release's own migrations included (`push_into`). `sql`: see `push`.
+fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool) -> Result<(), NotPushed> {
+    let fail = |e: String| failed(e);
+    let seen: i64 = setting(data, SEEN).map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0);
+    let past = format!("SELECT n FROM _hc_changes WHERE n > ? ORDER BY n LIMIT 1 OFFSET {CARRY}");
+    if both == Both::Refuse && !sql && !few(app, &past, &[json!(seen)]).map_err(fail)?.is_empty() {
+        return Err(failed(format!("{CATCHING_UP}。")));
+    }
+    let defs = moved_defs(app).map_err(fail)?;
+    // The log's lines a page at a time, each kept only as its (table, id): 1,000,000 of them as rows would hold
+    // most of a catch-up's memory.
+    let (mut last, mut theirs) = (seen, Vec::<(String, i64)>::new());
+    each(app, "SELECT n, tbl, id FROM _hc_changes WHERE n >= ? ORDER BY n", "n", seen.saturating_add(1), &mut |page| {
+        for r in page {
+            last = r["n"].as_i64().unwrap_or(last);
+            theirs.push((r["tbl"].as_str().unwrap_or_default().to_string(), r["id"].as_i64().unwrap_or_default()));
+        }
+    })
+    .map_err(fail)?;
+    let mut out: Vec<i64> = {
+        let mut st = data.prepare("SELECT id FROM own_out ORDER BY id").map_err(|e| failed(db(e)))?;
+        st.query_map([], |r| r.get(0)).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))?
+    };
+    let ours: HashSet<i64> = out.iter().copied().collect();
+    for (tbl, id) in theirs.iter().filter(|(_, id)| ours.contains(id)) {
+        match both {
+            Both::Refuse => {
+                let said = match sql {
+                    true => format!("记录 {id}（集合 {tbl}）在系统自己的数据库里刚被改过（这次运行用 sql 改的，或者别的程序改的），这次运行又用 db 写了它，这次的改动没有存下：一次运行里，一条记录只用一种写法，sql 或者 db。"),
+                    false => format!("记录 {id} 刚刚在系统自己的数据库里被别的程序改过（集合 {tbl}），这次的改动没有存下：请重新读一遍再改。"),
+                };
+                return Err(NotPushed { changed: true, settle: true, said });
+            }
+            Both::Theirs => {
+                // What data.db had live waits as the record's draft, unless a draft is there already.
+                data.execute("UPDATE records SET draft = published WHERE id = ?1 AND draft IS NULL AND draft_deleted = 0 AND published IS NOT NULL", [id]).map_err(|e| failed(db(e)))?;
+                eprintln!("{} 记录 {id}（集合 {tbl}）在这里和系统自己的数据库里都改过：留下系统自己数据库里的，这里的改动成了它的草稿。", crate::appdata::utc_now());
+                out.retain(|o| o != id);
+            }
+        }
+    }
+    // An id the log names is not given again here, the row there gone or not (another program's, used and deleted
+    // between two looks).
+    if let Some(top) = theirs.iter().map(|(_, id)| *id).filter(|id| *id <= TOP_ID).max() {
+        keep_ids(data, top).map_err(fail)?;
+    }
+    let mut copied = HashSet::new();
+    for (tbl, id) in &theirs {
+        if !copied.insert((tbl.clone(), *id)) {
+            continue;
+        }
+        let Some(def) = defs.get(tbl) else { continue };
+        let row = row_of(app, def, *id)?;
+        if copy_in(data, def, *id, row.as_deref()).map_err(fail)? && !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    // Rows held back are looked at again, those just held too: one put right there since, or whose relation names a
+    // record that is live now (one copied above, after it), goes live; one gone there is held no longer. Not one
+    // this write changes (below). A write looks again only at those the log named; a start, the background catch-up
+    // and the move back at all of them. ponytail: a held row that a change here alone lets in (a record it names,
+    // published) waits for the next of those; looking at all of them in every write would cost each write a read
+    // there for every held row.
+    let held: Vec<(String, i64)> = match both {
+        Both::Refuse => {
+            let mut named: Vec<(String, i64)> = copied.into_iter().collect();
+            named.sort();
+            let mut held = vec![];
+            for (tbl, id) in named {
+                if data.query_row("SELECT EXISTS (SELECT 1 FROM own_held WHERE tbl = ?1 AND id = ?2)", params![tbl, id], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+                    held.push((tbl, id));
+                }
+            }
+            held
+        }
+        Both::Theirs => {
+            let mut st = data.prepare("SELECT tbl, id FROM own_held ORDER BY tbl, id").map_err(|e| failed(db(e)))?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))?
+        }
+    };
+    let held: Vec<(String, i64)> = held.into_iter().filter(|h| !out.contains(&h.1)).collect();
+    for (tbl, id) in held {
+        match defs.get(&tbl) {
+            Some(def) => {
+                if copy_in(data, def, id, row_of(app, def, id)?.as_deref()).map_err(fail)? {
+                    out.push(id);
+                }
+            }
+            None => drop(data.execute("DELETE FROM own_held WHERE tbl = ?1 AND id = ?2", params![tbl, id]).map_err(|e| failed(db(e)))?),
+        }
+    }
+    // A record whose row there is held (`copy_in`) is not written over that row: it is another program's newer write
+    // of the record, or a row that took a draft's id. A write is refused, and says why; at a start or a move back it
+    // stays as it is, and held.
+    let mut taken = vec![];
+    for id in &out {
+        let row: Option<(String, String, bool)> = data
+            .query_row("SELECT h.tbl, h.why, h.draft FROM own_held h JOIN records r ON r.id = h.id AND r.collection = h.tbl WHERE h.id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(|e| failed(db(e)))?;
+        let Some((tbl, why, draft)) = row else { continue };
+        match (both, draft) {
+            (Both::Refuse, true) => return Err(failed(format!("记录 {id}（集合 {tbl}）这次没有发布，免得写掉系统自己数据库里同一个编号的那一行：{why}。"))),
+            (Both::Refuse, false) => {
+                return Err(NotPushed {
+                    changed: true,
+                    settle: false,
+                    said: format!("记录 {id}（集合 {tbl}）的改动没有存下，免得写掉别的程序在系统自己数据库里对它的改动：那一行放不到网站上（{why}）。先在那边把它改好，它上了网站以后再改这条记录。"),
+                });
+            }
+            (Both::Theirs, _) => {
+                // What data.db has live waits as the record's draft, as in a conflict (above): the row there, once
+                // put right and copied in, is not written over it.
+                data.execute("UPDATE records SET draft = published WHERE id = ?1 AND draft IS NULL AND draft_deleted = 0 AND published IS NOT NULL", [id]).map_err(|e| failed(db(e)))?;
+                eprintln!("{} 记录 {id}（集合 {tbl}）在系统自己数据库里的那一行没有放到网站上（{why}）：这里的没有写过去，成了它的草稿。", crate::appdata::utc_now());
+                taken.push(*id);
+            }
+        }
+    }
+    out.retain(|id| !taken.contains(id));
+    for id in &out {
+        write_out(data, app, &defs, *id)?;
+    }
+    // Every collection table's next id past every id data.db has given.
+    let top: i64 = data
+        .query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0))", [], |r| r.get(0))
+        .map_err(|e| failed(db(e)))?;
+    app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(top)], Want::Run).map_err(|e| failed(said(e)))?;
+    // What was written there, and what was copied here (its outbox rows are not to go back there).
+    data.execute("DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
+    // own_seen: the last change copied above, then on past this pass's own writes there (`write_out`, the log's
+    // triggers), read back a page at a time. Never past a change this pass did not copy: the next one copies it.
+    let wrote: HashSet<i64> = out.iter().copied().collect();
+    'mark: loop {
+        let page = few(app, &format!("SELECT n, id FROM _hc_changes WHERE n > ? ORDER BY n LIMIT {}", crate::appdata::MAX_ROWS), &[json!(last)]).map_err(fail)?;
+        for r in &page {
+            match (r["n"].as_i64(), r["id"].as_i64().filter(|id| wrote.contains(id))) {
+                (Some(n), Some(_)) => last = n,
+                _ => break 'mark,
+            }
+        }
+        if page.len() < crate::appdata::MAX_ROWS {
+            break;
+        }
+    }
+    set(data, SEEN, &last.to_string()).map_err(fail)?;
+    unset(data, FAILED).map_err(fail)
+}
+
+/// The two ways the system's database is read, as its driver answers one statement with `appdata::MAX_ROWS` rows
+/// and one more at most: `every` for a read whose length the data decides, a page at a time; `few` for one short by
+/// its nature, refused should it not be.
+///
+/// Every row `sql` reads (it ends `WHERE … <key> >= ? ORDER BY <key>`, `key` an integer), from `key` = `from` on.
+/// Every page in one transaction there, so no row moves from one page to another between two reads: the caller's,
+/// or one of its own.
+fn every(app: &mut dyn Driver, sql: &str, key: &str, from: i64) -> Result<Vec<Value>, String> {
+    let mut out = vec![];
+    each(app, sql, key, from, &mut |page| out.extend(page))?;
+    Ok(out)
+}
+
+/// `every`, each page handed to `take` as it is read, and not kept.
+fn each(app: &mut dyn Driver, sql: &str, key: &str, from: i64, take: &mut dyn FnMut(Vec<Value>)) -> Result<(), String> {
+    let own = !app.in_transaction();
+    if own {
+        app.begin(Begin::Read).map_err(said)?;
+    }
+    let read = (|| {
+        let mut from = Some(from);
+        while let Some(at) = from {
+            let page = few(app, &format!("{sql} LIMIT {}", crate::appdata::MAX_ROWS), &[json!(at)])?;
+            from = match page.len() < crate::appdata::MAX_ROWS {
+                true => None,
+                false => match page.last().and_then(|r| r[key].as_i64()) {
+                    Some(k) => k.checked_add(1),
+                    None => return Err(format!("系统自己的数据库答的一页没有 {key}，读不到下一页：{sql}")),
+                },
+            };
+            take(page);
+        }
+        Ok(())
+    })();
+    if own {
+        app.rollback();
+    }
+    read
+}
+
+/// The rows of `sql`, a read short by its nature (an aggregate, one id, a `LIMIT`; see `every`).
+fn few(app: &mut dyn Driver, sql: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+    match app.run(sql, args, Want::All).map_err(said)?.0 {
+        Value::Array(rows) if rows.len() > crate::appdata::MAX_ROWS => {
+            Err(format!("系统自己的数据库对一句查询答了超过 {} 行，读不全，这次没有做：{sql}", crate::appdata::MAX_ROWS))
+        }
+        Value::Array(rows) => Ok(rows),
+        other => Err(format!("系统自己的数据库答的不是一行一行的：{other}")),
+    }
+}
+
+/// The last change the system's log holds.
+pub fn logged(app: &mut dyn Driver) -> Result<i64, String> {
+    Ok(few(app, "SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[])?.first().and_then(|r| r["n"].as_i64()).unwrap_or(0))
+}
+
+/// Row `id` of `def`'s table there, in `columns` order; `None` when there is none.
+fn row_of(app: &mut dyn Driver, def: &CollectionDef, id: i64) -> Result<Option<Vec<Value>>, NotPushed> {
+    let rows = few(app, &format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(&def.name)), &[json!(id)]).map_err(failed)?;
+    Ok(rows.first().map(|r| columns(def).iter().map(|c| r[*c].clone()).collect()))
+}
+
+/// The definitions of the collections the system's database holds, by name.
+fn moved_defs(app: &mut dyn Driver) -> Result<BTreeMap<String, CollectionDef>, String> {
+    every(app, "SELECT rowid AS k, name, definition FROM _collections WHERE rowid >= ? ORDER BY rowid", "k", i64::MIN)?
+        .iter()
+        .map(|r| {
+            let name = r["name"].as_str().unwrap_or_default().to_string();
+            let def = serde_json::from_str(r["definition"].as_str().unwrap_or_default()).map_err(|e| format!("系统自己数据库里集合 {name} 的定义读不出来：{e}"))?;
+            Ok((name, def))
+        })
+        .collect()
+}
+
+/// The live records data.db holds, as `owncoll::record` takes them: the live copy, `id`, and what each carries
+/// beside its fields, as data.db keeps it (the times as it writes them). `which`: an SQL condition on `records`.
+fn live(data: &Connection, which: &str, value: crate::db::Value) -> Result<Vec<(String, Value)>, String> {
+    let sql = format!("SELECT id, collection, published, owner, slug, version, submitted_at, updated_at FROM records WHERE published IS NOT NULL AND {which} ORDER BY id");
+    let mut st = data.prepare(&sql).map_err(db)?;
+    let rows = st
+        .query_map([value], |r| {
+            let mut doc: Value = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+            if !doc.is_object() {
+                doc = json!({});
+            }
+            doc["id"] = json!(r.get::<_, i64>(0)?);
+            doc["_owner"] = json!(r.get::<_, Option<i64>>(3)?);
+            doc["_slug"] = json!(r.get::<_, Option<String>>(4)?);
+            doc["_version"] = json!(r.get::<_, i64>(5)?);
+            doc["_submitted_at"] = json!(r.get::<_, Option<String>>(6)?);
+            doc["_updated_at"] = json!(r.get::<_, Option<String>>(7)?);
+            Ok((r.get::<_, String>(1)?, doc))
+        })
+        .map_err(db)?;
+    rows.collect::<Result<_, _>>().map_err(db)
+}
+
+/// Writes record `id` as data.db has it to the system's database: its row, or none when it is no longer live.
+fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, CollectionDef>, id: i64) -> Result<(), NotPushed> {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    // Where the id may be there: wherever the log has seen it, and its collection here (a row that came over at the
+    // move and was never changed since is not in the log).
+    // One row a table at most (`_hc_changes_row`): `few`.
+    let there = few(app, "SELECT DISTINCT tbl FROM _hc_changes WHERE id = ?", &[json!(id)]).map_err(failed)?;
+    let mut there: Vec<String> = there.iter().filter_map(|r| r["tbl"].as_str().map(String::from)).collect();
+    let here: Option<String> = data.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| failed(db(e)))?;
+    there.extend(here.filter(|c| !there.contains(c)));
+    let now = live(data, "id = ?1", crate::db::Value::Integer(id)).map_err(failed)?.pop();
+    for tbl in there.iter().filter(|t| defs.contains_key(*t) && now.as_ref().is_none_or(|(c, _)| c != *t)) {
+        // Another collection's row there that is held under this id (`copy_in`: another program's, never live) is
+        // not this record's.
+        if data.query_row("SELECT EXISTS (SELECT 1 FROM own_held WHERE tbl = ?1 AND id = ?2)", params![tbl, id], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+            continue;
+        }
+        if !few(app, &format!("SELECT id FROM {} WHERE id = ?", q(tbl)), &[json!(id)]).map_err(failed)?.is_empty() {
+            if now.is_some() {
+                return Err(failed(format!("系统自己的数据库里，集合 {tbl} 已经有一条编号 {id} 的记录（别的程序写的）：这次的改动没有存下。")));
+            }
+            app.run(&format!("DELETE FROM {} WHERE id = ?", q(tbl)), &[json!(id)], Want::Run).map_err(|e| failed(said(e)))?;
+        }
+    }
+    let Some((collection, rec)) = now else { return Ok(()) };
+    let Some(def) = defs.get(&collection) else {
+        return Err(failed(format!("集合 {collection} 还不在系统自己的数据库里：这次的改动没有存下。")));
+    };
+    let cols = columns(def);
+    let sql = format!(
+        "INSERT INTO {}({}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {}",
+        q(&def.name),
+        cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "),
+        vec!["?"; cols.len()].join(", "),
+        cols[1..].iter().map(|c| format!("{c} = excluded.{c}", c = q(c))).collect::<Vec<_>>().join(", "),
+    );
+    app.run(&sql, &cells(def, &rec), Want::Run).map(drop).map_err(|e| failed(format!("系统自己的数据库没有收下这次的改动：{}", e.said)))
+}
+
+/// Copies record `id` of `def`'s collection as the system's database has it (`row`, in `columns` order; `None`:
+/// gone there) into data.db. The fields and `_i18n` / `_page` go into the live copy over what it had, so keys the
+/// definition no longer declares stay; a row equal to what data.db has is left alone. What goes live is the row as
+/// a function's write of it would be (`fit`): when that cleaned it, true, and it is to be written back there. A row
+/// that cannot go live (`fit`), or whose id another collection's record or a draft has here, is held back
+/// (`own_held`, listed on the publish page): what data.db had of it stays live. A row gone there takes its record off
+/// the site, whatever here points at it: the system's database is what is live, and a pointer then names nothing (a
+/// release that touches the pointing record is refused, naming both).
+fn copy_in(data: &Connection, def: &CollectionDef, id: i64, row: Option<&[Value]>) -> Result<bool, String> {
+    let here: Option<(String, Option<String>, Option<String>, i64)> = data
+        .query_row("SELECT collection, published, draft, version FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()
+        .map_err(db)?;
+    let Some(row) = row else {
+        // Only this collection's record leaves the site: a row with the id of another's was held, never live.
+        if here.as_ref().is_some_and(|(c, p, ..)| *c == def.name && p.is_some()) {
+            data.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
+            crate::media::note_uses(data, id, None)?;
+        }
+        unhold(data, def, id)?;
+        return Ok(false);
+    };
+    let theirs = record(def, row);
+    match &here {
+        Some((c, ..)) if *c != def.name => return hold(data, def, id, &format!("这里编号 {id} 是别的集合的记录"), false),
+        // A draft's id, taken there by a row that is not that draft: never made one record with the draft, whose
+        // release would write over it. Levelling keeps apart only the ids each side gives by itself (`new_id`); the
+        // draft's own row is what a release of this environment stopped between its two commits left (`replay`).
+        Some((_, None, Some(draft), version)) if !drafted(def, draft, &theirs) => {
+            let why = match version {
+                0 => format!("这里编号 {id} 是一条还没发布的草稿：先在那边给那一行换个编号或者删掉"),
+                // Live here once: deleted there, and added there again under its own id.
+                _ => format!("这是这里的记录 {id}，在那边删掉以后又加了回来，可这里它还有没发布的草稿：丢掉这条草稿，那一行就回到网站上"),
+            };
+            return hold(data, def, id, &why, true);
+        }
+        _ => {}
+    }
+    // A row that holds the record's draft is that release's (above): what the admin wrote, not another program's.
+    let own = here.as_ref().and_then(|(_, _, d, _)| d.as_deref()).is_some_and(|d| drafted(def, d, &theirs));
+    let mine = live(data, "id = ?1", crate::db::Value::Integer(id))?.pop();
+    if mine.as_ref().is_some_and(|(_, m)| record(def, &cells(def, m)) == theirs) {
+        return unhold(data, def, id).map(|()| false);
+    }
+    let mut doc = match here.and_then(|(_, p, ..)| p).and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
+        Some(Value::Object(o)) => o,
+        _ => serde_json::Map::new(),
+    };
+    for f in &def.fields {
+        match &theirs[&f.name] {
+            // Left out of a record new here, a field with a default gets it (`fit`). A record here whose live copy
+            // has no key of such a field (put back from a version older than the field: a restore fills no default)
+            // reads the default; a NULL there is kept as one.
+            Value::Null if !doc.contains_key(&f.name) && (f.default.is_none() || mine.is_none()) => {}
+            v => drop(doc.insert(f.name.clone(), v.clone())),
+        }
+    }
+    for k in [crate::langs::KEY, crate::canvas::PAGE] {
+        match theirs.get(k) {
+            Some(v) => drop(doc.insert(k.to_string(), v.clone())),
+            None => drop(doc.remove(k)),
+        }
+    }
+    let doc = Value::Object(doc);
+    let (doc, cleaned) = match fit(data, def, id, &doc, &theirs, mine.as_ref().map(|(_, m)| m), own) {
+        // A time set to NULL there is written back too, as data.db gives it.
+        Ok(fitted) => {
+            let cleaned = fitted != doc || theirs["_updated_at"].is_null();
+            (fitted, cleaned)
+        }
+        Err(why) => return hold(data, def, id, &why, false),
+    };
+    let text = doc.to_string();
+    let (owner, slug, at, updated) = (theirs["_owner"].as_i64(), theirs["_slug"].as_str(), theirs["_submitted_at"].as_str(), theirs["_updated_at"].as_str());
+    data.execute(
+        "INSERT INTO records(id, collection, published, owner, slug, submitted_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, coalesce(?7, datetime('now'))) \
+         ON CONFLICT(id) DO UPDATE SET published = excluded.published, owner = excluded.owner, slug = excluded.slug, submitted_at = excluded.submitted_at, \
+         updated_at = excluded.updated_at",
+        params![id, def.name, text, owner, slug, at, updated],
+    )
+    .map_err(db)?;
+    // As the system's database numbers it: data.db's own trigger raised it as the live copy changed. One more when
+    // it was cleaned, as the cleaned row is written back there with it.
+    let version = theirs["_version"].as_i64().unwrap_or(0) + i64::from(cleaned);
+    data.execute("UPDATE records SET version = ?2 WHERE id = ?1", params![id, version]).map_err(db)?;
+    unhold(data, def, id)?;
+    crate::media::note_uses(data, id, Some(&text))?;
+    Ok(cleaned)
+}
+
+/// The first record that reads differently in `here` and `there` (a collection's live records, as `record` gives
+/// them), and the first of its columns that does (`columns`: the fields first), with both values.
+fn differs(def: &CollectionDef, here: &[Value], there: &[Value]) -> String {
+    let by_id = |rows: &[Value]| rows.iter().map(|r| (r["id"].as_i64().unwrap_or_default(), r.clone())).collect::<BTreeMap<_, _>>();
+    let (here, there) = (by_id(here), by_id(there));
+    let short = |v: Option<&Value>| {
+        let s = v.map_or("没有".to_string(), Value::to_string);
+        match s.chars().count() > 60 {
+            true => format!("{}…", s.chars().take(60).collect::<String>()),
+            false => s,
+        }
+    };
+    let ids: std::collections::BTreeSet<i64> = here.keys().chain(there.keys()).copied().collect();
+    ids.into_iter()
+        .find_map(|id| match (here.get(&id), there.get(&id)) {
+            (Some(_), None) => Some(format!("记录 {id} 只在这里有")),
+            (None, Some(_)) => Some(format!("记录 {id} 只在那边有")),
+            (Some(a), Some(b)) => columns(def).into_iter().find(|k| a.get(*k) != b.get(*k)).map(|k| format!("记录 {id} 的 {k}：这里是 {}，那边是 {}", short(a.get(k)), short(b.get(k)))),
+            (None, None) => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Whether row `theirs` holds the fields draft `draft` holds: the draft's own row, not another program's.
+fn drafted(def: &CollectionDef, draft: &str, theirs: &Value) -> bool {
+    let Ok(draft) = serde_json::from_str::<Value>(draft) else { return false };
+    let mine = record(def, &cells(def, &draft));
+    def.fields.iter().all(|f| mine.get(&f.name) == theirs.get(&f.name))
+}
+
+/// What a row another program wrote there goes live as (`Ok`), as a function's write of it would: a record new here
+/// with the defaults of the fields it leaves out (`schema::fill_defaults`); its fields as the definition takes them
+/// (`schema::normalize`: types, options, required fields; rich text and translations sanitised); rich text the row
+/// changed with nothing a write from the site keeps out either (`access::clean`: pictures), while rich text it left
+/// as data.db has it keeps the admin's pictures, as does a row that holds the record's draft (`own`: a release's of
+/// this environment); every record a relation names live here; a slug that is one and no other record's; an id a
+/// script holds exactly. Why it cannot (`Err`). Who owns a file it names is not asked: no member wrote it.
+fn fit(data: &Connection, def: &CollectionDef, id: i64, doc: &Value, theirs: &Value, mine: Option<&Value>, own: bool) -> Result<Value, String> {
+    let said = |e: String| e.trim_end_matches('。').to_string();
+    // A row new here only: a record made here whose id passed the top (the next ids after a row taken just under it)
+    // is this harness's own, and a change there to it is copied in as any other.
+    if id > TOP_ID && mine.is_none() {
+        // ponytail: SQLite's own next id for that table stays past it once the row is gone; said, not put back.
+        return Err(format!("编号 {id} 太大：这里只收 {TOP_ID}（2^52）以内的编号，免得一行就把以后的编号都推到网页里的脚本存不准的地方；那边这张表以后自己给的编号也会比它大（删掉这一行也一样），要在那边把 sqlite_sequence 里这张表的数改小"));
+    }
+    let doc = match mine {
+        None => crate::schema::fill_defaults(def, doc.clone()).map_err(said)?,
+        Some(_) => doc.clone(),
+    };
+    let mut fit = crate::schema::normalize(def, &doc, &json!({})).map_err(said)?;
+    if !own {
+        let site = crate::access::clean(def, fit.clone());
+        for f in def.fields.iter().filter(|f| mine.is_none_or(|m| m.get(&f.name) != theirs.get(&f.name))) {
+            if let Some(v) = site.get(&f.name) {
+                fit[&f.name] = v.clone();
+            }
+        }
+    }
+    crate::access::check_live_relations(data, def, &fit).map_err(said)?;
+    let Some(slug) = theirs["_slug"].as_str().filter(|s| mine.is_none_or(|m| m["_slug"].as_str() != Some(*s))) else { return Ok(fit) };
+    crate::routes::check_slug(slug).map_err(said)?;
+    match data.query_row(crate::routes::TAKEN_SQL, params![def.name, id, slug], |r| r.get::<_, bool>(0)).map_err(db)? {
+        false => Ok(fit),
+        true => Err(format!("网址名“{slug}”已经有别的记录在用")),
+    }
+}
+
+/// Row `id` of `def`'s table held back from the live site, and why; said in the server's log when it is new or the
+/// reason changed.
+/// `draft`: its id is a draft's here (`copy_in`), which is not published over it.
+fn hold(data: &Connection, def: &CollectionDef, id: i64, why: &str, draft: bool) -> Result<bool, String> {
+    // Its id is given to no record made here (a visitor's form, `db.create`), which would be written over it there.
+    if id <= TOP_ID {
+        keep_ids(data, id)?;
+    }
+    let noted = data
+        .execute(
+            "INSERT INTO own_held(tbl, id, why, draft) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(tbl, id) DO UPDATE SET why = excluded.why, draft = excluded.draft WHERE why IS NOT excluded.why",
+            params![def.name, id, why, i64::from(draft)],
+        )
+        .map_err(db)?;
+    if noted > 0 {
+        eprintln!("{} 系统自己的数据库里集合 {} 的记录 {id} 没有放到网站上：{why}。", crate::appdata::utc_now(), def.name);
+    }
+    Ok(false)
+}
+
+fn unhold(data: &Connection, def: &CollectionDef, id: i64) -> Result<(), String> {
+    data.execute("DELETE FROM own_held WHERE tbl = ?1 AND id = ?2", params![def.name, id]).map(drop).map_err(db)
+}
+
+/// The rows of the system's database held back from the live site (`copy_in`), with why: for the publish page.
+/// None for a system whose content is in data.db.
+/// The first 200, and how many there are.
+pub fn held(data: &Connection) -> Result<(Vec<Value>, i64), String> {
+    if !is_moved(data)? {
+        return Ok((vec![], 0));
+    }
+    let all: i64 = data.query_row("SELECT count(*) FROM own_held", [], |r| r.get(0)).map_err(db)?;
+    let mut st = data.prepare("SELECT tbl, id, why FROM own_held ORDER BY tbl, id LIMIT 200").map_err(db)?;
+    let rows = st.query_map([], |r| Ok(json!({ "collection": r.get::<_, String>(0)?, "id": r.get::<_, i64>(1)?, "why": r.get::<_, String>(2)? }))).map_err(db)?;
+    Ok((rows.collect::<Result<_, _>>().map_err(db)?, all))
+}
+
+/// `cms-harness move-content <system>`: the system's live collections go into tables of its own database, which is
+/// what is live from then on. Rehearsed first on copies of both databases in a folder of its own; then done.
+pub fn move_in(sys: &crate::System) -> Result<String, String> {
+    sqlite_only(&sys.name)?;
+    sweep(&sys.home);
+    let data = sys.conn();
+    let place = crate::store::system_file(&sys.home, &sys.name);
+    let canonical = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    if data.path().and_then(|p| canonical(std::path::Path::new(p))).is_none_or(|p| Some(p) != canonical(&place)) {
+        return Err(format!("系统“{}”的数据不在 {}：没有搬。", sys.name, place.display()));
+    }
+    if is_moved(&data)? {
+        return Err(format!("系统“{}”的内容已经在它自己的数据库里了。", sys.name));
+    }
+    let dir = sys.home.join(format!(".move-content-{:08x}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建不了试搬用的文件夹：{e}"))?;
+    let tried = (|| {
+        let (data_copy, app_copy) = (dir.join("data.db"), dir.join("app.db"));
+        crate::backup::save_db(&data, &data_copy)?;
+        crate::appdata::copy(&sys.home, &sys.name, &app_copy)?;
+        let copy = crate::store::connect(&data_copy.to_string_lossy()).map_err(db)?;
+        let mut app = crate::owndb::Sqlite::new(crate::appdata::open_file(&app_copy, &sys.name)?);
+        fill(&copy, &mut app, &sys.name)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    let tried = tried.map_err(|e| format!("先在副本上试搬，没有成功，什么都没有动：{}", in_time(e, "搬")))?;
+    let mut app = open(&sys.home, &sys.name, LONG)?;
+    let done = fill(&data, &mut *app, &sys.name).map_err(|e| in_time(e, "搬"))?;
+    if done != tried {
+        eprintln!("{} 系统 {}：试搬是 {tried:?}，真搬是 {done:?}（之间有别的程序写了）。", crate::appdata::utc_now(), sys.name);
+    }
+    Ok(format!("系统“{}”的 {} 个集合、{} 条线上记录搬进了它自己的数据库（先在副本上试过）：从现在起那里的表是线上的内容。", sys.name, done.0, done.1))
+}
+
+/// The move's and the move back's own words for a statement stopped at `LONG`, instead of a function run's.
+fn in_time(e: String, what: &str) -> String {
+    let why = match what {
+        "搬" => "集合的行太多，这个命令一次搬不完。",
+        _ => "别的程序在系统自己数据库里的改动还有很多没抄过来时，先让运行着的网站追上它们，再搬回。",
+    };
+    e.replace("这次运行的时间用完了，正在做的那条 sql 被停下了。", &format!("{what}内容最多用 {} 秒，到时间了，正在做的那一步被停下了：{why}", LONG.as_secs()))
+}
+
+/// The move itself, on `data` and `app`: one transaction in the system's database (tables, rows, indexes, triggers,
+/// the log, `_collections`), committed, then data.db's in one. How many collections and records it moved.
+///
+/// data.db's write lock is taken first, before anything is read there, and held until `content_home` is set: a
+/// server beside the command (another process) cannot commit a write between the rows read and the move, which
+/// would then be in data.db alone. Its writers wait, or are told the database is busy, while the move runs. The
+/// same order as `push` and `caught_up`: data.db, then the system's database.
+fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, usize), String> {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    // A system's connection begins its outermost savepoint with the write lock (`Connection::wait_for_writers`).
+    let tx = data.savepoint("hc_own_move").map_err(db)?;
+    if is_moved(data)? {
+        return Err(format!("系统“{name}”的内容已经在它自己的数据库里了。"));
+    }
+    app.stop_at(Some(Instant::now() + LONG));
+    app.begin(Begin::Write).map_err(said)?;
+    let done = (|| {
+        leftovers(data, app)?;
+        let defs = crate::changes::live_defs(data)?;
+        let tables = every(app, "SELECT rowid AS k, name FROM sqlite_master WHERE type = 'table' AND rowid >= ? ORDER BY rowid", "k", i64::MIN)?;
+        let tables: HashSet<String> = tables.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        if let Some((taken, _)) = defs.iter().find(|(n, _)| tables.contains(n)) {
+            return Err(format!("系统自己的数据库里已经有一张叫 {taken} 的表，和集合同名：没有搬。"));
+        }
+        app.batch(&format!("{};\n{CHANGES}", definitions_table(Kind::Sqlite))).map_err(said)?;
+        let top: i64 = data
+            .query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0))", [], |r| r.get(0))
+            .map_err(db)?;
+        let (mut repeats, mut moved) = (vec![], 0);
+        for (cname, def) in &defs {
+            let made = create(Kind::Sqlite, def);
+            app.batch(&made[0]).map_err(said)?;
+            let cols = columns(def);
+            let insert = format!("INSERT INTO {}({}) VALUES ({})", q(cname), cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), vec!["?"; cols.len()].join(", "));
+            let records = live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?;
+            for (_, rec) in &records {
+                app.run(&insert, &cells(def, rec), Want::Run).map_err(|e| format!("集合 {cname} 的记录 {} 搬不进去：{}", rec["id"], e.said))?;
+            }
+            moved += records.len();
+            for f in def.fields.iter().filter(|f| f.unique) {
+                let twice = format!("SELECT {c} AS v FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1 LIMIT 3", q(cname), c = q(&f.name));
+                for r in few(app, &twice, &[])? {
+                    repeats.push(format!("集合 {cname} 的 {} 有两条以上是 {}", f.name, r["v"]));
+                }
+            }
+            if repeats.is_empty() {
+                app.batch(&made[1..].join(";\n")).map_err(said)?;
+            }
+            app.batch(&log_triggers(def)).map_err(said)?;
+            app.run("INSERT INTO _collections(name, definition) VALUES (?, ?)", &[json!(cname), json!(json!(def).to_string())], Want::Run).map_err(said)?;
+            app.run("DELETE FROM sqlite_sequence WHERE name = ?", &[json!(cname)], Want::Run).map_err(said)?;
+            app.run("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", &[json!(cname), json!(top)], Want::Run).map_err(said)?;
+            // Every row back as it went in.
+            let rows = every(app, &format!("SELECT * FROM {} WHERE id >= ? ORDER BY id", q(cname)), "id", i64::MIN)?;
+            let there: Vec<Value> = rows.iter().map(|r| record(def, &cols.iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
+            let here: Vec<Value> = records.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
+            if there != here {
+                return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样（{}）：没有搬。", differs(def, &here, &there)));
+            }
+        }
+        app.batch(DEFS_FIXED).map_err(said)?;
+        if !repeats.is_empty() {
+            return Err(format!("唯一的字段里有重复的值，搬进去以后数据库会拒绝它们：{}。先改掉重复的再搬。", repeats.join("；")));
+        }
+        Ok((defs.len(), moved))
+    })();
+    let done = match done {
+        Ok(done) => done,
+        Err(e) => {
+            app.rollback();
+            return Err(e);
+        }
+    };
+    held_for_test(data, name);
+    app.commit().map_err(said)?;
+    // data.db second: a stop before it leaves data.db as it was, and what the system's database has then is taken
+    // away by the next move (`leftovers`).
+    data.execute_batch(OUTBOX).map_err(db)?;
+    set(data, HOME, name)?;
+    set(data, SEEN, "0")?;
+    unset(data, LEFT)?;
+    tx.release().map_err(db)?;
+    Ok(done)
+}
+
+/// The test of a write made while a move runs (`HC_TEST_OWNCOLL_HOLD`, a debug build): the move of the real files
+/// (not the rehearsal's copies) waits here, its reads done and nothing committed, until that file is gone.
+fn held_for_test(data: &Connection, name: &str) {
+    let Some(hold) = std::env::var_os("HC_TEST_OWNCOLL_HOLD").filter(|_| cfg!(debug_assertions)).map(PathBuf::from) else { return };
+    if !data.path().is_some_and(|p| std::path::Path::new(p).ends_with(std::path::Path::new("systems").join(name).join("data.db"))) {
+        return;
+    }
+    let _ = std::fs::write(hold.with_extension("reached"), b"");
+    let until = Instant::now() + Duration::from_secs(30);
+    while hold.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The rehearsals' folders (`.move-content-*`, a copy of both databases each) that a stop left in the data folder
+/// `home`: those an hour old, so a move another command is rehearsing now keeps its own.
+fn sweep(home: &std::path::Path) {
+    let old = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(3600)));
+    for e in std::fs::read_dir(home).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(".move-content-") && old(&e) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// What a stopped move or move back left in the system's database, taken away when nothing changed there since: a
+/// move that stopped between its two commits (nothing in the log yet), or a move back that did (the log as it was
+/// then, `own_left`). Anything else is refused, so a write made since is never lost.
+fn leftovers(data: &Connection, app: &mut dyn Driver) -> Result<(), String> {
+    let there = few(app, "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('_collections', '_hc_changes')", &[])?;
+    match there.first().and_then(|r| r["n"].as_i64()) {
+        Some(2) => {}
+        Some(0) => return Ok(()),
+        _ => return Err("系统自己的数据库里有一张 _collections 或 _hc_changes 表，不是 harness 搬内容时留下的那一对：没有搬。".into()),
+    }
+    let top = logged(app)?;
+    let left: i64 = setting(data, LEFT)?.and_then(|s| s.parse().ok()).unwrap_or(0);
+    if top != left {
+        return Err("系统自己的数据库里还有上一次搬内容留下的集合表，之后又被改过：没有搬，免得丢掉那些改动。先看一下那几张表。".into());
+    }
+    drop_all(app)
+}
+
+/// Takes the collections' tables, their triggers, `_collections` and the log out of the system's database.
+fn drop_all(app: &mut dyn Driver) -> Result<(), String> {
+    let mut ddl: Vec<String> = names(app)?.iter().map(|n| format!("DROP TABLE IF EXISTS {}", Kind::Sqlite.quote(n))).collect();
+    ddl.extend(["DROP TABLE _collections", "DROP TABLE _hc_changes", "DROP TABLE IF EXISTS _hc_releases"].map(String::from));
+    app.batch(&ddl.join(";\n")).map_err(said)
+}
+
+/// `cms-harness move-content <system> --back`: what the system's database has that data.db lacks is copied in, and
+/// what data.db has that it lacks is written there, then every live row is read back equal on both sides and data.db
+/// is what is live again; then the collections' tables, `_collections` and the log leave the system's database.
+/// Rehearsed first on copies of both databases, as the move is. The system's write lock is held from the copy to
+/// the end, so no write there is lost between.
+pub fn move_out(sys: &crate::System) -> Result<String, String> {
+    sweep(&sys.home);
+    let data = sys.conn();
+    let Some((home, name)) = located(&data)? else { return Err(format!("系统“{}”的内容本来就在 harness 这里。", sys.name)) };
+    let dir = sys.home.join(format!(".move-content-{:08x}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建不了试搬用的文件夹：{e}"))?;
+    let tried = (|| {
+        let (data_copy, app_copy) = (dir.join("data.db"), dir.join("app.db"));
+        crate::backup::save_db(&data, &data_copy)?;
+        crate::appdata::copy(&sys.home, &sys.name, &app_copy)?;
+        let copy = crate::store::connect(&data_copy.to_string_lossy()).map_err(db)?;
+        let mut app = crate::owndb::Sqlite::new(crate::appdata::open_file(&app_copy, &sys.name)?);
+        app.stop_at(Some(Instant::now() + LONG));
+        back(&copy, &mut app)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    tried.map_err(|e| format!("先在副本上试着搬回，没有成功，什么都没有动：{}", in_time(e, "搬回")))?;
+    let count = back(&data, &mut *open(&home, &name, LONG)?).map_err(|e| in_time(e, "搬回"))?;
+    Ok(format!("系统“{}”的内容（{count} 条线上记录）搬回了 harness（先在副本上试过）：系统自己数据库里的集合表已经拿掉。", sys.name))
+}
+
+/// The move back itself, on `data` and `app`: data.db's transaction committed first, then the system's, which drops
+/// the tables. How many live records data.db has.
+fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
+    // data.db's write lock first, as everywhere (`fill`).
+    let tx = data.savepoint("hc_own_back").map_err(db)?;
+    app.begin(Begin::Write).map_err(said)?;
+    let done = (|| {
+        // The log as it is before this writes there, which the write lock keeps: what it is again should the
+        // commit there fail, and the next move then finds nothing changed since (`leftovers`).
+        let left = logged(app)?.to_string();
+        exchange(data, app, Both::Theirs, false).map_err(String::from)?;
+        let (held, all) = held(data)?;
+        if all > 0 {
+            let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h["collection"].as_str().unwrap_or_default(), h["id"], h["why"].as_str().unwrap_or_default())).collect();
+            return Err(format!("系统自己的数据库里有 {all} 条记录没有放到网站上，先在那边改好再搬回（{}）。", some.join("；")));
+        }
+        // Every live row read back equal: what data.db has of each collection is what its table there has.
+        for (cname, def) in &moved_defs(app)? {
+            let rows = every(app, &format!("SELECT * FROM {} WHERE id >= ? ORDER BY id", Kind::Sqlite.quote(cname)), "id", i64::MIN)?;
+            let there: Vec<Value> = rows.iter().map(|r| record(def, &columns(def).iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
+            let here: Vec<Value> = live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
+            if there != here {
+                return Err(format!("集合 {cname} 在这里和在系统自己的数据库里读出来不一样（{}）：没有搬回。", differs(def, &here, &there)));
+            }
+        }
+        data.execute_batch(OUTBOX_GONE).map_err(db)?;
+        unset(data, HOME)?;
+        unset(data, SEEN)?;
+        unset(data, RELEASE)?;
+        unset(data, FAILED)?;
+        set(data, LEFT, &left)?;
+        let count: i64 = data.query_row("SELECT count(*) FROM records WHERE published IS NOT NULL", [], |r| r.get(0)).map_err(db)?;
+        // data.db first: from here it is what is live.
+        tx.release().map_err(db)?;
+        Ok(count)
+    })();
+    let count = match done {
+        Ok(count) => count,
+        Err(e) => {
+            app.rollback();
+            return Err(e);
+        }
+    };
+    // The test of a stop between the two commits of a move back (`HC_TEST_OWNCOLL_CRASH=back`, a debug build, the
+    // real files and not the rehearsal's copies): data.db has the content, the system's database its tables still.
+    if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "back") && data.path().is_some_and(|p| !p.contains(".move-content-")) {
+        std::process::abort();
+    }
+    drop_all(app).and_then(|()| app.commit().map_err(said)).map_err(|e| format!("内容已经搬回 harness，可系统自己数据库里的集合表没能拿掉（下次搬进去之前会拿掉）：{e}"))?;
+    // Nothing is left there to take away.
+    unset(data, LEFT)?;
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::appdata::MAX_ROWS;
+    use crate::owndb::{Begin, Driver};
+
+    /// A read of more rows than the driver answers to one statement: `few` refuses it rather than use the rows it
+    /// got, `every` reads them all.
+    #[test]
+    fn a_short_read_that_is_not_short_is_refused_and_a_long_one_is_read_whole() {
+        let mut app = crate::owndb::Sqlite::new(crate::db::Connection::open_in_memory().unwrap());
+        let many = format!("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {}) SELECT x FROM c", MAX_ROWS + 1);
+        let refused = super::few(&mut app, &many, &[]).unwrap_err();
+        assert!(refused.contains("读不全"), "{refused}");
+        assert_eq!(super::few(&mut app, &format!("{many} LIMIT {MAX_ROWS}"), &[]).unwrap().len(), MAX_ROWS);
+        let all = super::every(&mut app, &format!("SELECT x FROM ({many}) WHERE x >= ? ORDER BY x"), "x", 1).unwrap();
+        assert_eq!(all.iter().map(|r| r["x"].as_i64().unwrap()).collect::<Vec<_>>(), (1..=MAX_ROWS as i64 + 1).collect::<Vec<_>>());
+        // Its pages are read in one transaction: its own, ended after, or the one already open, left open.
+        assert!(!app.in_transaction());
+        app.begin(Begin::Write).unwrap();
+        assert_eq!(super::every(&mut app, &format!("SELECT x FROM ({many}) WHERE x >= ? ORDER BY x"), "x", 1).unwrap().len(), MAX_ROWS + 1);
+        assert!(app.in_transaction());
+        app.rollback();
+    }
+}

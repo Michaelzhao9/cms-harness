@@ -341,12 +341,16 @@ pub fn collection_view(conn: &Connection, name: &str) -> Result<Option<(Collecti
 }
 
 /// Inserts a new record whose draft is `doc` (already normalized) and returns its id.
+/// On a system whose content is in its own database, the id is kept there too (`owncoll::moved::new_id`).
 pub fn insert_record(conn: &Connection, actor: &Actor, collection: &str, doc: &Value, note: &str) -> Result<i64, String> {
-    conn.query_row(
-        "INSERT INTO records(collection, draft, draft_actor, draft_note) VALUES(?1, ?2, ?3, ?4) RETURNING id",
-        params![collection, doc.to_string(), actor.name, note],
-        |r| r.get(0),
-    )
+    crate::owncoll::moved::new_id(conn, || {
+        conn.query_row(
+            "INSERT INTO records(collection, draft, draft_actor, draft_note) VALUES(?1, ?2, ?3, ?4) RETURNING id",
+            params![collection, doc.to_string(), actor.name, note],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    })
     .map_err(|e| format!("新建集合“{collection}”的记录失败：{e}"))
 }
 
@@ -1305,9 +1309,28 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     // Whoever starts it (the publish page, a schedule, an approved request, a publish with no list), a front end's
     // page that came in as it was goes live with the setting that says so, or the release is refused whole.
     crate::site::as_is_along(conn, &chosen)?;
-
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
+    // Asked inside the transaction, which holds the write lock: the command cannot move the content between the
+    // answer and the commit (`owncoll::moved::fill` takes the same lock first).
+    let moved = crate::owncoll::moved::is_moved(&tx)?;
+    // A system whose content lives in its own database keeps its collections' tables there as they were made at the
+    // move (`owncoll::moved`): a collection's definition does not change while it is there.
+    if let Some(c) = chosen.iter().find(|t| matches!(t, Target::Collection(_))).filter(|_| moved) {
+        return Err(format!("发布被拦下，什么都没有上线：这个系统的内容在它自己的数据库里，集合的结构（{c}）现在不能改。先用 cms-harness move-content <系统> --back 搬回 harness，改完再搬过去。"));
+    }
+    // A system whose content lives in its own database: what a start needs to publish this again if that database
+    // keeps its records and this file does not (`owncoll::moved::replay`), with the drafts as they are before it.
+    let again = match commit && moved {
+        true => Some(crate::owncoll::moved::Release {
+            harness: ledger.query_row("SELECT value FROM site_settings WHERE key = 'harness_id'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default(),
+            actor: actor.name.clone(),
+            note: note.to_string(),
+            targets: chosen.iter().map(Target::to_string).collect(),
+            fingerprint: fingerprint(&tx, &chosen)?,
+        }),
+        false => None,
+    };
     // Hand edits go live written into the files they are on: the live site needs nothing kept apart for them.
     if chosen.contains(&Target::Setting(crate::canvas::KEY.into())) {
         bake_canvas(&tx, actor, &mut chosen)?;
@@ -1580,8 +1603,25 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     if commit {
         let text = format!("{} 发布了 {} 处修改：{note}", actor.name, published.len());
         crate::hooks::fire(&tx, "publish", &text, serde_json::json!({ "release_id": release, "published": published, "note": note, "by": actor.name }));
+        // A system whose content lives in its own database: the release's records go there, committed before this
+        // file is, with the migrations when there are any (`owncoll::moved`). Nothing that can refuse comes between
+        // that commit and this file's.
         // The tables first: until the files follow, the code that is live has tables and columns it does not use.
         // The other way round it would ask for ones that are not there.
+        let pushed = match own {
+            Some(mut own) => own.push(conn, again.as_ref()).map(|()| Some(own)),
+            None => crate::owncoll::moved::push(conn, again.as_ref(), None).map(|()| None),
+        };
+        let own = match pushed {
+            Ok(own) => own,
+            Err(e) => {
+                drop(tx);
+                if e.settle {
+                    crate::owncoll::moved::settle(conn);
+                }
+                return Err(format!("发布被拦下，什么都没有上线：{}", e.said));
+            }
+        };
         if let Some(own) = own {
             migrations = own.keep()?;
         }

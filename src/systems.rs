@@ -79,6 +79,17 @@ pub struct System {
     /// The environment it is in, as its ledger names it (`App::harness_id`): what the commits it notes in its own
     /// database begin with, so that another environment on the same database leaves them alone (`appdata::settle`).
     pub harness: std::sync::OnceLock<String>,
+    /// Its content lives in its own database and data.db is behind it (another program wrote there, or a write was
+    /// refused there for a conflict while the writer was in a transaction): caught up on a thread of its own
+    /// (`catch_up_soon`).
+    own_behind: AtomicBool,
+    /// That thread is at work: one at a time.
+    own_catching: AtomicBool,
+    /// When a reader last looked whether data.db is behind the system's own database (`look_outside`).
+    own_look: cache::Recent<()>,
+    /// Itself as the harness holds it, for that thread (`App::add_system`). Unset for a system the harness does not
+    /// hold (a copy being taken out): it is never caught up in the background.
+    pub(crate) me: std::sync::OnceLock<std::sync::Weak<System>>,
 }
 
 impl System {
@@ -179,6 +190,7 @@ impl System {
             let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
             own.closed = true;
             own.checked = None;
+            own.peek = None;
             own.pool.take()
         };
         let closed = Closed { _app: held, own: &self.own };
@@ -224,7 +236,57 @@ impl System {
             settle_at: Mutex::new(None),
             settle_again: Mutex::new(None),
             harness: Default::default(),
+            own_behind: Default::default(),
+            own_catching: Default::default(),
+            own_look: Default::default(),
+            me: Default::default(),
         }
+    }
+
+    /// Its content in its own database and data.db behind it: caught up on a thread of its own, one at a time, once
+    /// the writer is free, waiting briefly for the system's write lock (`owncoll::moved::settle_soon`). When another
+    /// program holds that lock it stays to do, and the next look (`look_outside`, `FRESH` later) tries again. No
+    /// request waits for it.
+    pub fn catch_up_soon(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        self.own_behind.store(true, Release);
+        if self.own_catching.swap(true, AcqRel) {
+            return;
+        }
+        let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) else {
+            self.own_catching.store(false, Release);
+            return;
+        };
+        std::thread::spawn(move || {
+            if me.own_behind.swap(false, AcqRel) {
+                let writer = me.conn();
+                if !crate::owncoll::moved::settle_soon(&writer) {
+                    me.own_behind.store(true, Release);
+                }
+            }
+            me.own_catching.store(false, Release);
+        });
+    }
+
+    /// Its content in its own database: at most every `FRESH`, a request that reads looks whether that database has
+    /// a change data.db has not (another program's write, `owncoll::moved::behind`), on a connection kept for that,
+    /// and has data.db caught up in the background (`catch_up_soon`). For a system whose content is in data.db, one
+    /// read of a setting every `FRESH`.
+    fn look_outside(&self, conn: &Connection) {
+        self.own_look.get(0, || {
+            // Not waited for: a run's migrations hold it for as long as they take (`own_pool`). Looked at next time.
+            let mut own = match self.own.try_lock() {
+                Ok(own) => Some(own),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            let behind = own.as_mut().is_some_and(|own| !own.closed && crate::owncoll::moved::behind(conn, &mut own.peek));
+            drop(own);
+            if behind || self.own_behind.load(std::sync::atomic::Ordering::Acquire) {
+                self.catch_up_soon();
+            }
+            Some(())
+        });
     }
 
     /// The server looks soon for runs whose own database kept what the harness did not (`appdata::settle`), and
@@ -379,6 +441,7 @@ impl System {
         // Before the view begins: whatever this server writes later is not in what it reads.
         let writes = self.cache.writes();
         if let Some(conn) = self.readers.take(wait)? {
+            self.look_outside(&conn);
             if conn.snapshot().is_ok() {
                 return Some(Read(Held::Reader(&self.readers, Some(conn)), writes));
             }
@@ -393,6 +456,7 @@ impl System {
         let writer = Writer(writer, &self.cache);
         // What a batch of runs has not committed is not read here.
         self.commit_open(&writer);
+        self.look_outside(&writer);
         Some(Read(Held::Writer(writer, std::cell::Cell::new(false)), writes))
     }
 
@@ -449,6 +513,8 @@ struct OwnState {
     checked: Option<u64>,
     /// Closed for whoever moves the data from under them (`System::close_app`).
     closed: bool,
+    /// The connection a look at the system's database is made on (`System::look_outside`).
+    peek: Option<Box<dyn crate::owndb::Driver>>,
 }
 
 /// A system's own data closed while this is held (`System::close_app`).
@@ -743,6 +809,9 @@ fn next_look(now: std::time::Instant, next: std::time::Duration, asked: Option<s
 pub fn starting(app: &App) {
     for sys in app.systems() {
         crate::appdata::sweep(&sys.home, &sys.name);
+        // Content in the system's own database: what it has that data.db lacks (a stop between the two commits,
+        // another program's writes) is copied in before anything is served.
+        crate::owncoll::moved::catch_up_and_replay(app, &sys);
         sys.settle_soon();
     }
 }

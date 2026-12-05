@@ -660,7 +660,7 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
                     None => &mut *live,
                 };
                 let mut out = match a.sql {
-                    None => crate::appdata::describe_in(app),
+                    None => crate::appdata::describe_in(app, crate::owncoll::moved::is_moved(conn)?),
                     // The database refuses every write while it runs: a read-scope tool reads, whatever the text says.
                     Some(text) => crate::appdata::read(app, &text, &a.params.unwrap_or(Value::Null)).map_err(|e| match e.contains("no such") && !drafted && !waiting.is_empty() {
                         true => format!("{e}。这里看的是线上的数据，草稿里还有迁移没发布（{}）：它们建的表和列，带 drafted: true 才看得到。", waiting.join("、")),
