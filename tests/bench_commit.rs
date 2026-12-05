@@ -324,3 +324,82 @@ async fn a_move_of_many_rows_and_the_writes_meanwhile() {
     println!("  the move: {:.2} s, {} writes sent meanwhile; {}{}", started.elapsed().as_secs_f64(), n, String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim());
     assert!(out.status.success());
 }
+
+/// A catch-up of many changes another program made in a moved system's database (`HC_BENCH_CHANGES`, 10,000 by
+/// default: that many rows changed there, one line of the log each). First a visitor's write that comes before any
+/// catch-up, carrying the copy in its own push; then the catch-up on the writer, as the server's background one
+/// runs (`catch_up_soon`), with a visitor's write sent every 100 ms meanwhile: how long each took, what each write
+/// got. Run alone: `cargo test --release --test bench_commit a_catch_up_of_many -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn a_catch_up_of_many_changes_and_the_writes_meanwhile() {
+    let changes: usize = std::env::var("HC_BENCH_CHANGES").ok().and_then(|s| s.parse().ok()).unwrap_or(10_000);
+    let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let folder = Folder(base.join(format!("hc-bench-catch-up-{}-{nanos}", std::process::id())));
+    let dir = &folder.0;
+    std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+    let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
+    let site = cms_harness::store::open(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+    let app = cms_harness::App::new(ledger, site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    let who = builder();
+    ok(&app, &who, "create_collection", json!({ "name": "posts", "title": "Posts", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }], "note": "bench" }));
+    ok(&app, &who, "write_site_file", json!({ "path": "_fn/one.js", "content": "export default function (req) { return db.create('posts', { title: 'n ' + req.query.n, body: 'b' }) }", "note": "bench" }));
+    ok(&app, &who, "publish", json!({ "note": "bench" }));
+    app.conn()
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {changes}) \
+             INSERT INTO records(collection, published, slug) SELECT 'posts', json_object('title', 'post ' || i, 'body', 'a body of a few words, ' || i), 'post-' || i FROM n"
+        ))
+        .unwrap();
+    let sys = app.system("site").unwrap();
+    cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    let there = Connection::open(dir.join("systems/site/app.db")).unwrap();
+    let outside = |mark: &str| there.execute(&format!("UPDATE posts SET title = title || '{mark}' WHERE id IN (SELECT id FROM posts ORDER BY id LIMIT {changes})"), []).unwrap();
+    let router = cms_harness::api::router(app.clone());
+    let write = |n: usize| {
+        let router = router.clone();
+        async move {
+            let peer: std::net::SocketAddr = format!("10.9.{}.{}:4000", 1 + n / 250, 1 + n % 250).parse().unwrap();
+            let req = Request::get(format!("/_fn/one?n=w{n}"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/130.0 Safari/537.36")
+                .extension(axum::extract::ConnectInfo(peer))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let t = Instant::now();
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let said = if status == StatusCode::OK { String::new() } else { format!(": {}", String::from_utf8_lossy(&body)) };
+            (format!("{status} after {:.2} s{said}", t.elapsed().as_secs_f64()), status)
+        }
+    };
+    let copied = |mark: &str| app.conn().query_row(&format!("SELECT count(*) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') LIKE '%{mark}'"), [], |r| r.get::<_, i64>(0)).unwrap();
+    println!();
+    println!("{} {}: {changes} rows changed there", std::env::consts::OS, std::env::consts::ARCH);
+    outside("!");
+    let (first, _) = write(0).await;
+    println!("  a write before any catch-up, carrying the copy: {first}; {} of {changes} copied", copied("!"));
+    outside("?");
+    let started = Instant::now();
+    let job = tokio::task::spawn_blocking(move || {
+        let t = Instant::now();
+        let done = cms_harness::owncoll::moved::catch_up(&sys);
+        (done, t.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut n = 0;
+    while !job.is_finished() {
+        n += 1;
+        let at = started.elapsed();
+        let (got, _) = write(n).await;
+        println!("  write at {:>5.2} s: {got}", at.as_secs_f64());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (done, took) = job.await.unwrap();
+    println!("  the catch-up: {:.2} s, {done:?}; {} of {changes} copied", took.as_secs_f64(), copied("?"));
+    let (after, status) = write(n + 1).await;
+    println!("  a write after: {after}");
+    assert_eq!(status, StatusCode::OK);
+}
