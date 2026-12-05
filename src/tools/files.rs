@@ -627,18 +627,31 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     let canvas = follow_hand_edits(conn, pages, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let ends = crate::ends::load(conn, true);
-    let mut gone: Vec<String> = vec![];
-    if a.replace {
-        // What this surface holds that the project no longer has. What the server keeps for itself (its back end,
-        // the lens, functions) is no project's, whatever the surface: it stays.
-        let brought: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
-        let now: Vec<String> = conn
-            .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
-            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-            .map_err(fail)?;
-        let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
-        gone = now.into_iter().filter(|p| mine(p) && !brought.contains(p.as_str()) && !crate::site::kept_by_server(p)).collect();
+    // What this surface holds that the project does not bring. What the server keeps for itself (its back end, the
+    // lens, functions) is no project's, whatever the surface: it stays.
+    let brought: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let now: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(fail)?;
+    let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
+    let others: Vec<String> = now.into_iter().filter(|p| mine(p) && !brought.contains(p.as_str()) && !crate::site::kept_by_server(p)).collect();
+    // A surface is one thing or the other: from here on its pages are sent as they came, never read as templates.
+    // The templates it already has would then show their source to visitors, so they go (`replace`) or the project
+    // goes elsewhere: said before anything is drafted. One wrapped before has no templates to lose.
+    let templates: Vec<&str> = match a.replace || changes::setting(conn, crate::site::AS_IS, true).get(end).is_some() {
+        true => vec![],
+        false => others.iter().map(String::as_str).filter(|p| p.ends_with(".html") && !p.starts_with("_hc/")).collect(),
+    };
+    if !templates.is_empty() {
+        let at = if end.is_empty() { "网站本身".to_string() } else { format!("端“{end}”") };
+        let more = if templates.len() > 5 { format!(" 等 {} 个", templates.len()) } else { String::new() };
+        return Err(format!(
+            "没有包进来：{at}里已经有自己的模板页（{}{more}），这个项目里没有它们。包进来以后这里的页面都照原样发、不再当模板读，这些页面的模板写法会原样发给访客。两个办法：带上 replace: true，用项目换掉这里现有的文件（这些页面会被删掉；都是草稿，发布后才生效）；或者把项目包进一个新的端（end 写一个新名字）。先问用户要哪一种。",
+            templates[..templates.len().min(5)].join("、")
+        ));
     }
+    let gone: Vec<String> = if a.replace { others } else { vec![] };
     // What a person made on the canvas, published or not, is in the files themselves: the project's copy has none of it.
     let lost = made_by_hand(conn, &wrapped.files, &gone)?;
     if !lost.is_empty() && !a.replace_hand_edits {

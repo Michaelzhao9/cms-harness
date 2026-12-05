@@ -502,3 +502,126 @@ async fn the_listings_say_which_files_are_held_back() {
     assert_eq!(held(&files, "path", "config.json"), Some(false), "{files}");
     assert_eq!(held(&files, "path", "notes.md"), Some(true), "{files}");
 }
+
+// How a live page is sent (as it came, or read as a template) hangs on two settings, `as_is` and `ends`. A release
+// of either leaves every live page it does not write sent as before, and a wrap is not laid over a surface's own
+// templates.
+
+/// A page that means something else read as a template: sent as it came it shows its braces, read as one it shows 2.
+const RAW: &[u8] = b"<h1>Shop</h1><p>{{ 1 + 1 }}</p>";
+const TEMPLATE: &str = "<p>{{ 1 + 1 }}</p>";
+
+fn pending(app: &Shared) -> i64 {
+    ok(app, &builder(), "list_pending", json!({}))["total"].as_i64().unwrap()
+}
+
+fn said(app: &Shared) -> Value {
+    ok(app, &builder(), "get_site_settings", json!({}))["as_is"]["value"].clone()
+}
+
+/// The setting that says a front end came as it was does not leave the live site while a page of that front end
+/// stays live: its release taken back and that draft published alone, the live site would read the page as a
+/// template and show what its braces work out to. It goes with the page's removal. The same for the 端 it is in.
+#[tokio::test]
+async fn the_as_is_setting_is_not_taken_off_while_a_wrapped_page_stays_live() {
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", RAW)]);
+    let first = publish(&app, &["setting:as_is"])["release_id"].as_i64().unwrap();
+    publish(&app, &["file:index.html"]);
+    let page = String::from_utf8_lossy(RAW).to_string();
+    assert_eq!(get_with(&app, "/", None).await.2, page);
+    undo(&app, first);
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["setting:as_is"], "note": "撤回" }));
+    assert!(e.contains("file:index.html") && e.contains("setting:as_is") && e.contains("当模板来读"), "{e}");
+    assert_eq!((status(&app, "/").await, get_with(&app, "/", None).await.2), (200, page.clone()), "still live as it came");
+    // A release with no list is the same release.
+    let e = err(&app, &builder(), "publish", json!({ "note": "撤回" }));
+    assert!(e.contains("file:index.html"), "{e}");
+    assert_eq!(get_with(&app, "/", None).await.2, page);
+    // With the page's removal the setting goes.
+    ok(&app, &builder(), "delete_site_file", json!({ "path": "index.html", "note": "删" }));
+    publish(&app, &["setting:as_is", "file:index.html"]);
+    assert_ne!(get_with(&app, "/", None).await.2, page, "the page is gone");
+    assert!(said(&app).as_object().is_none_or(|o| o.is_empty()), "and the setting with it: {}", said(&app));
+    // The same when its 端 goes: the 端's removal alone, or what was said of it alone, its pages still live, is
+    // refused; with them both go.
+    let (app, files) = shop_waiting();
+    let mut all: Vec<&str> = files.iter().map(String::as_str).collect();
+    all.push("setting:as_is");
+    publish(&app, &all);
+    let page = String::from_utf8_lossy(PAGE).to_string();
+    assert_eq!(get_with(&app, "/shop/", None).await.2, page);
+    ok(&app, &builder(), "delete_end", json!({ "name": "shop", "note": "删" }));
+    for setting in ["setting:ends", "setting:as_is"] {
+        let e = err(&app, &builder(), "publish", json!({ "targets": [setting], "note": "删" }));
+        assert!(e.contains("file:shop/") && e.contains(setting), "{setting}: {e}");
+        assert_eq!(get_with(&app, "/shop/", None).await.2, page, "still live as it came");
+    }
+    publish_all(&app);
+    assert_eq!(status(&app, "/shop/").await, 404);
+}
+
+/// A wrap is not laid over a surface's own templates: sent as they came they would show their source. It is said
+/// before anything is drafted, with the two ways on. With `replace` the templates go in the same release, and never
+/// the setting without them; that release taken back (the two steps of the chat's take-back) puts them back, read
+/// as templates again.
+#[tokio::test]
+async fn a_wrap_is_not_laid_over_templates_of_the_surface_s_own() {
+    let app = common::app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "about.html", "content": TEMPLATE, "note": "写" }));
+    publish_all(&app);
+    assert!(get_with(&app, "/about", None).await.2.starts_with("<p>2</p>"));
+    let zip = base64::engine::general_purpose::STANDARD.encode(zip_of(&[("index.html", PAGE)]));
+    let e = err(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip, "note": "包进来" }));
+    assert!(e.contains("about.html") && e.contains("replace") && e.contains("新的端"), "{e}");
+    assert_eq!(pending(&app), 0, "nothing was drafted");
+    // With `replace` it comes in, and the template's removal is part of it.
+    ok(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip, "replace": true, "note": "包进来" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["setting:as_is", "file:index.html"], "note": "发布" }));
+    assert!(e.contains("file:about.html") && e.contains("setting:as_is") && e.contains("按模板读"), "{e}");
+    assert!(get_with(&app, "/about", None).await.2.starts_with("<p>2</p>"), "still read as a template");
+    let release = publish_all(&app)["release_id"].as_i64().unwrap();
+    assert_eq!(get_with(&app, "/", None).await.2, String::from_utf8_lossy(PAGE));
+    assert_eq!(status(&app, "/about").await, 404);
+    // Taken back: what the undo puts back is published as it names it.
+    let back = undo(&app, release)["publish_targets"].clone();
+    ok(&app, &builder(), "publish", json!({ "targets": back, "note": "撤回" }));
+    assert!(get_with(&app, "/about", None).await.2.starts_with("<p>2</p>"), "a template again");
+    assert_ne!(get_with(&app, "/", None).await.2, String::from_utf8_lossy(PAGE), "the front end is gone");
+    assert!(said(&app).as_object().is_none_or(|o| o.is_empty()), "{}", said(&app));
+    // A second wrap over one wrapped before loses no template: nothing to ask.
+    let app = common::app();
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE), ("old.html", PAGE)]);
+    publish_all(&app);
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE)]);
+}
+
+/// What a wrap said of an 端 goes when the 端 does: one made later under the same name is read as templates.
+#[tokio::test]
+async fn an_end_deleted_takes_what_a_wrap_said_of_it() {
+    let (app, _) = shop_waiting();
+    publish_all(&app);
+    assert!(said(&app).get("shop").is_some());
+    ok(&app, &builder(), "delete_end", json!({ "name": "shop", "note": "删" }));
+    publish_all(&app);
+    assert!(said(&app).get("shop").is_none(), "{}", said(&app));
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/index.html", "content": TEMPLATE, "note": "写" }));
+    publish_all(&app);
+    assert!(get_with(&app, "/shop/", None).await.2.starts_with("<p>2</p>"));
+}
+
+/// A page that stays as it came but would belong to another front end is held too: with the site itself and an 端
+/// both wrapped, the 端's removal alone would hand its pages to the site's front end, whose addresses are not theirs.
+#[tokio::test]
+async fn a_wrapped_page_is_not_handed_to_another_front_end_by_a_setting_alone() {
+    let (app, _) = shop_waiting();
+    wrap_as(&app, &builder(), "", &[("index.html", PAGE)]);
+    publish_all(&app);
+    ok(&app, &builder(), "delete_end", json!({ "name": "shop", "note": "删" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["setting:ends"], "note": "删" }));
+    assert!(e.contains("file:shop/") && e.contains("网站本身") && e.contains("setting:ends"), "{e}");
+    assert_eq!(status(&app, "/shop/").await, 200);
+    publish_all(&app);
+    assert_eq!(status(&app, "/shop/").await, 404);
+}

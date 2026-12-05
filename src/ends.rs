@@ -593,6 +593,12 @@ pub fn delete(conn: &Connection, actor: &Actor, name: &str, note: &str) -> Resul
     for p in &paths {
         changes::mark_deleted(conn, actor, &Target::File(p.clone()), note)?;
     }
+    // What a wrap said of it goes with it: left behind, a later 端 of this name would start as one wrapped as it came.
+    let said = changes::setting(conn, crate::site::AS_IS, true);
+    if let Some(mut all) = said.as_object().filter(|o| o.contains_key(name)).cloned() {
+        all.remove(name);
+        changes::save_draft(conn, actor, &Target::Setting(crate::site::AS_IS.into()), &Value::Object(all), note)?;
+    }
     save(conn, actor, &ends, note)?;
     Ok(json!({ "name": name, "files": paths.len(), "status": "deleting" }))
 }
