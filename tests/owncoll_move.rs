@@ -729,3 +729,26 @@ async fn its_own_database_lists_the_collections_apart_a_script_writes_their_rows
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM pragma_table_info('notes') WHERE name = 'more'"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_live_restore_whose_own_database_is_ahead_of_its_data_db_is_caught_up_and_published_again_without_a_start() {
+    let dir = dir();
+    // The backup of a moved site whose release stopped between the two commits: its data.db without the release,
+    // its own database with the records and the release's line.
+    let app = a_release_stopped(&dir, false);
+    let mut archive = std::io::Cursor::new(Vec::new());
+    cms_harness::backup::export_system(&app, &app.system("site").unwrap(), &mut archive).unwrap();
+    systems::starting(&app);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的发布'"), 1);
+    archive.set_position(0);
+    cms_harness::backup::restore_system_live(&app, "site", archive).unwrap();
+    // No start: read at once, it is all live, once, on both sides.
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.contains("|'后台一'|3|")) && here.iter().any(|l| l.contains("'新的'")) && !here.iter().any(|l| l.contains("后台二")), "{here:?}");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') = '新的'"), 1);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的发布'"), 1);
+    assert_eq!(ok(&app, &reader(), "get_site_file", json!({"path": "index.html"}))["content"], "<h1>新的</h1>");
+    assert_eq!(pending(&app), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}

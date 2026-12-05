@@ -255,6 +255,14 @@ fn note_release(data: &Connection, app: &mut dyn Driver, release: Option<&Releas
         .map_err(|e| failed(said(e)))
 }
 
+/// At start, and after a live restore put both of a system's files back (`backup`): `catch_up`, then `replay`.
+/// Refused, it is said in the server's log, and what was not published waits on the publish page.
+pub fn catch_up_and_replay(app: &crate::App, sys: &crate::System) {
+    if let Err(e) = catch_up(sys).and_then(|()| replay(app, sys)) {
+        eprintln!("{} system {}: {e}", crate::appdata::utc_now(), sys.name);
+    }
+}
+
 /// At start, after `catch_up`: this environment's last release that the system's database kept and data.db did not
 /// (a stop between the two commits) is published again, as the person who made it, while its drafts are as they
 /// were. Otherwise it is said here, and what it held besides the records waits on the publish page. Looked at once.

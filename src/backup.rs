@@ -67,6 +67,9 @@ fn write_with<W: Write + Seek>(ledger: Option<&Connection>, parts: &[Part], data
         for p in parts {
             let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
             dbs.push((db_entry(p.name), tmp.clone()));
+            // data.db first, then the system's own database: of a system whose content is there (`owncoll::moved`)
+            // the archive's own database is then as new as its data.db or newer, which the catch-up after a restore
+            // and at start puts right. The other way round, a row data.db has might never reach it.
             save_db(p.conn, &tmp)?;
             // A system's own database on a server is not a file to copy: its owner backs it up.
             if crate::appdata::file(data_dir, p.name).is_none() {
@@ -944,6 +947,12 @@ pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<Path
     for (name, _, conn) in made {
         app.add_system(Arc::new(crate::System::new(&name, app.data_dir.clone(), app.data_dir.join("systems").join(&name), conn)));
     }
+    // Readers and writers back, then each restored system as at start: what its own database has that the
+    // archive's data.db lacks, and a release stopped between its two commits, are not left for the next start.
+    drop((_closed_apps, _closed_ledger, _closed));
+    for sys in app.systems().iter().filter(|s| names.contains(&&s.name)) {
+        crate::owncoll::moved::catch_up_and_replay(app, sys);
+    }
     Ok(saved)
 }
 
@@ -973,7 +982,9 @@ pub fn restore_system_live<R: Read + Seek>(app: &crate::App, name: &str, archive
             .conn()
             .execute("INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, 'sqlite', ?3)", crate::db::params![name, title, format!("systems/{name}/data.db")])
             .map_err(|e| format!("记下系统失败：{e}"))?;
-        app.add_system(Arc::new(crate::System::new(name, app.data_dir.clone(), app.data_dir.join("systems").join(name), conn)));
+        let sys = Arc::new(crate::System::new(name, app.data_dir.clone(), app.data_dir.join("systems").join(name), conn));
+        app.add_system(sys.clone());
+        crate::owncoll::moved::catch_up_and_replay(app, &sys);
         return Ok(at);
     };
     if sys.read().path() == Some("") {
@@ -1012,5 +1023,8 @@ pub fn restore_system_live<R: Read + Seek>(app: &crate::App, name: &str, archive
     unpacked.remove();
     put_in?;
     settle(Some(&sys), &conn, &app.data_dir, &went_to)?;
+    // As `restore_live` does.
+    drop((conn, _closed_app, _closed));
+    crate::owncoll::moved::catch_up_and_replay(app, &sys);
     Ok(saved)
 }
