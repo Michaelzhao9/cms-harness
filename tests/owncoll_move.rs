@@ -1689,8 +1689,8 @@ fn a_move_whose_rows_do_not_read_back_equal_names_the_record_and_the_field() {
 }
 
 /// More changes there than a write here copies in itself (`moved::CARRY`): a visitor's save and a release are refused
-/// at once in words of their own, nothing copied; the next look (a read) has the catch-up in the background copy
-/// them all, and the writes then go through.
+/// at once in words of their own, nothing copied, and a scheduled release due meanwhile stays waiting; the next look
+/// (a read) has the catch-up in the background copy them all, and then the schedule and the writes go through.
 #[test]
 fn a_write_with_more_changes_there_than_it_carries_is_refused_at_once_and_the_background_catch_up_copies_them() {
     let dir = dir();
@@ -1709,6 +1709,12 @@ fn a_write_with_more_changes_there_than_it_carries_is_refused_at_once_and_the_ba
     ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "草稿"}, "note": "x"}));
     let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
     assert!(e.contains(moved::CATCHING_UP), "{e}");
+    // A scheduled release due meanwhile stays waiting, for the next tick.
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let due = cms_harness::schedule::create(&app.conn(), &builder(), "2000-01-01 00:00:00", None, "定时").unwrap();
+    let state = || app.conn().query_row("SELECT status FROM schedules WHERE id = ?1", [due], |r| r.get::<_, String>(0)).unwrap();
+    cms_harness::schedule::run_due(&app.ledger().read(), &app.conn()).unwrap();
+    assert_eq!(state(), "waiting");
     assert_eq!(setting(&app, "own_seen"), seen);
     assert_eq!(count(&app.conn(), outside), 0);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1717,8 +1723,9 @@ fn a_write_with_more_changes_there_than_it_carries_is_refused_at_once_and_the_ba
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(count(&app.conn(), outside), many, "the background catch-up did not copy them");
+    cms_harness::schedule::run_due(&app.ledger().read(), &app.conn()).unwrap();
+    assert_eq!(state(), "done");
     access::update(&app.conn(), "notes", one, &json!({"stars": 1}), &Submitter::Member(member), None).unwrap();
-    publish_all(&app);
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
