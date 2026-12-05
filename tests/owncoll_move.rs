@@ -912,6 +912,32 @@ fn a_write_the_server_makes_during_the_move_waits_for_it_and_is_then_on_both_sid
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A visitor's write while the command moves the content for longer than a write waits for the file (5 s): refused
+/// in plain words, as unavailable, and on neither side; sent again after the move, it is kept on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_during_a_move_longer_than_its_wait_is_refused_in_plain_words_and_kept_when_sent_again() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "visits", "title": "来访", "read": "public", "create": "public", "note": "x",
+        "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
+    publish_all(&app);
+    let held = held_move(&dir);
+    let started = std::time::Instant::now();
+    let (status, body) = post_json(&app, "/api/v1/content/visits", None, json!({"name": "搬的时候"})).await;
+    let waited = started.elapsed();
+    let_go(held);
+    assert_eq!(status.as_u16(), 503, "{body}");
+    assert!(body.to_string().contains(cms_harness::db::BUSY), "{body}");
+    assert!(waited >= std::time::Duration::from_secs(4), "refused after {waited:?}, before its wait");
+    let visits = |c: &Connection| count(c, "SELECT count(*) FROM visits");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE collection = 'visits'"), 0);
+    assert_eq!(visits(&app_db(&dir)), 0);
+    let (status, body) = post_json(&app, "/api/v1/content/visits", None, json!({"name": "搬完以后"})).await;
+    assert_eq!(status.as_u16(), 201, "{body}");
+    assert_eq!(visits(&app_db(&dir)), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A release that starts while the command moves the content waits for it, and asks whether the content is moved
 /// once it holds the write lock: its line is in the system's database, for a start to publish it again after a stop
 /// between its two commits.

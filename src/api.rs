@@ -173,7 +173,7 @@ async fn submit(Extension(Sys(sys)): Extension<Sys>, Path(c): Path<String>, peer
     match done {
         Ok(Ok(id)) => (StatusCode::CREATED, Json(json!({ "ok": true, "id": id }))).into_response(),
         Ok(Err(e)) => {
-            let status = if e.contains("太频繁") { StatusCode::TOO_MANY_REQUESTS } else if e.contains("登录") { StatusCode::UNAUTHORIZED } else if e.contains("不接受") || e.starts_with("没有可以提交") { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST };
+            let status = if e.contains(crate::db::BUSY) { StatusCode::SERVICE_UNAVAILABLE } else if e.contains("太频繁") { StatusCode::TOO_MANY_REQUESTS } else if e.contains("登录") { StatusCode::UNAUTHORIZED } else if e.contains("不接受") || e.starts_with("没有可以提交") { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST };
             error_response(status, e)
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -239,6 +239,7 @@ async fn written(
                 Refusal::Invalid => StatusCode::BAD_REQUEST,
                 Refusal::Conflict => StatusCode::CONFLICT,
                 Refusal::Busy => StatusCode::TOO_MANY_REQUESTS,
+                Refusal::Broken if e.contains(crate::db::BUSY) => StatusCode::SERVICE_UNAVAILABLE,
                 Refusal::Broken => StatusCode::INTERNAL_SERVER_ERROR,
             };
             error_response(status, e)

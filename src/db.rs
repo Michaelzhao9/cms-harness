@@ -68,11 +68,17 @@ fn refused(sql: &str, e: Error) -> Error {
     e
 }
 
+/// What a write is told when another program held the file's write lock for longer than it waits (a command moving
+/// a system's content, a backup).
+pub const BUSY: &str = "数据库正被另一个程序写着（比如正在运行的命令），等了一会儿也没轮到，这次没有写进去：请稍后再试";
+
 // Not a `From` impl: that would put a rusqlite type in the public surface.
 fn wrap(e: rusqlite::Error) -> Error {
     match &e {
         rusqlite::Error::QueryReturnedNoRows => Error::QueryReturnedNoRows,
         rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => Error::Constraint(e.to_string()),
+        // SQLite's own words kept after it, for what looks for them (`owndb::sqlite`).
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy => Error::Other(format!("{BUSY}。（{e}）")),
         _ => Error::Other(e.to_string()),
     }
 }
