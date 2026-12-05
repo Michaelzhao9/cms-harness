@@ -857,8 +857,43 @@ async fn a_file_beside_the_database_is_sent_in_parts_as_asked() {
     assert_eq!((s, h[header::CONTENT_RANGE].to_str().unwrap(), b.as_slice()), (StatusCode::PARTIAL_CONTENT, "bytes 0-1/1000", &video[..2]));
 }
 
-/// The program's export copies a file beside the database to its place a piece at a time: its peak memory, read
-/// from the process itself when it ends (not timed), stays far below the file's size, and the copy is whole.
+/// Waits for `child` (the program) and gives its exit status and its peak memory in bytes. On macOS the peak is the
+/// kernel's own figure for the child (`wait4`). On Linux that figure begins at the memory of the process that
+/// started the child: this one, with the tests' big buffers in it, whose memory the child shares until it becomes
+/// the program (128 MB files read as 549 and 680 MB there). So on Linux the program's own high-water mark is read
+/// from `/proc` while it runs, only once it is the program, and the last reading before it ends is its peak: a
+/// program that held such a file would show it for far longer than the time between two readings.
+fn ended_with_peak(child: std::process::Child) -> (i32, u64) {
+    let pid = child.id() as i32;
+    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    let mut read = None;
+    loop {
+        if cfg!(target_os = "linux") {
+            let program = std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe.file_name() == Path::new(env!("CARGO_BIN_EXE_cms-harness")).file_name());
+            let mark = std::fs::read_to_string(format!("/proc/{pid}/status")).ok().and_then(|s| {
+                s.lines().find_map(|l| l.strip_prefix("VmHWM:")).and_then(|kb| kb.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            });
+            if let (true, Some(kb)) = (program, mark) {
+                read = Some(kb * 1024);
+            }
+        }
+        match unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) } {
+            0 => std::thread::sleep(Duration::from_micros(300)),
+            ended => {
+                assert_eq!(ended, pid, "the program was waited for");
+                break;
+            }
+        }
+    }
+    let peak = match cfg!(target_os = "linux") {
+        true => read.expect("the program's memory was read at least once while it ran"),
+        false => usage.ru_maxrss as u64,
+    };
+    (status, peak)
+}
+
+/// The program's export copies a file beside the database to its place a piece at a time: its peak memory
+/// (`ended_with_peak`, not timed) stays far below the file's size, and the copy is whole.
 #[test]
 fn the_program_exports_a_big_file_without_holding_it_in_memory() {
     let data = std::env::temp_dir().join(format!("hc-export-held-{:016x}", rand::random::<u64>()));
@@ -875,12 +910,8 @@ fn the_program_exports_a_big_file_without_holding_it_in_memory() {
     db.execute("INSERT INTO site_files(path, published) VALUES ('film.mp4', ?1)", [json!({ "blob": hash, "size": film.len() }).to_string()]).unwrap();
     drop(db);
     let out = data.join("out");
-    #[allow(clippy::zombie_processes)] // reaped by `wait4` below, which gives its figures
     let child = std::process::Command::new(program).arg("export").arg(&out).env("HC_DATA", &data).stdout(std::process::Stdio::null()).spawn().unwrap();
-    // The child's own figures, waited for here and not through `Child::wait`.
-    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
-    assert_eq!(unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) }, child.id() as i32);
-    let peak = if cfg!(target_os = "macos") { usage.ru_maxrss as u64 } else { usage.ru_maxrss as u64 * 1024 };
+    let (status, peak) = ended_with_peak(child);
     println!("export of a {} MB file: peak memory {} MB", film.len() >> 20, peak >> 20);
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status}");
     assert!(std::fs::read(out.join("film.mp4")).unwrap() == film, "the copy is whole");
@@ -1555,11 +1586,8 @@ fn the_program_takes_out_a_big_held_back_file_without_holding_it_in_memory() {
     db.execute("INSERT OR REPLACE INTO options(key, published) VALUES (?1, ?2)", [cms_harness::site::HOLDS, &json!({ "data.db": { "id": 1 } }).to_string()]).unwrap();
     drop(db);
     let out = data.join("out");
-    #[allow(clippy::zombie_processes)] // reaped by `wait4` below, which gives its figures
     let child = std::process::Command::new(program).args(["take-out", "site"]).arg(&out).env("HC_DATA", &data).stdout(std::process::Stdio::null()).spawn().unwrap();
-    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
-    assert_eq!(unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) }, child.id() as i32);
-    let peak = if cfg!(target_os = "macos") { usage.ru_maxrss as u64 } else { usage.ru_maxrss as u64 * 1024 };
+    let (status, peak) = ended_with_peak(child);
     println!("take-out of a {} MB held-back file: peak memory {} MB", dump.len() >> 20, peak >> 20);
     let (copy, inside) = (std::fs::read(out.join("held-back/data.db")).ok(), out.join("site/data.db").exists());
     // An export, which copies what visitors get a piece at a time too, has nothing of it.

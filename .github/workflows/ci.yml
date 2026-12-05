@@ -18,7 +18,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      # Every test program runs even after one fails: a run says all that is wrong, not the first of it.
+      - run: cargo test --locked --no-fail-fast
       # The rule behind going back a version: the last release still reads a database this version set up.
       - name: The last release reads this version's database
         env:
