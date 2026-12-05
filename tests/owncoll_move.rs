@@ -836,6 +836,48 @@ async fn the_command_moves_the_content_beside_a_live_server_and_the_servers_next
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A transaction on data.db begun before `move-content` and still open while it runs cannot write past the move,
+/// whatever it was told inside about whether the content is moved:
+/// - The server's writer begins every transaction with the file's write lock (`BEGIN IMMEDIATE`,
+///   `Connection::wait_for_writers`), and the command takes that lock before it reads anything there
+///   (`owncoll::moved::fill`). So the command waits for the transaction to end: one that is still open when the
+///   command ends cannot happen. What it wrote is committed before the command reads, and is moved with the rest.
+/// - A transaction that has only read (`BEGIN DEFERRED`) holds an older view of the file once the command has
+///   committed: SQLite refuses its first write (`SQLITE_BUSY_SNAPSHOT`), and it is still told "not moved".
+#[test]
+fn a_transaction_open_before_the_command_moves_the_content_does_not_write_past_it() {
+    let dir = dir();
+    let (app, member) = site(&dir);
+    let view = Connection::open(dir.join("systems/site/data.db")).unwrap();
+    view.execute_batch("BEGIN DEFERRED").unwrap();
+    assert!(!moved::is_moved(&view).unwrap());
+    let writer = app.conn();
+    let tx = writer.unchecked_transaction().unwrap();
+    assert!(!moved::is_moved(&tx).unwrap());
+    let mut command = move_command(&dir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    // Long enough for the command to try the move on a copy and come to data.db's write lock (it waits 5 s).
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    access::submit(&tx, "notes", &json!({"title": "事务里的", "stars": 3}), &Submitter::Member(member)).unwrap();
+    assert!(!moved::is_moved(&tx).unwrap(), "the command moved the content under an open write transaction");
+    assert!(command.try_wait().unwrap().is_none(), "the command ended while a write transaction it needs the lock of was open");
+    tx.commit().unwrap();
+    drop(writer);
+    let out = command.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(moved::is_moved(&app.conn()).unwrap());
+    let there: Vec<String> = app_db(&dir).prepare("SELECT title FROM notes").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(there.contains(&"事务里的".to_string()), "{there:?}");
+    // The view still reads the file as it was, and cannot write there.
+    assert!(!moved::is_moved(&view).unwrap());
+    let refused = view.execute("INSERT INTO site_settings(key, value) VALUES ('after_the_move', 'x')", []);
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("locked")), "{refused:?}");
+    view.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM site_settings WHERE key = 'after_the_move'"), 0);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `cms-harness move-content site` as another process, the environment's variables of a server left out.
 fn move_command(dir: &Path) -> std::process::Command {
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cms-harness"));
