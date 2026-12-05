@@ -540,6 +540,27 @@ pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usiz
     out
 }
 
+/// What a live `annotate` reads of the hand edits `doc`, as one number for each file that has any: which of its
+/// elements have edits, and the fingerprint each one follows (`resolve`). Two documents that give a file the same
+/// number mark it the same, whatever else differs in them (the looks themselves reach a page as a stylesheet, not
+/// through its template); so a page drawn under one draws the same under the other (`site::counters`).
+pub fn marks(doc: &Value) -> HashMap<String, i64> {
+    use std::hash::{Hash, Hasher};
+    let mut files: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for (key, el) in doc["els"].as_object().into_iter().flatten() {
+        if let Some((path, _)) = parse_key(key) {
+            files.entry(path).or_default().push((key, el["fp"].as_str().unwrap_or_default()));
+        }
+    }
+    let number = |mut els: Vec<(&str, &str)>| {
+        els.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        els.hash(&mut h);
+        h.finish() as i64
+    };
+    files.into_iter().map(|(path, els)| (path.to_string(), number(els))).collect()
+}
+
 /// A site template as a render loads it: in preview every drawn element names its source (`data-hc-src`); in
 /// both modes an element with hand edits carries its id (`data-hc`). With `mark` (the number of the pending
 /// change that the hand edits are, and the edits that are live), an element whose edits wait to be published is
