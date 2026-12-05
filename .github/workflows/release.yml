@@ -86,9 +86,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The four platforms' archives by name: the Docker job keeps a build record among the run's artifacts when it
+      # ends first, and that one is no archive (taking all of them stopped the 0.6.2 release here).
       - uses: actions/download-artifact@v4
         with:
           path: archives
+          pattern: "*-*64"
           merge-multiple: true
       # The program in an upgrade package is the one in the download for people, byte for byte.
       - name: Sign the notes and make the upgrade packages
@@ -126,8 +129,14 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" "${files[@]}" --generate-notes --verify-tag
           fi
-          # The address the program reads, without signing in.
-          curl -sS --fail -L --retry 5 --retry-delay 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" | cmp - dist/latest.json
+          # The address the program reads, without signing in. For some seconds after a release is made GitHub
+          # still answers there with the one before it (0.6.2 was published and this step failed on that): asked
+          # again for two minutes.
+          for try in $(seq 1 12); do
+            if curl -sS --fail -L --retry 5 --retry-delay 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" | cmp -s - dist/latest.json; then exit 0; fi
+            sleep 10
+          done
+          echo "::error::releases/latest/download/latest.json is still not this release's notes"; exit 1
   docker:
     needs: check
     runs-on: ubuntu-latest
@@ -143,6 +152,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           push: true
