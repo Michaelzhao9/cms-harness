@@ -2066,3 +2066,51 @@ fn a_record_made_here_past_the_top_id_takes_another_programs_change() {
     assert!(here.iter().any(|l| l.starts_with(&format!("{past}|'过顶'|3|"))), "{here:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The data folder a released 0.6.2 left after moving system `site`'s content (`moved_by_0_6_2`).
+fn fixture_0_6_2() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/moved-0.6.2")
+}
+
+/// How the fixture was made, once, at e24143a, whose src/ is v0.6.2's byte for byte (`git diff v0.6.2 e24143a --
+/// src` is empty): system `site` as `site` makes it, moved, a release written there, a row another program changed
+/// that is held back, and a row it added after that, which the folder has not looked at. Run later, it makes that
+/// later program's folder, not 0.6.2's: kept to say how it was made, not to be run again.
+#[test]
+#[ignore]
+fn make_the_0_6_2_fixture() {
+    let dir = dir();
+    {
+        let (app, _) = site(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        let sys = app.system("site").unwrap();
+        moved::move_in(&sys).unwrap();
+        ok(&app, &builder(), "update_record", json!({"id": id_of(&app, "后台一"), "data": {"stars": 3}, "note": "x"}));
+        publish_all(&app);
+        app_db(&dir).execute("UPDATE notes SET tags = '[\"丙\"]' WHERE title = '后台二'", []).unwrap();
+        moved::catch_up(&sys).unwrap();
+        assert_eq!(held_ids(&app), [id_of(&app, "后台二")]);
+        app_db(&dir).execute("INSERT INTO notes(title, stars) VALUES ('外面的', 2)", []).unwrap();
+        app.conn().checkpoint().unwrap();
+        app.ledger().conn().checkpoint().unwrap();
+    }
+    let to = fixture_0_6_2();
+    let _ = std::fs::remove_dir_all(&to);
+    copy_folder(&dir, &to);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file under `from` to the same place under `to`; none may be a write-ahead log, which a copy would not keep
+/// with its database.
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().to_string();
+        assert!(!name.ends_with("-wal") && !name.ends_with("-shm"), "{} has a write-ahead log left", from.display());
+        match e.file_type().unwrap().is_dir() {
+            true => copy_folder(&e.path(), &to.join(&name)),
+            false => drop(std::fs::copy(e.path(), to.join(&name)).unwrap()),
+        }
+    }
+}
