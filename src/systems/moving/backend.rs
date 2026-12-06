@@ -178,7 +178,7 @@ pub type Each<'a> = dyn FnMut(&[Cell], Vec<Cell>) -> Result<(), String> + 'a;
 
 /// The cells `select` (a list of columns) gives of each row of `table` in `c` where `cond` holds (its arguments
 /// `args`, `?1` on), in the order of the table's `key`, to `each` with the key's cells: a piece at a time, `MOST`
-/// rows at most and about `AIM` bytes, so the table is never in memory whole.
+/// rows at most and no more than `AIM` bytes and one row, so the table is never in memory whole.
 pub fn each_row(c: &Connection, table: &str, select: &str, cond: &str, args: &[Cell], each: &mut Each) -> Result<(), String> {
     let key = key(c, table)?;
     let k = key.cols.iter().map(|n| if key.rowid || ["rowid", "_rowid_", "oid"].contains(&n.as_str()) { n.clone() } else { quote(n) }).collect::<Vec<_>>().join(", ");
@@ -200,24 +200,53 @@ pub fn each_row(c: &Connection, table: &str, select: &str, cond: &str, args: &[C
             }
         };
         a.push(Cell::Integer(piece as i64));
-        let rows: Vec<Vec<Cell>> = st.query_map(a, |r| (0..width).map(|i| r.get_ref(i).cloned()).collect()).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
-        let got = rows.len();
+        // Rows past `AIM` bytes are passed over, not kept: the next piece begins with them.
         let mut bytes = 0;
+        let rows: Vec<Vec<Cell>> = st
+            .query_map(a, |r| {
+                if bytes >= AIM {
+                    return Ok(None);
+                }
+                let row: Vec<Cell> = (0..width).map(|i| r.get_ref(i).cloned()).collect::<Result<_, _>>()?;
+                bytes += size(&row);
+                Ok(Some(row))
+            })
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)?
+            .into_iter()
+            .flatten()
+            .collect();
+        let (got, cut) = (rows.len(), bytes >= AIM);
+        #[cfg(test)]
+        HELD.with(|h| h.set(h.get().max(bytes)));
         for mut row in rows {
-            bytes += row.iter().map(|v| match v {
-                Cell::Text(s) => s.len(),
-                Cell::Blob(b) => b.len(),
-                _ => 8,
-            }).sum::<usize>();
             let cells = row.split_off(key.cols.len());
             each(&row, cells)?;
             last = Some(row);
         }
-        if got < piece {
+        if got < piece && !cut {
             return Ok(());
         }
         piece = (AIM.saturating_mul(got) / bytes.max(1)).clamp(1, MOST);
     }
+}
+
+/// About how many bytes `row` holds.
+fn size(row: &[Cell]) -> usize {
+    row.iter()
+        .map(|v| match v {
+            Cell::Text(s) => s.len(),
+            Cell::Blob(b) => b.len(),
+            _ => 8,
+        })
+        .sum()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most bytes a piece of `each_row` held, in this thread.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The rows of table `name` in `from`, into the same table in `to`, by the columns `to` has (not the generated ones),
@@ -297,4 +326,64 @@ pub fn drop_same(c: &Connection, c_content: &[String], other: &Connection, other
         c.execute("DELETE FROM _hc_history WHERE id BETWEEN ?1 AND ?2", [*r.start(), *r.end()]).map_err(db)?;
     }
     Ok(Ok(same.into_iter().map(|o| o.name).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tables(c: &Connection, sql: &str) -> Vec<Vec<Cell>> {
+        lines(c, sql).unwrap()
+    }
+
+    /// Tables read in pieces across the boundaries of their pieces: a table without rowid keyed by two columns,
+    /// the first the same for long runs of rows, and a table whose rowids have gaps; every row comes over, in order,
+    /// rowids kept where no `INTEGER PRIMARY KEY` stands for them.
+    #[test]
+    fn tables_go_whole_across_the_pieces_they_are_read_in() {
+        let (from, to) = (Connection::open_in_memory().unwrap(), Connection::open_in_memory().unwrap());
+        for c in [&from, &to] {
+            crate::appdata::sqlite_record_table(c).unwrap();
+        }
+        from.execute_batch(
+            "CREATE TABLE pairs(shelf TEXT, slot INTEGER, what TEXT, PRIMARY KEY (shelf, slot)) WITHOUT ROWID;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000)
+             INSERT INTO pairs SELECT 'shelf ' || (i / 1000), i % 1000, 'x' || i FROM n;
+             CREATE TABLE notes(label TEXT PRIMARY KEY, body TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000)
+             INSERT INTO notes(rowid, label, body) SELECT i * 3, 'l' || i, printf('%.*c', i % 50, 'y') FROM n;
+             DELETE FROM notes WHERE rowid % 7 = 0;",
+        )
+        .unwrap();
+        let objects = objects(&from, &[]).unwrap();
+        copy(&to, &from, &objects).unwrap();
+        for sql in ["SELECT * FROM pairs ORDER BY shelf, slot", "SELECT rowid, * FROM notes ORDER BY rowid"] {
+            let (a, b) = (tables(&from, sql), tables(&to, sql));
+            assert!(a.len() > 7000, "{sql}");
+            assert!(a == b, "{sql}: {} rows here, {} there", a.len(), b.len());
+        }
+    }
+
+    /// Rows that grow from a few bytes to a megabyte each: a piece holds about `AIM` bytes and one row more, not
+    /// as many big rows as small ones came before them.
+    #[test]
+    fn a_piece_of_large_rows_after_small_ones_holds_about_its_bytes() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE files(id INTEGER PRIMARY KEY, body BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+             INSERT INTO files SELECT i, CASE WHEN i <= 250 THEN x'00' ELSE zeroblob(1048576) END FROM n;",
+        )
+        .unwrap();
+        HELD.with(|h| h.set(0));
+        let mut ids = vec![];
+        each_row(&c, "files", "body", "1", &[], &mut |k, _| {
+            ids.push(k[0].clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, (1..=300).map(Cell::Integer).collect::<Vec<_>>());
+        let held = HELD.with(|h| h.get());
+        assert!(held <= AIM + (1 << 20), "a piece held {held} bytes");
+    }
 }

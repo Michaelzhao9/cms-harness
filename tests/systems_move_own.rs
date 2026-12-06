@@ -773,7 +773,8 @@ async fn a_whole_back_end_moved_as_a_file_and_stopped_is_whole_in_one_system_aft
 }
 
 /// The same for a back end copied into a system that keeps its content in its own database, from one that does too
-/// and from one that does not: undone before the target's data.db committed, finished after.
+/// and from one that does not: undone before the target's data.db committed, finished after; its full-text indexes
+/// (fts5) with it, whole in one system.
 #[tokio::test]
 async fn a_whole_back_end_moved_between_systems_whose_content_is_in_their_own_databases_and_stopped_is_whole_in_one_system_after_the_next_start() {
     let stops = [("end_target", false), ("end_between", true), ("end_source", true)];
@@ -788,15 +789,21 @@ async fn a_whole_back_end_moved_between_systems_whose_content_is_in_their_own_da
                 moved::move_in(&app.system("shop").unwrap()).unwrap();
             }
             staff_content(&app);
+            ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "_server/migrations/002-find.sql", "content": FTS, "note": "x"}));
+            ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
         }
         let before = state(&open(&dir), &dir);
         let theirs = back_end(&dir, "shop");
+        let found_there = found(&dir, "shop");
+        assert!(found_there.contains(&"words 101".to_string()), "{found_there:?}");
         stopped_moving(&dir, at, json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
         let app = open(&dir);
         systems::starting(&app);
         assert!(marks(&app).is_empty(), "{at} {shop_moved}");
         if !done {
             assert_eq!(state(&app, &dir), before, "{at} {shop_moved}");
+            assert_eq!(found(&dir, "shop"), found_there, "{at} {shop_moved}");
+            assert_eq!(found(&dir, "staff"), Vec::<String>::new(), "{at} {shop_moved}");
             let _ = std::fs::remove_dir_all(dir);
             continue;
         }
@@ -804,6 +811,8 @@ async fn a_whole_back_end_moved_between_systems_whose_content_is_in_their_own_da
         assert!(ends_of(&app, "shop").is_empty(), "{at} {shop_moved}");
         assert_eq!(back_end(&dir, "staff"), theirs, "{at} {shop_moved}");
         assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{at} {shop_moved}");
+        assert_eq!(found(&dir, "staff"), found_there, "{at} {shop_moved}");
+        assert_eq!(found(&dir, "shop"), Vec::<String>::new(), "{at} {shop_moved}");
         assert_eq!(count(&app_db(&dir, "shop"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'items'"), 0, "{at} {shop_moved}");
         assert_eq!(rows(&dir, "staff", "items"), live(&app, "staff", "items"), "{at} {shop_moved}");
         both_write(&app, &dir, "staff", "items");
