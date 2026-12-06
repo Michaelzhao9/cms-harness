@@ -2178,6 +2178,33 @@ fn kept_def(dir: &Path, name: &str) -> Option<cms_harness::schema::CollectionDef
 
 const LOG_TRIGGERS: [&str; 4] = ["in", "out", "up", "v"];
 
+/// Table `name` there as SQLite has it: each column (name, type, not null, default, key), in no order (one made
+/// again goes last), and each index and trigger of the harness's with its SQL.
+fn shape(dir: &Path, name: &str) -> (Vec<String>, Vec<String>) {
+    let c = app_db(dir);
+    let read = |sql: &str| c.prepare(sql).unwrap().query_map([name], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let mut cols = read("SELECT concat_ws('|', name, type, \"notnull\", quote(dflt_value), pk) FROM pragma_table_info(?1)");
+    cols.sort();
+    let objects = read("SELECT concat_ws('|', type, name, sql) FROM sqlite_master WHERE tbl_name = ?1 AND (substr(name, 1, 4) = '_hc_' OR substr(name, 1, 3) = 'hc:') ORDER BY name");
+    (cols, objects)
+}
+
+/// `shape` of collection `name`'s table as a move (`move-content`) makes it for its live definition here, on a site
+/// of its own: made whole by the move, not changed by a release.
+fn shape_made_new(app: &Shared, name: &str) -> (Vec<String>, Vec<String>) {
+    let def = live_def(app, name);
+    let other = dir();
+    let fresh = open(&other);
+    ok(&fresh, &builder(), "create_collection", json!({"name": name, "title": def.title, "note": "x", "fields": def.fields, "indexes": def.indexes}));
+    publish_all(&fresh);
+    moved::move_in(&fresh.system("site").unwrap()).unwrap();
+    let made = live_def(&fresh, name);
+    assert_eq!((made.fields, made.indexes), (def.fields, def.indexes));
+    let out = shape(&other, name);
+    let _ = std::fs::remove_dir_all(&other);
+    out
+}
+
 #[test]
 fn a_folder_whose_content_the_released_0_6_2_moved_works_with_no_command_and_its_definitions_publish() {
     let dir = dir();
@@ -2288,6 +2315,7 @@ fn an_index_changed_on_a_moved_system_changes_its_table_there_and_nothing_else()
     ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "change_fields": [{"name": "stars", "index": true}], "indexes": [["done", "stars"]]}));
     publish_all(&app);
     assert_eq!(on_table(&dir, "index", "notes"), ["hc:notes:done+stars", "hc:notes:stars", "hc:notes:title"]);
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
     assert_eq!(kept_def(&dir, "notes"), Some(live_def(&app, "notes")));
     assert_eq!(alike(&app, &dir, "notes", &[]), before);
     assert_eq!(count(&app_db(&dir), "SELECT coalesce(max(n), 0) FROM _hc_changes"), log, "the release wrote lines in the log");
@@ -2311,12 +2339,14 @@ fn fields_added_taken_away_renamed_and_brought_back_on_a_moved_system_change_its
     assert_eq!(here, there);
     assert_eq!(here.len(), 3, "{here:?}");
     assert!(here.iter().all(|l| l.contains("|'好'|")), "{here:?}");
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
     // A field taken away keeps its values in the harness, as anywhere: brought back, it has them on both sides.
     ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "stars", "title": "评分", "type": "number"}]}));
     publish_all(&app);
     let (here, there) = alike(&app, &dir, "notes", &[]);
     assert_eq!(here, there);
     assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE id = {one} AND stars = 5")), 1, "{there:?}");
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
     // The table's triggers know the new fields: another program's change of one is copied in, its version raised.
     let version = count(&app.conn(), &format!("SELECT version FROM records WHERE id = {one}"));
     app_db(&dir).execute("UPDATE notes SET mood = '坏' WHERE id = ?1", [one]).unwrap();
@@ -2397,6 +2427,7 @@ fn a_retyped_field_converts_each_value_once_also_when_the_release_stopped_betwee
     let (app, one, two, _) = memo_site(&dir);
     publish_all(&app);
     assert_eq!(memos(&app, &dir, &[one, two]), once());
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
     let (here, there) = alike(&app, &dir, "notes", &[]);
     assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2427,6 +2458,37 @@ fn a_retyped_field_converts_each_value_once_also_when_the_release_stopped_betwee
     assert_eq!(columns_there(&dir, "notes"), columns_of(&live_def(&app, "notes")));
     let (here, there) = alike(&app, &dir, "notes", &[]);
     assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_field_made_unique_and_not_retyped_or_given_other_rules_on_a_moved_system_leaves_its_table_as_one_made_new() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let changes = [
+        // The only unique field made not unique: its index and the two triggers that keep room for it go.
+        json!({"change_fields": [{"name": "title", "unique": false}]}),
+        // Two made unique.
+        json!({"change_fields": [{"name": "title", "unique": true}, {"name": "stars", "unique": true}]}),
+        // One of two made not unique, and rules that are not the column's: required, a default, options, a title.
+        json!({"change_fields": [{"name": "stars", "unique": false, "required": true, "title": "星"}, {"name": "done", "default": true}, {"name": "tags", "options": ["甲", "乙", "丙"]}]}),
+        // A number made text: its column there made again (SQLite changes no column's type), each value kept.
+        json!({"change_fields": [{"name": "stars", "type": "text"}]}),
+    ];
+    for change in changes {
+        let mut args = change.clone();
+        args["name"] = json!("notes");
+        args["note"] = json!("x");
+        ok(&app, &builder(), "update_collection", args);
+        publish_all(&app);
+        assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"), "{change}");
+        assert_eq!(kept_def(&dir, "notes"), Some(live_def(&app, "notes")));
+        let (here, there) = alike(&app, &dir, "notes", &[]);
+        assert_eq!(here, there, "{change}");
+        assert_eq!(here.len(), 3);
+    }
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE typeof(stars) = 'text'"), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2505,6 +2567,38 @@ fn a_collection_deleted_on_a_moved_system_keeps_its_table_there_and_comes_back_w
     // And moved back, all of it.
     moved::move_out(&sys).unwrap();
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE collection = 'posts' AND published IS NOT NULL"), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_collection_deleted_then_restored_with_other_fields_on_a_moved_system_ends_alike_on_both_sides() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let fields = json!([{"name": "name", "title": "名字", "type": "text"}, {"name": "n", "title": "数", "type": "number"}]);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": fields}));
+    ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "甲", "n": 1}, "note": "x"}));
+    publish_all(&app);
+    ok(&app, &builder(), "delete_collection", json!({"name": "posts", "confirm": 1, "note": "x"}));
+    publish_all(&app);
+    // Written there while it was deleted.
+    app_db(&dir).execute("INSERT INTO posts(name, n) VALUES ('外面的', 2)", []).unwrap();
+    moved::catch_up(&sys).unwrap();
+    // Its name is not free, as with the content in data.db: it is restored, then changed.
+    let e = err(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "note": "x", "fields": fields}));
+    assert!(e.contains("已删除"), "{e}");
+    let v = ok(&app, &reader(), "list_versions", json!({"target": "collection:posts"}));
+    ok(&app, &builder(), "restore_version", json!({"target": "collection:posts", "version_id": v[1]["id"], "note": "恢复"}));
+    publish_all(&app);
+    ok(&app, &builder(), "update_collection", json!({"name": "posts", "note": "x", "remove_fields": ["n"], "confirm": 2, "add_fields": [{"name": "code", "title": "编号", "type": "text", "unique": true}]}));
+    ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "乙", "code": "b"}, "note": "x"}));
+    publish_all(&app);
+    assert_eq!(kept_def(&dir, "posts"), Some(live_def(&app, "posts")));
+    assert_eq!(shape(&dir, "posts"), shape_made_new(&app, "posts"));
+    let (here, there) = alike(&app, &dir, "posts", &[]);
+    assert_eq!(here, there);
+    assert_eq!(here.len(), 3, "{here:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
