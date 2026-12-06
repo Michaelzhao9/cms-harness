@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub mod ends;
+
 /// data.db's `site_settings`: the system whose content lives in its own database, while it does.
 const HOME: &str = "content_home";
 /// The last change of the system's `_hc_changes` data.db has.

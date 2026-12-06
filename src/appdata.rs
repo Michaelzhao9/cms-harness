@@ -311,14 +311,29 @@ impl Drop for Draft {
 /// Whether system `name`'s own data has tables of its own (beyond the migrations' record). One on a server is
 /// not looked at, and says so.
 pub fn has_tables(home: &Path, name: &str) -> Result<bool, String> {
+    has_own_tables(home, name, false)
+}
+
+/// `has_tables`, for a system whose content is in its own database (`content`: `owncoll::moved::is_moved`) without
+/// that content: its collections' tables (those `_collections` names) and `_collections` are the harness's, and go
+/// wherever the collections go (`systems::moving`).
+pub fn has_own_tables(home: &Path, name: &str, content: bool) -> Result<bool, String> {
     let Some(from) = file(home, name) else {
         return Err(not_here(name, "它不能跟着搬到别的系统"));
     };
     if !from.exists() {
         return Ok(false);
     }
-    let tables = Connection::open(&from).and_then(|c| c.tables()).map_err(|e| format!("打不开系统 {name} 自己的数据：{}", unopened(e, &from)))?;
-    Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_")))
+    let read = |c: &Connection| -> crate::db::Result<(Vec<String>, Vec<String>)> {
+        let tables = c.tables()?;
+        let content = match content && tables.iter().any(|t| t == "_collections") {
+            true => c.prepare("SELECT name FROM _collections")?.query_map([], |r| r.get(0))?.collect::<crate::db::Result<_>>()?,
+            false => vec![],
+        };
+        Ok((tables, content))
+    };
+    let (tables, collections) = Connection::open(&from).and_then(|c| read(&c)).map_err(|e| format!("打不开系统 {name} 自己的数据：{}", unopened(e, &from)))?;
+    Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_") && !(content && (t == "_collections" || collections.contains(t)))))
 }
 
 /// Moves an `app.db` that no connection has open from `from` to `to`, with its log if one was left; whatever log was

@@ -807,6 +807,9 @@ fn next_look(now: std::time::Instant, next: std::time::Duration, asked: Option<s
 }
 
 pub fn starting(app: &App) {
+    // A move of an 端 that stopped between its commits, put right before any system catches up with its own
+    // database: its catch-up would take a table left there for a collection of its own.
+    moving::settle_moves(app);
     for sys in app.systems() {
         crate::appdata::sweep(&sys.home, &sys.name);
         // Content in the system's own database: what it has that data.db lacks (a stop between the two commits,

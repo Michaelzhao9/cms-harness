@@ -72,20 +72,7 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
     Ok(moved)
 }
 
-/// Refused when `sys`'s content is in its own database, read on `conn`, one of `sys`'s connections.
-fn not_moved(conn: &Connection, sys: &System) -> Result<(), String> {
-    match crate::owncoll::moved::is_moved(conn)? {
-        true => Err(format!("没有挪：系统“{0}”的内容在它自己的数据库里，挪端会让两边对不上。先用 cms-harness move-content {0} --back 搬回 harness，挪完再搬过去。两个系统都和之前一样。", sys.name)),
-        false => Ok(()),
-    }
-}
-
 fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_target: bool) -> Result<Value, String> {
-    // Content kept in a system's own database (`owncoll::moved`) does not go with an 端 yet: its records would be
-    // in one system's data.db and the other's tables.
-    for s in [from, target] {
-        not_moved(&s.read(), s)?;
-    }
     // Refused on what is there now, before a backup is taken for nothing.
     let early = plan(from, target, &from.read(), &target.read(), end)?;
     let backed_up = |s: &System| crate::backup::save_system(app, s).map_err(|e| format!("没有挪：挪之前要先备份系统“{}”，这份备份没有写成（{e}）。两个系统都和之前一样。", s.name));
@@ -119,7 +106,12 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
         crate::appdata::relocate(&own, &theirs).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"))?;
     }
     let copied = copy_uploads(from, target, &s, &plan, &early);
-    let done = copied.as_ref().map_err(String::clone).and_then(|_| carry(&s, &t, from, target, &plan));
+    // A move that changes a system's own database commits there too: marked first, in the ledger (after the
+    // systems' writers, as everywhere), so that a stop between its commits is put right (`settle_moves`).
+    let marked = plan.own() && copied.is_ok();
+    // Whether a commit was made: refused before, nothing is left to put right.
+    let begun = std::cell::Cell::new(false);
+    let done = copied.as_ref().map_err(String::clone).and_then(|_| if marked { mark(app, &plan, from, target) } else { Ok(()) }).and_then(|()| carry(&s, &t, from, target, &plan, &begun));
     let Ok(counts) = done else {
         for f in copied.iter().flatten() {
             let _ = std::fs::remove_file(f);
@@ -129,8 +121,18 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
                 eprintln!("系统“{}”自己的数据没能挪回去，在 {}：{e}", from.name, theirs.display());
             }
         }
+        drop(closed);
+        drop((s, t));
+        match (marked, begun.get()) {
+            (true, true) => settle_one(app, &plan.end),
+            (true, false) => unmark(app, &plan.end),
+            _ => {}
+        }
         return Err(format!("没有挪：{}。两个系统都和之前一样。", done.err().unwrap_or_default()));
     };
+    if marked {
+        unmark(app, &plan.end);
+    }
     let copied = copied.unwrap_or_default();
     drop(closed);
     drop((s, t));
@@ -166,6 +168,17 @@ struct Plan {
     views: Vec<String>,
     /// Members' files (names) of its accounts.
     member_files: Vec<String>,
+    /// Whether each system keeps its content in its own database (`owncoll::moved`): the one it leaves, the one it
+    /// goes to.
+    s_moved: bool,
+    t_moved: bool,
+}
+
+impl Plan {
+    /// Whether the move changes a system's own database: collections go, from or into one that keeps them there.
+    fn own(&self) -> bool {
+        !self.collections.is_empty() && (self.s_moved || self.t_moved)
+    }
 }
 
 fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &str) -> Result<Plan, String> {
@@ -190,14 +203,22 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
         return Err(format!("要去的系统里已经有叫“{end}”的端了。"));
     }
     // The own data is the whole system's: it goes whole with the system's only front end, or the move is refused.
-    let app = crate::appdata::has_tables(&from.home, &from.name)?;
+    // Content kept there (`owncoll::moved`) is not the system's own: its collections go where they go.
+    let (s_moved, t_moved) = (crate::owncoll::moved::is_moved(s)?, crate::owncoll::moved::is_moved(t)?);
+    let app = crate::appdata::has_own_tables(&from.home, &from.name, s_moved)?;
     if app {
         let only = from.name != SITE && entries.iter().all(|e| e.name == end);
         if !only {
             return Err(format!("系统“{}”有自己的数据（app.db 里的表），那是整个系统的，拆不开：只有系统里唯一的端才能挪走，并且带着它和后端（_server/）一起走。", from.name));
         }
+        if t_moved {
+            return Err(format!("要去的系统“{}”的内容在它自己的数据库（app.db）里，系统“{}”的后端要带着它自己的 app.db 整个过去，两份合不到一起：挪进一个新系统（new_title 写它的标题）。", target.name, from.name));
+        }
         if crate::appdata::has_tables(&target.home, &target.name)? {
             return Err(format!("要去的系统“{}”也有自己的数据（app.db 里的表），两份合不到一起：挪进一个新系统（new_title 写它的标题）。", target.name));
+        }
+        if s_moved {
+            return Err(format!("系统“{}”的内容在它自己的数据库里，后端要整个跟着端“{end}”走：这样挪还没有做。", from.name));
         }
     }
     let mut folders = vec![format!("{}/%", end.replace('_', "\\_"))];
@@ -286,7 +307,7 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
         return Err(format!("要去的系统里已经有叫“{n}”的定时任务了：先改掉一边的名字再挪。"));
     }
     let member_files = column(s, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(end.into())])?;
-    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, member_files })
+    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, member_files, s_moved, t_moved })
 }
 
 /// Whether a function's address goes with 端 `end`: in its folder, or in `_server/` when the back end goes too.
@@ -351,16 +372,53 @@ struct Counts {
 
 /// The rows of a move, written into `t` and taken out of `s`, each in one transaction: `t` is committed first,
 /// then `s`. Any failure before leaves both as they were.
+///
+/// Where a system keeps its content in its own database (`owncoll::moved`), that database is held for writing too,
+/// caught up into data.db's transaction first: the collections that go become tables of the target's
+/// (`own::take_in`) and leave the source's (`own::let_go`). Four commits then: the target's own database, its
+/// data.db, the source's data.db, the source's own database. A stop between the first two leaves tables in the
+/// target's database whose collections its data.db does not have, and one between the last two tables in the
+/// source's that its data.db no longer has: never a collection without its table. The next start takes those
+/// tables away (`settle_moves`).
 // ponytail: `s` failing to commit after `t` did (a full disk at that instant) leaves the 端 in both; the backups
-// taken first hold both as they were. Write a mark in the ledger and finish it at start if that is ever seen.
-fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &Plan) -> Result<Counts, String> {
+// taken first hold both as they were, and the next start says so (`settle_one`).
+fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &Plan, begun: &std::cell::Cell<bool>) -> Result<Counts, String> {
+    use crate::owncoll::moved::ends as own;
     let (old, new) = (from.upload_url(), target.upload_url());
     let ts = t.unchecked_transaction().map_err(db)?;
     let ss = s.unchecked_transaction().map_err(db)?;
     // Asked again with both write locks held: the command moves content holding data.db's from its first read to
-    // the end (`owncoll::moved::fill`), so it cannot have moved either since the question before the backups.
-    not_moved(&ss, from)?;
-    not_moved(&ts, target)?;
+    // the end (`owncoll::moved::fill`), so it cannot have moved either since this.
+    if (crate::owncoll::moved::is_moved(&ss)?, crate::owncoll::moved::is_moved(&ts)?) != (plan.s_moved, plan.t_moved) {
+        return Err("一个系统的内容刚刚搬进或者搬出了它自己的数据库，再挪一次".into());
+    }
+    // The systems' own databases, in the order the writers are taken (`carry_over`).
+    let first = |sys: &System| (sys.name != SITE, sys.name.clone());
+    let opened = |data: &Connection, moved: bool| if moved && plan.own() { own::opened(data) } else { Ok(None) };
+    let (mut s_app, mut t_app) = match first(from) < first(target) {
+        true => {
+            let s_app = opened(&ss, plan.s_moved)?;
+            (s_app, opened(&ts, plan.t_moved)?)
+        }
+        false => {
+            let t_app = opened(&ts, plan.t_moved)?;
+            (opened(&ss, plan.s_moved)?, t_app)
+        }
+    };
+    let mut held = match s_app.as_mut() {
+        Some(app) => own::going(&mut **app, &ss, &plan.collections)?,
+        None => vec![],
+    };
+    if !held.is_empty() && t_app.is_none() {
+        let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h.tbl, h.id, h.why)).collect();
+        return Err(format!(
+            "系统“{}”自己的数据库里有 {} 条跟着走的记录没有放到网站上（{}）：要去的系统“{}”的内容在 harness 这里，那几行到那边没有地方放。先在那边改好或者删掉，再挪",
+            from.name,
+            held.len(),
+            some.join("；"),
+            target.name
+        ));
+    }
     let end = Cell::Text(plan.end.clone());
     // Each table and which of its rows go: (table, condition, its arguments, whether its `id` is kept).
     let mut args = vec![];
@@ -486,9 +544,111 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
     for (table, cond, args) in gone {
         ss.execute(&format!("DELETE FROM {table} WHERE {cond}"), args).map_err(db)?;
     }
+    if let Some(app) = t_app.as_mut() {
+        // The rows held back come as the records do: at the new system's upload address, nobody's when their owner
+        // is not one of the moved accounts.
+        let movers: BTreeSet<i64> = column(&ts, mine, vec![end.clone()])?.into_iter().collect();
+        for h in &mut held {
+            for v in h.row.values_mut() {
+                if let Value::String(text) = v {
+                    *text = rebase(text, &old, &new);
+                }
+            }
+            if h.row.get("_owner").and_then(Value::as_i64).is_some_and(|o| !movers.contains(&o)) {
+                h.row.insert("_owner".into(), Value::Null);
+            }
+        }
+        own::take_in(&mut **app, &ts, &plan.collections, &held)?;
+    }
+    if let Some(app) = s_app.as_mut() {
+        own::let_go(&mut **app, &ss, &plan.collections)?;
+    }
+    let stop = |at: &str| {
+        if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == at) {
+            std::process::abort();
+        }
+    };
+    begun.set(true);
+    if let Some(app) = t_app.as_mut() {
+        app.commit().map_err(|e| e.said)?;
+    }
+    stop("end_target");
     ts.commit().map_err(db)?;
     ss.commit().map_err(db)?;
+    stop("end_source");
+    if let Some(app) = s_app.as_mut() {
+        app.commit().map_err(|e| e.said)?;
+    }
     Ok(counts)
+}
+
+/// The ledger's mark of a move that changes a system's own database (`Plan::own`), one an 端: what the next start
+/// puts right should it stop between its commits (`settle_moves`).
+fn mark_key(end: &str) -> String {
+    format!("end_move:{end}")
+}
+
+fn mark(app: &App, plan: &Plan, from: &System, target: &System) -> Result<(), String> {
+    let value = json!({ "from": from.name, "to": target.name, "collections": plan.collections }).to_string();
+    app.ledger()
+        .conn()
+        .execute("INSERT INTO site_settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", crate::db::params![mark_key(&plan.end), value])
+        .map(drop)
+        .map_err(db)
+}
+
+fn unmark(app: &App, end: &str) {
+    if let Err(e) = app.ledger().conn().execute("DELETE FROM site_settings WHERE key = ?1", [mark_key(end)]) {
+        eprintln!("挪端“{end}”做完了，它在总账里的记号没能去掉（下次启动会再看一遍，什么都不会改）：{e}");
+    }
+}
+
+/// At start, before any system catches up with its own database (`systems::starting`): each move that changed a
+/// system's own database and stopped between its commits is put right on both sides, and its mark taken away.
+pub(super) fn settle_moves(app: &App) {
+    let marks: Vec<String> = column(&app.ledger().read(), "SELECT substr(key, 10) FROM site_settings WHERE key LIKE 'end\\_move:%' ESCAPE '\\'", vec![]).unwrap_or_default();
+    for end in marks {
+        settle_one(app, &end);
+    }
+}
+
+/// The move of 端 `end` put right (`ends::settle`): tables in a system's own database whose collections its data.db
+/// does not have taken away, in the system it went to (a stop before its data.db committed) and in the one it left
+/// (a stop after). Said in the server's log; its mark taken away unless a side could not be looked at.
+fn settle_one(app: &App, end: &str) {
+    let value: Option<String> = app.ledger().read().query_row("SELECT value FROM site_settings WHERE key = ?1", [mark_key(end)], |r| r.get(0)).optional().unwrap_or_default();
+    let Some(mark) = value.and_then(|v| serde_json::from_str::<Value>(&v).ok()) else { return };
+    let names: Vec<String> = mark["collections"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    let mut done = true;
+    let mut holding = vec![];
+    for which in ["to", "from"] {
+        let Some(sys) = app.system(mark[which].as_str().unwrap_or_default()) else { continue };
+        match crate::owncoll::moved::ends::settle(&sys.conn(), &names) {
+            Ok((gone, kept)) => {
+                if !gone.is_empty() {
+                    eprintln!("{} 挪端“{end}”停在了一半：系统“{}”自己数据库里的 {} 表已经拿掉，那边和它的数据又对上了。", crate::appdata::utc_now(), sys.name, gone.join("、"));
+                }
+                if !kept.is_empty() {
+                    eprintln!("{} 挪端“{end}”停在了一半：系统“{}”这边已经没有 {} 这个集合，可它自己数据库里的那张表之后别的程序又写过，没有拿掉：留成了系统自己的一张表，harness 不再把它当内容。", crate::appdata::utc_now(), sys.name, kept.join("、"));
+                }
+            }
+            Err(e) => {
+                done = false;
+                eprintln!("{} 挪端“{end}”停在了一半，系统“{}”这边没能理好：{e}", crate::appdata::utc_now(), sys.name);
+            }
+        }
+        sys.cache.clear();
+        let c = sys.read();
+        if ends::load(&c, true).iter().chain(&ends::load(&c, false)).any(|e| e.name == end) {
+            holding.push(sys.name.clone());
+        }
+    }
+    if holding.len() > 1 {
+        eprintln!("{} 挪端“{end}”停在了两个系统的提交之间：系统 {} 里都有它。用挪之前的备份把其中一个放回去。", crate::appdata::utc_now(), holding.join("、"));
+    }
+    if done {
+        unmark(app, end);
+    }
 }
 
 /// The rows of `table` in `from` that `cond` picks, written into `to` in the columns both have (without `id` but

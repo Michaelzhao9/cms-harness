@@ -589,7 +589,7 @@ fn a_release_with_a_migration_puts_its_records_in_the_same_commit_there() {
 }
 
 #[tokio::test]
-async fn an_end_move_is_refused_while_the_content_is_in_its_own_database_and_a_take_out_is_not() {
+async fn an_end_moves_in_and_the_system_is_taken_out_whole_while_its_content_is_in_its_own_database() {
     let dir = dir();
     let (app, _) = site(&dir);
     // The first admin of the environment: only they make systems and move 端 between them.
@@ -605,9 +605,9 @@ async fn an_end_move_is_refused_while_the_content_is_in_its_own_database_and_a_t
     let staff = app.system("staff").unwrap();
     moved::move_in(&staff).unwrap();
     let tasks = |sys: &str| count(&app.system(sys).unwrap().conn(), "SELECT count(*) FROM records WHERE collection = 'tasks'");
-    let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
-    assert!(e.contains("move-content staff --back"), "{e}");
-    assert_eq!(ok(&app, &reader(), "list_ends", json!({"system": "staff"})).as_array().map(Vec::len), Some(0));
+    // The 端 moves in (tests/systems_move_own.rs has the collections that go with one).
+    ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert_eq!(ok(&app, &reader(), "list_ends", json!({"system": "staff"})).as_array().map(Vec::len), Some(1));
     let out = dir.join("out");
     // Taken out whole, the system's content still in its own database (tests/take_out.rs has what goes out).
     let t = cms_harness::export::take_out(&app, &staff, &out).await.unwrap();
