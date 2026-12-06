@@ -56,6 +56,8 @@ pub(super) struct Batches {
     there: Mutex<Option<crate::owncoll::moved::There>>,
     /// Batches committed there and here at once, and in turn (`owncoll::moved::There::commit`).
     moved: [AtomicUsize; 2],
+    /// Runs whose records went there in a quick pass (`owncoll::moved::push_run`).
+    quick: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -213,6 +215,16 @@ impl System {
     /// many in turn (`owncoll::moved::There::commit`).
     pub fn moved_commits(&self) -> (usize, usize) {
         (self.batches.moved[0].load(Ordering::Relaxed), self.batches.moved[1].load(Ordering::Relaxed))
+    }
+
+    /// Of the runs that sent records to its own database in a batch, how many did so in a quick pass, the batch
+    /// having looked there already (`owncoll::moved::push_run`).
+    pub fn quick_passes(&self) -> usize {
+        self.batches.quick.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn passed_quick(&self) {
+        self.batches.quick.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Commits the batch open on the writer, if one is: for whatever takes the writer other than a run that joins.
