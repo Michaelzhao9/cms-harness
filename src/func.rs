@@ -2008,11 +2008,14 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     if let (Some(e), Again::No) = (own.ended(), again) {
         out.fail(e.to_string());
     }
-    // A collection's rows its `sql` changed since its last data call, taken into data.db before its own database
-    // commits (`owncoll::moved::take_in`): refused, nothing of the run is kept.
+    // A run that wrote to a moved system's own database: the collection rows its `sql` changed since its last data
+    // call come into data.db, and data.db's records go there, in the run's own transaction there, before it commits
+    // (`owncoll::moved::take_in`): one commit there, and nothing that can refuse between it and data.db's. Refused,
+    // nothing of the run is kept. One that did not write there has its records pushed as before (`push`).
     if keep && again == Again::No && out.error.is_none() && content_moved.get() == Some(&true) {
         let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
-        if let Some(app) = own.taken().filter(|_| !at.read_only()) {
+        let due = !at.read_only() && (own.ahead() || own.wrote() && crate::owncoll::moved::outbox(at).unwrap_or(true));
+        if let Some(app) = own.writing().filter(|_| due) {
             if let Err(e) = crate::owncoll::moved::take_in(at, app, clock.deadline()) {
                 if e.settle {
                     sys.catch_up_soon();

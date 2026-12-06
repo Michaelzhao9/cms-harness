@@ -899,6 +899,29 @@ async fn a_run_that_adds_a_row_with_sql_and_then_a_record_with_db_on_a_moved_sys
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A run that adds a row with `sql` and then a record with `db` commits once in the system's own database: the
+/// record goes there in the run's own transaction, with nothing between that commit and data.db's that can refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_adds_a_row_with_sql_and_a_record_with_db_on_a_moved_system_commits_once_there() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    app.site().fn_writes.lock().unwrap().insert("/_server/_fn/both".to_string());
+    let there = dir.join("systems/site/app.db");
+    let held = app_db(&dir);
+    held.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let before = logged(&there);
+    let (status, _, body) = get(&app, "/api/both?i=0", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let after = logged(&there);
+    assert!(before.0 == 0 || before.0 == after.0, "the log began again: {before:?} {after:?}");
+    assert_eq!(after.1 - before.1, 1, "commits there");
+    drop(held);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `db.get` in a run reads the row its `sql` just added to a collection's table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn db_get_in_a_run_on_a_moved_system_reads_the_row_its_sql_just_added() {

@@ -318,6 +318,11 @@ pub fn take_in(data: &Connection, app: &mut dyn Driver, until: Instant) -> Resul
     took
 }
 
+/// Records data.db's transaction `data` changed that are still to go to the system's own database.
+pub fn outbox(data: &Connection) -> Result<bool, String> {
+    data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get(0)).map_err(db)
+}
+
 /// The transaction in the system's own database of a batch of function runs at the writer (`systems::batch`), on
 /// a connection of the system's pool (`System::own_conns`): each run's records go in it in a savepoint of their own
 /// (`push_run`), and the batch's commit commits it first, then data.db's (`System::settle`). One commit there and

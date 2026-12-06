@@ -1737,7 +1737,24 @@ impl<'a> Own<'a> {
     /// The connection it changed a collection's rows on since this was last asked, its transaction open: for
     /// data.db to take them in (`owncoll::moved::take_in`).
     pub fn taken(&mut self) -> Option<&mut (dyn Driver + 'static)> {
-        if !std::mem::take(&mut self.ahead) || self.dry || self.ended.is_some() {
+        match std::mem::take(&mut self.ahead) {
+            true => self.open(),
+            false => None,
+        }
+    }
+
+    /// The connection it wrote on, its transaction open (with the write lock): for data.db's records to go there in
+    /// it, and its rows to come in, before it commits (`owncoll::moved::take_in`).
+    pub fn writing(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        self.ahead = false;
+        match self.wrote {
+            true => self.open(),
+            false => None,
+        }
+    }
+
+    fn open(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        if self.dry || self.ended.is_some() {
             return None;
         }
         let (_, app) = self.lent.as_mut()?;
