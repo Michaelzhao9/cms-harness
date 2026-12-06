@@ -69,7 +69,24 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 ## Not while the content is there
 
-- While the content is there, a migration may not change a collection's table (the table follows the definition), `_collections` refuses every write but a release's, and the system has no surface moved in or out.
+- While the content is there, a migration may not change a collection's table (the table follows the definition), and `_collections` refuses every write but a release's.
+
+## A surface moved in or out
+
+- `move_end` moves a surface between two systems when either or both keep their content in their own database. The collections that go with the surface leave the one's database (each table with what is on it, its line in `_collections`, its lines in the log, the rows held back of it) and become tables of the other's: every live record, the rows held back too (held there as they were), the indexes, the log's triggers, the next id past every id the other system has given, and its line in `_collections`. Into a system whose content is in `data.db`, they arrive as its records.
+- The collections that stay are not made again: their tables, their rows, and what the system's migrations put on them (an index, a trigger, a view) stay as they are.
+- Before the move each side catches up with its own database, as at every write (the system's database committed first), so the move's own transaction there holds the move alone.
+- A moved system's own data, for the rule that a back end goes whole with a system's only surface, is what it has beyond the collections: `_collections` and the tables it names are not counted.
+- Refused whole, nothing changed on either side, in words that say why:
+  - rows held back of a collection that goes, into a system whose content is in `data.db` (`…有 1 条跟着走的记录没有放到网站上（集合 tasks 的记录 …）：要去的系统“staff”的内容在 harness 这里，那几行到那边没有地方放。先在那边改好或者删掉，再挪`);
+  - anything not the harness's on a table that goes, or naming it (`…跟着走的集合的表上有系统自己的后端建的东西：index own_task_titles（tasks）。它们是那个系统的迁移建的，跟着系统留下：先写一个迁移在那边去掉它们，再挪`);
+  - a table of the other system's own named as a collection that comes (`要去的系统自己的数据库里已经有一张叫 tasks 的表，和跟着走的集合同名…`), or an id both have (`编号 … 在两个系统里都有…`);
+  - a whole back end into a system whose content is in its own database (`要去的系统“staff”的内容在它自己的数据库（app.db）里，系统“shop”的后端要带着它自己的 app.db 整个过去，两份合不到一起：挪进一个新系统（new_title 写它的标题）。`);
+  - another program writing there between the catch-up and the move (`系统“site”自己的数据库刚刚又被别的程序写过，再挪一次`).
+- Not built: the only surface of a system whose content is in its own database, taking the system's whole back end with it, is refused (`…端“x”是它唯一的端，后端（app.db 和 _server/）要整个跟着走：这样挪还没有做。`).
+- Four commits: the other system's database, its `data.db`, this system's `data.db`, this system's database, under a mark in the ledger (`site_settings`, `end_move:<surface>`). A stop after the first leaves tables in the other system's database whose collections its `data.db` does not have; one after the third, tables in this system's that its `data.db` no longer has. The next start takes them away before any catch-up. One another program wrote to since stays with its rows as a table of the system's own (no line in `_collections`, no trigger of the harness's), said in the server's log; from then on it counts as the system's own data.
+- The last commit failing does not undo the move: the surface has moved, and its tables are taken out of this system's database at once, or at the next start.
+- A stop between the two `data.db` commits leaves the surface in both systems, as for any move; when collections went with it, the next start says so in the server's log. The backups taken before the move hold both as they were.
 
 ## Taken out
 
@@ -85,4 +102,5 @@ SQLite only. Every line below is what it does today, with the figures as measure
 - Measured on a Mac (release build, `data.db` flushed with F_FULLFSYNC, the system's database with a plain fsync), function runs that create one record, moved against not moved: about 200 runs a second however many come at once (1, 4 or 16), against about 235, 770 and 2,550 not moved: on a moved system a run that writes a record never shares a commit, and each waits for both files to be flushed.
 - A new draft costs the same on both (about 4 ms).
 - A definition published on a collection of 100,000 live records (same Mac, release build, each on a fresh site), not moved against moved: a field added 0.12 s against 0.40 s; a field added with a default (every record converted) 5.56 s against 5.93 s; a text field made rich text 1.09 s against 1.34 s. Moved, every row there is written again in the release's transaction there, and another program's writes wait for it.
+- A surface whose collection holds 100,000 live records moved into another system (same Mac, release build, the backups of both systems before it included, two runs): about 2.9 s with both systems' content in `data.db`, 3.0 s from a system whose content is in its own database, 3.5 s into one, 3.5 to 3.6 s between two. Into one, every row is written there in the move's transaction, and another program's writes wait for it.
 - The command moved 100,000 live records in about 2 s, a visitor's write meanwhile waiting at most 0.5 s; 1,000,000 in 11 s, one write waiting 4.95 s, close to the 5 s after which it is refused.
