@@ -63,13 +63,19 @@ fn collection(app: &Shared, system: &str, name: &str) {
 /// System `staff` with a collection `docs` of its own and a record, its content moved into its own database, and
 /// its back end's index, trigger and view on `docs`.
 fn staff_moved(app: &Shared) -> std::sync::Arc<cms_harness::System> {
+    let staff = staff_content(app);
+    migrate(app, "staff", &own_on("docs"));
+    staff
+}
+
+/// `staff_moved` without a back end.
+fn staff_content(app: &Shared) -> std::sync::Arc<cms_harness::System> {
     ok(app, &builder(), "create_system", json!({"name": "staff", "title": "员工", "note": "x"}));
     collection(app, "staff", "docs");
     ok(app, &builder(), "create_record", json!({"system": "staff", "collection": "docs", "data": {"title": "规章"}, "note": "x"}));
     ok(app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
     let staff = app.system("staff").unwrap();
     moved::move_in(&staff).unwrap();
-    migrate(app, "staff", &own_on("docs"));
     staff
 }
 
@@ -261,8 +267,23 @@ fn state(app: &Shared, dir: &Path) -> Value {
             "moved": moved::is_moved(&sys.read()).unwrap(),
             "tables": tables,
             "rows": rows,
+            "uploads": files_under(&sys.uploads()),
         });
     }
+    out
+}
+
+/// The files under `dir`, by their paths there.
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        match e.path().is_dir() {
+            true => out.extend(files_under(&e.path()).into_iter().map(|f| format!("{name}/{f}"))),
+            false => out.push(name),
+        }
+    }
+    out.sort();
     out
 }
 
@@ -294,30 +315,135 @@ async fn a_move_that_cannot_be_made_with_content_in_its_own_database_is_refused_
     assert!(app.system("staff").is_none());
     assert_eq!(state(&app, &dir), before);
 
-    // A system's whole back end (its only 端, with tables of its own) cannot go into a system whose own database
-    // holds its content: the one file would take the place of the other.
-    ok(&app, &builder(), "create_system", json!({"name": "shop", "title": "店", "note": "x"}));
-    // Each 端 its own people, as a system an 端 was moved into has them: one of them may move on.
-    app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
-    ok(&app, &builder(), "set_end", json!({"system": "shop", "name": "x", "title": "x 端", "note": "x"}));
-    migrate(&app, "shop", "CREATE TABLE stock(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);");
+    // Two back ends do not become one: a system's whole back end (its only 端, with tables of its own) cannot go into
+    // a system that has tables of its own too, its content in its own database or not.
+    shop(&app);
     staff_moved(&app);
+    ok(&app, &builder(), "write_site_file", json!({"system": "staff", "path": "_server/migrations/002-mine.sql", "content": "CREATE TABLE mine(id INTEGER PRIMARY KEY);", "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
     let before = state(&app, &dir);
     let e = err(&app, &builder(), "move_end", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
-    assert!(e.contains("staff") && e.contains("app.db") && e.contains("新系统"), "{e}");
+    assert!(e.contains("staff") && e.contains("也有自己的数据") && e.contains("新系统"), "{e}");
     assert_eq!(state(&app, &dir), before);
 
-    // Nor, yet, the whole back end of a system whose content is in its own database (not built: refused in words).
-    let shop = app.system("shop").unwrap();
-    collection(&app, "shop", "items");
-    ok(&app, &builder(), "create_record", json!({"system": "shop", "collection": "items", "data": {"title": "鼓"}, "note": "x"}));
-    ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
-    moved::move_in(&shop).unwrap();
+    // The whole back end of a system whose content is in its own database looks for that content in its own database
+    // still: an existing system whose content is in the harness's is not where it can go. The way out is named.
+    moved::move_in(&app.system("shop").unwrap()).unwrap();
+    ok(&app, &builder(), "create_system", json!({"name": "lab", "title": "实验", "note": "x"}));
     let before = state(&app, &dir);
-    let e = err(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
-    assert!(e.contains("唯一的端") && e.contains("还没有做"), "{e}");
-    assert!(app.system("lab").is_none());
+    let e = err(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "confirm": "x", "note": "x"}));
+    assert!(e.contains("move-content lab") && e.contains("new_title"), "{e}");
     assert_eq!(state(&app, &dir), before);
+    assert!(marks(&app).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What system `shop`'s back end makes (`_server/migrations/001-own.sql`): a table of its own with a row and a
+/// generated column, a trigger on it, a view over it, and a table without an `INTEGER PRIMARY KEY` whose rows are
+/// numbered 1 and 3.
+const STOCK: &str = "CREATE TABLE stock(id INTEGER PRIMARY KEY AUTOINCREMENT, item INTEGER, n INTEGER NOT NULL, twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL);
+INSERT INTO stock(item, n) VALUES (101, 5);
+CREATE TRIGGER stock_seen AFTER UPDATE ON stock BEGIN SELECT 1; END;
+CREATE VIEW stock_left AS SELECT item, n FROM stock WHERE n > 0;
+CREATE TABLE stock_tags(tag TEXT, n INTEGER);
+INSERT INTO stock_tags VALUES ('a', 1), ('b', 2), ('c', 3);
+DELETE FROM stock_tags WHERE tag = 'b';";
+
+/// System `shop` (each 端 its own people), whose only 端 `x` shows collection `items` (a record, number 101), with its
+/// back end (`STOCK`).
+fn shop(app: &Shared) {
+    ok(app, &builder(), "create_system", json!({"name": "shop", "title": "店", "note": "x"}));
+    app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+    ok(app, &builder(), "set_end", json!({"system": "shop", "name": "x", "title": "x 端", "note": "x"}));
+    collection(app, "shop", "items");
+    // Its records numbered past another system's (`staff_content`'s first), as a move refuses a number taken there.
+    app.system("shop").unwrap().conn().execute_batch("DELETE FROM sqlite_sequence WHERE name = 'records'; INSERT INTO sqlite_sequence(name, seq) VALUES ('records', 100);").unwrap();
+    ok(app, &builder(), "create_record", json!({"system": "shop", "collection": "items", "data": {"title": "鼓"}, "note": "x"}));
+    ok(app, &builder(), "write_site_file", json!({"system": "shop", "path": "x/index.html", "content": "<h1>店</h1>{% for i in collection('items') %}<p>{{ i.title }}</p>{% endfor %}", "note": "x"}));
+    migrate(app, "shop", STOCK);
+}
+
+/// Everything of `shop`'s back end in a system's own database: its objects as SQLite keeps their text, its rows, and
+/// the migration's line.
+fn back_end(dir: &Path, sys: &str) -> Vec<String> {
+    let c = app_db(dir, sys);
+    let mut out = strings(&c, "SELECT type || ' ' || name || ' ' || coalesce(sql, '') FROM sqlite_master WHERE name LIKE 'stock%' OR name LIKE 'own\\_%' ESCAPE '\\' ORDER BY name");
+    if count(&c, "SELECT count(*) FROM sqlite_master WHERE name = 'stock'") == 1 {
+        out.extend(strings(&c, "SELECT concat_ws('|', id, item, n, twice) FROM stock ORDER BY id"));
+        out.extend(strings(&c, "SELECT concat_ws('|', tag, n) FROM stock_tags ORDER BY rowid"));
+        out.extend(strings(&c, "SELECT 'seq ' || seq FROM sqlite_sequence WHERE name = 'stock'"));
+    }
+    out.extend(strings(&c, "SELECT 'migration ' || name FROM _hc_migrations ORDER BY name"));
+    out
+}
+
+#[tokio::test]
+async fn the_only_end_of_a_system_whose_content_is_in_its_own_database_takes_the_whole_back_end_into_a_new_system() {
+    let dir = dir();
+    let app = open(&dir);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    shop(&app);
+    let shop_sys = app.system("shop").unwrap();
+    moved::move_in(&shop_sys).unwrap();
+    // The back end's own index on the collection's table, made after the content moved in.
+    ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "_server/migrations/002-by-title.sql", "content": "CREATE INDEX own_by_title ON items(title);", "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+    app_db(&dir, "shop").execute("UPDATE stock SET n = 4", []).unwrap();
+    let theirs = back_end(&dir, "shop");
+    assert!(theirs.iter().any(|o| o.starts_with("index own_by_title")) && theirs.contains(&"1|101|4|8".to_string()), "{theirs:?}");
+    assert_eq!(strings(&app_db(&dir, "shop"), "SELECT rowid || ' ' || tag FROM stock_tags ORDER BY rowid"), ["1 a", "3 c"]);
+
+    let out = ok(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+    assert_eq!((out["app_data"].clone(), out["collections"].clone()), (json!(true), json!(["items"])), "{out}");
+    assert_eq!(ends_of(&app, "lab"), ["x"]);
+    // `lab` keeps its content in its own database, as `shop` did: the back end finds its tables there.
+    let lab = app.system("lab").unwrap();
+    assert!(moved::is_moved(&lab.read()).unwrap());
+    assert_eq!(back_end(&dir, "lab"), theirs);
+    // Rows copied by their columns: a table without an `INTEGER PRIMARY KEY` numbered anew, a generated column made
+    // again.
+    assert_eq!(strings(&app_db(&dir, "lab"), "SELECT rowid || ' ' || tag FROM stock_tags ORDER BY rowid"), ["1 a", "2 c"]);
+    assert_eq!(strings(&app_db(&dir, "lab"), "SELECT twice || '' FROM stock"), ["8"]);
+    assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"));
+    assert!(get_text(&app, "/x/").await.contains("鼓"));
+    let files = ok(&app, &reader(), "list_site_files", json!({"system": "lab"}))["items"].to_string();
+    assert!(files.contains("_server/migrations/001-own.sql") && files.contains("x/index.html"), "{files}");
+    // Nothing of it is left in `shop`'s.
+    assert_eq!(back_end(&dir, "shop"), Vec::<String>::new());
+    assert_eq!(count(&app_db(&dir, "shop"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'items'"), 0);
+    assert!(marks(&app).is_empty());
+    both_write(&app, &dir, "lab", "items");
+    app_db(&dir, "lab").execute("INSERT INTO stock(item, n) VALUES (2, 1)", []).unwrap();
+    moved::move_out(&lab).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_whole_back_end_moves_into_a_system_whose_content_is_in_its_own_database() {
+    let dir = dir();
+    let app = open(&dir);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    shop(&app);
+    let staff = staff_content(&app);
+    let on_docs = objects(&app_db(&dir, "staff"), "docs");
+    let theirs = back_end(&dir, "shop");
+    assert_eq!(back_end(&dir, "staff"), Vec::<String>::new());
+
+    let out = ok(&app, &builder(), "move_end", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
+    assert_eq!(out["app_data"], true, "{out}");
+    assert_eq!(ends_of(&app, "staff"), ["x"]);
+    // The back end's table, trigger, view, rows and migration line, beside `staff`'s content; `items` a table there
+    // too.
+    assert_eq!(back_end(&dir, "staff"), theirs);
+    assert_eq!(objects(&app_db(&dir, "staff"), "docs"), on_docs);
+    assert_eq!(rows(&dir, "staff", "items"), live(&app, "staff", "items"));
+    assert!(get_text(&app, "/x/").await.contains("鼓"));
+    assert_eq!(back_end(&dir, "shop"), Vec::<String>::new());
+    assert!(marks(&app).is_empty());
+    both_write(&app, &dir, "staff", "items");
+    both_write(&app, &dir, "staff", "docs");
+    moved::move_out(&staff).unwrap();
+    assert_eq!(count(&app_db(&dir, "staff"), "SELECT count(*) FROM stock"), 1, "the back end's table stays the system's own at the move back");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -332,15 +458,16 @@ fn both_moved(dir: &Path) {
     staff_moved(&app);
 }
 
-/// The child of the tests of a stop: 端 `b` moved from `site` to `staff`, stopped (`HC_TEST_OWNCOLL_CRASH`, a debug
-/// build) between two of the move's commits.
+/// The child of the tests of a stop: 端 `b` moved from `site` to `staff` (or the move `HC_TEST_MOVE_ARGS` says),
+/// stopped (`HC_TEST_OWNCOLL_CRASH`, a debug build) between two of the move's commits.
 #[test]
 #[ignore]
 fn child_moves_b_and_stops() {
     let Ok(dir) = std::env::var("HC_TEST_MOVE_DIR") else { return };
     let app = open(Path::new(&dir));
-    let _ = cms_harness::tools::call(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
-    unreachable!("stopped between two commits");
+    let args = std::env::var("HC_TEST_MOVE_ARGS").map_or_else(|_| json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}), |a| serde_json::from_str(&a).unwrap());
+    let said = cms_harness::tools::call(&app, &builder(), "move_end", args);
+    unreachable!("stopped between two commits: {said:?}");
 }
 
 /// The child of `a_move_whose_last_commit_fails_has_moved_and_says_so`: 端 `b` moved from `site` to `staff`, the
@@ -356,10 +483,16 @@ fn child_moves_b() {
 
 /// The move of `both_moved`'s 端 `b`, in a process of its own stopped at `at`.
 fn stopped_at(dir: &Path, at: &str) {
+    stopped_moving(dir, at, json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+}
+
+/// The move `args`, in a process of its own stopped at `at`.
+fn stopped_moving(dir: &Path, at: &str, args: Value) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_moves_b_and_stops", "--ignored", "--nocapture", "--test-threads=1"])
         .env("HC_TEST_MOVE_DIR", dir)
         .env("HC_TEST_OWNCOLL_CRASH", at)
+        .env("HC_TEST_MOVE_ARGS", args.to_string())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), None, "the child was to be stopped: {}", String::from_utf8_lossy(&out.stderr));
@@ -532,5 +665,375 @@ async fn what_the_back_end_put_on_a_table_that_goes_is_taken_away_by_a_migration
     both_write(&app, &dir, "site", "tasks");
     moved::move_out(&app.system("site").unwrap()).unwrap();
     moved::move_out(&app.system("staff").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Where 端 `b` of `two_ends` is in system `sys`: the 端, its accounts, its site files and their history, the records
+/// of its collection `tasks` and their history, the collection, and what the drafted options say of it.
+fn whose(app: &Shared, sys: &str) -> Value {
+    let sys_ = app.system(sys).unwrap();
+    let c = sys_.read();
+    json!({
+        "ends": ends_of(app, sys),
+        "members": count(&c, "SELECT count(*) FROM members WHERE surface = 'b'"),
+        "sessions": count(&c, "SELECT count(*) FROM member_sessions WHERE member_id IN (SELECT id FROM members WHERE surface = 'b')"),
+        "files": count(&c, "SELECT count(*) FROM site_files WHERE path LIKE 'b/%'"),
+        "file_versions": count(&c, "SELECT count(*) FROM versions WHERE target LIKE 'file:b/%'"),
+        "collections": count(&c, "SELECT count(*) FROM collections WHERE name = 'tasks'"),
+        "records": count(&c, "SELECT count(*) FROM records WHERE collection = 'tasks'"),
+        "record_versions": count(&c, "SELECT count(*) FROM versions WHERE target IN (SELECT 'record:' || id FROM records WHERE collection = 'tasks') OR target = 'collection:tasks'"),
+        "options": count(&c, "SELECT count(*) FROM options WHERE key = 'ends' AND coalesce(draft, published) LIKE '%\"name\":\"b\"%'"),
+    })
+}
+
+/// 端 `b` of `two_ends` with accounts of its own: one of them, signed in.
+fn b_with_people(app: &Shared) -> i64 {
+    ok(app, &builder(), "set_end", json!({"name": "b", "title": "b 端", "accounts": "b", "note": "x"}));
+    ok(app, &builder(), "publish", json!({"note": "x"}));
+    let made = ok(app, &builder(), "create_member", json!({"email": "laowang", "password": "pass-123456", "name": "老王", "end": "b", "note": "x"}));
+    let id = made["id"].as_i64().unwrap();
+    app.system("site").unwrap().conn().execute("INSERT INTO member_sessions(token_hash, member_id, expires_at) VALUES ('t', ?1, datetime('now', '+1 day'))", [id]).unwrap();
+    id
+}
+
+/// A stop between the two data.db commits (the target's done, the source's not) no longer leaves the 端 in both: the
+/// next start finishes the move, and every part of it is in one system.
+#[tokio::test]
+async fn a_move_stopped_between_the_two_data_commits_is_finished_at_start() {
+    let dir = dir();
+    {
+        let app = open(&dir);
+        two_ends(&app);
+        b_with_people(&app);
+    }
+    let before = whose(&open(&dir), "site");
+    assert_eq!((before["members"].clone(), before["sessions"].clone(), before["records"].clone()), (json!(1), json!(1), json!(1)), "{before}");
+    stopped_moving(&dir, "end_between", json!({"name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x"}));
+    let app = open(&dir);
+    assert_eq!(ends_of(&app, "staff"), ["b"]);
+    assert_eq!(ends_of(&app, "site"), ["", "a", "b"], "the stop left it in both");
+    systems::starting(&app);
+    assert!(marks(&app).is_empty());
+    let mut there = before.clone();
+    there["ends"] = json!(["b"]);
+    assert_eq!(whose(&app, "staff"), there, "all of it there");
+    let none = json!({"ends": ["", "a"], "members": 0, "sessions": 0, "files": 0, "file_versions": 0, "collections": 0, "records": 0, "record_versions": 0, "options": 0});
+    assert_eq!(whose(&app, "site"), none, "none of it here");
+    assert!(get_text(&app, "/b/").await.contains("乙的任务"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stop before the target's data.db committed undoes the move at the next start, the system made for it too.
+#[tokio::test]
+async fn a_move_into_a_new_system_stopped_before_its_data_committed_is_undone_with_that_system() {
+    let dir = dir();
+    {
+        let app = open(&dir);
+        two_ends(&app);
+    }
+    let before = state(&open(&dir), &dir);
+    stopped_moving(&dir, "end_target", json!({"name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x"}));
+    let app = open(&dir);
+    assert!(app.system("staff").is_some());
+    systems::starting(&app);
+    assert!(app.system("staff").is_none(), "the system made for the move is gone with it");
+    assert!(!dir.join("systems/staff").exists());
+    assert_eq!(state(&app, &dir), before);
+    assert!(marks(&app).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A system's whole back end, its own database moved as a file (neither system keeps its content there), stopped at
+/// either side of the target's data.db commit: the next start puts the file back with the 端, or finishes the move.
+#[tokio::test]
+async fn a_whole_back_end_moved_as_a_file_and_stopped_is_whole_in_one_system_after_the_next_start() {
+    for (at, done) in [("end_target", false), ("end_between", true), ("end_source", true)] {
+        let dir = dir();
+        {
+            let app = open(&dir);
+            cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+            shop(&app);
+        }
+        let theirs = back_end(&dir, "shop");
+        stopped_moving(&dir, at, json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+        let app = open(&dir);
+        systems::starting(&app);
+        assert!(marks(&app).is_empty(), "{at}");
+        let (with, without) = if done { ("lab", "shop") } else { ("shop", "lab") };
+        assert_eq!(ends_of(&app, with), ["x"], "{at}");
+        assert_eq!(back_end(&dir, with), theirs, "{at}");
+        assert!(!dir.join("systems").join(without).join("app.db").exists(), "{at}");
+        match done {
+            true => assert!(ends_of(&app, "shop").is_empty(), "{at}"),
+            false => assert!(app.system("lab").is_none(), "{at}"),
+        }
+        assert!(get_text(&app, "/x/").await.contains("鼓"), "{at}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The same for a back end whose system keeps its content in its own database, into one that does too (its tables
+/// copied over): undone before the target's data.db committed, finished after.
+#[tokio::test]
+async fn a_whole_back_end_moved_between_systems_whose_content_is_in_their_own_databases_and_stopped_is_whole_in_one_system_after_the_next_start() {
+    for (at, done) in [("end_target", false), ("end_between", true), ("end_source", true)] {
+        let dir = dir();
+        {
+            let app = open(&dir);
+            cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+            shop(&app);
+            moved::move_in(&app.system("shop").unwrap()).unwrap();
+            staff_content(&app);
+        }
+        let before = state(&open(&dir), &dir);
+        let theirs = back_end(&dir, "shop");
+        stopped_moving(&dir, at, json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
+        let app = open(&dir);
+        systems::starting(&app);
+        assert!(marks(&app).is_empty(), "{at}");
+        if !done {
+            assert_eq!(state(&app, &dir), before, "{at}");
+            continue;
+        }
+        assert_eq!(ends_of(&app, "staff"), ["x"], "{at}");
+        assert!(ends_of(&app, "shop").is_empty(), "{at}");
+        assert_eq!(back_end(&dir, "staff"), theirs, "{at}");
+        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{at}");
+        assert_eq!(count(&app_db(&dir, "shop"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'items'"), 0, "{at}");
+        assert_eq!(rows(&dir, "staff", "items"), live(&app, "staff", "items"), "{at}");
+        both_write(&app, &dir, "staff", "items");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A back end copied between two systems whose content is in their own databases, stopped after the target committed
+/// and before the source's own database did, then written to there by another program: the next start finishes the
+/// move but keeps the source's copy whole, as the rows are no longer the same on both sides.
+#[tokio::test]
+async fn a_back_end_another_program_wrote_to_after_a_stop_is_kept_where_it_was_written() {
+    let dir = dir();
+    {
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app);
+        moved::move_in(&app.system("shop").unwrap()).unwrap();
+        staff_content(&app);
+    }
+    let theirs = back_end(&dir, "shop");
+    stopped_moving(&dir, "end_source", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
+    app_db(&dir, "shop").execute("INSERT INTO stock(item, n) VALUES (102, 9)", []).unwrap();
+    let app = open(&dir);
+    systems::starting(&app);
+    assert!(marks(&app).is_empty());
+    assert_eq!(ends_of(&app, "staff"), ["x"]);
+    assert!(ends_of(&app, "shop").is_empty());
+    assert_eq!(back_end(&dir, "staff"), theirs);
+    let kept = back_end(&dir, "shop");
+    assert!(kept.contains(&"2|102|9|18".to_string()) && kept.iter().any(|o| o.starts_with("trigger stock_seen")) && kept.contains(&"migration 001-own.sql".to_string()), "{kept:?}");
+    // The collection's table, which nobody wrote to, is gone from it as before.
+    assert_eq!(count(&app_db(&dir, "shop"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'items'"), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same stop before the target's data.db committed, another program writing to the source's back end meanwhile:
+/// the move is undone, the target's copy (nobody wrote to it) taken out, the source's back end whole with that row.
+#[tokio::test]
+async fn a_back_end_written_to_after_a_stop_that_undoes_the_move_is_whole_where_it_was() {
+    let dir = dir();
+    {
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app);
+        moved::move_in(&app.system("shop").unwrap()).unwrap();
+        staff_content(&app);
+    }
+    stopped_moving(&dir, "end_target", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
+    assert_eq!(count(&app_db(&dir, "staff"), "SELECT count(*) FROM stock"), 1, "the target's own database committed");
+    app_db(&dir, "shop").execute("INSERT INTO stock(item, n) VALUES (102, 9)", []).unwrap();
+    let theirs = back_end(&dir, "shop");
+    let app = open(&dir);
+    systems::starting(&app);
+    assert!(marks(&app).is_empty());
+    assert_eq!(ends_of(&app, "shop"), ["x"]);
+    assert_eq!(back_end(&dir, "shop"), theirs);
+    assert!(theirs.contains(&"2|102|9|18".to_string()), "{theirs:?}");
+    assert_eq!(back_end(&dir, "staff"), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A back end whose system keeps its content in its own database, into a system made for it (made to keep its
+/// content there too), stopped at each point: right after that system was made, and either side of its data.db's
+/// commit. The next start takes the made system out with the move, or finishes the move.
+#[tokio::test]
+async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_system_after_the_next_start() {
+    for (at, done) in [("end_made", false), ("end_target", false), ("end_between", true), ("end_source", true)] {
+        let dir = dir();
+        {
+            let app = open(&dir);
+            cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+            shop(&app);
+            moved::move_in(&app.system("shop").unwrap()).unwrap();
+        }
+        let before = state(&open(&dir), &dir);
+        let theirs = back_end(&dir, "shop");
+        stopped_moving(&dir, at, json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+        let app = open(&dir);
+        assert!(app.system("lab").is_some(), "{at}");
+        systems::starting(&app);
+        assert!(marks(&app).is_empty(), "{at}");
+        if !done {
+            assert!(app.system("lab").is_none(), "{at}");
+            assert!(!dir.join("systems/lab").exists(), "{at}");
+            assert_eq!(state(&app, &dir), before, "{at}");
+            assert!(get_text(&app, "/x/").await.contains("鼓"), "{at}");
+            let _ = std::fs::remove_dir_all(dir);
+            continue;
+        }
+        assert_eq!(ends_of(&app, "lab"), ["x"], "{at}");
+        assert!(ends_of(&app, "shop").is_empty(), "{at}");
+        assert!(moved::is_moved(&app.system("lab").unwrap().read()).unwrap(), "{at}");
+        assert_eq!(back_end(&dir, "lab"), theirs, "{at}");
+        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{at}");
+        assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{at}");
+        assert!(get_text(&app, "/x/").await.contains("鼓"), "{at}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A back end that goes as a file, while another program reads an older state of it and a write since is still in
+/// its log only: refused, as the log cannot be written into the file, and nothing of the move made.
+#[tokio::test]
+async fn a_back_end_whose_log_another_program_holds_is_not_moved_as_a_file() {
+    let dir = dir();
+    let app = open(&dir);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    shop(&app);
+    let reader = app_db(&dir, "shop");
+    reader.execute_batch("BEGIN; SELECT count(*) FROM stock;").unwrap();
+    let writer = app_db(&dir, "shop");
+    writer.execute("INSERT INTO stock(item, n) VALUES (102, 9)", []).unwrap();
+    let before = state(&app, &dir);
+    let e = err(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+    assert!(e.contains("还有连接开着它"), "{e}");
+    reader.execute_batch("COMMIT").unwrap();
+    drop((reader, writer));
+    assert!(app.system("lab").is_none());
+    assert_eq!(state(&app, &dir), before);
+    assert!(marks(&app).is_empty());
+    assert!(get_text(&app, "/x/").await.contains("鼓"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A back end whose tables are copied, refused whole in its own words: a virtual table of its own, a table of its own
+/// under a name the target's database has, a view of its own over a collection that stays.
+#[tokio::test]
+async fn a_back_end_that_cannot_be_copied_is_refused_whole_in_its_own_words() {
+    let cases = [
+        ("CREATE VIRTUAL TABLE stock_fts USING fts5(item);", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}), "虚拟表 stock_fts"),
+        ("CREATE TABLE docs(id INTEGER PRIMARY KEY);", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}), "已经有叫 docs 的表或者索引"),
+        ("CREATE VIEW notes_seen AS SELECT id FROM notes;", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}), "用到留下的集合：view notes_seen（notes）"),
+    ];
+    for (sql, args, said) in cases {
+        let dir = dir();
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app);
+        // A collection no 端 shows: it stays.
+        collection(&app, "shop", "notes");
+        ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+        moved::move_in(&app.system("shop").unwrap()).unwrap();
+        staff_content(&app);
+        ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "_server/migrations/002-more.sql", "content": sql, "note": "x"}));
+        ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+        let before = state(&app, &dir);
+        let e = err(&app, &builder(), "move_end", args);
+        assert!(e.contains(said), "{said}: {e}");
+        assert!(app.system("lab").is_none(), "{said}");
+        assert_eq!(state(&app, &dir), before, "{said}");
+        assert!(marks(&app).is_empty(), "{said}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A row the harness holds back keeps its owner when the owner's account goes with it; one whose owner stays behind
+/// is nobody's there, as a record's is (the number would be somebody else's in the other system), and is counted
+/// among the owners cleared.
+#[tokio::test]
+async fn a_held_row_keeps_an_owner_who_moves_and_loses_one_who_stays_and_says_so() {
+    let dir = dir();
+    let app = open(&dir);
+    two_ends(&app);
+    let mover = b_with_people(&app);
+    let stayer = ok(&app, &builder(), "create_member", json!({"email": "xiaoli", "password": "pass-123456", "name": "小李", "note": "x"}))["id"].as_i64().unwrap();
+    let site = app.system("site").unwrap();
+    moved::move_in(&site).unwrap();
+    staff_content(&app);
+    let (one, two) = (moved::TOP_ID + 1, moved::TOP_ID + 2);
+    let db = app_db(&dir, "site");
+    db.execute("INSERT INTO tasks(id, title, _owner) VALUES (?1, '乙的', ?2)", [one, mover]).unwrap();
+    db.execute("INSERT INTO tasks(id, title, _owner) VALUES (?1, '别人的', ?2)", [two, stayer]).unwrap();
+    drop(db);
+    moved::catch_up(&site).unwrap();
+    assert_eq!(count(&site.read(), "SELECT count(*) FROM own_held"), 2);
+
+    let out = ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert_eq!(out["owners_cleared"], 1, "{out}");
+    let owners = strings(&app_db(&dir, "staff"), "SELECT concat_ws('|', id, coalesce(_owner, '-')) FROM tasks WHERE id > 4503599627370496 ORDER BY id");
+    assert_eq!(owners, [format!("{one}|{mover}"), format!("{two}|-")]);
+    // A member keeps their number in the system they go to (a number taken there refuses the move): the owner kept
+    // is the same account there.
+    let staff = app.system("staff").unwrap();
+    assert_eq!(strings(&staff.read(), &format!("SELECT email FROM members WHERE id = {mover}")), ["laowang"]);
+    assert_eq!(count(&staff.read(), &format!("SELECT count(*) FROM members WHERE id = {stayer}")), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A collection that was deleted, with its definition put back as a draft and a record's draft waiting, goes with the
+/// 端 that shows it out of a system whose content is in its own database: its table, which that database keeps after
+/// the delete as data.db keeps its records, goes with it as it is, and published there it has the drafts. A table of
+/// the target's own under its name refuses the move.
+#[tokio::test]
+async fn a_deleted_collection_with_drafts_goes_out_of_a_system_whose_content_is_in_its_own_database() {
+    let dir = dir();
+    let app = open(&dir);
+    two_ends(&app);
+    let site = app.system("site").unwrap();
+    moved::move_in(&site).unwrap();
+    staff_content(&app);
+    collection(&app, "site", "ideas");
+    let id = ok(&app, &builder(), "create_record", json!({"collection": "ideas", "data": {"title": "想法"}, "note": "x"}))["id"].as_i64().unwrap();
+    publish_all(&app);
+    assert_eq!(count(&app_db(&dir, "site"), "SELECT count(*) FROM ideas"), 1);
+    ok(&app, &builder(), "update_record", json!({"id": id, "data": {"title": "想法二"}, "note": "x"}));
+    ok(&app, &builder(), "delete_collection", json!({"name": "ideas", "confirm": 1, "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"targets": ["collection:ideas"], "note": "x"}));
+    let v = ok(&app, &reader(), "list_versions", json!({"target": "collection:ideas"}));
+    ok(&app, &builder(), "restore_version", json!({"target": "collection:ideas", "version_id": v[1]["id"], "note": "x"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "b/index.html", "content": "{% for t in collection('tasks') %}<p>{{ t.title }}</p>{% endfor %}{% for i in collection('ideas') %}<p>{{ i.title }}</p>{% endfor %}", "note": "x"}));
+    assert_eq!(strings(&site.read(), "SELECT deleted || ' ' || (draft IS NOT NULL) FROM collections WHERE name = 'ideas'"), ["1 1"]);
+    let had = rows(&dir, "site", "ideas");
+    assert_eq!(had.len(), 1, "the table stays after the delete");
+
+    ok(&app, &builder(), "write_site_file", json!({"system": "staff", "path": "_server/migrations/001-ideas.sql", "content": "CREATE TABLE ideas(id INTEGER PRIMARY KEY);", "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
+    let before = state(&app, &dir);
+    let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert!(e.contains("ideas") && e.contains("同名"), "{e}");
+    assert_eq!(state(&app, &dir), before);
+    ok(&app, &builder(), "write_site_file", json!({"system": "staff", "path": "_server/migrations/002-no-ideas.sql", "content": "DROP TABLE ideas;", "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
+
+    let out = ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert_eq!(out["collections"], json!(["ideas", "tasks"]), "{out}");
+    let staff = app.system("staff").unwrap();
+    assert_eq!(strings(&staff.read(), "SELECT deleted || ' ' || (draft IS NOT NULL) FROM collections WHERE name = 'ideas'"), ["1 1"]);
+    assert_eq!(count(&staff.read(), "SELECT count(*) FROM records WHERE collection = 'ideas' AND draft IS NOT NULL"), 1);
+    assert_eq!(rows(&dir, "staff", "ideas"), had);
+    assert_eq!(count(&app_db(&dir, "site"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'ideas'"), 0);
+    assert_eq!(count(&site.read(), "SELECT count(*) FROM records WHERE collection = 'ideas'"), 0);
+    assert_eq!(outbox(&app, "staff"), 0);
+    ok(&app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
+    assert_eq!(rows(&dir, "staff", "ideas"), live(&app, "staff", "ideas"));
+    assert!(rows(&dir, "staff", "ideas")[0].contains("想法二"), "{:?}", rows(&dir, "staff", "ideas"));
     let _ = std::fs::remove_dir_all(dir);
 }

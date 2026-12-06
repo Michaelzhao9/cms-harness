@@ -559,3 +559,74 @@ fn an_end_moved_with_many_rows_moved_and_not() {
         println!("  from {} to {}: {took:.2} s", said(from), said(to));
     }
 }
+
+/// The only 端 (`x`) of a system (`shop`) moved with its whole back end: its collection `items` holding
+/// `HC_BENCH_ROWS` live records (100,000 by default), and a table of its back end's own (`stock`) holding as many
+/// rows. Each way on a fresh environment: neither system keeping its content in its own database, into a new system
+/// (the file moved); `shop` keeping it there, into a new system and into one that keeps it there too (the back end's
+/// tables copied); `shop` not, into such a one. How long the move takes (the backups of both systems before it
+/// included). Run alone: `cargo test --release --test bench_commit a_whole_back_end -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn a_whole_back_end_moved_with_many_rows() {
+    let rows: usize = std::env::var("HC_BENCH_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    println!();
+    println!("{} {}: {rows} live rows, {rows} rows of the back end's own", std::env::consts::OS, std::env::consts::ARCH);
+    for (from, to) in [(false, None), (true, None), (true, Some(true)), (false, Some(true))] {
+        let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = Folder(base.join(format!("hc-bench-whole-{}-{nanos}", std::process::id())));
+        let dir = &folder.0;
+        std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+        let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
+        let site = cms_harness::store::open(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+        let app = cms_harness::App::new(ledger, site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        let who = builder();
+        ok(&app, &who, "create_system", json!({ "name": "shop", "title": "Shop", "note": "bench" }));
+        // Each 端 its own people, as a move asks.
+        app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+        ok(&app, &who, "set_end", json!({ "system": "shop", "name": "x", "title": "x", "note": "bench" }));
+        ok(&app, &who, "create_collection", json!({ "system": "shop", "name": "items", "title": "Items", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }], "note": "bench" }));
+        ok(&app, &who, "write_site_file", json!({ "system": "shop", "path": "x/index.html", "content": "{% for p in collection('items') %}{{ p.title }}{% endfor %}", "note": "bench" }));
+        let stock = format!("CREATE TABLE stock(id INTEGER PRIMARY KEY, item INTEGER, n INTEGER NOT NULL); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO stock(item, n) SELECT i, i % 7 FROM n; CREATE INDEX stock_by_item ON stock(item);");
+        ok(&app, &who, "write_site_file", json!({ "system": "shop", "path": "_server/migrations/001-stock.sql", "content": stock, "note": "bench" }));
+        ok(&app, &who, "publish", json!({ "system": "shop", "note": "bench" }));
+        app.system("shop")
+            .unwrap()
+            .conn()
+            .execute_batch(&format!(
+                "DELETE FROM sqlite_sequence WHERE name = 'records'; INSERT INTO sqlite_sequence(name, seq) VALUES ('records', 1000); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+                 INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', 'item ' || i, 'body', 'a body of a few words, ' || i), 'item-' || i FROM n"
+            ))
+            .unwrap();
+        if from {
+            cms_harness::owncoll::moved::move_in(&app.system("shop").unwrap()).unwrap();
+        }
+        let mut args = json!({ "name": "x", "to": "staff", "confirm": "x", "note": "bench" });
+        match to {
+            None => args["new_title"] = json!("Staff"),
+            Some(moved) => {
+                ok(&app, &who, "create_system", json!({ "name": "staff", "title": "Staff", "note": "bench" }));
+                ok(&app, &who, "create_collection", json!({ "system": "staff", "name": "docs", "title": "Docs", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
+                ok(&app, &who, "publish", json!({ "system": "staff", "note": "bench" }));
+                if moved {
+                    cms_harness::owncoll::moved::move_in(&app.system("staff").unwrap()).unwrap();
+                }
+            }
+        }
+        let started = Instant::now();
+        let out = ok(&app, &who, "move_end", args);
+        let took = started.elapsed().as_secs_f64();
+        assert_eq!(out["app_data"], true, "{out}");
+        let own = Connection::open(dir.join("systems/staff/app.db")).unwrap();
+        let n: i64 = own.query_row("SELECT count(*) FROM stock", [], |r| r.get(0)).unwrap();
+        assert_eq!(n as usize, rows);
+        let said = |m: bool| if m { "in its own database" } else { "in data.db" };
+        let into = match to {
+            None => "a new system".to_string(),
+            Some(m) => format!("a system whose content is {}", said(m)),
+        };
+        println!("  content {}, into {into}: {took:.2} s", said(from));
+    }
+}

@@ -5,10 +5,10 @@
 
 use super::{cells, columns, create, db, every, few, live, located, log_triggers, moved_defs, open, repeats, said, setting, top, upsert, Kind, DEFS_FIXED, LONG, SEEN};
 use crate::db::{params, Connection, OptionalExtension};
-use crate::owndb::{Begin, Driver, Want};
+use crate::owndb::{Begin, Driver, Sqlite, Want};
 use crate::schema::CollectionDef;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// `DEFS_FIXED` taken away, for the move's own lines in `_collections`; made again after them.
 const DEFS_OPEN: &str = "DROP TRIGGER IF EXISTS _hc_collections_in; DROP TRIGGER IF EXISTS _hc_collections_out; DROP TRIGGER IF EXISTS _hc_collections_up;";
@@ -27,14 +27,13 @@ pub struct Held {
 /// holds the move alone: what it writes in the one that commits last (the source's, `systems::moving`) is only what
 /// a start takes away again. Refused when another program wrote there since. Nothing for a system whose content is
 /// in data.db.
-pub fn opened(data: &Connection) -> Result<Option<Box<dyn Driver>>, String> {
+pub fn opened(data: &Connection) -> Result<Option<Sqlite>, String> {
     let Some((home, name)) = located(data)? else { return Ok(None) };
-    let mut app = open(&home, &name, LONG)?;
-    app.begin(Begin::Write).map_err(said)?;
+    let mut app = writing(&home, &name)?;
     let seen: i64 = setting(data, SEEN)?.and_then(|s| s.parse().ok()).unwrap_or(0);
     let behind = (|| {
         let waiting = data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(db)?;
-        Ok::<_, String>(waiting || !few(&mut *app, "SELECT n FROM _hc_changes WHERE n > ? LIMIT 1", &[json!(seen)])?.is_empty())
+        Ok::<_, String>(waiting || !few(&mut app, "SELECT n FROM _hc_changes WHERE n > ? LIMIT 1", &[json!(seen)])?.is_empty())
     })();
     match behind {
         Ok(false) => Ok(Some(app)),
@@ -49,17 +48,39 @@ pub fn opened(data: &Connection) -> Result<Option<Box<dyn Driver>>, String> {
     }
 }
 
-/// Before the collections `names` leave the system's database `app`: why they cannot (`Err`), or the rows of theirs
-/// data.db `data` holds back. They cannot while anything there that is not the harness's is on one of their tables or
-/// names one (an index, a trigger, a view, another table's reference): the system's own back end made it, and it stays
-/// with that system. Nor while a table there follows another definition than the live one (a release stopped
-/// between its two commits, which the next start publishes again).
-pub fn going(app: &mut dyn Driver, data: &Connection, names: &[String]) -> Result<Vec<Held>, String> {
+/// System `name`'s own database (a SQLite file, in data folder `home`), open for writing for the whole of a move
+/// (`LONG`), as a run's connection to it is (`owndb::Sqlite`): the move reads and writes it as a run does, and copies
+/// a back end's tables from it row by row (`Sqlite::conn`).
+pub fn writing(home: &std::path::Path, name: &str) -> Result<Sqlite, String> {
+    let Some(file) = crate::appdata::file(home, name) else { return Err(crate::appdata::not_here(name, "它不能跟着搬到别的系统")) };
+    let mut app = Sqlite::new(crate::appdata::open_file(&file, name)?);
+    app.stop_at(Some(std::time::Instant::now() + LONG));
+    app.begin(Begin::Write).map_err(said)?;
+    Ok(app)
+}
+
+/// What leaves the system's database `app` with the collections `names` (`going`): the rows of theirs data.db holds
+/// back, and the definitions their tables there follow (a deleted collection's too, whose table stays there until it
+/// is live again).
+pub struct Going {
+    pub held: Vec<Held>,
+    pub defs: BTreeMap<String, CollectionDef>,
+}
+
+/// Before the collections `names` leave the system's database `app`: why they cannot (`Err`), or what goes with them.
+/// They cannot while anything there that is not the harness's is on one of their tables or names one (an index, a
+/// trigger, a view, another table's reference): the system's own back end made it, and it stays with that system;
+/// unless the back end goes too (`back_end`), when it is a collection that stays that nothing of the back end's may be
+/// on or name. Nor while a live collection's table there follows another definition than the live one (a release
+/// stopped between its two commits, which the next start publishes again).
+pub fn going(app: &mut dyn Driver, data: &Connection, names: &[String], back_end: bool) -> Result<Going, String> {
     let there = moved_defs(app)?;
     let defs = crate::changes::live_defs(data)?;
-    if let Some(n) = names.iter().find(|n| there.get(*n) != defs.iter().find(|(d, _)| d == *n).map(|(_, d)| d)) {
+    if let Some(n) = names.iter().find(|n| defs.iter().find(|(d, _)| d == *n).is_some_and(|(_, d)| there.get(*n) != Some(d))) {
         return Err(format!("系统自己数据库里集合 {n} 的表和网站上的定义不一样（上一次发布停在了一半，下次启动会重新发布）：重启一次再挪"));
     }
+    let staying: Vec<String> = there.keys().filter(|n| !names.contains(n)).cloned().collect();
+    let watched = if back_end { &staying } else { names };
     let objects = every(app, "SELECT rowid AS k, type, name, tbl_name, coalesce(sql, '') AS sql FROM sqlite_master WHERE rowid >= ? ORDER BY rowid", "k", i64::MIN)?;
     let mut theirs = vec![];
     for o in &objects {
@@ -71,9 +92,15 @@ pub fn going(app: &mut dyn Driver, data: &Connection, names: &[String]) -> Resul
         if harness {
             continue;
         }
-        if let Some(n) = names.iter().find(|n| on.eq_ignore_ascii_case(n) || mentions(&sql, n)) {
+        if let Some(n) = watched.iter().find(|n| on.eq_ignore_ascii_case(n) || mentions(&sql, n)) {
             theirs.push(format!("{kind} {name}（{n}）"));
         }
+    }
+    if !theirs.is_empty() && back_end {
+        return Err(format!(
+            "后端要整个跟着走，可它在系统自己的数据库里建的东西用到留下的集合：{}。到了那边找不到那些表：先写一个迁移在这边去掉它们，或者让那些集合也跟着这个端走，再挪",
+            theirs.join("、")
+        ));
     }
     if !theirs.is_empty() {
         return Err(format!(
@@ -92,11 +119,11 @@ pub fn going(app: &mut dyn Driver, data: &Connection, names: &[String]) -> Resul
             }
         }
     }
-    Ok(out)
+    Ok(Going { held: out, defs: there.into_iter().filter(|(n, _)| names.contains(n)).collect() })
 }
 
 /// Whether SQL text `sql` names `word` (a table's name, ASCII) as a whole name, in any case.
-fn mentions(sql: &str, word: &str) -> bool {
+pub fn mentions(sql: &str, word: &str) -> bool {
     let (sql, word) = (sql.to_ascii_lowercase(), word.to_ascii_lowercase());
     let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii());
     sql.match_indices(&word).any(|(at, _)| !part(sql[..at].chars().next_back()) && !part(sql[at + word.len()..].chars().next()))
@@ -114,26 +141,19 @@ pub fn drop_tables(app: &mut dyn Driver, names: &[String]) -> Result<(), String>
     app.batch(DEFS_FIXED).map_err(said)
 }
 
-/// `drop_tables`, and out of data.db's transaction `data` the rows of theirs it holds back and what the move's
-/// deletes put in its outbox: `opened` emptied it in this transaction, so all it holds is the records that went.
-pub fn let_go(app: &mut dyn Driver, data: &Connection, names: &[String]) -> Result<(), String> {
-    drop_tables(app, names)?;
-    for n in names {
-        data.execute("DELETE FROM own_held WHERE tbl = ?1", [n]).map_err(db)?;
-    }
-    data.execute("DELETE FROM own_out", []).map(drop).map_err(db)
-}
-
 /// The collections `names` made tables of the system's database, as a release makes a new one (`follow`): each with
 /// every record data.db's transaction `data` has live in it (the move has just written them there), and the rows held
 /// back that come with them (`held`: written over a record's, and held here as they were there); then its indexes,
 /// the log's triggers, its next id past every id data.db has given, and its line in `_collections`. Nothing goes in
-/// the log. Refused when a name or an id there is taken.
-pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: &[Held]) -> Result<(), String> {
-    let defs: Vec<CollectionDef> = crate::changes::live_defs(data)?.into_iter().filter(|(n, _)| names.contains(n)).map(|(_, d)| d).collect();
-    for d in &defs {
-        if !few(app, "SELECT name FROM sqlite_master WHERE lower(name) = lower(?)", &[json!(d.name)])?.is_empty() {
-            return Err(format!("要去的系统自己的数据库里已经有一张叫 {} 的表，和跟着走的集合同名：先在那边给那张表换个名字，或者给集合换个名字", d.name));
+/// the log. Each live one follows its live definition; one that is not live follows the definition its table followed
+/// where it comes from (`theirs`, a deleted collection's), and has no table without one. Refused when a name or an
+/// id there is taken: a collection's that is not live too, which a release would make a table of.
+pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: &[Held], theirs: &BTreeMap<String, CollectionDef>) -> Result<(), String> {
+    let current: BTreeMap<String, CollectionDef> = crate::changes::live_defs(data)?.into_iter().filter(|(n, _)| names.contains(n)).collect();
+    let defs: Vec<CollectionDef> = names.iter().filter_map(|n| current.get(n).or_else(|| theirs.get(n)).cloned()).collect();
+    for n in names {
+        if !few(app, "SELECT name FROM sqlite_master WHERE lower(name) = lower(?)", &[json!(n)])?.is_empty() {
+            return Err(format!("要去的系统自己的数据库里已经有一张叫 {n} 的表，和跟着走的集合同名：先在那边给那张表换个名字，或者给集合换个名字"));
         }
     }
     // An id a row there holds already (another program's, held back) is no record's that comes; nor the other way.
