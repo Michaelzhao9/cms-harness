@@ -13,6 +13,11 @@
 //!
 //! Whatever else takes the writer (`System::conn`, `conn_until`, a read on the writer) commits an open batch
 //! first, so nothing but the batch's own runs ever sees what it has not committed.
+//!
+//! On a system whose content lives in its own database (`owncoll::moved`), the batch has a transaction there too,
+//! begun by its first run that writes a record (`owncoll::moved::There`): each run's records in a savepoint of its
+//! own there, kept or undone with the run here. The batch commits there first, then here; one undone here is undone
+//! there; one whose commit there fails is undone here, its runs told it was lost.
 
 use super::{System, Writer};
 use std::collections::HashMap;
@@ -45,6 +50,9 @@ pub(super) struct Batches {
     ended: Condvar,
     /// Runs waiting for the writer that may join a batch: a run that ends leaves its batch open only for one.
     waiting: AtomicUsize,
+    /// The open batch's transaction in the system's own database, on a system whose content is there
+    /// (`owncoll::moved::push_run`): committed first when the batch is, undone when it is.
+    there: Mutex<Option<crate::owncoll::moved::There>>,
 }
 
 #[derive(Default)]
@@ -193,6 +201,11 @@ impl System {
         Joined { writer: Some(writer), sys: self, batch: Some((number, began, false)) }
     }
 
+    /// The open batch's transaction in the system's own database, for the run that holds the writer.
+    pub(crate) fn there(&self) -> MutexGuard<'_, Option<crate::owncoll::moved::There>> {
+        self.batches.there.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Commits the batch open on the writer, if one is: for whatever takes the writer other than a run that joins.
     pub(super) fn commit_open(&self, writer: &crate::db::Connection) {
         let mut state = self.batches.state();
@@ -208,17 +221,30 @@ impl System {
         let signals = std::mem::take(&mut state.signals);
         // A run's deadline is not the commit's.
         let _ = writer.stop_at(None);
+        // Its records in the system's own database, on a system whose content is there: committed there first.
+        let there = self.there().take();
         let end = match writer.in_transaction() {
-            false => End::Undone,
-            true => match writer.execute_batch("COMMIT") {
-                Ok(()) => End::Kept,
-                Err(e) => {
-                    // A commit that failed may leave the transaction open (a deferred constraint): undone here.
-                    if writer.in_transaction() {
-                        let _ = writer.execute_batch("ROLLBACK");
-                    }
-                    End::Lost(e.to_string())
+            false => {
+                if let Some(there) = there {
+                    there.undo();
                 }
+                End::Undone
+            }
+            true => match there.map_or(Ok(()), crate::owncoll::moved::There::commit) {
+                Err(e) => {
+                    let _ = writer.execute_batch("ROLLBACK");
+                    End::Lost(e)
+                }
+                Ok(()) => match writer.execute_batch("COMMIT") {
+                    Ok(()) => End::Kept,
+                    Err(e) => {
+                        // A commit that failed may leave the transaction open (a deferred constraint): undone here.
+                        if writer.in_transaction() {
+                            let _ = writer.execute_batch("ROLLBACK");
+                        }
+                        End::Lost(e.to_string())
+                    }
+                },
             },
         };
         if let Some(waiting) = state.waits.get_mut(&number) {

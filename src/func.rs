@@ -465,9 +465,9 @@ pub struct Batch {
 /// a password's Argon2 (slow on purpose, the writer held all along).
 const ALONE: [&str; 5] = ["sql", "service", "member_login", "create_member", "set_member_password"];
 
-/// What a run may not do in a batch either on a system whose content lives in its own database
-/// (`owncoll::moved`): there its records are written to that database, as `sql` writes are.
-const ALONE_MOVED: [&str; 3] = ["create", "update", "delete"];
+/// The data calls that write a record: at the first, a run asks whether the system's content lives in its own
+/// database (`owncoll::moved`), where its records go too, in its batch's transaction there (`push_run`).
+const RECORDS: [&str; 3] = ["create", "update", "delete"];
 
 /// What the log says of a run whose own database kept what it wrote there when the harness's commit after it failed.
 pub(crate) const OWN_KEPT: &str = "这次运行写进系统自己数据库的改动已经存下了，没有撤回；其余的改动没有存下";
@@ -1661,9 +1661,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // It did what a run in a batch may not (`ALONE`).
     let mut alone = false;
     // Whether the system's content lives in its own database, asked at its first write of a record. Not known is
-    // taken as yes: a run stopped for nothing runs again alone.
+    // taken as yes: its records are looked for in the outbox at its end, and there are none.
     let content_moved = std::cell::OnceCell::new();
-    let not_in_batch = |op: &str| ALONE.contains(&op) || (ALONE_MOVED.contains(&op) && *content_moved.get_or_init(|| crate::owncoll::moved::is_moved(conn).unwrap_or(true)));
+    let not_in_batch = |op: &str| ALONE.contains(&op);
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
     let mut signals: Vec<Signal> = vec![];
     let mut refused_logins: Vec<(String, String)> = vec![];
@@ -1688,6 +1688,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                 }
                 Ask::Data(op, args) => {
                     alone |= not_in_batch(op.as_str());
+                    if RECORDS.contains(&op.as_str()) {
+                        content_moved.get_or_init(|| crate::owncoll::moved::is_moved(conn).unwrap_or(true));
+                    }
                     // The system's own database needs no turn at the writer: each run has a connection of its own
                     // there (`appdata::Own`). A run that holds a write there and then moves to the writer may meet a
                     // run at the writer that waits for that write: the one at the writer gives up when its time is up.
@@ -2067,12 +2070,19 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             aside("hc_then", &|| then(at, &out));
         }
         // A system whose content lives in its own database: the run's records go there first, its own database
-        // committing before this file does (`owncoll::moved`). Refused, nothing of the run is kept here. Not asked
-        // again of a run at the writer that found it not moved at its first write of a record: inside the one
-        // transaction its writes commit in, no other connection can have moved it since.
+        // committing before this file does (`owncoll::moved`): in a batch, in the batch's transaction there, which
+        // its commit commits first (`push_run`); kept there only if the run is kept here. Refused, nothing of the
+        // run is kept here. Not asked again of a run at the writer that found it not moved at its first write of a
+        // record: inside the one transaction its writes commit in, no other connection can have moved it since.
         let not_moved = reading.is_none() && content_moved.get() == Some(&false);
+        let mut pushed = None;
         if !trial && again == Again::No && !at.read_only() && !not_moved {
-            if let Err(e) = crate::owncoll::moved::push(at, None, own_kept.then(|| clock.deadline())) {
+            let deadline = own_kept.then(|| clock.deadline());
+            let done = match call.batch {
+                Some(_) => crate::owncoll::moved::push_run(sys, at, deadline).map(|p| pushed = p),
+                None => crate::owncoll::moved::push(at, None, deadline),
+            };
+            if let Err(e) = done {
                 drop(moved.take());
                 whole.rollback();
                 out.fail(match own_kept {
@@ -2103,6 +2113,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             Err(e) if own_kept => out.fail(format!("{}。{OWN_KEPT}", db(e))),
             Err(e) => out.fail(db(e)),
             Ok(()) => {
+                if let Some(pushed) = pushed {
+                    pushed.keep();
+                }
                 (out.logged, out.kept_own) = (log_here, own_kept);
                 // In a batch they wait for its commit (`Joined::finish`).
                 if again == Again::No && !signals.is_empty() && !trial {

@@ -12,8 +12,10 @@
 //! `own_seen`, is copied by `exchange`: at start, at every push, and before a move back. A crash between the two
 //! commits leaves the system's database ahead, and the next start copies what it has.
 //!
-//! ponytail: a push opens a connection of its own to the system's database (the run's pool needs the `System`); a
-//! system that writes often would take one from `System::own_pool` instead.
+//! Function runs at the writer share batches as on any system (`systems::batch`): a batch's records go there in one
+//! transaction on a connection of the system's pool (`There`, `push_run`), committed there first when the batch is,
+//! then data.db: one commit on each side for the batch. ponytail: any other push (a release, the admin, a visitor's
+//! submit) opens a connection of its own there; one that writes often would take one from `System::own_conns` too.
 
 use super::{cells, columns, create, definitions_table, field_type, record, Kind};
 use crate::db::{params, Connection, OptionalExtension};
@@ -296,6 +298,118 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
         std::process::abort();
     }
     Ok(())
+}
+
+/// The transaction in the system's own database of a batch of function runs at the writer (`systems::batch`), on
+/// a connection of the system's pool (`System::own_conns`): each run's records go in it in a savepoint of their own
+/// (`push_run`), and the batch's commit commits it first, then data.db's (`System::settle`). One commit there and
+/// one here for the whole batch, there first, as `push` does for one write: a stop between the two is caught up at
+/// the next start the same way.
+pub struct There {
+    app: Box<dyn Driver>,
+    pool: std::sync::Arc<crate::owndb::Pool>,
+    /// Why the batch can keep nothing there any more: a run's savepoint there could not be undone, or the
+    /// transaction there ended under it. Its commit is refused, and data.db's undone with it.
+    broken: Option<String>,
+}
+
+impl There {
+    /// Committed there, or refused (undone there), with why.
+    pub fn commit(mut self) -> Result<(), String> {
+        if let Some(why) = self.broken.take() {
+            self.undo();
+            return Err(why);
+        }
+        self.app.stop_at(None);
+        let done = self.app.commit().map_err(said);
+        // The test of a crash between the two commits: the system's database has the batch, data.db does not.
+        if done.is_ok() && cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "between") {
+            std::process::abort();
+        }
+        self.pool.give(self.app);
+        done
+    }
+
+    /// Undone there (the pool ends what a connection comes back with).
+    pub fn undo(self) {
+        self.pool.give(self.app);
+    }
+
+    /// The run's savepoint there undone; failing that, the batch can keep nothing there.
+    fn undo_run(&mut self) {
+        let undone = self.app.batch("ROLLBACK TO hc_run; RELEASE hc_run").map_err(said);
+        if self.broken.is_none() && (undone.is_err() || !self.app.in_transaction()) {
+            let why = undone.err().unwrap_or_else(|| "那边的事务中途结束了".into());
+            self.broken = Some(format!("系统自己的数据库里没能只撤回一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", why.trim_end_matches('。')));
+        }
+    }
+}
+
+/// `push` for a function run in a batch (`systems::batch`): the records data.db's transaction changed go to the
+/// system's database in the batch's transaction there (`There`, begun by the first run of the batch that has any),
+/// in a savepoint of the run's own, and are committed with the batch. Refused as `push` is, the savepoint undone.
+/// Kept, the savepoint is let go once the run is kept here (`Pushed::keep`), and undone if it is not.
+pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Instant>) -> Result<Option<Pushed<'a>>, NotPushed> {
+    // data.db's transaction ended by a statement of the run: what it wrote is gone, and the batch with it.
+    if !data.in_transaction() || located(data).map_err(failed)?.is_none() {
+        return Ok(None);
+    }
+    if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+        return Ok(None);
+    }
+    let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY)));
+    let mut there = sys.there();
+    if there.is_none() {
+        let pool = sys.own_conns().map_err(failed)?;
+        let mut app = pool.take(Some(Instant::now() + WAIT)).map_err(busy)?;
+        app.stop_at(Some(Instant::now() + WAIT));
+        if let Err(e) = app.begin(Begin::Write) {
+            pool.give(app);
+            return Err(busy(said(e)));
+        }
+        *there = Some(There { app, pool, broken: None });
+    }
+    let t = there.as_mut().expect("begun above");
+    if let Some(why) = &t.broken {
+        return Err(failed(why.clone()));
+    }
+    t.app.stop_at(Some(sql.map_or(Instant::now() + WAIT, |until| until.max(Instant::now() + WAIT))));
+    t.app.batch("SAVEPOINT hc_run").map_err(|e| failed(said(e)))?;
+    match exchange(data, &mut *t.app, Both::Refuse, sql.is_some()) {
+        Ok(()) => Ok(Some(Pushed { sys, kept: false })),
+        Err(e) => {
+            t.undo_run();
+            Err(e)
+        }
+    }
+}
+
+/// A run's records in its batch's transaction in the system's database (`push_run`): undone there unless kept.
+pub struct Pushed<'a> {
+    sys: &'a crate::System,
+    kept: bool,
+}
+
+impl Pushed<'_> {
+    /// The run is kept here: its savepoint there is let go into the batch's transaction.
+    pub fn keep(mut self) {
+        self.kept = true;
+        if let Some(t) = self.sys.there().as_mut() {
+            if let Err(e) = t.app.batch("RELEASE hc_run") {
+                t.broken.get_or_insert(format!("系统自己的数据库里没能留下一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", said(e).trim_end_matches('。')));
+            }
+        }
+    }
+}
+
+impl Drop for Pushed<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            if let Some(t) = self.sys.there().as_mut() {
+                t.undo_run();
+            }
+        }
+    }
 }
 
 /// `push`, into a transaction already open on the system's database `app` (a release's migrations, `appdata::Staged`):
