@@ -205,8 +205,16 @@ pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
 /// rows and nothing else, as it leaves when the system is taken out.
 pub fn without_record(file: &Path) -> Result<(), String> {
     let c = Connection::open(file).map_err(|e| format!("打不开拿出去的数据：{e}"))?;
-    // Who changed which row by hand, and when, is the harness's: it does not leave with the system.
-    c.execute_batch("DROP TABLE IF EXISTS _hc_migrations; DROP TABLE IF EXISTS _hc_history; VACUUM;").map_err(|e| format!("整理拿出去的数据失败：{e}"))
+    // Who changed which row by hand, and when, and which migrations ran, are the harness's; so, where the system's
+    // content is in this database (`owncoll::moved`), are its log of changes, its releases and the triggers that keep
+    // them. Every one is named `_hc_…`, a name a function's `sql` may not touch (`names_harness_table`): none leaves
+    // with the system.
+    let ours: Vec<(String, String)> = c
+        .prepare("SELECT type, name FROM sqlite_master WHERE name LIKE '\\_hc\\_%' ESCAPE '\\' AND type IN ('table', 'view', 'trigger', 'index')")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(|e| format!("整理拿出去的数据失败：{e}"))?;
+    let drop: String = ours.iter().map(|(kind, name)| format!("DROP {} IF EXISTS \"{}\";\n", kind.to_uppercase(), name.replace('"', "\"\""))).collect();
+    c.execute_batch(&format!("{drop}VACUUM;")).map_err(|e| format!("整理拿出去的数据失败：{e}"))
 }
 
 /// System `name`'s own data as a preview's trial run reads and writes it: with the migrations still in the drafts
