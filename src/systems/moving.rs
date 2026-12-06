@@ -486,7 +486,7 @@ struct Counts {
 /// between the first two leaves tables in the target's database whose collections its data.db does not have, and one
 /// after the second what the source has of the move: the next start takes them away (`settle_moves`).
 #[allow(clippy::too_many_arguments)]
-fn carry(app: &App, s: &Connection, t: &Connection, from: &System, target: &System, plan: &Plan, token: &str, begun: &std::cell::Cell<bool>) -> Result<Counts, String> {
+fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &System, plan: &Plan, token: &str, begun: &std::cell::Cell<bool>) -> Result<Counts, String> {
     use crate::owncoll::moved::ends as own;
     use crate::owndb::Driver;
     let (old, new) = (from.upload_url(), target.upload_url());
@@ -544,7 +544,7 @@ fn carry(app: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     // Its rows as they go, in the mark: a start after a stop takes a copy out only as nobody wrote to it since.
     if let Some(own) = s_app.as_ref().filter(|_| plan.copies()) {
         backend::no_virtual(&back_end)?;
-        remark(app, &plan.end, "backend", json!(backend::fingerprint(own.conn(), &back_end)?))?;
+        remark(env, &plan.end, "backend", json!(backend::fingerprint(own.conn(), &back_end)?))?;
     }
     let end = Cell::Text(plan.end.clone());
     let mine = "SELECT id FROM members WHERE surface = ?1";
@@ -624,7 +624,9 @@ fn carry(app: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
         }
         own::take_in(app, &ts, &plan.collections, &held, &going.defs)?;
         if let Some(src) = s_app.as_ref().filter(|_| plan.copies()) {
-            backend::copy(app.conn(), src.conn(), &back_end)?;
+            // The lines of its history it added there, in the mark: a start after a stop takes them out of one side.
+            let copied = backend::copy(app.conn(), src.conn(), &back_end)?;
+            remark(env, &plan.end, "history", json!({ "past": copied.past, "last": copied.last }))?;
         }
     }
     if let Some(app) = s_app.as_mut() {
@@ -810,6 +812,10 @@ fn mark(app: &App, plan: &Plan, from: &System, target: &System, token: &str, mad
 
 /// `key` of 端 `end`'s mark set to `value`.
 fn remark(app: &App, end: &str, key: &str, value: Value) -> Result<(), String> {
+    // The test of that write failing (a debug build): `HC_TEST_OWNCOLL_CRASH=remark_<key>`.
+    if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == format!("remark_{key}")) {
+        return Err("挪端在总账里的那一笔没能补上（测试里让它没有写成）".into());
+    }
     app.ledger()
         .conn()
         .execute("UPDATE site_settings SET value = json_set(value, '$.' || ?2, json(?3)) WHERE key = ?1", crate::db::params![mark_key(end), key, value.to_string()])
@@ -889,13 +895,16 @@ fn settle_one(app: &App, end: &str, start: bool) {
             }
         }
         if mark["copies"].as_bool() == Some(true) {
-            if let Err(e) = same_dropped(&from, &to, mark["backend"].as_str()) {
+            let lines = mark["history"]["last"].as_i64().map(|last| i64::MIN..=last);
+            if let Err(e) = same_dropped(&from, &to, mark["backend"].as_str(), lines) {
                 failed(&from.name, e);
             }
         }
     } else {
         if mark["copies"].as_bool() == Some(true) {
-            if let Err(e) = same_dropped(&to, &from, mark["backend"].as_str()) {
+            let h = &mark["history"];
+            let lines = h["past"].as_i64().zip(h["last"].as_i64()).map(|(past, last)| past + 1..=past + last);
+            if let Err(e) = same_dropped(&to, &from, mark["backend"].as_str(), lines) {
                 failed(&to.name, e);
             }
         }
@@ -957,7 +966,7 @@ fn finish(from: &System, plan: &Plan, token: &str) -> Result<(), String> {
 /// What system `sys`'s own database has of the back end that went that `other`'s has too, as it is there, taken out
 /// of `sys`'s (`backend::drop_same`); all of it kept, said in the server's log, when its tables' rows are not as the
 /// move copied them (`copied`, the mark's `backend::fingerprint`): another program wrote there after the stop.
-fn same_dropped(sys: &System, other: &System, copied: Option<&str>) -> Result<(), String> {
+fn same_dropped(sys: &System, other: &System, copied: Option<&str>, history: Option<std::ops::RangeInclusive<i64>>) -> Result<(), String> {
     let opened = |s: &System| -> Result<Option<(Connection, Vec<String>)>, String> {
         let Some(file) = crate::appdata::file(&s.home, &s.name).filter(|f| f.exists()) else { return Ok(None) };
         let c = Connection::open(&file).map_err(db)?;
@@ -970,7 +979,7 @@ fn same_dropped(sys: &System, other: &System, copied: Option<&str>) -> Result<()
     };
     let (Some((c, mine)), Some((o, theirs))) = (opened(sys)?, opened(other)?) else { return Ok(()) };
     let tx = c.unchecked_transaction().map_err(db)?;
-    match backend::drop_same(&tx, &mine, &o, &theirs, copied)? {
+    match backend::drop_same(&tx, &mine, &o, &theirs, copied, history)? {
         Ok(gone) if !gone.is_empty() => eprintln!("{} 系统“{}”自己数据库里后端的 {} 已经拿掉，它们在系统“{}”那边。", crate::appdata::utc_now(), sys.name, gone.join("、"), other.name),
         Ok(_) => {}
         Err(changed) => eprintln!(
@@ -990,19 +999,20 @@ fn copy_rows(from: &Connection, to: &Connection, table: &str, cond: &str, args: 
     let theirs = from.columns(table).map_err(db)?;
     let cols: Vec<String> = to.columns(table).map_err(db)?.into_iter().filter(|c| c != "rowid" && (keep_id || c != "id") && theirs.contains(c)).collect();
     let names = cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-    let n = cols.len();
-    // ponytail: an 端's rows of a table are read whole into memory; page them (as `convert::copy_table` does) if
-    // one 端 ever holds more than memory comfortably takes.
-    let rows: Vec<Vec<Cell>> = from
-        .prepare(&format!("SELECT {names} FROM {table} WHERE {cond}"))
-        .and_then(|mut q| q.query_map(args, |r| (0..n).map(|i| r.get_ref(i).cloned()).collect())?.collect())
-        .map_err(|e| format!("读取 {table} 失败：{e}"))?;
-    let marks = format!("({})", (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", "));
-    for mut row in rows.iter().cloned() {
+    let marks = format!("({})", (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", "));
+    let mut insert = to.prepare(&format!("INSERT INTO {table}({names}) VALUES {marks}")).map_err(|e| format!("写入 {table} 失败：{e}"))?;
+    // A piece at a time (`backend::each_row`): an 端's rows are never in memory whole.
+    let mut n = 0;
+    backend::each_row(from, table, &names, cond, &args, &mut |_, mut row| {
         fix(&cols, &mut row);
-        to.execute(&format!("INSERT INTO {table}({names}) VALUES {marks}"), row).map_err(|e| format!("写入 {table} 失败：{e}"))?;
-    }
-    Ok(rows.len())
+        n += 1;
+        insert.execute(row).map(drop).map_err(|e| format!("写入 {table} 失败：{e}"))
+    })
+    .map_err(|e| match e.starts_with("写入") {
+        true => e,
+        false => format!("读取 {table} 失败：{e}"),
+    })?;
+    Ok(n)
 }
 
 /// `text` with system `old`'s upload addresses as system `new`'s. Site's `/uploads/` is not another's `/uploads/~x/`.
