@@ -210,6 +210,34 @@ fn migrations_are_applied_all_or_none_after_the_data_is_copied_aside() {
     assert!(!raw().has_column("p", "half").unwrap());
 }
 
+/// A system whose content is in data.db, as an older version made it, whose back end's only table is named
+/// `_collections`: that table is its own data, copied aside before its next migration as any other. (In a system whose
+/// content is in its own database, `_collections` is the harness's.)
+#[test]
+fn a_back_end_table_named_collections_on_a_system_not_moved_is_copied_aside_before_a_migration() {
+    let (app, dir) = server();
+    as_before(&app, "shop");
+    let b = builder();
+    let migration = |name: &str, sql: &str| {
+        ok(&app, &b, "write_site_file", json!({ "system": "shop", "path": format!("_server/migrations/{name}"), "content": sql, "note": "x" }));
+        ok(&app, &b, "publish", json!({ "system": "shop", "note": "x" }));
+    };
+    let saved = || -> Vec<PathBuf> {
+        let all = std::fs::read_dir(dir.join("backups")).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
+        all.into_iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("before-migration-shop-app-") && p.to_string_lossy().ends_with(".db")).collect()
+    };
+    migration("001-own.sql", "CREATE TABLE _collections(name TEXT PRIMARY KEY, n INTEGER); INSERT INTO _collections VALUES ('鼓', 1);");
+    assert!(saved().is_empty(), "nothing to copy before the first");
+    migration("002-more.sql", "ALTER TABLE _collections ADD COLUMN m INTEGER;");
+    let started = std::time::Instant::now();
+    while saved().is_empty() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "its own table `_collections` was not copied aside before 002");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let kept: String = cms_harness::db::Connection::open(&saved()[0]).unwrap().query_row("SELECT name FROM _collections", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, "鼓");
+}
+
 #[test]
 fn delete_and_move_refuse_in_words_when_their_backup_cannot_be_taken() {
     let (app, dir) = server();

@@ -103,6 +103,36 @@ fn a_new_data_folder_stopped_before_its_ledger_is_started_again_and_its_site_mov
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A folder without its ledger whose site holds a collection already (its ledger lost, or only `systems/` copied
+/// over) is not a new site: it is not converted, its content stays in data.db as it was. One whose site holds nothing
+/// yet (a stop inside the site's move, before it committed) is started as a new folder's.
+#[test]
+fn a_folder_without_its_ledger_converts_only_a_site_that_holds_nothing_yet() {
+    let dir = dir();
+    let app = open(&dir);
+    as_before(&app, "site");
+    notes(&app, "site");
+    note(&app, "site", "旧的");
+    drop(app);
+    for f in ["ledger.db", "ledger.db-wal", "ledger.db-shm"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    let app = open(&dir);
+    assert!(!is_moved(&app, "site"), "a site that holds content already is not converted");
+    assert_eq!(live(&app, "site", "notes"), ["旧的"]);
+    note(&app, "site", "又一条");
+    assert_eq!(live(&app, "site", "notes"), ["旧的", "又一条"]);
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+
+    let dir = self::dir();
+    std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+    drop(store::open(store::system_file(&dir, "site").to_str().unwrap()).unwrap());
+    let app = open(&dir);
+    assert!(is_moved(&app, "site"), "a site that holds nothing yet is started");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_system_made_in_the_back_office_starts_with_its_content_in_its_own_database() {
     let dir = dir();

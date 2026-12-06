@@ -1006,29 +1006,31 @@ async fn a_back_end_written_to_after_a_stop_that_undoes_the_move_is_whole_where_
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A back end whose system keeps its content in its own database, into a system made for it (made to keep its
-/// content there too), stopped at each point: right after that system was made, and either side of its data.db's
-/// commit. The next start takes the made system out with the move, or finishes the move.
+/// A back end into a system made for it (made to keep its content in its own database), stopped at each point: right
+/// after that system was made, and either side of its data.db's commit. The next start takes the made system out with
+/// the move, or finishes the move. Its system keeps its content in its own database (made either way), or in data.db
+/// as an older version made it (`None`): its tables are copied then, not its file, as the system made for it keeps
+/// its content in its own database.
 #[tokio::test]
 async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_system_after_the_next_start() {
-    for made in BOTH {
+    for made in [Some(Made::New), Some(Made::Command), None] {
         a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_system_after_the_next_start_made(made).await;
     }
 }
 
-async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_system_after_the_next_start_made(made: Made) {
+async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_system_after_the_next_start_made(made: Option<Made>) {
     for (at, done) in [("end_made", false), ("end_target", false), ("end_between", true), ("end_source", true)] {
         let dir = dir();
         {
             let app = open(&dir);
             cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
-            shop(&app, Some(made));
+            shop(&app, made);
         }
         let before = state(&open(&dir), &dir);
         let theirs = back_end(&dir, "shop");
         stopped_moving(&dir, at, json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
         let app = open(&dir);
-        assert!(app.system("lab").is_some(), "{at}");
+        assert!(app.system("lab").is_some(), "{at} {made:?}");
         systems::starting(&app);
         assert!(marks(&app).is_empty(), "{at}");
         if !done {

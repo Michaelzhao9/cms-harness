@@ -312,3 +312,116 @@ async fn the_previous_release_serves_and_writes_a_system_this_version_made_with_
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A data folder this version makes new: its site keeps its content in its own database from its first moment, and
+/// its floor is the version that made it (`upgrade::made`). Made by this build, numbered as the last release is, the
+/// last release starts on it, serves the site, runs a function that writes there, and this version reads it all back
+/// alike. Made as a later release makes it (`open_environment_as` with a later number), the last release refuses to
+/// start on it, saying so. Runs only when `HC_PREVIOUS_BINARY` is set, as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_this_version_makes_new_is_served_by_the_previous_release_only_below_its_floor() {
+    let Ok(previous) = std::env::var("HC_PREVIOUS_BINARY") else {
+        eprintln!("HC_PREVIOUS_BINARY is not set: not checked.");
+        return;
+    };
+    let dir = common::scratch::root().join(format!("cms-harness-previous-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = || {
+        let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+        let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+        cms_harness::systems::open_all(&app).unwrap();
+        app
+    };
+    {
+        let app = open();
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        assert!(cms_harness::owncoll::moved::is_moved(&app.site().read()).unwrap(), "a new folder's site starts in its own database");
+        news(&app);
+        ok(&app, &builder(), "update_collection", json!({ "name": "news", "public_read": true, "note": "公开" }));
+        ok(&app, &builder(), "create_record", json!({ "collection": "news", "note": "n", "data": { "title": "开业", "slug": "open" } }));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "note": "首页", "content": "{% for n in collection('news') %}[{{ n.title }}]{% endfor %}" }));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_fn/add.js", "note": "函数", "content": "export default function (req) { return db.create('news', { title: req.query.t, slug: req.query.t }) }" }));
+        publish_all(&app);
+        app.site().conn().checkpoint().unwrap();
+    }
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let serve = |dir: &Path| {
+        std::process::Command::new(&previous)
+            .env("HC_DATA", dir)
+            .env("HC_HOST", "127.0.0.1")
+            .env("HC_PORT", port.to_string())
+            .env("HC_ORIGIN", &origin)
+            .env_remove("HC_DB")
+            .env_remove("HC_DATABASE_URL")
+            .env_remove("HC_TLS")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("could not start {previous}: {e}"))
+    };
+    let mut running = Running(serve(&dir));
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let home = loop {
+        if let Ok(Some(status)) = running.0.try_wait() {
+            panic!("the previous release stopped as it started ({status}) on a folder this build made");
+        }
+        match client.get(&origin).send().await {
+            Ok(r) => break r,
+            Err(_) if started.elapsed() < Duration::from_secs(30) => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(e) => panic!("the previous release never answered: {e}"),
+        }
+    };
+    assert_eq!(home.status(), 200);
+    assert!(home.text().await.unwrap().contains("[开业]"));
+    let r = client.get(format!("{origin}/_fn/add?t=旧的")).send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap_or_default());
+    let page = client.get(&origin).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("[开业]") && page.contains("[旧的]"), "{page}");
+    drop(running);
+    {
+        let app = open();
+        cms_harness::systems::starting(&app);
+        let there: Vec<String> = {
+            let c = cms_harness::db::Connection::open(dir.join("systems/site/app.db")).unwrap();
+            let mut st = c.prepare("SELECT title FROM news ORDER BY id").unwrap();
+            st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(there, ["开业", "旧的"], "what the last release wrote is in the site's own database");
+        let v = ok(&app, &reader(), "query_records", json!({ "collection": "news", "sort": "id", "limit": 10 }));
+        let here: Vec<&str> = v["items"].as_array().unwrap().iter().map(|r| r["data"]["title"].as_str().unwrap()).collect();
+        assert_eq!(here, ["开业", "旧的"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // As a later release makes it: its floor is that release, which the last release is below.
+    let later = common::scratch::root().join(format!("cms-harness-previous-later-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&later);
+    std::fs::create_dir_all(&later).unwrap();
+    drop(cms_harness::store::open_environment_as(&later, &later.join("harness.db"), "99.0.0").unwrap());
+    let mut refused = Running(serve(&later));
+    let started = Instant::now();
+    let status = loop {
+        if let Ok(Some(status)) = refused.0.try_wait() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "the previous release started on a folder whose floor is above it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let mut said = String::new();
+    if let Some(mut o) = refused.0.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut o, &mut said);
+    }
+    if let Some(mut e) = refused.0.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut e, &mut said);
+    }
+    assert!(!status.success() && said.contains("99.0.0"), "{status}: {said}");
+    let _ = std::fs::remove_dir_all(&later);
+}

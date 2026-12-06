@@ -1817,13 +1817,19 @@ pub fn held(data: &Connection) -> Result<(Vec<Value>, i64), String> {
 /// A system made new (`systems::create_with`, a new data folder's `site` in `store::open_environment_as`): its
 /// content in its own database from its first moment, by `move_in`'s move with nothing to rehearse on, when that
 /// database is SQLite. Whether it is there: not for one whose own database is on a server, which keeps its content in
-/// data.db this round. On a system already moved, nothing (a new folder started again after a stop).
+/// data.db this round. On a system already moved, nothing (a new folder started again after a stop); on one that
+/// holds a collection or a record already, nothing either: it was there before (a folder whose ledger is gone), and
+/// is not converted.
 pub fn start(data: &Connection, home: &std::path::Path, name: &str) -> Result<bool, String> {
     if sqlite_only(name).is_err() {
         return Ok(false);
     }
     if is_moved(data)? {
         return Ok(true);
+    }
+    let held = data.query_row("SELECT EXISTS(SELECT 1 FROM collections) OR EXISTS(SELECT 1 FROM records)", [], |r| r.get::<_, bool>(0)).map_err(db)?;
+    if held {
+        return Ok(false);
     }
     fill(data, &mut *open(home, name, LONG)?, name)?;
     Ok(true)

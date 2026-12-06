@@ -14,7 +14,7 @@
 //! collections that stay are not touched. A back end that goes whole goes as its file when neither system keeps its
 //! content in its own database; when either does, its tables are copied from the one file into the other
 //! (`backend`). A system made for it keeps its content in its own database, as every system made new does
-//! (`create_with`).
+//! (`create_with`): a back end goes as its file only from a system an older version made into another one.
 //!
 //! Every move is marked in the ledger before anything changes (`mark`), and each data.db's transaction writes the
 //! mark's token: the target's commit is the point it is made at. A stop before it is undone at the next start, a stop
