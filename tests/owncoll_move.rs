@@ -364,7 +364,13 @@ async fn ask(app: &Shared, path: &str) -> (axum::http::StatusCode, serde_json::V
 /// `paths` asked at once while the test holds the writer, then let go: the runs that wait for it share batches
 /// (as in `tests/batch.rs`).
 async fn at_once(app: &Shared, paths: Vec<String>) -> Vec<(String, axum::http::StatusCode, serde_json::Value)> {
+    at_once_after(app, paths, || {}).await
+}
+
+/// `at_once`, `meanwhile` done while the test holds the writer, before the runs are asked.
+async fn at_once_after(app: &Shared, paths: Vec<String>, meanwhile: impl FnOnce()) -> Vec<(String, axum::http::StatusCode, serde_json::Value)> {
     let held = app.conn();
+    meanwhile();
     let tasks: Vec<_> = paths.into_iter().map(|p| {
         let app = app.clone();
         tokio::spawn(async move {
@@ -560,6 +566,110 @@ async fn batches_on_a_moved_system_commit_both_sides_at_once_and_a_record_made_i
     assert_eq!(body.as_i64(), Some(last + 3), "{body}");
     let (here, there) = alike_soon(&app, &dir).await;
     assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A moved site whose function `path` (`_fn/<name>.js`, `content`) writes and is quick, as `batched_site`'s.
+fn with_fn(app: &Shared, name: &str, content: &str) {
+    ok(app, &builder(), "write_site_file", json!({"path": format!("_fn/{name}.js"), "content": content, "note": "t"}));
+    publish_all(app);
+    app.site().fn_writes.lock().unwrap().insert(format!("/_fn/{name}"));
+    app.site().fn_quick.lock().unwrap().insert(format!("/_fn/{name}"));
+}
+
+/// A record one run of a batch makes and a later run of it deletes, on a moved system, is gone there too: the later
+/// run's pass, quick (`moved::quick`: the batch looked there already), still asks the log where the id has a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_record_one_run_of_a_batch_makes_and_a_later_one_deletes_on_a_moved_system_is_gone_on_both_sides() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "del", "export default function (req) { const l = db.query('notes', { filter: { title: req.query.n } }); for (const r of l.items) db.delete('notes', r.id); return l.items.length }");
+    let mut deleted = 0;
+    for round in 0..4 {
+        let paths = (0..12).flat_map(|i| [format!("/_fn/one?n=g{round}-{i}"), format!("/_fn/del?n=g{round}-{i}")]).collect();
+        for (p, status, body) in at_once(&app, paths).await {
+            assert_eq!(status.as_u16(), 200, "{p}: {body}");
+            deleted += i64::from(p.contains("del") && body == json!(1));
+        }
+    }
+    let quick = app.system("site").unwrap().quick_passes();
+    println!("{deleted} deleted, {quick} quick passes");
+    assert!(deleted > 0 && quick > 0, "{deleted} deleted, {quick} quick passes");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'g%'"), 48 - deleted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record whose row there is held (`own_held`) is not written over by a run of a batch, quick or not: every run that
+/// changes it is refused, the batch's others kept, and the row there stays as the other program left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_of_a_batch_on_a_moved_system_that_changes_a_record_whose_row_there_is_held_is_refused_and_the_others_kept() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "up", "export default function (req) { db.update('notes', Number(req.query.id), { stars: Number(req.query.s) }); return 1 }");
+    for (p, status, body) in at_once(&app, (0..4).map(|i| format!("/_fn/one?n=a{i}")).collect()).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    }
+    let mine = id_of(&app, "会员的");
+    app_db(&dir).execute("UPDATE notes SET tags = '[\"丙\"]', stars = 1 WHERE id = ?1", [mine]).unwrap();
+    moved::catch_up(&app.system("site").unwrap()).unwrap();
+    assert_eq!(held_ids(&app), [mine]);
+    let paths = (0..16).map(|i| match i % 4 {
+        3 => format!("/_fn/up?id={mine}&s={i}"),
+        _ => format!("/_fn/one?n=h{i}"),
+    }).collect();
+    for (p, status, body) in at_once(&app, paths).await {
+        match p.contains("up") {
+            true => assert_eq!(status.as_u16(), 500, "{p}: {body}"),
+            false => assert_eq!(status.as_u16(), 200, "{p}: {body}"),
+        }
+    }
+    assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE id = {mine} AND stars = 1 AND tags = '[\"丙\"]'")), 1);
+    assert_eq!(held_ids(&app), [mine]);
+    once_both(&app, &dir, &(0..16).filter(|i| i % 4 != 3).map(|i| format!("h{i}")).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A line of the system's log that a batch's own write there made for another row (a trigger of another program's
+/// that changes it) is copied in, not stepped over, quick passes or not: data.db ends with the row as it is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_row_a_trigger_there_changes_on_each_write_of_a_batch_on_a_moved_system_is_copied_in_with_every_change() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    let mine = id_of(&app, "后台一");
+    app_db(&dir).execute_batch(&format!("CREATE TRIGGER tick AFTER INSERT ON notes WHEN new.title LIKE 't%' BEGIN UPDATE notes SET stars = stars + 1 WHERE id = {mine}; END;")).unwrap();
+    for round in 0..3 {
+        for (p, status, body) in at_once(&app, (0..16).map(|i| format!("/_fn/one?n=t{round}-{i}")).collect()).await {
+            assert_eq!(status.as_u16(), 200, "{p}: {body}");
+        }
+    }
+    let quick = app.system("site").unwrap().quick_passes();
+    assert!(quick > 0, "no quick pass");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), &format!("SELECT stars FROM notes WHERE id = {mine}")), 5 + 48);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row another program adds there while a batch waits for the writer is copied in by the batch's first pass, which
+/// then is no quick one (the log has a line past `own_seen`): on both sides as soon as the batch is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_row_another_program_adds_there_just_before_a_batch_on_a_moved_system_is_copied_in_by_it() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    for round in 0..3 {
+        let paths = (0..16).map(|i| format!("/_fn/one?n=p{round}-{i}")).collect();
+        let other = || {
+            app_db(&dir).execute("INSERT INTO notes(title, stars) VALUES (?1, 2)", [format!("别的程序 {round}")]).unwrap();
+        };
+        for (p, status, body) in at_once_after(&app, paths, other).await {
+            assert_eq!(status.as_u16(), 200, "{p}: {body}");
+        }
+        let (here, there) = both(&app, &dir);
+        assert_eq!(here, there, "round {round}");
+    }
+    assert!(app.system("site").unwrap().quick_passes() > 0, "no quick pass");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
