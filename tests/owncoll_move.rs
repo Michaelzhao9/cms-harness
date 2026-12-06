@@ -706,27 +706,39 @@ async fn child_runs_batches() {
     let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
     let app = open(Path::new(&dir));
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
-    app.site().fn_writes.lock().unwrap().insert("/_fn/one".to_string());
-    app.site().fn_quick.lock().unwrap().insert("/_fn/one".to_string());
-    let _ = at_once(&app, (0..16).map(|i| format!("/_fn/one?n=c{i}")).collect()).await;
+    app.site().fn_writes.lock().unwrap().insert("/_fn/pair".to_string());
+    app.site().fn_quick.lock().unwrap().insert("/_fn/pair".to_string());
+    let runs: usize = std::env::var("HC_TEST_OWNCOLL_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(16);
+    let _ = at_once(&app, (0..runs).map(|i| format!("/_fn/pair?n=c{i}")).collect()).await;
     unreachable!("stopped between the two commits");
 }
 
 #[test]
 fn a_batch_stopped_between_its_two_commits_on_a_moved_system_is_caught_up_whole_at_start() {
+    // How many runs the batch takes is the machine's timing (`batch::BUDGET`): each run writes two records, so that
+    // the batch holds more than one whatever it took. Once with sixteen runs asked at once, once with one.
+    for runs in ["16", "1"] {
+        a_batch_stopped_between_its_two_commits(runs);
+    }
+}
+
+fn a_batch_stopped_between_its_two_commits(runs: &str) {
     let dir = dir();
-    drop(batched_site(&dir));
+    let app = batched_site(&dir);
+    with_fn(&app, "pair", "export default function (req) { db.create('notes', { title: req.query.n + 'a', stars: 1 }); return db.create('notes', { title: req.query.n + 'b', stars: 1 }) }");
+    drop(app);
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_runs_batches", "--ignored", "--nocapture", "--test-threads=1"])
         .env("HC_TEST_OWNCOLL_DIR", &dir)
         .env("HC_TEST_OWNCOLL_CRASH", "between")
+        .env("HC_TEST_OWNCOLL_RUNS", runs)
         .output()
         .unwrap();
     assert!(!out.status.success(), "the child was to stop: {}", String::from_utf8_lossy(&out.stderr));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("unreachable"), "it stopped inside a run: {}", String::from_utf8_lossy(&out.stderr));
-    // The system's database has the first batch, more than one run of it; data.db none.
+    // The system's database has the first batch, its runs' two records each; data.db none.
     let there = count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'c%'");
-    assert!(there > 1, "{there} runs' records there: the first commit there was not a batch's");
+    assert!(there >= 2 && there % 2 == 0, "{there} records there ({runs} runs asked): not the first batch's, whole");
     let app = open(&dir);
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') LIKE 'c%'"), 0);
     // The next start copies them in, every one, once.
