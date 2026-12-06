@@ -52,6 +52,11 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
     if from.name == to {
         return Err(format!("端“{end}”已经在系统“{to}”里了。"));
     }
+    // A mark left by a stop the last start could not put right is what that start needs: not written over.
+    let marked: i64 = app.ledger().read().query_row("SELECT count(*) FROM site_settings WHERE key = ?1", [mark_key(end)], |r| r.get(0)).map_err(db)?;
+    if marked > 0 {
+        return Err(format!("端“{end}”上一次挪停在了一半，启动时还没能理好（服务器日志里说了为什么）：先把那里说的问题解决，重启一次，再挪。"));
+    }
     let made = match new_title {
         Some(title) => {
             if app.system(to).is_some() {
@@ -154,7 +159,11 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     // The files copied, in the mark: a move undone at the next start takes them out of the target again.
     let copied = copy_uploads(from, target, &s, &plan, &early).and_then(|c| {
         let names: Vec<String> = c.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        remark(app, &plan.end, "uploads", json!(names)).map(|()| c)
+        remark(app, &plan.end, "uploads", json!(names)).map(|()| c.clone()).inspect_err(|_| {
+            for f in &c {
+                let _ = std::fs::remove_file(f);
+            }
+        })
     });
     // Whether a commit was made: refused before, nothing is left to put right.
     let begun = std::cell::Cell::new(false);

@@ -772,17 +772,21 @@ async fn a_whole_back_end_moved_as_a_file_and_stopped_is_whole_in_one_system_aft
     }
 }
 
-/// The same for a back end whose system keeps its content in its own database, into one that does too (its tables
-/// copied over): undone before the target's data.db committed, finished after.
+/// The same for a back end copied into a system that keeps its content in its own database, from one that does too
+/// and from one that does not: undone before the target's data.db committed, finished after.
 #[tokio::test]
 async fn a_whole_back_end_moved_between_systems_whose_content_is_in_their_own_databases_and_stopped_is_whole_in_one_system_after_the_next_start() {
-    for (at, done) in [("end_target", false), ("end_between", true), ("end_source", true)] {
+    let stops = [("end_target", false), ("end_between", true), ("end_source", true)];
+    // `shop` keeping its content in its own database, and not (its back end's tables copied all the same).
+    for (shop_moved, (at, done)) in [true, false].into_iter().flat_map(|m| stops.map(|s| (m, s))) {
         let dir = dir();
         {
             let app = open(&dir);
             cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
             shop(&app);
-            moved::move_in(&app.system("shop").unwrap()).unwrap();
+            if shop_moved {
+                moved::move_in(&app.system("shop").unwrap()).unwrap();
+            }
             staff_content(&app);
         }
         let before = state(&open(&dir), &dir);
@@ -790,17 +794,18 @@ async fn a_whole_back_end_moved_between_systems_whose_content_is_in_their_own_da
         stopped_moving(&dir, at, json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
         let app = open(&dir);
         systems::starting(&app);
-        assert!(marks(&app).is_empty(), "{at}");
+        assert!(marks(&app).is_empty(), "{at} {shop_moved}");
         if !done {
-            assert_eq!(state(&app, &dir), before, "{at}");
+            assert_eq!(state(&app, &dir), before, "{at} {shop_moved}");
+            let _ = std::fs::remove_dir_all(dir);
             continue;
         }
-        assert_eq!(ends_of(&app, "staff"), ["x"], "{at}");
-        assert!(ends_of(&app, "shop").is_empty(), "{at}");
-        assert_eq!(back_end(&dir, "staff"), theirs, "{at}");
-        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{at}");
-        assert_eq!(count(&app_db(&dir, "shop"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'items'"), 0, "{at}");
-        assert_eq!(rows(&dir, "staff", "items"), live(&app, "staff", "items"), "{at}");
+        assert_eq!(ends_of(&app, "staff"), ["x"], "{at} {shop_moved}");
+        assert!(ends_of(&app, "shop").is_empty(), "{at} {shop_moved}");
+        assert_eq!(back_end(&dir, "staff"), theirs, "{at} {shop_moved}");
+        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{at} {shop_moved}");
+        assert_eq!(count(&app_db(&dir, "shop"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'items'"), 0, "{at} {shop_moved}");
+        assert_eq!(rows(&dir, "staff", "items"), live(&app, "staff", "items"), "{at} {shop_moved}");
         both_write(&app, &dir, "staff", "items");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -953,6 +958,49 @@ async fn a_back_end_that_cannot_be_copied_is_refused_whole_in_its_own_words() {
         assert!(marks(&app).is_empty(), "{said}");
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A row held back of a collection that goes, the move stopped between the two data.db commits: the next start
+/// finishes it, the row held back in the target and no line of it left in the source.
+#[tokio::test]
+async fn a_held_row_of_a_move_stopped_between_the_two_data_commits_is_in_the_target_alone_after_start() {
+    let dir = dir();
+    both_moved(&dir);
+    let one = moved::TOP_ID + 1;
+    {
+        let app = open(&dir);
+        app_db(&dir, "site").execute("INSERT INTO tasks(id, title) VALUES (?1, '太大')", [one]).unwrap();
+        moved::catch_up(&app.system("site").unwrap()).unwrap();
+        assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 1);
+    }
+    stopped_at(&dir, "end_between");
+    let app = open(&dir);
+    systems::starting(&app);
+    assert!(marks(&app).is_empty());
+    assert_eq!(ends_of(&app, "staff"), ["b"]);
+    assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 0);
+    assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_out"), 0);
+    assert_eq!(count(&app.system("staff").unwrap().read(), &format!("SELECT count(*) FROM own_held WHERE tbl = 'tasks' AND id = {one}")), 1);
+    assert_eq!(count(&app_db(&dir, "staff"), &format!("SELECT count(*) FROM tasks WHERE id = {one}")), 1);
+    assert_eq!(count(&app_db(&dir, "site"), "SELECT count(*) FROM sqlite_master WHERE name = 'tasks'"), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A mark the last start could not put right is kept for the next one: a move of that 端 is refused meanwhile.
+#[tokio::test]
+async fn a_move_of_an_end_whose_last_move_is_not_put_right_is_refused() {
+    let dir = dir();
+    let app = open(&dir);
+    two_ends(&app);
+    let mark = r#"{"token":"0123456789abcdef","from":"site","to":"gone","collections":[],"views":[],"app":false}"#;
+    app.ledger().conn().execute("INSERT INTO site_settings(key, value) VALUES ('end_move:b', ?1)", [mark]).unwrap();
+    let before = state(&app, &dir);
+    let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x"}));
+    assert!(e.contains("上一次挪停在了一半"), "{e}");
+    assert_eq!(state(&app, &dir), before);
+    assert!(app.system("staff").is_none());
+    assert_eq!(strings(&app.ledger().read(), "SELECT value FROM site_settings WHERE key = 'end_move:b'"), [mark]);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A row the harness holds back keeps its owner when the owner's account goes with it; one whose owner stays behind
