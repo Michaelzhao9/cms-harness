@@ -206,7 +206,7 @@ async fn what_a_commit_costs_and_what_sharing_it_would_buy() {
 /// A system whose content lives in its own database (`owncoll::moved`, `cms-harness move-content`) against the same
 /// system not moved, on the path above (each run creates one record), at 1, 4 and 16 writers, `HC_BENCH_ROUNDS`
 /// rounds (3 by default), each on new files. On a moved system runs share batches as on one not moved, and a batch
-/// commits twice, the system's database first. `HC_BENCH_FULLFSYNC=1` flushes data.db's commits to the medium; the
+/// commits on both sides, at once once the system's database has record numbers set aside, else there first. `HC_BENCH_FULLFSYNC=1` flushes data.db's commits to the medium; the
 /// system's database's commits are a plain fsync.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement, run by hand in release mode"]

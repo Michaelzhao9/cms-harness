@@ -1838,7 +1838,17 @@ impl<'a> Own<'a> {
                     (true, None) => Some(crate::owncoll::moved::logged(app).unwrap_or(-1)),
                     _ => top,
                 };
-                let out = if want == "many" { many(app, text, &a[1]) } else { sql(app, text, &a[1], Want::parse(want)) };
+                // At the harness's writer, a statement that writes there finds the record numbers set aside given
+                // back first (`owncoll::moved::give_back`): what it adds is numbered as with none set aside.
+                let given = match watch && !data.read_only() && app.writes(text) {
+                    true => crate::owncoll::moved::give_back(data, app),
+                    false => Ok(()),
+                };
+                let out = match given {
+                    Err(e) => Err(e),
+                    Ok(()) if want == "many" => many(app, text, &a[1]),
+                    Ok(()) => sql(app, text, &a[1], Want::parse(want)),
+                };
                 let now = match (&out, top) {
                     (Ok((_, true)), Some(_)) => Some(crate::owncoll::moved::logged(app).unwrap_or(i64::MAX)),
                     _ => None,

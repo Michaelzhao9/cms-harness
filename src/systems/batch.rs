@@ -16,8 +16,9 @@
 //!
 //! On a system whose content lives in its own database (`owncoll::moved`), the batch has a transaction there too,
 //! begun by its first run that writes a record (`owncoll::moved::There`): each run's records in a savepoint of its
-//! own there, kept or undone with the run here. The batch commits there first, then here; one undone here is undone
-//! there; one whose commit there fails is undone here, its runs told it was lost.
+//! own there, kept or undone with the run here. The batch commits on both sides, at once or there first
+//! (`There::commit`); one undone here is undone there; one whose commit there fails first is undone here, its runs
+//! told it was lost; one kept here whose commit there could not be made good asks for a catch-up.
 
 use super::{System, Writer};
 use std::collections::HashMap;
@@ -51,8 +52,10 @@ pub(super) struct Batches {
     /// Runs waiting for the writer that may join a batch: a run that ends leaves its batch open only for one.
     waiting: AtomicUsize,
     /// The open batch's transaction in the system's own database, on a system whose content is there
-    /// (`owncoll::moved::push_run`): committed first when the batch is, undone when it is.
+    /// (`owncoll::moved::push_run`): committed with the batch, undone with it.
     there: Mutex<Option<crate::owncoll::moved::There>>,
+    /// Batches committed there and here at once, and in turn (`owncoll::moved::There::commit`).
+    moved: [AtomicUsize; 2],
 }
 
 #[derive(Default)]
@@ -206,6 +209,12 @@ impl System {
         self.batches.there.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Of its batches that wrote records to its own database: how many committed there and here at once, and how
+    /// many in turn (`owncoll::moved::There::commit`).
+    pub fn moved_commits(&self) -> (usize, usize) {
+        (self.batches.moved[0].load(Ordering::Relaxed), self.batches.moved[1].load(Ordering::Relaxed))
+    }
+
     /// Commits the batch open on the writer, if one is: for whatever takes the writer other than a run that joins.
     pub(super) fn commit_open(&self, writer: &crate::db::Connection) {
         let mut state = self.batches.state();
@@ -217,11 +226,11 @@ impl System {
     /// Ends the open batch, tells its runs how, and returns it. After a commit the cache is told (what the batch's
     /// runs read, other connections now see), and what its runs signalled is sent, before any of them is answered.
     fn settle(&self, writer: &crate::db::Connection, state: &mut State) -> End {
-        let Some((number, _)) = state.open.take() else { return End::Kept };
+        let Some((number, began)) = state.open.take() else { return End::Kept };
         let signals = std::mem::take(&mut state.signals);
         // A run's deadline is not the commit's.
         let _ = writer.stop_at(None);
-        // Its records in the system's own database, on a system whose content is there: committed there first.
+        // Its records in the system's own database, on a system whose content is there: committed with it there.
         let there = self.there().take();
         let end = match writer.in_transaction() {
             false => {
@@ -230,12 +239,22 @@ impl System {
                 }
                 End::Undone
             }
-            true => match there.map_or(Ok(()), crate::owncoll::moved::There::commit) {
-                Err(e) => {
-                    let _ = writer.execute_batch("ROLLBACK");
-                    End::Lost(e)
-                }
-                Ok(()) => match writer.execute_batch("COMMIT") {
+            true => match there {
+                Some(there) => match there.commit(writer, began) {
+                    Ok(kept) => {
+                        if kept == crate::owncoll::moved::Kept::Behind {
+                            self.catch_up_soon();
+                        }
+                        self.batches.moved[usize::from(kept == crate::owncoll::moved::Kept::InTurn)].fetch_add(1, Ordering::Relaxed);
+                        End::Kept
+                    }
+                    // What one side kept and the other did not is made good by the next catch-up.
+                    Err(e) => {
+                        self.catch_up_soon();
+                        End::Lost(e)
+                    }
+                },
+                None => match writer.execute_batch("COMMIT") {
                     Ok(()) => End::Kept,
                     Err(e) => {
                         // A commit that failed may leave the transaction open (a deferred constraint): undone here.
