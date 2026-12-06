@@ -101,3 +101,58 @@ async fn the_previous_release_serves_a_data_folder_this_version_wrote() {
     drop(running);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A data folder whose content the last release moved into the system's own database (`cms-harness move-content`,
+/// since 0.6.2) is an installed state: this version opens it with no command, serves what is there, and a record it
+/// publishes is in the system's own table. Runs only when `HC_PREVIOUS_BINARY` is set, as above.
+#[tokio::test]
+async fn a_data_folder_the_previous_release_moved_is_opened_and_written_here() {
+    let Ok(previous) = std::env::var("HC_PREVIOUS_BINARY") else {
+        eprintln!("HC_PREVIOUS_BINARY is not set: not checked.");
+        return;
+    };
+    let dir = common::scratch::root().join(format!("cms-harness-previous-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let made = run(&previous, &dir, &["admin", "owner@test", "builder"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    {
+        let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+        let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+        news(&app);
+        ok(&app, &builder(), "update_collection", json!({ "name": "news", "public_read": true, "note": "公开" }));
+        ok(&app, &builder(), "create_record", json!({ "collection": "news", "note": "n", "data": { "title": "开业", "slug": "open" } }));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "note": "首页", "content": "{% for n in collection('news') %}[{{ n.title }}]{% endfor %}" }));
+        publish_all(&app);
+        app.conn().checkpoint().unwrap();
+    }
+    // The last release moves the content, as its command does on an installed folder.
+    let moved = run(&previous, &dir, &["move-content", "site"]);
+    assert!(moved.status.success(), "{}{}", String::from_utf8_lossy(&moved.stdout), String::from_utf8_lossy(&moved.stderr));
+    let own = |sql: &str| -> Vec<String> {
+        let there = cms_harness::db::Connection::open(dir.join("systems/site/app.db")).unwrap();
+        let mut st = there.prepare(sql).unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(own("SELECT title FROM news ORDER BY id"), ["开业"], "the last release put the live record in the system's own table");
+
+    // This version on that folder: what is there is served, and a record published here is in the own table too.
+    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    assert!(cms_harness::owncoll::moved::is_moved(&app.conn()).unwrap(), "this version sees the content as moved");
+    assert!(get_text(&app, "/").await.contains("[开业]"));
+    ok(&app, &builder(), "create_record", json!({ "collection": "news", "note": "n", "data": { "title": "搬后", "slug": "after" } }));
+    publish_all(&app);
+    let home = get_text(&app, "/").await;
+    assert!(home.contains("[开业]") && home.contains("[搬后]"), "{home}");
+    assert_eq!(own("SELECT title FROM news ORDER BY id"), ["开业", "搬后"], "what this version published is in the system's own table");
+    // A row another program writes there goes live here.
+    cms_harness::db::Connection::open(dir.join("systems/site/app.db")).unwrap().execute("INSERT INTO news(title, _slug) VALUES ('别的程序', 'other')", []).unwrap();
+    let started = Instant::now();
+    while !get_text(&app, "/").await.contains("[别的程序]") {
+        assert!(started.elapsed() < Duration::from_secs(10), "a row another program wrote did not go live");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
