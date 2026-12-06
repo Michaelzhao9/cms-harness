@@ -715,6 +715,11 @@ fn a_whole_back_end_moved_peak_memory() {
             cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
             let who = builder();
             ok(&app, &who, "create_system", json!({ "name": "shop", "title": "Shop", "note": "bench" }));
+            // Made new, its content is in its own database (its tables are copied); the other as an older version
+            // made it (`as_before`: its content in data.db, its file moves whole).
+            if !copied {
+                as_before(&app, "shop");
+            }
             app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
             ok(&app, &who, "set_end", json!({ "system": "shop", "name": "x", "title": "x", "note": "bench" }));
             ok(&app, &who, "create_collection", json!({ "system": "shop", "name": "items", "title": "Items", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
@@ -723,9 +728,7 @@ fn a_whole_back_end_moved_peak_memory() {
             let stock = format!("CREATE TABLE stock(id INTEGER PRIMARY KEY, item INTEGER, note TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO stock(item, note) SELECT i, printf('%.1000c', 'x') || i FROM n;");
             ok(&app, &who, "write_site_file", json!({ "system": "shop", "path": "_server/migrations/001-stock.sql", "content": stock, "note": "bench" }));
             ok(&app, &who, "publish", json!({ "system": "shop", "note": "bench" }));
-            if copied {
-                cms_harness::owncoll::moved::move_in(&app.system("shop").unwrap()).unwrap();
-            }
+            assert_eq!(cms_harness::owncoll::moved::is_moved(&app.system("shop").unwrap().read()).unwrap(), copied);
         }
         let size = std::fs::metadata(dir.join("systems/shop/app.db")).unwrap().len();
         let out = std::process::Command::new("/usr/bin/time")

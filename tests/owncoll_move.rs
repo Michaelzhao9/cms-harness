@@ -880,6 +880,31 @@ async fn a_batch_kept_here_and_lost_there_on_a_moved_system_is_written_there_at_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A batch kept in data.db and lost in the system's database (a stop between the two commits), and the system taken
+/// out before any start caught it up: the take-out writes the lost batch there first (`catch_up_on`), so what goes out
+/// has every live record data.db has, once, the record the lost batch changed as it changed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batch_lost_there_is_written_there_before_the_system_is_taken_out() {
+    let dir = dir();
+    let id = two_site(&dir).await;
+    let (ended, _, err) = rounds_in_a_child(&dir, "here-only", id);
+    assert!(!ended && !err.contains("never stopped"), "the child was to stop between the two commits: {err}");
+    let read = |c: &Connection, sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    let data = Connection::open(dir.join("systems/site/data.db")).unwrap();
+    let here = read(&data, "SELECT id || ' ' || json_extract(published, '$.title') || ' ' || (json_extract(published, '$.stars') + 0.0) FROM records WHERE collection = 'notes' AND published IS NOT NULL ORDER BY id");
+    drop(data);
+    let there = "SELECT id || ' ' || title || ' ' || (stars + 0.0) FROM notes ORDER BY id";
+    let before = read(&app_db(&dir), there);
+    assert!(before.len() < here.len() && before.iter().any(|r| !here.contains(r)), "nothing lost there: {before:?} / {here:?}");
+    // Opened, not started: the lost batch still waits when the take-out begins.
+    let app = open(&dir);
+    let out = dir.join("out");
+    cms_harness::export::take_out(&app, &app.site(), &out).await.unwrap();
+    assert_eq!(read(&Connection::open(out.join("data/app.db")).unwrap(), there), here);
+    assert_eq!(read(&app_db(&dir), there), here);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A batch committed at once whose commit in the system's database held and whose commit in data.db was lost to a
 /// stop, after another batch kept on both sides: the start copies it in, every record once on both sides, and the
 /// next record takes a number past them.
