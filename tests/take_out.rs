@@ -857,6 +857,230 @@ async fn the_standalone_back_end_answers_what_the_harness_answered() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An environment on disk as a server opens it (system `site` in `systems/site/data.db`), so a system's content can
+/// move into its own database (`owncoll::moved`).
+fn on_disk() -> (std::path::PathBuf, cms_harness::Shared) {
+    let dir = out("env");
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    cms_harness::systems::open_all(&app).unwrap();
+    (dir, app)
+}
+
+/// A system whose content is in its own database goes out whole: that database, its collections plain tables in it
+/// as every take-out has them, with what another program wrote there a moment before, and nothing of the harness;
+/// no second copy of the content beside it. The back end that goes with it answers its routes as the harness did,
+/// a function's `sql` on a collection's table and `db.*` on the rows it wrote included.
+#[tokio::test]
+async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_on_its_own() {
+    let (env, app) = on_disk();
+    let b = builder();
+    let fields = json!([
+        { "name": "item", "title": "货", "type": "text", "required": true },
+        { "name": "qty", "title": "数量", "type": "number", "index": true },
+        { "name": "body", "title": "说明", "type": "richtext" },
+    ]);
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "public_read": true, "fields": fields, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "orders/_item.html", "content": "<h1>{{ record.item }}</h1>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1><script>fetch('/api/order', { method: 'POST', body: JSON.stringify({ qty: 2 }) });</script>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-stock.sql", "content": "CREATE TABLE stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, n INTEGER NOT NULL);", "note": "t" }));
+    let order = "export default (req) => {
+        const qty = Number(req.body?.qty);
+        sql.run('INSERT INTO stock(name, n) VALUES (?, ?)', ['鼓', qty]);
+        db.create('orders', { item: '鼓', qty });
+        if (!(qty > 0)) return reply(400, { error: '数量不对' });
+        const list = db.query('orders', { filter: { qty: { gt: 1 } }, sort: 'qty' });
+        return { total: list.total, orders: list.items.map((o) => [o.item, o.qty, o._version]), stock: sql('SELECT name, n FROM stock ORDER BY id') };
+    };";
+    let files = [
+        ("_server/_fn/order.js", order),
+        ("_server/_fn/boom.js", "export default () => { sql.run(\"INSERT INTO stock(name, n) VALUES ('坏', 0)\"); db.create('orders', { item: '坏' }); throw new Error('坏了'); }"),
+        // A collection's table written and read with `sql`; `db.*` sees the row in the runs after (`all`, `order`).
+        // In the harness one run uses one of them on a collection's rows: a `db` call after `sql` added a row in the
+        // same run neither sees it nor numbers past it there.
+        ("_server/_fn/raw.js", "export default () => { sql.run(\"INSERT INTO orders(item, qty) VALUES ('直接', 9)\"); return sql('SELECT id, item, qty FROM orders ORDER BY id'); }"),
+        ("_server/_fn/all.js", "export default () => db.query('orders', { sort: 'id', limit: 100 }).items.map((o) => [o.id, o.item, o.qty, o._version])"),
+        ("_server/routes.json", r#"[{"method":"POST","path":"/api/order","fn":"order"},{"method":"POST","path":"/api/boom","fn":"boom"},{"method":"POST","path":"/api/raw","fn":"raw"},{"method":"GET","path":"/api/all","fn":"all"}]"#),
+        ("_server/interface.md", "# 接口\n- POST /api/order\n- POST /api/boom\n- POST /api/raw\n- GET /api/all\n"),
+    ];
+    for (path, content) in files {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let first = ok(&app, &b, "create_record", json!({ "collection": "orders", "data": { "item": "军鼓", "qty": 1 }, "note": "t" }));
+    publish_all(&app);
+    let link = format!("<p>配 <a href=\"/_r/{}\">军鼓</a></p>", first["id"]);
+    ok(&app, &b, "create_record", json!({ "collection": "orders", "data": { "item": "底鼓", "qty": 5, "body": link }, "note": "t" }));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    // What the system puts on its tables itself once its content is there: kept as it is.
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/002-own.sql", "content": "CREATE INDEX own_by_qty ON orders(qty);\nCREATE TABLE tally(n INTEGER NOT NULL);\nINSERT INTO tally(n) VALUES (0);\nCREATE TRIGGER own_tally AFTER INSERT ON orders BEGIN UPDATE tally SET n = n + 1; END;", "note": "t" }));
+    publish_all(&app);
+    let (status, said) = post_json(&app, "/api/order", None, json!({ "qty": 2 })).await;
+    assert_eq!(status.as_u16(), 200, "{said}");
+    // Another program writes the system's database a moment before the take-out.
+    let other = cms_harness::db::Connection::open(env.join("systems/site/app.db")).unwrap();
+    other.execute("INSERT INTO orders(item, qty) VALUES ('别的程序', 7)", []).unwrap();
+    drop(other);
+
+    let dir = out("moved");
+    let t = cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
+    assert_eq!((t.tables, t.collections), (2, 1), "its own tables (stock, tally) apart from the collection's");
+    assert!(!dir.join("data/collections.db").exists(), "the content goes out once, in the system's own database");
+    let db = cms_harness::db::Connection::open(dir.join("data/app.db")).unwrap();
+    let ours: Vec<String> = db.prepare("SELECT type || ' ' || name FROM sqlite_master WHERE name LIKE '%\\_hc\\_%' ESCAPE '\\'").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(ours.is_empty(), "nothing of the harness: {ours:?}");
+    assert_eq!(db.tables().unwrap(), ["_collections", "_ids", "_old_slugs", "orders", "stock", "tally"]);
+    let kept: Vec<String> = db.prepare("SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger') AND tbl_name = 'orders' ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(kept, ["hc:orders:qty", "own_by_qty", "own_tally"], "the collection's own index, and what the system put on the table");
+    // The rows read directly, as any program reads them: each record once, the other program's with them.
+    type Row = (i64, String, Option<i64>, Option<String>, i64, String);
+    let rows: Vec<Row> = db
+        .prepare("SELECT id, item, qty, body, _version, _updated_at FROM orders ORDER BY id").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    let items: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(items, ["军鼓", "底鼓", "鼓", "别的程序"], "{rows:?}");
+    assert_eq!(rows[0].0, first["id"].as_i64().unwrap());
+    assert!(rows.iter().all(|r| r.5.ends_with('Z') && r.5.contains('T')), "times as every take-out writes them: {rows:?}");
+    let body = rows[1].3.clone().unwrap();
+    assert!(!body.contains("/_r/") && body.contains("href=\"/orders/"), "a link this program alone understood is the record's page: {body}");
+    let json: Value = serde_json::from_str(&read(&dir, "data/collections/orders.json")).unwrap();
+    let listed: Vec<(i64, &str)> = json["records"].as_array().unwrap().iter().map(|r| (r["id"].as_i64().unwrap(), r["item"].as_str().unwrap())).collect();
+    assert_eq!(listed, rows.iter().map(|r| (r.0, r.1.as_str())).collect::<Vec<_>>(), "the JSON lists the same rows");
+    // Writable now as any table: no trigger of the harness's refuses it.
+    db.execute("UPDATE _collections SET definition = definition WHERE name = 'orders'", []).unwrap();
+    let readme = read(&dir, "README.md");
+    assert!(readme.contains("`data/app.db` 里的集合") && !readme.contains("data/collections.db"), "{readme}");
+    // The system itself as it was: content still in its own database, the harness's log there.
+    assert!(cms_harness::owncoll::moved::is_moved(&sys.read()).unwrap());
+    let live = cms_harness::db::Connection::open(env.join("systems/site/app.db")).unwrap();
+    assert_eq!(live.query_row("SELECT count(*) FROM sqlite_master WHERE name = '_hc_changes'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    drop(live);
+
+    if has_node("a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_on_its_own") {
+        let asks = [("POST", "/api/order", r#"{"qty":3}"#), ("POST", "/api/order", r#"{"qty":0}"#), ("POST", "/api/boom", ""), ("POST", "/api/raw", ""), ("POST", "/api/order", r#"{"qty":4}"#), ("GET", "/api/all", "")];
+        let mut harness = vec![];
+        for (method, path, body) in asks {
+            let (status, answer) = match method {
+                "GET" => {
+                    let (status, _, answer) = get(&app, path, None).await;
+                    (status, answer)
+                }
+                _ => post_raw(&app, path, None, body).await,
+            };
+            harness.push((status.as_u16(), answer));
+            // What `sql` wrote to a collection's table the harness reads, and numbers past, once it has caught up
+            // with it (in the background, or at the next write after refusing it once): caught up here at once.
+            if path == "/api/raw" {
+                cms_harness::owncoll::moved::catch_up(&sys).unwrap();
+            }
+        }
+        let server = Standalone::start(&dir);
+        for ((method, path, body), (status, answer)) in asks.iter().zip(&harness) {
+            let (s, text) = exchange(server.port, method, path, body);
+            let got: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{method} {path}: {s} {text}"));
+            assert_eq!((s, &got), (*status, answer), "{method} {path}");
+        }
+        assert_eq!(harness[0].1["stock"].as_array().unwrap().len(), 2, "what failed was undone in both: {:?}", harness[0]);
+        assert_eq!(harness[3].1.as_array().unwrap().last().unwrap()["item"], "直接", "{:?}", harness[3]);
+        // The numbers: the other program's row and the one `sql` added each kept theirs, and `db` went on past them.
+        let all: Vec<(i64, &str)> = harness[5].1.as_array().unwrap().iter().map(|o| (o[0].as_i64().unwrap(), o[1].as_str().unwrap())).collect();
+        assert_eq!(all, [(1, "军鼓"), (2, "底鼓"), (3, "鼓"), (4, "别的程序"), (5, "鼓"), (6, "直接"), (7, "鼓")], "{:?}", harness[5]);
+        drop(server);
+        // The table's own numbering, as SQLite keeps it, where the standalone left it.
+        let seq: (String, i64) = db.query_row("SELECT typeof(seq), seq FROM sqlite_sequence WHERE name = 'orders'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(seq, ("integer".to_string(), 7));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(env);
+}
+
+/// Another program writing the system's database all through a take-out: what goes out is that database at one
+/// moment, each of its commits whole or not at all, and the JSON lists what the tables have.
+#[tokio::test]
+async fn a_moved_system_taken_out_while_another_program_writes_goes_out_as_one_moment_of_its_database() {
+    let (env, app) = on_disk();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "tasks", "title": "任务", "public_read": true, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
+    ok(&app, &b, "create_record", json!({ "collection": "tasks", "data": { "title": "一" }, "note": "t" }));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    // Two rows a commit, every few milliseconds as long as the take-outs last. A commit that waited past its busy
+    // timeout (while a take-out held the lock) is let go, as the other program would.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (stop, at) = (stop.clone(), env.join("systems/site/app.db"));
+        std::thread::spawn(move || {
+            let other = cms_harness::db::Connection::open(at).unwrap();
+            other.execute_batch("PRAGMA busy_timeout = 5000").unwrap();
+            let mut commits = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match other.execute_batch("BEGIN IMMEDIATE; INSERT INTO tasks(title) VALUES ('对'); INSERT INTO tasks(title) VALUES ('对'); COMMIT;") {
+                    Ok(()) => commits += 1,
+                    Err(_) => drop(other.execute_batch("ROLLBACK")),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            commits
+        })
+    };
+    let mut seen = vec![];
+    for n in 0..3 {
+        let dir = out(&format!("busy-{n}"));
+        cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
+        let db = cms_harness::db::Connection::open(dir.join("data/app.db")).unwrap();
+        let pairs: i64 = db.query_row("SELECT count(*) FROM tasks WHERE title = '对'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pairs % 2, 0, "a commit of the other program's is in whole or not at all: {pairs} rows");
+        let json: Value = serde_json::from_str(&read(&dir, "data/collections/tasks.json")).unwrap();
+        assert_eq!(json["records"].as_array().unwrap().len() as i64, pairs + 1, "the JSON lists the table's rows");
+        let ours: i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE name LIKE '%\\_hc\\_%' ESCAPE '\\'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ours, 0);
+        seen.push(pairs);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let commits = writer.join().unwrap();
+    assert!(commits > 0 && seen.iter().any(|n| *n > 0), "the other program wrote meanwhile: {commits} commits, {seen:?}");
+    let _ = std::fs::remove_dir_all(env);
+}
+
+/// A row of the system's database the harness holds back (here: an id past what it takes) was never live: the
+/// take-out is refused, saying which, and goes once the row is put right there.
+#[tokio::test]
+async fn a_moved_system_is_not_taken_out_while_the_harness_holds_back_a_row_of_its_database() {
+    let (env, app) = on_disk();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "tasks", "title": "任务", "public_read": true, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
+    let first = ok(&app, &b, "create_record", json!({ "collection": "tasks", "data": { "title": "一" }, "note": "t" }));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    let other = cms_harness::db::Connection::open(env.join("systems/site/app.db")).unwrap();
+    let past = cms_harness::owncoll::moved::TOP_ID + 1;
+    other.execute("INSERT INTO tasks(id, title) VALUES (?1, '太大')", [past]).unwrap();
+    let dir = out("held");
+    let e = cms_harness::export::take_out(&app, &sys, &dir).await.err().unwrap();
+    assert!(e.contains("没有放到网站上") && e.contains(&past.to_string()), "{e}");
+    assert!(!dir.exists());
+    other.execute("DELETE FROM tasks WHERE id = ?1", [past]).unwrap();
+    drop(other);
+    cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
+    let db = cms_harness::db::Connection::open(dir.join("data/app.db")).unwrap();
+    let ids: Vec<i64> = db.prepare("SELECT id FROM tasks ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(ids, [first["id"].as_i64().unwrap()]);
+    // The numbering goes on from the records, not from the row that was there.
+    let (next, seq): (i64, i64) = db.query_row("SELECT (SELECT next FROM _ids), (SELECT seq FROM sqlite_sequence WHERE name = 'tasks')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(next < 1000 && seq == next - 1, "{next} {seq}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(env);
+}
+
 /// What `src/<file>` says, read from the source so a call or function added there and not to the documents fails here.
 fn source(file: &str) -> String {
     std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file)).unwrap()
