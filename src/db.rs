@@ -710,9 +710,10 @@ impl Connection {
         }
     }
 
-    /// The tables there are, by name. (Not SQLite's own.)
+    /// The tables there are, by name. (Not SQLite's own, whose names begin `sqlite_`: a table named `sqlitex` is
+    /// somebody's.)
     pub fn tables(&self) -> Result<Vec<String>> {
-        self.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?.query_map([], |r| r.get(0))?.collect()
+        self.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name")?.query_map([], |r| r.get(0))?.collect()
     }
 
     /// The indexes there are, by name: each with its definition (empty for one SQLite made by itself).
@@ -976,8 +977,9 @@ mod tests {
     #[test]
     fn tables_and_indexes_are_listed_and_keyless_rows_can_be_named() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE b(key TEXT NOT NULL); CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); CREATE INDEX \"x:a:name\" ON a(name);").unwrap();
-        assert_eq!(conn.tables().unwrap(), ["a", "b"]);
+        conn.execute_batch("CREATE TABLE b(key TEXT NOT NULL); CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT); CREATE INDEX \"x:a:name\" ON a(name); CREATE TABLE sqlitex(a);").unwrap();
+        // SQLite's own (`sqlite_sequence`) left out; one whose name only begins alike is listed.
+        assert_eq!(conn.tables().unwrap(), ["a", "b", "sqlitex"]);
         let named: Vec<(String, String)> = conn.indexes().unwrap().into_iter().filter(|(name, _)| name.starts_with("x:")).collect();
         assert!(matches!(named.as_slice(), [(name, sql)] if name == "x:a:name" && sql.contains("name")), "{named:?}");
         let row = |key: &str| conn.query_row("INSERT INTO b(key) VALUES (?1) RETURNING rowid", [key], |r| r.get::<_, i64>(0)).unwrap();
