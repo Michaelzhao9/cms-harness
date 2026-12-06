@@ -1,6 +1,6 @@
 # 访问规则
 
-这个系统里“谁能看、谁能加、谁能改、谁能删”一条记录，以及“谁能进一个端”，都用同一种小语言写成规则。harness 拿出去以后，这些规则只剩下文字（在 `data/collections/<集合>.json` 的 `definition.access` 里，`data/collections.db` 的 `_collections` 表里也有一份；端的在 `system.json` 的 `ends[].enter` 里），要新的后端照本文的意思去执行。
+这个系统里“谁能看、谁能加、谁能改、谁能删”一条记录，以及“谁能进一个端”，都用同一种小语言写成规则。harness 拿出去以后，这些规则只剩下文字（在 `data/collections/<集合>.json` 的 `definition.access` 里，`data/collections.db`（内容放在系统自己数据库里的系统是 `data/app.db`）的 `_collections` 表里也有一份；端的在 `system.json` 的 `ends[].enter` 里），要新的后端照本文的意思去执行。
 
 ## 1. 规则写在哪里
 

@@ -56,7 +56,16 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 ## Not while the content is there
 
-- While the content is there, a collection's definition is not published, a migration may not change a collection's table, `_collections` refuses every write, and the system is not taken out nor has a surface moved in or out.
+- While the content is there, a collection's definition is not published, a migration may not change a collection's table, `_collections` refuses every write, and the system has no surface moved in or out.
+
+## Taken out
+
+- `cms-harness take-out <system>` takes a moved system out whole. Its own database goes out as `data/app.db`, with the collections in it as the tables they are, and there is no `data/collections.db`: the content goes out once.
+- It is taken while the server runs, the system's writer held meanwhile. What other programs wrote there before it is copied in first; the content then comes from one copy of the system's database taken in one go, so a commit another program makes meanwhile is in it whole or not at all.
+- Nothing of the harness goes with it: `_hc_changes`, `_hc_releases`, `_hc_history`, `_hc_migrations` and every `_hc_` trigger are dropped from the copy, and `_collections` is a plain table there.
+- The collection tables keep every column, `_owner`, `_slug`, `_version`, `_submitted_at`, `_updated_at`, `_i18n` and `_page` included. Times are written as in every take-out (`2026-12-05T10:00:00Z`), a link only the harness understood (`/_r/<id>`) becomes the record's page, and the indexes and triggers the system's migrations put on those tables are kept.
+- `_ids` holds the next record number, and each table's own numbering (`sqlite_sequence`) starts past it, so a row another program adds never takes a record's number.
+- Without the harness's triggers, a row written with `sql` or by another program gets no `_updated_at` and no new `_version`. `standalone/server.mjs`'s `db.create` and `db.update` still set them, and number past what such a row took.
 
 ## Measured
 
