@@ -408,11 +408,39 @@ fn with_hand_edits(conn: &crate::db::Connection, rel: &str, body: Vec<u8>) -> Ve
 /// `appdata::SETTINGS`, so its front end names the servers it was written for, as it came; and no draft, so what
 /// reads the drafts (`wrap::read_front_end`) reads what is live. Pages drawn on it are kept in its own cache,
 /// never the live system's: a page drawn behind an open door never reaches a visitor.
+///
+/// The system's own database is copied to `own` at the same moment, when it is a SQLite file (one on a server stays
+/// there), without the harness's objects in it (`appdata::without_record`). Whether the system's content is in it
+/// (`owncoll::moved`), as the copy of data.db says, is returned with the copy.
 // ponytail: the copy is made on the system's writer, which waits while it is made; make it on a connection of its own
 // (as `backup` does) if a system ever grows large enough for that wait to be felt.
-fn live_copy(sys: &crate::System, at: &Path) -> Result<crate::System, String> {
-    crate::backup::save_db(&sys.conn(), at)?;
-    let conn = crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打不开数据库的副本：{e}"))?;
+fn live_copy(sys: &crate::System, at: &Path, own: &Path) -> Result<(crate::System, bool), String> {
+    let open = |at: &Path| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打不开数据库的副本：{e}"));
+    let (conn, moved) = {
+        let live = sys.conn();
+        // What another program wrote there and data.db has not copied yet is in the pages drawn from the copy too.
+        if crate::owncoll::moved::is_moved(&live)? {
+            crate::owncoll::moved::catch_up_on(&live)?;
+        }
+        crate::backup::save_db(&live, at)?;
+        let conn = open(at)?;
+        let moved = crate::owncoll::moved::is_moved(&conn)?;
+        // Under data.db's write lock, which a move into the system's database or out of it holds throughout
+        // (`owncoll::moved::fill`): one that ended since the copy of data.db was taken is said, and nothing goes out.
+        let lock = live.savepoint("hc_take_out").map_err(|e| e.to_string())?;
+        if crate::owncoll::moved::is_moved(&live)? != moved {
+            return Err(format!("没有拿出去：系统“{}”的内容刚好搬进或搬出了它自己的数据库，再拿一次。", sys.name));
+        }
+        if crate::appdata::file(&sys.home, &sys.name).is_some() {
+            sys.app(&live)?.as_ref().ok_or("系统自己的数据现在开不了。")?;
+            crate::appdata::copy(&sys.home, &sys.name, own)?;
+        }
+        drop(lock);
+        (conn, moved)
+    };
+    if crate::appdata::file(&sys.home, &sys.name).is_some() {
+        crate::appdata::without_record(own)?;
+    }
     let fail = |e: crate::db::Error| format!("准备数据库的副本失败：{e}");
     conn.execute_batch("UPDATE site_files SET draft = NULL, draft_deleted = 0; UPDATE options SET draft = NULL, draft_deleted = 0;").map_err(fail)?;
     if let Value::Array(mut ends) = crate::changes::setting(&conn, crate::ends::KEY, false) {
@@ -428,7 +456,7 @@ fn live_copy(sys: &crate::System, at: &Path) -> Result<crate::System, String> {
         let stored = json!(said.to_string()).to_string();
         conn.execute("UPDATE site_files SET published = ?1 WHERE path = ?2", [stored, crate::appdata::SETTINGS.to_string()]).map_err(fail)?;
     }
-    Ok(crate::System::new(&sys.name, sys.home.clone(), sys.dir.clone(), conn))
+    Ok((crate::System::new(&sys.name, sys.home.clone(), sys.dir.clone(), conn), moved))
 }
 
 /// What `take_out` wrote.
@@ -467,10 +495,6 @@ struct Call {
 /// folder beside `dir` and put in its place when all of it is there: a take-out that fails half-way leaves nothing
 /// that looks done.
 pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<TakenOut, String> {
-    // Content kept in the system's own database (`owncoll::moved`) would go out twice: as records and as its tables.
-    if crate::owncoll::moved::is_moved(&sys.read())? {
-        return Err(format!("没有拿出去：系统“{0}”的内容在它自己的数据库里。先用 cms-harness move-content {0} --back 搬回 harness，再拿出去。", sys.name));
-    }
     if dir.exists() && std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
         return Err(format!("{} 不是空的：拿出去的东西要放进一个空文件夹。", dir.display()));
     }
@@ -569,7 +593,19 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         }
         (crate::ends::load(&conn, false), crate::appdata::hosts(&conn, true), held, crate::changes::pending(&conn)?.len())
     };
-    let live = live_copy(sys, copy)?;
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).map_err(|e| format!("建不了 {}：{e}", data.display()))?;
+    let app_db = data.join("app.db");
+    let (live, moved) = live_copy(sys, copy, &app_db)?;
+    // Rows of its database the harness holds back were never live: refused, as the move back refuses them, rather
+    // than sent out as records no visitor saw.
+    if moved {
+        let (held, all) = crate::owncoll::moved::held(&live.conn())?;
+        if all > 0 {
+            let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h["collection"].as_str().unwrap_or_default(), h["id"], h["why"].as_str().unwrap_or_default())).collect();
+            return Err(format!("没有拿出去：系统自己的数据库里有 {all} 条记录没有放到网站上（{}），先在那边改好或者删掉再拿。", some.join("；")));
+        }
+    }
     let site = site(app, &Source::Copy(&live), &live, &dir.join("site")).await?;
     // Files no page reaches, which the site never handed to anyone (they often hold a password): beside `site/`,
     // never in it, so putting `site/` on a host cannot publish them.
@@ -586,47 +622,55 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         live.conn().execute("DELETE FROM site_files WHERE path = ?1", [&path]).map_err(|e| format!("准备数据库的副本失败：{e}"))?;
     }
     let templates = templates(&live.conn(), &live.site_files(), &dir.join("templates"))?;
-    let data = dir.join("data");
-    std::fs::create_dir_all(&data).map_err(|e| format!("建不了 {}：{e}", data.display()))?;
     let conn = sys.conn();
-    // Its own tables in a database on a server are not a file to copy: they stay there, and the README says where.
-    let tables = match crate::appdata::file(&sys.home, &sys.name) {
-        None => None,
-        Some(_) => {
-            let held = sys.app(&conn)?;
-            let app_db = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
-            // Asked again under data.db's write lock, which the command holds through a whole move
-            // (`owncoll::moved::fill`): not moved now, so not when the copy of data.db above was taken either, and
-            // its database copied here holds no collection's tables.
-            let lock = conn.savepoint("hc_take_out").map_err(|e| e.to_string())?;
-            if crate::owncoll::moved::is_moved(&conn)? {
-                return Err(format!("没有拿出去：系统“{0}”的内容刚搬进了它自己的数据库。先用 cms-harness move-content {0} --back 搬回 harness，再拿出去。", sys.name));
-            }
-            crate::appdata::copy(&sys.home, &sys.name, &data.join("app.db"))?;
-            drop(lock);
-            // The record of which migrations were applied is the harness's own bookkeeping: it stays behind.
-            crate::appdata::without_record(&data.join("app.db"))?;
-            Some(crate::appdata::describe(app_db)?["tables"].as_array().map_or(0, Vec::len))
-        }
+    // A system whose content is in its own database (`owncoll::moved`) has its collections there, in the copy taken
+    // with data.db's: read from it, and made again in it as the others' are in `data/collections.db`. Content goes
+    // out once.
+    let own_db = match moved {
+        true => Some(crate::db::Connection::open(&app_db).map_err(|e| format!("打不开拿出去的数据：{e}"))?),
+        false => None,
     };
-    let defs = crate::changes::live_defs(&conn)?;
+    let defs = match &own_db {
+        Some(c) => own_defs(c)?,
+        None => crate::changes::live_defs(&conn)?,
+    };
     let mut all = vec![];
     for (name, def) in &defs {
-        let records = records(&conn, name, def)?;
+        let records = records(&conn, name, def, own_db.as_ref())?;
         write(&data.join("collections").join(format!("{name}.json")), &pretty(&json!({ "about": record_keys(), "definition": def, "records": records })))?;
         all.push((name.as_str(), def, records));
     }
     // SQLite keeps every name that begins with `sqlite_` for itself: such a collection has no table there.
     let (apart, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|(name, _, _)| name.starts_with("sqlite_"));
     let apart: Vec<String> = apart.into_iter().map(|(name, _, _)| name.to_string()).collect();
-    let repeats = collections_db(&data.join("collections.db"), &all)?;
-    // The harness numbers the records of every collection as one, never giving a number twice (`records`).
+    let made_again = match own_db {
+        Some(c) => unmade(&c)?,
+        None => vec![],
+    };
+    let file = if moved { "app.db" } else { "collections.db" };
+    let repeats = collections_db(&data.join(file), &all)?;
+    // The harness numbers the records of every collection as one, never giving a number twice (`records`): the
+    // next one, past every record that goes out (a row another program wrote in the system's database has one).
     let next: i64 = conn
-        .query_row("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), (SELECT max(id) FROM records), 0) + 1", [], |r| r.get(0))
-        .map_err(|e| format!("读取记录的编号失败：{e}"))?;
-    crate::db::Connection::open(data.join("collections.db"))
-        .and_then(|db| db.execute_batch(&format!("CREATE TABLE _ids(next INTEGER NOT NULL); INSERT INTO _ids(next) VALUES ({next});")))
-        .map_err(|e| format!("写 data/collections.db 失败：{e}"))?;
+        .query_row("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), (SELECT max(id) FROM records), 0) + 1", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("读取记录的编号失败：{e}"))?
+        .max(all.iter().flat_map(|(_, _, records)| records).filter_map(|r| r["id"].as_i64()).max().unwrap_or(0) + 1);
+    // Each table's own numbering (AUTOINCREMENT, kept in `sqlite_sequence` once there is a table) goes on from there
+    // too, so a row another program adds there has a number no record has.
+    let sequences = match all.is_empty() {
+        true => String::new(),
+        false => format!("DELETE FROM sqlite_sequence WHERE name IN (SELECT name FROM _collections); INSERT INTO sqlite_sequence(name, seq) SELECT name, {} FROM _collections;\n", next - 1),
+    };
+    let ids = format!(
+        "CREATE TABLE _ids(next INTEGER NOT NULL); INSERT INTO _ids(next) VALUES ({next});\n{sequences}{}",
+        made_again.iter().map(|sql| format!("{sql};\n")).collect::<String>()
+    );
+    crate::db::Connection::open(data.join(file)).and_then(|db| db.execute_batch(&ids)).map_err(|e| format!("写 data/{file} 失败：{e}"))?;
+    // Its own tables in a database on a server are not a file to copy: they stay there, and the README says where.
+    let tables = match crate::appdata::file(&sys.home, &sys.name) {
+        None => None,
+        Some(_) => Some(own_tables(&app_db, moved)?),
+    };
     write(&data.join("schema.json"), &pretty(&definitions_schema()))?;
     write(&data.join("views.json"), &pretty(&views(&conn)?))?;
     let people = people(&conn)?;
@@ -725,7 +769,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         .collect();
     let said = Said {
         name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), templates, back_end: &back_end,
-        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, apart: &apart, wrapped: &wrapped, pending, site: &site,
+        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, apart: &apart, wrapped: &wrapped, pending, site: &site, moved,
     };
     write(&dir.join("README.md"), readme(&said).as_bytes())?;
     for part in ["data", "held-back", "back-end"] {
@@ -795,12 +839,21 @@ struct Said<'a> {
     wrapped: &'a [String],
     pending: usize,
     site: &'a Summary,
+    /// Its content was in its own database (`owncoll::moved`): the collections are tables of `data/app.db`, and there
+    /// is no `data/collections.db`.
+    moved: bool,
 }
 
 /// `README.md`: every file the take-out wrote, and what stayed behind.
 fn readme(s: &Said) -> String {
     let Said { name, collections, people, member_files, harness, own, templates, .. } = *s;
+    // Where the collections are as tables: in a file of their own, or in the system's own database, where its content
+    // already was.
+    let db = if s.moved { "`data/app.db`" } else { "`data/collections.db`" };
     let tables = match s.tables {
+        Some(n) if s.moved => format!(
+            "- `data/app.db`：这个系统自己的数据库，一个 SQLite 文件：它自己的数据表（{n} 张），和它的集合（这个系统的内容原来就放在这里，见下面）。harness 记在里面的东西（名字以 `_hc_` 开头的表和触发器：哪些行改过、发布的记录、迁移的记录、手动改动的记录）没有带出来。\n"
+        ),
         Some(n) => format!("- `data/app.db`：这个系统自己的数据表（{n} 张），一个 SQLite 文件。\n"),
         None => format!(
             "- 这个系统自己的数据表不在这里：它们在服务器环境变量 `{}` 指定的 {} 数据库里，留在那个服务器上，没有拿出来。要连数据一起搬走，用那个数据库自己的工具。\n",
@@ -810,11 +863,20 @@ fn readme(s: &Said) -> String {
     };
     let repeats = match s.repeats.is_empty() {
         true => String::new(),
-        false => format!("  - 这些字段设了 unique，线上却有重复的值，所以 `data/collections.db` 里给它们建的是普通索引，不是 UNIQUE：{}。把重复的值改掉以后，可以自己建 UNIQUE 索引。\n", s.repeats.join("、")),
+        false => format!("  - 这些字段设了 unique，线上却有重复的值，所以 {db} 里给它们建的是普通索引，不是 UNIQUE：{}。把重复的值改掉以后，可以自己建 UNIQUE 索引。\n", s.repeats.join("、")),
     };
     let apart = match s.apart.is_empty() {
         true => String::new(),
-        false => format!("  - {} 的名字以 `sqlite_` 开头，SQLite 不让用这样的表名：它们只在 `data/collections/` 里，`data/collections.db` 里没有它们的表。\n", s.apart.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join("、")),
+        false => format!("  - {} 的名字以 `sqlite_` 开头，SQLite 不让用这样的表名：它们只在 `data/collections/` 里，{db} 里没有它们的表。\n", s.apart.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join("、")),
+    };
+    let (collections_head, collections_tail, standalone_data, sql_differs) = match s.moved {
+        true => (
+            "- `data/app.db` 里的集合：同样这些集合，就在这个系统的内容原来放着的那些表里，",
+            "harness 原来在这些表上加的触发器（给别的程序新加的行补上 `_updated_at`、改了内容就把 `_version` 加一、所有集合一起编号）和不让人改 `_collections` 的触发器，都是 harness 的，没有带出来：`_collections` 拿出来以后是一张普通的表；直接写这些表的程序要自己照 `about` 填 `_version`、`_updated_at`，新记录的编号照 `_ids` 来。",
+            "`data/app.db`（集合的表也在里面）",
+            "函数用 `sql` 直接写集合的表时，harness 会给没写 `_updated_at` 的新行补上时间、改了内容就把 `_version` 加一，还让所有集合一起编号，这里都不会：每张表自己往下编（`db.create`、`db.update` 照样做这些）；用 `sql` 给集合的表加了行以后，harness 追上这些行之前，那里的 `db` 看不到它们（`db.get` 是 `null`），`db.create` 会撞上它们的编号、那次运行失败，这里的 `db` 马上看得到，编号也接在它们后面；",
+        ),
+        false => ("- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，", "", "`data/app.db` 和 `data/collections.db`", ""),
     };
     let held = match s.held_back.is_empty() {
         true => String::new(),
@@ -832,7 +894,7 @@ fn readme(s: &Said) -> String {
 {held}\
 {tables}\
 - `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是集合的定义（字段、谁能看谁能改、记录页的地址），`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
-- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的 `_slug`，`_ids` 表的 `next` 是下一条新记录的编号（harness 给所有集合的记录一起编号，一个编号只用一次：新加一条记录用它，再把它加一）。\n\
+{collections_head}`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的 `_slug`，`_ids` 表的 `next` 是下一条新记录的编号（harness 给所有集合的记录一起编号，一个编号只用一次：新加一条记录用它，再把它加一）；每张表自己的编号（AUTOINCREMENT）也从那里接着编，别的程序直接加的行不会和拿出来的记录同号。{collections_tail}\n\
 {repeats}{apart}\
 - `data/schema.json`：集合定义的 JSON Schema。谁能看、谁能加、谁能改的规则的写法见 `RULES.md`；集合原来怎么查、怎么校验、怎么生成地址，见 `CONTENT-API.md`。\n\
 - `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`，`_members` 是人员）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
@@ -864,7 +926,7 @@ fn readme(s: &Said) -> String {
         "- `HOST-API.md`：函数的运行环境：每个函数能用的对象和调用、一次运行就是一个事务、各种上限，换一个程序跑这些函数要照着做到的。\n\
 - `TEMPLATES.md`、`RULES.md`、`CONTENT-API.md`：页面的写法，规则的写法，集合的接口。\n\
 - `INTERFACE.md`：前端要向后端请求的地址，谁能进哪个端，会员怎么登录，Webhook 发什么。标着“harness 服务，需要替换”的 {harness} 个原来由 harness 回答，拿出去以后要你的后端接住；另外 {own} 个是这个系统自己的后端地址。\n\
-- `standalone/server.mjs`：一个参考的后端，只要 Node 22.13 或更新（在 Node 22、24、26 上试过），不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，在 `back-end/_server/routes.json` 的地址和函数自己的地址（`/_fn/<名字>`、`/<端>/_fn/<名字>`）上，用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`；原样包进来、放在端里的前端各在自己的端口上。它只听这台机器（127.0.0.1），每个端的门都开着，没有人登录：要让别人连上，先在前面放一个把门的服务器，再设环境变量 `HOST`。一次运行最多跑多久、请求体最大多少，照 `back-end/_server/server.json`，没写的用 harness 的默认，写在文件的开头。运行一次一个、按来的顺序交给一个专门的进程（另外备好 4 个，每个大约占 34 MB），每次运行有自己的环境（`vm` 的 context），和 harness 一样：全局变量、内置对象、函数文件和它引入的文件都是新的，上一次留下的（模块里的变量、全局变量、改过的 `Array.prototype`、没跑完的定时器和 Promise）到不了下一次；这样隔开防的是失误和上一次留下的东西，不是专门写来跳出去的代码（`vm` 挡不住那样的代码，函数的代码是你自己的）：照常写的函数拿不到这个进程的任何东西，运行的进程发来不该有的消息时，服务器丢掉它、换一个进程，自己照常；函数能用的全局名字和 harness 的一个一个相同：有 `atob`、`btoa`、`performance`、`queueMicrotask`，没有 `Intl`、`WebAssembly`、`Atomics.waitAsync`，也没有 Node 的全局变量（`process`、`require`、`Buffer`、`fetch` 等）；只多了 `setTimeout`、`clearTimeout`（以前拿出去的版本里有，用过的要改），少了 harness 的引擎自己的 `InternalError` 和 harness 自己用的几个 `__` 开头的名字，在 Node 22 上还少 `Float16Array`、`DisposableStack`、`AsyncDisposableStack`、`SuppressedError` 和 `Atomics.pause`（新一些的 JavaScript，Node 24 起有）；时间到了，写的都撤销，回答 500；一直在算、停不下来的（循环、一条跑不完的 SQL）再过 1 秒连进程一起结束。脚本能用的内存至少和 harness 一样是 32 MB（再加请求体的 6 倍；进程里之前的运行留下的、最多 16 MB 和它算在一起，所以最多能比 harness 多用这么多，不会少），超了那个进程就结束，这次写的撤销，服务器和后面的运行照常；只有字节缓冲（`ArrayBuffer`）不算在里面，只靠时间停下（一个循环一秒能占好几 GB）。一个进程跑很多次，只在一次运行超时、超了内存、出了意外，或者跑完以后还占着超过 16 MB 时才换一个，等在它后面、还没开始的运行转到下一个进程，不算失败；运行的进程起不来时（比如数据库打不开）试 3 次，然后函数的地址回答 503，说一行为什么，下一个请求来时再试；接连不断地来，一秒大约能跑两三千次（同一台 Mac 上；在服务器自己的线程里跑大约快 3 倍，但那样一次运行就能让整个服务器停住或者退出）。它启动时先试一下要给运行进程的 Node 选项，以后的 Node 不接受哪个就不用哪个，并说一句函数文件是怎么载入的：没有 `--expose-internals` 时改用慢一些的办法，每跑大约 70 次就要换一个进程。服务器单独被结束（`kill -9`）时，运行的进程在十分之一秒内自己结束，不会一直占着数据库（Linux 和 macOS 上；Windows 上要把它们一起结束）。`db.create`、`db.update` 照 harness 的规矩检查写进去的值（类型、选项、日期、必填、默认值、关联、图片的路径和文件在不在），不合规矩这次运行就失败；富文本只收纯文字：里面有标记（`<`、`>`、`&`、回车、不换行空格，或者开头是 U+FEFF）的，harness 会清理，这里没有清理的办法，这次运行就失败，不会原样存下。交给 `sql`、`db.*` 的数照 harness 的办法存：写出来是整数、在 64 位以内的存成整数（超过 2^53 的整数在 JavaScript 里已经是离它最近的那个数，存的就是那个数），别的存成小数。一条语句（比如 `INSERT OR ROLLBACK`）把这次运行的改动整个撤回时，这次运行到此为止：后面的 `sql` 和写入都不做，回答 500，和 harness 一样。地址里有 `../`（编码一次、两次都算）的请求回答 403，和 harness 的防护一样；防护的其余部分留在 harness。`system.json` 里的定时任务和例行任务它不跑：定时任务的函数没有自己的地址，要你的后端自己按时调用它（见 `HOST-API.md`）。在站点的端口上，`/<端>/…` 会被转到那个端自己的端口（`http://<主机>:<端口>/`）：放在只开一个端口的代理后面时这个转向不通，要让代理把每个端的地址转到它的端口。它和 harness 不一样的地方：内容接口（`/api/v1/…` 的列表、单条、变化、搜索、提交、上传）它不回答，这些地址在这里是找不到的页面（提交、上传是 405），前端要用的话，照 `CONTENT-API.md` 在你的后端接住；网站自己没有 `404.html` 时，拿出来的 `404.html` 是 harness 的找不到页面，直接打开 `/404.html`（或 `/404`）在这里是 200，在 harness 是 404；multipart 的请求体不拆开（`req.files` 总是空的，`req.body` 是原文）；`req.ip` 是连上来的地址（经过代理时是代理的）；cookie 的值有引号就带着引号；`import * as x` 得到的是一个冻住的对象，不是模块命名空间；文件最外层有一个自己的 `arguments`；TypeScript 文件里只当类型用的引入要写成 `import type`（harness 自己会去掉），类型以外的写法（比如 `constructor(public x: number)`）在 Node 22 到 25 上改写成 JavaScript，出错时说的行号可能对不上，Node 26 起不再改写，这样的文件跑不了；两个 `export *` 给出同名而且值相同的东西时，这里留着这个名字（harness 照模块的规矩，不是同一个东西就去掉）；小数被 SQLite 转成文字时（`'' || 1e300`）位数可能更多（Node 带的 SQLite 新一些）；有的数 harness 读回答时会差最后一位（它读 JSON 的取整：`123456789012345680000` 在那里是 `1.2345678901234567e+20`，`9.999999999999999e-6` 是 `0.00001`），这里不差；服务器自己忙了超过 1 秒（比如在拆一个很大的请求体）时开始的运行，可能被当成停不下来的结束掉；正在换进程时来的运行，可能排到等着那个进程的运行前面；等着的大请求体在服务器里大约占它的 7 倍，同时等着的太多会用完服务器的内存，前面把门的服务器要限住同时上传的数量；别的也写在文件的开头。\n\
+- `standalone/server.mjs`：一个参考的后端，只要 Node 22.13 或更新（在 Node 22、24、26 上试过），不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，在 `back-end/_server/routes.json` 的地址和函数自己的地址（`/_fn/<名字>`、`/<端>/_fn/<名字>`）上，用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 {standalone_data}；原样包进来、放在端里的前端各在自己的端口上。它只听这台机器（127.0.0.1），每个端的门都开着，没有人登录：要让别人连上，先在前面放一个把门的服务器，再设环境变量 `HOST`。一次运行最多跑多久、请求体最大多少，照 `back-end/_server/server.json`，没写的用 harness 的默认，写在文件的开头。运行一次一个、按来的顺序交给一个专门的进程（另外备好 4 个，每个大约占 34 MB），每次运行有自己的环境（`vm` 的 context），和 harness 一样：全局变量、内置对象、函数文件和它引入的文件都是新的，上一次留下的（模块里的变量、全局变量、改过的 `Array.prototype`、没跑完的定时器和 Promise）到不了下一次；这样隔开防的是失误和上一次留下的东西，不是专门写来跳出去的代码（`vm` 挡不住那样的代码，函数的代码是你自己的）：照常写的函数拿不到这个进程的任何东西，运行的进程发来不该有的消息时，服务器丢掉它、换一个进程，自己照常；函数能用的全局名字和 harness 的一个一个相同：有 `atob`、`btoa`、`performance`、`queueMicrotask`，没有 `Intl`、`WebAssembly`、`Atomics.waitAsync`，也没有 Node 的全局变量（`process`、`require`、`Buffer`、`fetch` 等）；只多了 `setTimeout`、`clearTimeout`（以前拿出去的版本里有，用过的要改），少了 harness 的引擎自己的 `InternalError` 和 harness 自己用的几个 `__` 开头的名字，在 Node 22 上还少 `Float16Array`、`DisposableStack`、`AsyncDisposableStack`、`SuppressedError` 和 `Atomics.pause`（新一些的 JavaScript，Node 24 起有）；时间到了，写的都撤销，回答 500；一直在算、停不下来的（循环、一条跑不完的 SQL）再过 1 秒连进程一起结束。脚本能用的内存至少和 harness 一样是 32 MB（再加请求体的 6 倍；进程里之前的运行留下的、最多 16 MB 和它算在一起，所以最多能比 harness 多用这么多，不会少），超了那个进程就结束，这次写的撤销，服务器和后面的运行照常；只有字节缓冲（`ArrayBuffer`）不算在里面，只靠时间停下（一个循环一秒能占好几 GB）。一个进程跑很多次，只在一次运行超时、超了内存、出了意外，或者跑完以后还占着超过 16 MB 时才换一个，等在它后面、还没开始的运行转到下一个进程，不算失败；运行的进程起不来时（比如数据库打不开）试 3 次，然后函数的地址回答 503，说一行为什么，下一个请求来时再试；接连不断地来，一秒大约能跑两三千次（同一台 Mac 上；在服务器自己的线程里跑大约快 3 倍，但那样一次运行就能让整个服务器停住或者退出）。它启动时先试一下要给运行进程的 Node 选项，以后的 Node 不接受哪个就不用哪个，并说一句函数文件是怎么载入的：没有 `--expose-internals` 时改用慢一些的办法，每跑大约 70 次就要换一个进程。服务器单独被结束（`kill -9`）时，运行的进程在十分之一秒内自己结束，不会一直占着数据库（Linux 和 macOS 上；Windows 上要把它们一起结束）。`db.create`、`db.update` 照 harness 的规矩检查写进去的值（类型、选项、日期、必填、默认值、关联、图片的路径和文件在不在），不合规矩这次运行就失败；富文本只收纯文字：里面有标记（`<`、`>`、`&`、回车、不换行空格，或者开头是 U+FEFF）的，harness 会清理，这里没有清理的办法，这次运行就失败，不会原样存下。交给 `sql`、`db.*` 的数照 harness 的办法存：写出来是整数、在 64 位以内的存成整数（超过 2^53 的整数在 JavaScript 里已经是离它最近的那个数，存的就是那个数），别的存成小数。一条语句（比如 `INSERT OR ROLLBACK`）把这次运行的改动整个撤回时，这次运行到此为止：后面的 `sql` 和写入都不做，回答 500，和 harness 一样。地址里有 `../`（编码一次、两次都算）的请求回答 403，和 harness 的防护一样；防护的其余部分留在 harness。`system.json` 里的定时任务和例行任务它不跑：定时任务的函数没有自己的地址，要你的后端自己按时调用它（见 `HOST-API.md`）。在站点的端口上，`/<端>/…` 会被转到那个端自己的端口（`http://<主机>:<端口>/`）：放在只开一个端口的代理后面时这个转向不通，要让代理把每个端的地址转到它的端口。它和 harness 不一样的地方：{sql_differs}内容接口（`/api/v1/…` 的列表、单条、变化、搜索、提交、上传）它不回答，这些地址在这里是找不到的页面（提交、上传是 405），前端要用的话，照 `CONTENT-API.md` 在你的后端接住；网站自己没有 `404.html` 时，拿出来的 `404.html` 是 harness 的找不到页面，直接打开 `/404.html`（或 `/404`）在这里是 200，在 harness 是 404；multipart 的请求体不拆开（`req.files` 总是空的，`req.body` 是原文）；`req.ip` 是连上来的地址（经过代理时是代理的）；cookie 的值有引号就带着引号；`import * as x` 得到的是一个冻住的对象，不是模块命名空间；文件最外层有一个自己的 `arguments`；TypeScript 文件里只当类型用的引入要写成 `import type`（harness 自己会去掉），类型以外的写法（比如 `constructor(public x: number)`）在 Node 22 到 25 上改写成 JavaScript，出错时说的行号可能对不上，Node 26 起不再改写，这样的文件跑不了；两个 `export *` 给出同名而且值相同的东西时，这里留着这个名字（harness 照模块的规矩，不是同一个东西就去掉）；小数被 SQLite 转成文字时（`'' || 1e300`）位数可能更多（Node 带的 SQLite 新一些）；有的数 harness 读回答时会差最后一位（它读 JSON 的取整：`123456789012345680000` 在那里是 `1.2345678901234567e+20`，`9.999999999999999e-6` 是 `0.00001`），这里不差；服务器自己忙了超过 1 秒（比如在拆一个很大的请求体）时开始的运行，可能被当成停不下来的结束掉；正在换进程时来的运行，可能排到等着那个进程的运行前面；等着的大请求体在服务器里大约占它的 7 倍，同时等着的太多会用完服务器的内存，前面把门的服务器要限住同时上传的数量；别的也写在文件的开头。\n\
 - `README.md`：这个文件。\n\n\
 ## 人员\n\n`data/people.json` 里 `tags` 是这个系统可以给人的标签（角色），`people` 是每个账号，`about` 逐项说明：\n\n\
 - `id`：原来的编号，记录的 `_owner` 和 `data/member-files.json` 的 `owner` 存的就是它。\n\
@@ -1092,13 +1154,36 @@ fn record_keys() -> Value {
 
 /// The live records of collection `name`, with what the record itself carries (`record_keys`). Only the fields `def`
 /// declares: a field taken out of the definition keeps its values in the stored records, and they stay behind.
-fn records(conn: &crate::db::Connection, name: &str, def: &crate::schema::CollectionDef) -> Result<Vec<Value>, String> {
+/// `own`: the copy of the system's own database, whose table holds them when its content is there (`owncoll::moved`);
+/// what data.db keeps beside them (old addresses, where a link leads) is read on `conn` all the same.
+fn records(conn: &crate::db::Connection, name: &str, def: &crate::schema::CollectionDef, own: Option<&crate::db::Connection>) -> Result<Vec<Value>, String> {
     let fail = |e: crate::db::Error| format!("读取集合 {name} 失败：{e}");
     let mut old: std::collections::HashMap<i64, Vec<String>> = Default::default();
     let mut st = conn.prepare("SELECT record_id, slug FROM url_history WHERE collection = ?1 ORDER BY slug").map_err(fail)?;
     for row in st.query_map([name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(fail)? {
         let (id, slug) = row.map_err(fail)?;
         old.entry(id).or_default().push(slug);
+    }
+    if let Some(own) = own {
+        let cols = crate::owncoll::columns(def);
+        let q = |n: &str| crate::owncoll::Kind::Sqlite.quote(n);
+        let mut st = own.prepare(&format!("SELECT {} FROM {} ORDER BY id", cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), q(name))).map_err(fail)?;
+        let rows = st.query_map([], |r| (0..cols.len()).map(|i| r.get_ref(i).map(crate::appdata::json_of)).collect::<Result<Vec<_>, _>>()).map_err(fail)?;
+        return rows
+            .map(|row| {
+                let mut doc = crate::owncoll::record(def, &row.map_err(fail)?);
+                // The times as data.db writes them (`2024-05-02 08:00:00`), as every other take-out has them.
+                for at in ["_submitted_at", "_updated_at"] {
+                    if let Some(raw) = doc[at].as_str().filter(|t| t.len() == 19 && t.as_bytes()[10] == b' ') {
+                        doc[at] = json!(crate::query::iso(raw));
+                    }
+                }
+                let id = doc["id"].as_i64().unwrap_or_default();
+                doc["_old_slugs"] = json!(old.get(&id).cloned().unwrap_or_default());
+                linked(conn, &mut doc);
+                Ok(doc)
+            })
+            .collect();
     }
     let mut st = conn
         .prepare("SELECT id, published, owner, slug, version, submitted_at, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id")
@@ -1206,6 +1291,49 @@ fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Va
     db.execute_batch(&ddl).map_err(fail)?;
     db.execute_batch("COMMIT").map_err(fail)?;
     Ok(repeats)
+}
+
+/// The collections a copy of a system's own database holds while its content is there (`owncoll::moved`), by
+/// name, as `_collections` defines them.
+fn own_defs(own: &crate::db::Connection) -> Result<Vec<(String, crate::schema::CollectionDef)>, String> {
+    let rows: Vec<(String, String)> = own
+        .prepare("SELECT name, definition FROM _collections ORDER BY name")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(|e| format!("读取集合的定义失败：{e}"))?;
+    rows.into_iter()
+        .map(|(name, def)| match serde_json::from_str(&def) {
+            Ok(def) => Ok((name, def)),
+            Err(e) => Err(format!("集合“{name}”的定义读不出来（{e}），它的记录没法照定义拿出去：先在后台把它修好再拿。")),
+        })
+        .collect()
+}
+
+/// The collections' tables and `_collections` taken out of `own`, a copy of a system's own database that held its
+/// content, for `collections_db` to make them again there as every take-out has them. The indexes and triggers the
+/// system put on those tables itself (a migration's, another program's) are returned, to be made again after the rows.
+fn unmade(own: &crate::db::Connection) -> Result<Vec<String>, String> {
+    let fail = |e: crate::db::Error| format!("准备拿出去的数据失败：{e}");
+    let names: Vec<String> = own.prepare("SELECT name FROM _collections").and_then(|mut st| st.query_map([], |r| r.get(0))?.collect()).map_err(fail)?;
+    let kept: Vec<String> = own
+        .prepare("SELECT sql FROM sqlite_master WHERE type IN ('index', 'trigger') AND sql IS NOT NULL AND name NOT LIKE 'hc:%' AND tbl_name IN (SELECT name FROM _collections) ORDER BY type, name")
+        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+        .map_err(fail)?;
+    let drop: String = names.iter().map(String::as_str).chain(["_collections"]).map(|n| format!("DROP TABLE {};\n", crate::owncoll::Kind::Sqlite.quote(n))).collect();
+    own.execute_batch(&drop).map_err(fail)?;
+    Ok(kept)
+}
+
+/// How many tables of the system's own are in the copy of its database at `at`: not the collections' (and what goes
+/// with them) where its content was there (`moved`).
+fn own_tables(at: &Path, moved: bool) -> Result<usize, String> {
+    let c = crate::db::Connection::open(at).map_err(|e| format!("打不开拿出去的数据：{e}"))?;
+    let fail = |e: crate::db::Error| format!("读取拿出去的数据失败：{e}");
+    let collections: Vec<String> = match moved {
+        true => c.prepare("SELECT name FROM _collections").and_then(|mut st| st.query_map([], |r| r.get(0))?.collect()).map_err(fail)?,
+        false => vec![],
+    };
+    let with = ["_collections", "_old_slugs", "_ids"];
+    Ok(c.tables().map_err(fail)?.iter().filter(|t| !moved || !(collections.contains(t) || with.contains(&t.as_str()))).count())
 }
 
 /// The JSON Schema of a collection's definition (`data/schema.json`): what `definition` in each

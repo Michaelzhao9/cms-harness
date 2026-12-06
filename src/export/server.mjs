@@ -14,7 +14,8 @@
 //   `/<端>/…` is sent there.
 // - Answers the addresses of `back-end/_server/routes.json`, and `/_fn/<name>` and `/<端>/_fn/<name>`, by running the
 //   function files under `back-end/` with the host API of `HOST-API.md`: `sql`, `sql.one`, `sql.run`, `sql.many` on
-//   `data/app.db`; `db.query`, `db.get`, `db.create`, `db.update`, `db.delete` on `data/collections.db`; `reply`;
+//   `data/app.db`; `db.query`, `db.get`, `db.create`, `db.update`, `db.delete` on `data/collections.db` (on the
+//   collections' tables in `data/app.db` where the system's content was in its own database); `reply`;
 //   `crypto.*`; `console.*`. Only the addresses the harness answered: a route's function (`back-end/_server/_fn/`)
 //   and a module (a name, or a folder below `_fn`, beginning with `_`) have none of their own.
 // - One run is one transaction over both files, undone when the run throws, replies with a status of 400 or more,
@@ -63,7 +64,7 @@
 // - `db.*`: filters `eq ne gt gte lt lte in null contains`, `sort`, `limit`, `offset`, `total`; no `search`, no
 //   `aggregate`, no access rules (`RULES.md`), no slugs for new records. What a function writes is checked as the
 //   harness checks it (type, options, dates, required fields, defaults, relations, picture paths and that the file
-//   is there); a unique field is held by its UNIQUE index in `data/collections.db`. Rich text is kept only as plain
+//   is there); a unique field is held by its UNIQUE index on the collection's table. Rich text is kept only as plain
 //   text: one with markup (`<`, `>`, `&`, a carriage return, a no-break space, a U+FEFF first) fails the run, as
 //   there is nothing here to clean it with as the harness does. A filter or sort on a field without an index is not
 //   refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as
@@ -132,9 +133,10 @@ const trimmed = (v) => (typeof v === 'string' ? v.trim() : '');
 const routes = readJson(path.join(BACK, '_server', 'routes.json'), []).map((r) => ({
   ...r, method: (typeof r.method === 'string' ? r.method : 'GET').trim().toUpperCase(), path: trimmed(r.path), fn: trimmed(r.fn).replace(/(\.js)+$/, ''),
 }));
-// In a run's process: one connection, the system's own tables in `main`, the collections attached as `content`;
+// In a run's process: one connection, the system's own tables in `main`, the collections attached as `content`
+// (or in `main` too, `C`, where the system's content was in its own database and there is no `data/collections.db`);
 // the collections' definitions.
-let db, defs;
+let db, defs, C = 'content';
 // Every integer read exactly, then given as a number: one past 2^53 as the nearest, as the harness's engine gives it.
 const prep = (text) => { const st = db.prepare(text); st.setReadBigInts(true); return st; };
 const num = (v) => (typeof v === 'bigint' ? Number(v) : v);
@@ -147,12 +149,12 @@ const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 let defsAt;
 function readDefs() {
   let at = null;
-  try { at = prep('PRAGMA content.data_version').get().data_version; } catch {}
+  try { at = prep(`PRAGMA ${C}.data_version`).get().data_version; } catch {}
   if (defs && at !== null && at === defsAt) return;
   defsAt = at;
   defs = new Map();
   try {
-    for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
+    for (const r of prep(`SELECT name, definition FROM ${C}._collections`).all()) defs.set(r.name, JSON.parse(r.definition));
   } catch {}
 }
 
@@ -421,12 +423,12 @@ function columns(d, given, old) {
     }
     for (const id of [doc[f.name]].flat()) {
       if (f.type !== 'relation' || id === null || id === undefined) continue;
-      if (!defs.has(f.target) || !prep(`SELECT 1 FROM content.${q(f.target)} WHERE id = ?`).get(id)) throw new Error(`“${f.title}”选的内容不存在。`);
+      if (!defs.has(f.target) || !prep(`SELECT 1 FROM ${C}.${q(f.target)} WHERE id = ?`).get(id)) throw new Error(`“${f.title}”选的内容不存在。`);
     }
   }
   return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, param(v)]));
 }
-const count = (collection, filter = '', args = []) => num(prep(`SELECT count(*) AS n FROM content.${q(collection)} ${filter}`).get(...args).n);
+const count = (collection, filter = '', args = []) => num(prep(`SELECT count(*) AS n FROM ${C}.${q(collection)} ${filter}`).get(...args).n);
 const dbApi = Object.freeze({
   query(collection, o = {}) {
     const d = def(collection), args = [];
@@ -440,7 +442,7 @@ const dbApi = Object.freeze({
     const limit = o.limit ?? 20, offset = o.offset ?? 0;
     if (o.owner !== undefined && o.owner !== null) { args.push(o.owner); }
     const owner = o.owner !== undefined && o.owner !== null ? `${w ? `${w} AND` : 'WHERE'} _owner = ?` : w;
-    const rows = prep(`SELECT * FROM content.${q(collection)} ${owner} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args, limit + 1, offset);
+    const rows = prep(`SELECT * FROM ${C}.${q(collection)} ${owner} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args, limit + 1, offset);
     const items = rows.slice(0, limit).map((r) => record(d, r));
     if (o.total === false) return { items, more: rows.length > limit };
     const total = count(collection, owner, args);
@@ -448,7 +450,7 @@ const dbApi = Object.freeze({
   },
   get(collection, id) {
     const d = def(collection);
-    return record(d, prep(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id)));
+    return record(d, prep(`SELECT * FROM ${C}.${q(collection)} WHERE id = ?`).get(Number(id)));
   },
   create(collection, data, opts) {
     const d = def(collection);
@@ -456,28 +458,30 @@ const dbApi = Object.freeze({
     if (d.single && (list.length > 1 || count(collection) > 0)) throw new Error(`集合“${collection}”是单例集合，只能有一条记录：已经有了就用 db.update 改它。`);
     const one = (item) => {
       const cols = columns(d, item);
-      // The harness numbers every collection's records as one, never giving a number twice (`_ids`).
-      const id = num(prep('UPDATE content._ids SET next = next + 1 RETURNING next - 1 AS id').get().id);
+      // The harness numbers every collection's records as one, never giving a number twice (`_ids`): past what a
+      // row added to a table by itself (`sql`, another program) took, and every table's own numbering then past it.
+      const id = num(prep(`UPDATE ${C}._ids SET next = max(next, coalesce((SELECT max(seq) FROM ${C}.sqlite_sequence WHERE name IN (SELECT name FROM ${C}._collections)), 0) + 1) + 1 RETURNING next - 1 AS id`).get().id);
+      prep(`UPDATE ${C}.sqlite_sequence SET seq = (SELECT next - 1 FROM ${C}._ids) WHERE seq < (SELECT next - 1 FROM ${C}._ids) AND name IN (SELECT name FROM ${C}._collections)`).run();
       const names = ['id', ...Object.keys(cols), '_owner', '_version', '_submitted_at', '_updated_at'];
       const values = [id, ...Object.values(cols), opts?.owner ?? null, 0, now(), now()];
-      prep(`INSERT INTO content.${q(collection)}(${names.map(q).join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).run(...values);
+      prep(`INSERT INTO ${C}.${q(collection)}(${names.map(q).join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).run(...values);
       return id;
     };
     return Array.isArray(data) ? data.map(one) : one(data);
   },
   update(collection, id, data, opts) {
     const d = def(collection);
-    const old = prep(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id));
+    const old = prep(`SELECT * FROM ${C}.${q(collection)} WHERE id = ?`).get(Number(id));
     if (!old) throw new Error(`集合“${collection}”里没有线上的记录 ${id}。`);
     if (opts?.version !== undefined && opts?.version !== null && Number(opts.version) !== Number(old._version)) throw new Error(`记录 ${id} 已经被别人改过了（现在是第 ${old._version} 版）：重新读一次再改。`);
     const cols = columns(d, data, record(d, old));
     const sets = [...Object.keys(cols).map((c) => `${q(c)} = ?`), '_version = _version + 1', '_updated_at = ?'];
-    prep(`UPDATE content.${q(collection)} SET ${sets.join(', ')} WHERE id = ?`).run(...Object.values(cols), now(), Number(id));
+    prep(`UPDATE ${C}.${q(collection)} SET ${sets.join(', ')} WHERE id = ?`).run(...Object.values(cols), now(), Number(id));
     return Number(id);
   },
   delete(collection, id) {
     def(collection);
-    const done = prep(`DELETE FROM content.${q(collection)} WHERE id = ?`).run(Number(id));
+    const done = prep(`DELETE FROM ${C}.${q(collection)} WHERE id = ?`).run(Number(id));
     if (!Number(done.changes)) throw new Error(`集合“${collection}”里没有线上的记录 ${id}。`);
     return Number(id);
   },
@@ -999,6 +1003,7 @@ async function serve() {
     db = new DatabaseSync(fs.existsSync(appDb) ? appDb : ':memory:');
     db.exec('PRAGMA busy_timeout = 5000');
     if (fs.existsSync(contentDb)) db.exec(`ATTACH DATABASE '${contentDb.replaceAll("'", "''")}' AS content`);
+    else C = 'main';
   } catch (e) {
     return process.send({ broken: String(e?.message ?? e) }, () => process.exit(1));
   }
