@@ -54,9 +54,20 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 - A stop between the two commits is caught up at the next start (and after a restore on a running server), a release's files and settings with it: published again as the person who published it, if its drafts have not changed since.
 
+## A collection's definition
+
+- A collection's definition publishes as it does with the content in `data.db`, and the table there follows it in the same release, committed there first: a new collection gets its table (its indexes, its log's triggers, its line in `_collections`); a changed one's table is changed in place (`ALTER TABLE`) with every row: a field added is a column added, a field taken away a column dropped, a field whose type there changes a column made again with its values, and the indexes and triggers are made again to match.
+- The rows there are written as the release converts the records, by the same rules as in `data.db`. A field taken away keeps its values in the harness's copy of each record, as anywhere, and they come back with the field; there they go with the column. A rename is a field taken away and one added: the harness has no rename.
+- A row held back there is left as it was and looked at again under the new definition: one the definition now lets in goes live with the release; one still held is not written over.
+- A change another program made there that the site has not caught up with yet is copied in first and converted with the rest.
+- Refused whole, nothing changed on either side, in words that say why: a new collection named as a table the system already has there; a unique field whose values repeat there, rows held back included; a field taken away, or whose type there changes, that another program's index, trigger or view on the table uses (in SQLite's words). Otherwise what another program made on a table (an index, a trigger, a view) stays.
+- A collection deleted keeps its table, its rows and its line in `_collections` there, as the harness keeps a deleted collection's records: another program may go on writing it, and restored the collection comes back with every row, those written meanwhile too.
+- The check before a publish does not look there: these refusals come only at the publish.
+- A release stopped between its two commits is finished at the next start as any other, each value converted once.
+
 ## Not while the content is there
 
-- While the content is there, a collection's definition is not published, a migration may not change a collection's table, `_collections` refuses every write, and the system is not taken out nor has a surface moved in or out.
+- While the content is there, a migration may not change a collection's table (the table follows the definition), `_collections` refuses every write but a release's, and the system is not taken out nor has a surface moved in or out.
 
 ## Measured
 

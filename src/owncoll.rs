@@ -146,7 +146,7 @@ fn parsed(s: &str) -> Value {
 }
 
 /// The SQL type of field `f`'s column.
-fn field_type(kind: Kind, f: &FieldDef) -> &'static str {
+pub(crate) fn field_type(kind: Kind, f: &FieldDef) -> &'static str {
     use FieldType::*;
     match (kind, f.multiple, f.kind) {
         // A list: its JSON array, in order.
