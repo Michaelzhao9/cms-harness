@@ -306,6 +306,18 @@ async fn a_move_that_cannot_be_made_with_content_in_its_own_database_is_refused_
     let e = err(&app, &builder(), "move_end", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}));
     assert!(e.contains("staff") && e.contains("app.db") && e.contains("新系统"), "{e}");
     assert_eq!(state(&app, &dir), before);
+
+    // Nor, yet, the whole back end of a system whose content is in its own database (not built: refused in words).
+    let shop = app.system("shop").unwrap();
+    collection(&app, "shop", "items");
+    ok(&app, &builder(), "create_record", json!({"system": "shop", "collection": "items", "data": {"title": "鼓"}, "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+    moved::move_in(&shop).unwrap();
+    let before = state(&app, &dir);
+    let e = err(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+    assert!(e.contains("唯一的端") && e.contains("还没有做"), "{e}");
+    assert!(app.system("lab").is_none());
+    assert_eq!(state(&app, &dir), before);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -329,6 +341,17 @@ fn child_moves_b_and_stops() {
     let app = open(Path::new(&dir));
     let _ = cms_harness::tools::call(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
     unreachable!("stopped between two commits");
+}
+
+/// The child of `a_move_whose_last_commit_fails_has_moved_and_says_so`: 端 `b` moved from `site` to `staff`, the
+/// last commit (`site`'s own database) made to fail (`HC_TEST_OWNCOLL_CRASH`, a debug build).
+#[test]
+#[ignore]
+fn child_moves_b() {
+    let Ok(dir) = std::env::var("HC_TEST_MOVE_DIR") else { return };
+    let app = open(Path::new(&dir));
+    let out = ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert_eq!(out["collections"], json!(["tasks"]), "{out}");
 }
 
 /// The move of `both_moved`'s 端 `b`, in a process of its own stopped at `at`.
@@ -413,5 +436,68 @@ async fn a_table_another_program_wrote_to_after_a_stop_stays_as_the_systems_own(
     both_write(&app, &dir, "site", "posts");
     moved::move_out(&app.system("site").unwrap()).unwrap();
     assert_eq!(count(&app_db(&dir, "site"), "SELECT count(*) FROM tasks"), 2, "a table of the system's own stays at the move back");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What the harness had not written to a system's own database yet (its outbox: a write that did not push) goes
+/// there before the move, in the order every write commits, not in the transaction the move commits last: a stop
+/// before that commit loses none of it.
+#[tokio::test]
+async fn a_write_waiting_in_the_outbox_is_not_lost_by_a_move_stopped_before_its_last_commit() {
+    let dir = dir();
+    both_moved(&dir);
+    {
+        let app = open(&dir);
+        let site = app.system("site").unwrap();
+        site.conn().execute("UPDATE records SET published = json_set(published, '$.title', '等着写过去') WHERE collection = 'posts'", []).unwrap();
+        assert_eq!(outbox(&app, "site"), 1);
+    }
+    stopped_at(&dir, "end_source");
+    let app = open(&dir);
+    systems::starting(&app);
+    assert_eq!(rows(&dir, "site", "posts"), live(&app, "site", "posts"));
+    assert!(rows(&dir, "site", "posts")[0].contains("等着写过去"));
+    both_write(&app, &dir, "site", "posts");
+    moved::move_out(&app.system("site").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The last refusal a move can meet, after every row is written on both sides: a table of the target's own named as
+/// a collection that comes. Nothing changed on either side.
+#[tokio::test]
+async fn a_move_refused_at_its_last_step_changes_nothing() {
+    let dir = dir();
+    both_moved(&dir);
+    let app = open(&dir);
+    ok(&app, &builder(), "write_site_file", json!({"system": "staff", "path": "_server/migrations/002-tasks.sql", "content": "CREATE TABLE tasks(id INTEGER PRIMARY KEY, n INTEGER);", "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
+    let before = state(&app, &dir);
+    let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert!(e.contains("没有挪") && e.contains("tasks") && e.contains("同名"), "{e}");
+    assert_eq!(state(&app, &dir), before);
+    assert!(marks(&app).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The last commit failing (the source's own database) does not undo a move whose data.db both committed: it is
+/// answered as made, and the tables it left there are taken away at once.
+#[tokio::test]
+async fn a_move_whose_last_commit_fails_has_moved_and_says_so() {
+    let dir = dir();
+    both_moved(&dir);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_moves_b", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_MOVE_DIR", &dir)
+        .env("HC_TEST_OWNCOLL_CRASH", "end_source_fails")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("没能拿掉") && said.contains("已经拿掉"), "{said}");
+    let app = open(&dir);
+    assert!(marks(&app).is_empty());
+    assert_eq!(ends_of(&app, "staff"), ["b"]);
+    assert_eq!(count(&app_db(&dir, "site"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'tasks'"), 0);
+    assert_eq!(rows(&dir, "staff", "tasks"), live(&app, "staff", "tasks"));
     let _ = std::fs::remove_dir_all(dir);
 }

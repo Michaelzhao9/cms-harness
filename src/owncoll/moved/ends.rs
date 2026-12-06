@@ -3,7 +3,7 @@
 //! (`take_in`), with their rows, the rows the harness holds back too. The tables of the collections that stay are
 //! not touched, nor what the system's own back end put on them.
 
-use super::{cells, columns, create, db, every, exchange, few, live, located, log_triggers, moved_defs, open, repeats, said, setting, top, upsert, Both, Kind, DEFS_FIXED, LONG, SEEN};
+use super::{cells, columns, create, db, every, few, live, located, log_triggers, moved_defs, open, repeats, said, setting, top, upsert, Kind, DEFS_FIXED, LONG, SEEN};
 use crate::db::{params, Connection, OptionalExtension};
 use crate::owndb::{Begin, Driver, Want};
 use crate::schema::CollectionDef;
@@ -22,18 +22,31 @@ pub struct Held {
     pub row: serde_json::Map<String, Value>,
 }
 
-/// The system's own database of data.db `data`, open for writing for the whole of a move (`LONG`) and caught up into
-/// `data`'s transaction as at start (a record both changed keeps the system's): what the move copies of data.db is
-/// then what that database has. Nothing for a system whose content is in data.db.
+/// The system's own database of data.db `data`, open for writing for the whole of a move (`LONG`). Caught up before
+/// (`catch_up_on`, committed as every write is, the system's database first), so that the move's transaction there
+/// holds the move alone: what it writes in the one that commits last (the source's, `systems::moving`) is only what
+/// a start takes away again. Refused when another program wrote there since. Nothing for a system whose content is
+/// in data.db.
 pub fn opened(data: &Connection) -> Result<Option<Box<dyn Driver>>, String> {
     let Some((home, name)) = located(data)? else { return Ok(None) };
     let mut app = open(&home, &name, LONG)?;
     app.begin(Begin::Write).map_err(said)?;
-    if let Err(e) = exchange(data, &mut *app, Both::Theirs, false) {
-        app.rollback();
-        return Err(e.said);
+    let seen: i64 = setting(data, SEEN)?.and_then(|s| s.parse().ok()).unwrap_or(0);
+    let behind = (|| {
+        let waiting = data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(db)?;
+        Ok::<_, String>(waiting || !few(&mut *app, "SELECT n FROM _hc_changes WHERE n > ? LIMIT 1", &[json!(seen)])?.is_empty())
+    })();
+    match behind {
+        Ok(false) => Ok(Some(app)),
+        Ok(true) => {
+            app.rollback();
+            Err(format!("系统“{name}”自己的数据库刚刚又被别的程序写过，再挪一次"))
+        }
+        Err(e) => {
+            app.rollback();
+            Err(e)
+        }
     }
-    Ok(Some(app))
 }
 
 /// Before the collections `names` leave the system's database `app`: why they cannot (`Err`), or the rows of theirs

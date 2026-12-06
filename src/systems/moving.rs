@@ -8,6 +8,10 @@
 //! split. When the system the 端 leaves has tables there, the move is refused, unless the 端 is that system's only
 //! front end (another system than `site`, whose site at `/` is one too): then the system's back end goes whole with
 //! it, `app.db` and the `_server/` files that make and answer it.
+//!
+//! The content a system keeps in that database (`owncoll::moved`) is not the system's own in this: the tables of
+//! the collections that go with the 端 leave it and become tables of the other system's (`carry`), and those of the
+//! collections that stay are not touched.
 
 use super::{create_with, take_out, System, Writer, SITE};
 use crate::db::{Connection, OptionalExtension, Value as Cell};
@@ -94,6 +98,11 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
         let t = target.conn();
         (from.conn(), t)
     };
+    // What a system's own database and its data.db have not taken from each other yet goes first, committed as every
+    // write is (`owncoll::moved::catch_up_on`): the move's own transaction there then holds the move alone.
+    for (sys, conn) in [(from, &*s), (target, &*t)] {
+        crate::owncoll::moved::catch_up_on(conn).map_err(|e| format!("没有挪：系统“{}”自己数据库里的改动要先抄过来，没有抄成（{e}）。两个系统都和之前一样。", sys.name))?;
+    }
     let plan = plan(from, target, &s, &t, end)?;
     // The own data goes as a file, closed on both sides (after the writers, as everywhere), before the rows: back
     // where it was if they do not go.
@@ -130,12 +139,15 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
         }
         return Err(format!("没有挪：{}。两个系统都和之前一样。", done.err().unwrap_or_default()));
     };
-    if marked {
+    if marked && !counts.left {
         unmark(app, &plan.end);
     }
     let copied = copied.unwrap_or_default();
     drop(closed);
     drop((s, t));
+    if counts.left {
+        settle_one(app, &plan.end);
+    }
     // A member's file is the member's: it went with them. (An upload of the back office may be shown elsewhere
     // too, and stays where it was as well.)
     // ponytail: the back office's uploads the moved records show are copied, not moved; sweep the old system's
@@ -218,7 +230,7 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
             return Err(format!("要去的系统“{}”也有自己的数据（app.db 里的表），两份合不到一起：挪进一个新系统（new_title 写它的标题）。", target.name));
         }
         if s_moved {
-            return Err(format!("系统“{}”的内容在它自己的数据库里，后端要整个跟着端“{end}”走：这样挪还没有做。", from.name));
+            return Err(format!("系统“{}”的内容在它自己的数据库里，端“{end}”是它唯一的端，后端（app.db 和 _server/）要整个跟着走：这样挪还没有做。", from.name));
         }
     }
     let mut folders = vec![format!("{}/%", end.replace('_', "\\_"))];
@@ -368,18 +380,21 @@ struct Counts {
     records: usize,
     members: usize,
     owners_cleared: usize,
+    /// The source's own database did not commit after both data.db did: the 端 has moved, and its tables there are
+    /// to be taken away (`settle_one`).
+    left: bool,
 }
 
 /// The rows of a move, written into `t` and taken out of `s`, each in one transaction: `t` is committed first,
 /// then `s`. Any failure before leaves both as they were.
 ///
-/// Where a system keeps its content in its own database (`owncoll::moved`), that database is held for writing too,
-/// caught up into data.db's transaction first: the collections that go become tables of the target's
-/// (`own::take_in`) and leave the source's (`own::let_go`). Four commits then: the target's own database, its
-/// data.db, the source's data.db, the source's own database. A stop between the first two leaves tables in the
-/// target's database whose collections its data.db does not have, and one between the last two tables in the
-/// source's that its data.db no longer has: never a collection without its table. The next start takes those
-/// tables away (`settle_moves`).
+/// Where a system keeps its content in its own database (`owncoll::moved`), that database is held for writing too
+/// (caught up before, `carry_over`): the collections that go become tables of the target's (`own::take_in`) and
+/// leave the source's (`own::let_go`). Four commits then: the target's own database, its data.db, the source's
+/// data.db, the source's own database. A stop between the first two leaves tables in the target's database whose
+/// collections its data.db does not have, and one between the last two tables in the source's that its data.db no
+/// longer has: never a collection without its table. The next start takes those tables away (`settle_moves`); the
+/// last commit failing does not undo the move, and they are taken away at once.
 // ponytail: `s` failing to commit after `t` did (a full disk at that instant) leaves the 端 in both; the backups
 // taken first hold both as they were, and the next start says so (`settle_one`).
 fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &Plan, begun: &std::cell::Cell<bool>) -> Result<Counts, String> {
@@ -466,7 +481,7 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
             }
         }
     };
-    let mut counts = Counts { records: 0, members: 0, owners_cleared: 0 };
+    let mut counts = Counts { records: 0, members: 0, owners_cleared: 0, left: false };
     for (table, cond, args, keep_id) in &tables {
         let n = copy_rows(&ss, &ts, table, cond, args.clone(), *keep_id, &|cols, row| rebased(cols, row, &["published", "draft", "draft_base"]))?;
         match *table {
@@ -576,8 +591,20 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
     ts.commit().map_err(db)?;
     ss.commit().map_err(db)?;
     stop("end_source");
+    // Both data.db have committed: the 端 has moved, whatever happens here.
     if let Some(app) = s_app.as_mut() {
-        app.commit().map_err(|e| e.said)?;
+        // The test of that commit failing (a debug build): undone instead.
+        let committed = match cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "end_source_fails") {
+            true => {
+                app.rollback();
+                Err(crate::owndb::Fail::run("测试里让它没有提交"))
+            }
+            false => app.commit(),
+        };
+        if let Err(e) = committed {
+            eprintln!("{} 端“{}”已经挪进系统“{}”，系统“{}”自己数据库里它带走的集合的表没能拿掉（{}），马上再拿一次，不成就下次启动拿。", crate::appdata::utc_now(), plan.end, target.name, from.name, e.said);
+            counts.left = true;
+        }
     }
     Ok(counts)
 }
