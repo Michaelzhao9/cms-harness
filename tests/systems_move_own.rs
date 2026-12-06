@@ -501,3 +501,36 @@ async fn a_move_whose_last_commit_fails_has_moved_and_says_so() {
     assert_eq!(rows(&dir, "staff", "tasks"), live(&app, "staff", "tasks"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The way out a refusal names: what the back end put on a table that goes, taken away by a migration of its own, and
+/// the 端 moves. Then back again, from `staff` into `site` (the writers and the databases taken the other way round).
+#[tokio::test]
+async fn what_the_back_end_put_on_a_table_that_goes_is_taken_away_by_a_migration_and_the_end_moves_there_and_back() {
+    let dir = dir();
+    both_moved(&dir);
+    let app = open(&dir);
+    let migration = |file: &str, sql: &str| {
+        ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/migrations/{file}"), "content": sql, "note": "x"}));
+        ok(&app, &builder(), "publish", json!({"note": "x"}));
+    };
+    migration("002-index.sql", "CREATE INDEX own_task_titles ON tasks(title);");
+    let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert!(e.contains("own_task_titles") && e.contains("迁移"), "{e}");
+    migration("003-drop.sql", "DROP INDEX own_task_titles;");
+    ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
+    assert_eq!(rows(&dir, "staff", "tasks"), live(&app, "staff", "tasks"));
+    // Each 端 of `staff` its own people, as a system an 端 was moved into has them: `b` may move on.
+    app.system("staff").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+    let on_docs = objects(&app_db(&dir, "staff"), "docs");
+    ok(&app, &builder(), "move_end", json!({"name": "b", "to": "site", "confirm": "b", "note": "x"}));
+    assert_eq!(rows(&dir, "site", "tasks"), live(&app, "site", "tasks"));
+    assert!(rows(&dir, "site", "tasks")[0].contains("乙的任务"));
+    assert_eq!(count(&app_db(&dir, "staff"), "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'tasks'"), 0);
+    assert_eq!(objects(&app_db(&dir, "staff"), "docs"), on_docs);
+    assert!(marks(&app).is_empty());
+    assert!(get_text(&app, "/b/").await.contains("乙的任务"));
+    both_write(&app, &dir, "site", "tasks");
+    moved::move_out(&app.system("site").unwrap()).unwrap();
+    moved::move_out(&app.system("staff").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
