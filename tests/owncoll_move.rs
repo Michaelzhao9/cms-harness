@@ -589,7 +589,7 @@ fn a_release_with_a_migration_puts_its_records_in_the_same_commit_there() {
 }
 
 #[tokio::test]
-async fn an_end_move_and_a_take_out_are_refused_while_the_content_is_in_its_own_database() {
+async fn an_end_move_is_refused_while_the_content_is_in_its_own_database_and_a_take_out_is_not() {
     let dir = dir();
     let (app, _) = site(&dir);
     // The first admin of the environment: only they make systems and move 端 between them.
@@ -609,9 +609,11 @@ async fn an_end_move_and_a_take_out_are_refused_while_the_content_is_in_its_own_
     assert!(e.contains("move-content staff --back"), "{e}");
     assert_eq!(ok(&app, &reader(), "list_ends", json!({"system": "staff"})).as_array().map(Vec::len), Some(0));
     let out = dir.join("out");
-    let e = cms_harness::export::take_out(&app, &staff, &out).await.err().unwrap();
-    assert!(e.contains("move-content staff --back"), "{e}");
-    assert!(!out.exists());
+    // Taken out whole, the system's content still in its own database (tests/take_out.rs has what goes out).
+    let t = cms_harness::export::take_out(&app, &staff, &out).await.unwrap();
+    assert_eq!(t.collections, 1);
+    assert!(out.join("data/app.db").exists() && !out.join("data/collections.db").exists());
+    assert!(moved::is_moved(&staff.read()).unwrap());
     assert_eq!(tasks("staff"), 1);
 }
 
