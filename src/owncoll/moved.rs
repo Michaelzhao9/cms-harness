@@ -446,7 +446,12 @@ pub fn behind(data: &Connection, kept: &mut Option<Box<dyn Driver>>) -> bool {
 /// holds (a writer that did not push, a previous program after a fallback) is written there, late. A record both
 /// changed keeps the system's, and data.db's becomes its draft.
 pub fn catch_up(sys: &crate::System) -> Result<(), String> {
-    caught_up(&sys.conn(), LONG, None)
+    catch_up_on(&sys.conn())
+}
+
+/// `catch_up` on `data`, the system's writer already held (a take-out, which copies both databases after it).
+pub fn catch_up_on(data: &Connection) -> Result<(), String> {
+    caught_up(data, LONG, None)
 }
 
 /// A write here refused for a conflict (`push`), once it is undone: caught up as at start, so that a try again
