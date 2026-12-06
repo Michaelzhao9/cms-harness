@@ -400,9 +400,9 @@ async fn the_only_end_of_a_system_whose_content_is_in_its_own_database_takes_the
     let lab = app.system("lab").unwrap();
     assert!(moved::is_moved(&lab.read()).unwrap());
     assert_eq!(back_end(&dir, "lab"), theirs);
-    // Rows copied by their columns: a table without an `INTEGER PRIMARY KEY` numbered anew, a generated column made
-    // again.
-    assert_eq!(strings(&app_db(&dir, "lab"), "SELECT rowid || ' ' || tag FROM stock_tags ORDER BY rowid"), ["1 a", "2 c"]);
+    // Rows copied by their columns, a generated column made again; the rowids of a table without an `INTEGER PRIMARY
+    // KEY` kept.
+    assert_eq!(strings(&app_db(&dir, "lab"), "SELECT rowid || ' ' || tag FROM stock_tags ORDER BY rowid"), ["1 a", "3 c"]);
     assert_eq!(strings(&app_db(&dir, "lab"), "SELECT twice || '' FROM stock"), ["8"]);
     assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"));
     assert!(get_text(&app, "/x/").await.contains("鼓"));
@@ -929,12 +929,15 @@ async fn a_back_end_whose_log_another_program_holds_is_not_moved_as_a_file() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A back end whose tables are copied, refused whole in its own words: a virtual table of its own, a table of its own
-/// under a name the target's database has, a view of its own over a collection that stays.
+/// A back end whose tables are copied, refused whole in its own words: a virtual table of another module than fts5, a
+/// full-text index that keeps no text, a table of its own under a name the target's database has, a view of its own
+/// over a collection that stays.
 #[tokio::test]
 async fn a_back_end_that_cannot_be_copied_is_refused_whole_in_its_own_words() {
     let cases = [
-        ("CREATE VIRTUAL TABLE stock_fts USING fts5(item);", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}), "虚拟表 stock_fts"),
+        // Made by another program: a migration cannot make one (the module reads a setting `confine` refuses).
+        ("", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}), "rtree 虚拟表 boxes"),
+        ("CREATE VIRTUAL TABLE blind USING fts5(w, content=''); INSERT INTO blind(rowid, w) VALUES (1, 'drum');", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}), "全文索引 blind 不存原文"),
         ("CREATE TABLE docs(id INTEGER PRIMARY KEY);", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}), "已经有叫 docs 的表或者索引"),
         ("CREATE VIEW notes_seen AS SELECT id FROM notes;", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}), "用到留下的集合：view notes_seen（notes）"),
     ];
@@ -948,8 +951,13 @@ async fn a_back_end_that_cannot_be_copied_is_refused_whole_in_its_own_words() {
         ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
         moved::move_in(&app.system("shop").unwrap()).unwrap();
         staff_content(&app);
-        ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "_server/migrations/002-more.sql", "content": sql, "note": "x"}));
-        ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+        match sql {
+            "" => app_db(&dir, "shop").execute_batch("CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1); INSERT INTO boxes VALUES (1, 0, 5);").unwrap(),
+            _ => {
+                ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "_server/migrations/002-more.sql", "content": sql, "note": "x"}));
+                ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+            }
+        }
         let before = state(&app, &dir);
         let e = err(&app, &builder(), "move_end", args);
         assert!(e.contains(said), "{said}: {e}");
@@ -1000,6 +1008,91 @@ async fn a_move_of_an_end_whose_last_move_is_not_put_right_is_refused() {
     assert_eq!(state(&app, &dir), before);
     assert!(app.system("staff").is_none());
     assert_eq!(strings(&app.ledger().read(), "SELECT value FROM site_settings WHERE key = 'end_move:b'"), [mark]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `shop`'s back end with two full-text indexes (fts5): one keeping its own text, one indexing `stock_tags`
+/// (external content, `rowid`s 1 and 3), each with what finds in it. What finds where.
+const FTS: &str = "CREATE VIRTUAL TABLE stock_words USING fts5(word, tokenize = 'unicode61');
+INSERT INTO stock_words(rowid, word) VALUES (101, 'snare drum'), (7, 'cymbal');
+CREATE VIRTUAL TABLE tags_find USING fts5(tag, content = 'stock_tags');
+INSERT INTO tags_find(tags_find) VALUES ('rebuild');";
+
+/// What the full-text indexes of `FTS` find in system `sys`'s own database, and the tables there whose names begin
+/// with theirs.
+fn found(dir: &Path, sys: &str) -> Vec<String> {
+    let c = app_db(dir, sys);
+    let mut out = vec![];
+    if count(&c, "SELECT count(*) FROM sqlite_master WHERE name IN ('stock_words', 'tags_find')") == 2 {
+        out = strings(&c, "SELECT 'words ' || rowid FROM stock_words WHERE stock_words MATCH 'drum' UNION ALL SELECT 'tags ' || rowid || ' ' || tag FROM tags_find WHERE tags_find MATCH 'c'");
+    }
+    out.extend(strings(&c, "SELECT type || ' ' || name FROM sqlite_master WHERE name LIKE 'stock\\_words%' ESCAPE '\\' OR name LIKE 'tags\\_find%' ESCAPE '\\' ORDER BY name"));
+    out
+}
+
+/// A back end's full-text indexes (fts5) go with it when its tables are copied: made again there from their own SQL,
+/// one with its rows (their `rowid`s), one made again from the table it indexes; the tables each keeps for itself made
+/// with it, not copied as tables of their own. Into a new system and into one that keeps its content in its own
+/// database.
+#[tokio::test]
+async fn a_back_ends_full_text_indexes_go_with_it_when_its_tables_are_copied() {
+    for (to, args) in [("lab", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"})), ("staff", json!({"name": "x", "to": "staff", "confirm": "x", "note": "x"}))] {
+        let dir = dir();
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app);
+        moved::move_in(&app.system("shop").unwrap()).unwrap();
+        staff_content(&app);
+        ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "_server/migrations/002-find.sql", "content": FTS, "note": "x"}));
+        ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+        let there = found(&dir, "shop");
+        assert!(there.contains(&"words 101".to_string()) && there.contains(&"tags 3 c".to_string()) && there.contains(&"table stock_words_data".to_string()), "{there:?}");
+        let out = ok(&app, &builder(), "move_end", args);
+        assert_eq!(out["app_data"], true, "{to}: {out}");
+        assert_eq!(found(&dir, to), there, "{to}");
+        assert_eq!(found(&dir, "shop"), Vec::<String>::new(), "{to}");
+        assert!(marks(&app).is_empty(), "{to}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The child of `the_files_a_move_copied_go_at_once_when_its_mark_cannot_list_them`: the move `HC_TEST_MOVE_ARGS`,
+/// what it answered printed (`HC_TEST_OWNCOLL_CRASH` makes a step fail, a debug build).
+#[test]
+#[ignore]
+fn child_moves_and_says() {
+    let Ok(dir) = std::env::var("HC_TEST_MOVE_DIR") else { return };
+    let app = open(Path::new(&dir));
+    let args: Value = serde_json::from_str(&std::env::var("HC_TEST_MOVE_ARGS").unwrap()).unwrap();
+    match cms_harness::tools::call(&app, &builder(), "move_end", args) {
+        Ok(v) => println!("answered: {v}"),
+        Err(e) => println!("refused: {e}"),
+    }
+}
+
+/// The files a move copied into the target are taken out at once when the ledger cannot be given their list (the
+/// write made to fail in a process of its own): refused, nothing of it on either side.
+#[tokio::test]
+async fn the_files_a_move_copied_go_at_once_when_its_mark_cannot_list_them() {
+    let dir = dir();
+    {
+        let app = open(&dir);
+        two_ends(&app);
+        ok(&app, &builder(), "create_system", json!({"name": "staff", "title": "员工", "note": "x"}));
+    }
+    let before = state(&open(&dir), &dir);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_moves_and_says", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_MOVE_DIR", &dir)
+        .env("HC_TEST_OWNCOLL_CRASH", "remark_uploads")
+        .env("HC_TEST_MOVE_ARGS", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}).to_string())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("refused: 没有挪") && said.contains("测试里让它没有写成"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    let app = open(&dir);
+    assert_eq!(state(&app, &dir), before);
+    assert!(marks(&app).is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 

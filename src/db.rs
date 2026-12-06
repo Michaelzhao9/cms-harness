@@ -634,7 +634,8 @@ impl Connection {
     }
 
     /// Keeps this connection to its own file: no attaching another database, and no pragma but the few the harness
-    /// itself uses (`query_only`, the journal mode, listing a table's columns). Whatever SQL it is given — a
+    /// itself uses (`query_only`, the journal mode, listing a table's columns) and the change counter a full-text index
+    /// reads (`data_version`). Whatever SQL it is given — a
     /// system's migrations, a script's `sql(…)` — is refused there by SQLite itself, not by reading the text.
     pub fn confine(&self) -> Result<()> {
         self.confined(false)
@@ -652,7 +653,8 @@ impl Connection {
         self.inner.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
             AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } if inside_transaction => Authorization::Deny,
-            AuthAction::Pragma { pragma_name, .. } if !matches!(pragma_name, "query_only" | "journal_mode" | "table_info" | "table_xinfo") => Authorization::Deny,
+            // `data_version` only reads a number: a full-text index (fts5) asks it at every read.
+            AuthAction::Pragma { pragma_name, .. } if !matches!(pragma_name, "query_only" | "journal_mode" | "table_info" | "table_xinfo" | "data_version") => Authorization::Deny,
             // Where SQLite names the database for every other action, `ALTER TABLE … DROP COLUMN` names the column:
             // an altered table is judged by the database the action itself carries.
             AuthAction::AlterTable { database_name: "main" | "temp", .. } => Authorization::Allow,
