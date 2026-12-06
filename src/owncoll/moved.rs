@@ -1814,6 +1814,21 @@ pub fn held(data: &Connection) -> Result<(Vec<Value>, i64), String> {
     Ok((rows.collect::<Result<_, _>>().map_err(db)?, all))
 }
 
+/// A system made new (`systems::create_with`, a new data folder's `site` in `store::open_environment_as`): its
+/// content in its own database from its first moment, by `move_in`'s move with nothing to rehearse on, when that
+/// database is SQLite. Whether it is there: not for one whose own database is on a server, which keeps its content in
+/// data.db this round. On a system already moved, nothing (a new folder started again after a stop).
+pub fn start(data: &Connection, home: &std::path::Path, name: &str) -> Result<bool, String> {
+    if sqlite_only(name).is_err() {
+        return Ok(false);
+    }
+    if is_moved(data)? {
+        return Ok(true);
+    }
+    fill(data, &mut *open(home, name, LONG)?, name)?;
+    Ok(true)
+}
+
 /// `cms-harness move-content <system>`: the system's live collections go into tables of its own database, which is
 /// what is live from then on. Rehearsed first on copies of both databases in a folder of its own; then done.
 pub fn move_in(sys: &crate::System) -> Result<String, String> {

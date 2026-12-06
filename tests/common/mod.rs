@@ -72,8 +72,17 @@ pub fn app_on(conn: cms_harness::db::Connection) -> Shared {
     App::new(ledger_in(&dir), store::setup(conn).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
+/// The app most tests use. Its system `site` is made by `App::new` over a database of its own, not as a new data
+/// folder's (`store::open_environment`): it keeps its content in data.db, as a system an older version made does.
 pub fn app() -> Shared {
     app_on(db())
+}
+
+/// System `name` with its content in data.db, as a system an older version made keeps it: made new (its content
+/// in its own database from the start), then moved back (`move-content --back`).
+#[allow(dead_code)]
+pub fn as_before(app: &Shared, name: &str) {
+    cms_harness::owncoll::moved::move_out(&app.system(name).unwrap()).unwrap();
 }
 
 /// `app()` on databases more than one connection can open, so its reads go through the readers: a SQLite file;

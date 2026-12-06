@@ -136,7 +136,10 @@ fn the_only_end_of_a_system_takes_its_own_data_and_back_end_along() {
     on_app(&app, "shop", "INSERT INTO p(name) VALUES ('鼓');");
     let out = ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x" }));
     assert_eq!(out["app_data"], true, "{out}");
-    assert!(!dir.join("systems/shop/app.db").exists());
+    // A system made new keeps its content in its own database (`owncoll::moved::start`): the back end's tables are
+    // copied into the new system's and leave `shop`'s, which stays as a system's own database with no data.
+    let left = cms_harness::db::Connection::open(dir.join("systems/shop/app.db")).unwrap().tables().unwrap();
+    assert!(!left.contains(&"p".to_string()), "{left:?}");
     assert_eq!(names(&app, "staff"), ["鼓"]);
     let files = ok(&app, &reader(), "list_site_files", json!({ "system": "staff" }))["items"].to_string();
     assert!(files.contains("_server/migrations/001-p.sql") && files.contains("b/index.html"), "{files}");

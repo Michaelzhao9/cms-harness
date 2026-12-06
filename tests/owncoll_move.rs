@@ -27,10 +27,18 @@ fn open(dir: &Path) -> Shared {
     app
 }
 
+/// `open` on a new folder, its site's content in data.db as an older version made it (`as_before`): for the command
+/// (`move-content`) these tests are about to move.
+fn older(dir: &Path) -> Shared {
+    let app = open(dir);
+    as_before(&app, "site");
+    app
+}
+
 /// A site with a live collection `notes` (a unique title, a number, a list, a member's picture), two records written
 /// in the admin and one a member sent; the member's id.
 fn site(dir: &Path) -> (Shared, i64) {
-    let app = open(dir);
+    let app = older(dir);
     ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
     ok(&app, &builder(), "create_collection", json!({"name": "notes", "title": "留言", "read": "public", "create": "members", "update": "owner", "delete": "owner", "note": "x", "fields": [
         {"name": "title", "title": "标题", "type": "text", "unique": true}, {"name": "stars", "title": "评分", "type": "number"},
@@ -1068,8 +1076,16 @@ fn a_release_with_a_migration_puts_its_records_in_the_same_commit_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `staff` both ways: made new, its content in its own database from its first moment; and made as an older version
+/// made it (`as_before`), then moved by the command.
 #[tokio::test]
 async fn an_end_moves_in_and_the_system_is_taken_out_whole_while_its_content_is_in_its_own_database() {
+    for by_command in [false, true] {
+        an_end_moves_in_and_the_system_is_taken_out_whole(by_command).await;
+    }
+}
+
+async fn an_end_moves_in_and_the_system_is_taken_out_whole(by_command: bool) {
     let dir = dir();
     let (app, _) = site(&dir);
     // The first admin of the environment: only they make systems and move 端 between them.
@@ -1079,11 +1095,16 @@ async fn an_end_moves_in_and_the_system_is_taken_out_whole_while_its_content_is_
     // System `staff`, with a collection of its own, moved; `site` (no tables of its own, so nothing else stops a move
     // out of it) not.
     ok(&app, &builder(), "create_system", json!({"name": "staff", "title": "员工", "note": "x"}));
+    if by_command {
+        as_before(&app, "staff");
+    }
     ok(&app, &builder(), "create_collection", json!({"system": "staff", "name": "tasks", "title": "任务", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
     ok(&app, &builder(), "create_record", json!({"system": "staff", "collection": "tasks", "data": {"title": "一"}, "note": "x"}));
     ok(&app, &builder(), "publish", json!({"system": "staff", "note": "x"}));
     let staff = app.system("staff").unwrap();
-    moved::move_in(&staff).unwrap();
+    if by_command {
+        moved::move_in(&staff).unwrap();
+    }
     let tasks = |sys: &str| count(&app.system(sys).unwrap().conn(), "SELECT count(*) FROM records WHERE collection = 'tasks'");
     // The 端 moves in (tests/systems_move_own.rs has the collections that go with one).
     ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
@@ -1928,7 +1949,7 @@ fn a_write_here_to_a_record_whose_row_there_is_held_is_refused_and_says_why() {
 #[test]
 fn rows_another_program_writes_without_a_default_or_a_time_read_alike_on_both_sides() {
     let dir = dir();
-    let app = open(&dir);
+    let app = older(&dir);
     ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
     for name in ["旧一", "旧二"] {
         ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": name}, "note": "x"}));
@@ -1966,7 +1987,7 @@ fn rows_another_program_writes_without_a_default_or_a_time_read_alike_on_both_si
 #[test]
 fn a_record_restored_from_before_a_field_with_a_default_reads_alike_once_that_field_is_null_there() {
     let dir = dir();
-    let app = open(&dir);
+    let app = older(&dir);
     ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
     let old = ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "旧"}, "note": "x"}))["id"].as_i64().unwrap();
     publish_all(&app);
@@ -2006,7 +2027,7 @@ fn child_publishes_a_picture() {
 fn a_release_stopped_between_its_two_commits_keeps_its_pictures_at_start() {
     let dir = dir();
     {
-        let app = open(&dir);
+        let app = older(&dir);
         ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "body", "title": "正文", "type": "richtext"}]}));
         ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"body": "<p>旧的</p>"}, "note": "x"}));
         publish_all(&app);
@@ -2151,7 +2172,7 @@ async fn rows_deleted_there_leave_the_site_whatever_points_at_them_records_point
 #[test]
 fn more_rows_than_one_statement_answers_move_in_are_caught_up_and_move_back() {
     let dir = dir();
-    let app = open(&dir);
+    let app = older(&dir);
     ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
     publish_all(&app);
     let n = 1500;
@@ -2179,7 +2200,7 @@ fn more_rows_than_one_statement_answers_move_in_are_caught_up_and_move_back() {
 #[test]
 fn a_table_of_its_own_named_like_a_collection_is_found_past_the_first_thousand_tables_there() {
     let dir = dir();
-    let app = open(&dir);
+    let app = older(&dir);
     ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
     publish_all(&app);
     let c = app_db(&dir);
@@ -2823,7 +2844,7 @@ fn shape(dir: &Path, name: &str) -> (Vec<String>, Vec<String>) {
 fn shape_made_new(app: &Shared, name: &str) -> (Vec<String>, Vec<String>) {
     let def = live_def(app, name);
     let other = dir();
-    let fresh = open(&other);
+    let fresh = older(&other);
     ok(&fresh, &builder(), "create_collection", json!({"name": name, "title": def.title, "note": "x", "fields": def.fields, "indexes": def.indexes}));
     publish_all(&fresh);
     moved::move_in(&fresh.system("site").unwrap()).unwrap();

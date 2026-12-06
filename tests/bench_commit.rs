@@ -545,6 +545,7 @@ fn an_end_moved_with_many_rows_moved_and_not() {
             ))
             .unwrap();
         ok(&app, &who, "create_system", json!({ "name": "staff", "title": "Staff", "note": "bench" }));
+        as_before(&app, "staff");
         ok(&app, &who, "create_collection", json!({ "system": "staff", "name": "docs", "title": "Docs", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
         ok(&app, &who, "publish", json!({ "system": "staff", "note": "bench" }));
         for (moved, name) in [(from, "site"), (to, "staff")] {
@@ -562,8 +563,8 @@ fn an_end_moved_with_many_rows_moved_and_not() {
 
 /// The only 端 (`x`) of a system (`shop`) moved with its whole back end: its collection `items` holding
 /// `HC_BENCH_ROWS` live records (100,000 by default), and a table of its back end's own (`stock`) holding as many
-/// rows. Each way on a fresh environment: neither system keeping its content in its own database, into a new system
-/// (the file moved); `shop` keeping it there, into a new system and into one that keeps it there too (the back end's
+/// rows. Each way on a fresh environment: `shop` not keeping its content in its own database, into a new system
+/// (which does, since systems are made so: the file moved, then the content moved in); `shop` keeping it there, into a new system and into one that keeps it there too (the back end's
 /// tables copied); `shop` not, into such a one. How long the move takes (the backups of both systems before it
 /// included). Run alone: `cargo test --release --test bench_commit a_whole_back_end -- --ignored --nocapture`.
 #[test]
@@ -584,6 +585,7 @@ fn a_whole_back_end_moved_with_many_rows() {
         cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
         let who = builder();
         ok(&app, &who, "create_system", json!({ "name": "shop", "title": "Shop", "note": "bench" }));
+        as_before(&app, "shop");
         // Each 端 its own people, as a move asks.
         app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
         ok(&app, &who, "set_end", json!({ "system": "shop", "name": "x", "title": "x", "note": "bench" }));
@@ -608,6 +610,7 @@ fn a_whole_back_end_moved_with_many_rows() {
             None => args["new_title"] = json!("Staff"),
             Some(moved) => {
                 ok(&app, &who, "create_system", json!({ "name": "staff", "title": "Staff", "note": "bench" }));
+                as_before(&app, "staff");
                 ok(&app, &who, "create_collection", json!({ "system": "staff", "name": "docs", "title": "Docs", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
                 ok(&app, &who, "publish", json!({ "system": "staff", "note": "bench" }));
                 if moved {
@@ -629,4 +632,60 @@ fn a_whole_back_end_moved_with_many_rows() {
         };
         println!("  content {}, into {into}: {took:.2} s", said(from));
     }
+}
+
+/// What making a system costs with its content in its own database from its first moment (`owncoll::moved::start`),
+/// against one whose own database is on a server, which keeps its content in data.db (its address set for it alone;
+/// nothing connects to it): a new data folder's first open, and `create_system`. Milliseconds, the median and the
+/// slowest of `HC_BENCH_ROUNDS` (20) of each, the two taken in turn; the files opened as the program opens them. Run
+/// alone: `cargo test --release --test bench_commit a_system_made_new -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn a_system_made_new_in_its_own_database_and_in_data_db() {
+    let rounds: usize = std::env::var("HC_BENCH_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let folder = Folder(base.join(format!("hc-bench-made-{}", std::process::id())));
+    let server = "postgres://nobody@127.0.0.1:1/none";
+    let said = |what: &str, ms: &mut [Vec<f64>; 2]| {
+        for (k, kind) in ["in its own database", "in data.db"].iter().enumerate() {
+            ms[k].sort_by(f64::total_cmp);
+            println!("  {what}, content {kind}: median {:.1} ms, slowest {:.1} ms", ms[k][ms[k].len() / 2], ms[k][ms[k].len() - 1]);
+        }
+    };
+    let mut ms = [vec![], vec![]];
+    for i in 0..rounds {
+        for (k, times) in ms.iter_mut().enumerate() {
+            let dir = folder.0.join(format!("new-{i}-{k}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            match k {
+                0 => std::env::remove_var("HC_SYSTEM_DB_SITE"),
+                _ => std::env::set_var("HC_SYSTEM_DB_SITE", server),
+            }
+            let started = Instant::now();
+            let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(cms_harness::owncoll::moved::is_moved(&env.site).unwrap(), k == 0);
+        }
+    }
+    std::env::remove_var("HC_SYSTEM_DB_SITE");
+    said("a new data folder's first open", &mut ms);
+    let dir = folder.0.join("systems-made");
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let mut ms = [vec![], vec![]];
+    for i in 0..rounds {
+        for (k, times) in ms.iter_mut().enumerate() {
+            let name = format!("s{k}-{i}");
+            if k == 1 {
+                std::env::set_var(cms_harness::appdata::env_key(&name), server);
+            }
+            let started = Instant::now();
+            ok(&app, &builder(), "create_system", json!({ "name": name, "title": "bench", "note": "bench" }));
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(cms_harness::owncoll::moved::is_moved(&app.system(&name).unwrap().read()).unwrap(), k == 0);
+        }
+    }
+    said("create_system", &mut ms);
 }

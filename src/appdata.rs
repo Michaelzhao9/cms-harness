@@ -315,8 +315,9 @@ pub fn has_tables(home: &Path, name: &str) -> Result<bool, String> {
 }
 
 /// `has_tables`, for a system whose content is in its own database (`content`: `owncoll::moved::is_moved`) without
-/// that content: its collections' tables (those `_collections` names) and `_collections` are the harness's, and go
-/// wherever the collections go (`systems::moving`).
+/// that content: its collections' tables (those `_collections` names) are the harness's, and go wherever the
+/// collections go (`systems::moving`). `_collections` is never a table of the system's own: a system made new has it
+/// from the start (`owncoll::moved::start`), and holds no data before its first collection or migration.
 pub fn has_own_tables(home: &Path, name: &str, content: bool) -> Result<bool, String> {
     let Some(from) = file(home, name) else {
         return Err(not_here(name, "它不能跟着搬到别的系统"));
@@ -333,7 +334,7 @@ pub fn has_own_tables(home: &Path, name: &str, content: bool) -> Result<bool, St
         Ok((tables, content))
     };
     let (tables, collections) = Connection::open(&from).and_then(|c| read(&c)).map_err(|e| format!("打不开系统 {name} 自己的数据：{}", unopened(e, &from)))?;
-    Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_") && !(content && (t == "_collections" || collections.contains(t)))))
+    Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_") && t != "_collections" && !(content && collections.contains(t))))
 }
 
 /// Moves an `app.db` that no connection has open from `from` to `to`, with its log if one was left; whatever log was

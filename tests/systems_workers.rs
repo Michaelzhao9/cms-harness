@@ -70,7 +70,9 @@ fn a_whole_backup_holds_every_system_and_restores_them_all() {
     let zip = zip::ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
     let mut names: Vec<String> = zip.file_names().map(|n| n.unwrap().to_string()).collect();
     names.sort();
-    assert_eq!(names, ["backup.json", "ledger.db", "systems/b/data.db", "systems/b/uploads/bb22.png", "systems/site/data.db", "uploads/aa11.png"]);
+    // `b`, made new, keeps its content in its own database (`systems/b/app.db`); `site` is made as an older version
+    // made it (`App::new` over a database of its own), its content in data.db.
+    assert_eq!(names, ["backup.json", "ledger.db", "systems/b/app.db", "systems/b/data.db", "systems/b/uploads/bb22.png", "systems/site/data.db", "uploads/aa11.png"]);
     write(&app, "site", "site 后来的");
     write(&app, "b", "b 后来的");
     std::fs::remove_file(dir.join("systems/b/uploads/bb22.png")).unwrap();
@@ -93,7 +95,7 @@ fn one_system_restored_alone_leaves_the_other_as_it_was() {
     let alone = out.into_inner();
     let mut names: Vec<String> = zip::ZipArchive::new(Cursor::new(alone.clone())).unwrap().file_names().map(|n| n.unwrap().to_string()).collect();
     names.sort();
-    assert_eq!(names, ["backup.json", "systems/b/data.db", "systems/b/uploads/bb22.png"]);
+    assert_eq!(names, ["backup.json", "systems/b/app.db", "systems/b/data.db", "systems/b/uploads/bb22.png"]);
     write(&app, "site", "site 后来的");
     write(&app, "b", "b 后来的");
     // A backup of one system is not the whole environment.

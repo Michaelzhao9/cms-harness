@@ -13,7 +13,8 @@
 //! the collections that go with the 端 leave it and become tables of the other system's (`carry`), and those of the
 //! collections that stay are not touched. A back end that goes whole goes as its file when neither system keeps its
 //! content in its own database; when either does, its tables are copied from the one file into the other
-//! (`backend`), and a system made for it keeps its content in its own database as the one it leaves did.
+//! (`backend`). A system made for it keeps its content in its own database, as every system made new does
+//! (`create_with`).
 //!
 //! Every move is marked in the ledger before anything changes (`mark`), and each data.db's transaction writes the
 //! mark's token: the target's commit is the point it is made at. A stop before it is undone at the next start, a stop
@@ -74,8 +75,8 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
     let Some(target) = app.system(to) else {
         return Err(format!("没有叫“{to}”的系统：要挪进一个新系统，new_title 写它的标题；list_systems 列出现有的系统。"));
     };
-    // A system made for a back end that finds its content in its own database keeps its content in its own database
-    // from the start, as the one it leaves does.
+    // A system made for it keeps its content in its own database from the start (`create_with`), unless that database
+    // is on a server: a back end whose content is in its own database is refused one (`move_in` says why).
     let whole = |s: &System| -> Result<bool, String> { Ok(crate::owncoll::moved::is_moved(&s.read())? && crate::appdata::has_own_tables(&s.home, &s.name, true)?) };
     let ready = (|| {
         if made && whole(&from)? && !crate::owncoll::moved::is_moved(&target.read())? {

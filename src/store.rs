@@ -312,13 +312,18 @@ pub fn open_environment_as(data: &Path, old: &Path, me: &str) -> Result<Environm
     let site_file = system_file(data, "site");
     let new = !ledger_file(data).exists() && !old.is_file();
     convert_old(data, old)?;
+    private_dir(site_file.parent().unwrap_or(data)).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let site = open(&site_file.to_string_lossy()).map_err(|e| e.to_string())?;
+    // A folder made now: its site's content in its own database from the start (`owncoll::moved::start`), before the
+    // ledger is written, so a stop between the two finds the folder new again and the site already moved.
+    if new {
+        crate::owncoll::moved::start(&site, data, "site").map_err(|e| format!("新数据目录的系统 site 没有建成：{e}"))?;
+    }
     let ledger = ledger_file(data);
     let ledger = open_ledger(&ledger.to_string_lossy()).map_err(|e| format!("打不开账本 {}：{e}", ledger.display()))?;
     if new {
         crate::upgrade::made(data, me)?;
     }
-    private_dir(site_file.parent().unwrap_or(data)).map_err(|e| format!("创建数据目录失败：{e}"))?;
-    let site = open(&site_file.to_string_lossy()).map_err(|e| e.to_string())?;
     Ok(Environment { ledger, site })
 }
 
