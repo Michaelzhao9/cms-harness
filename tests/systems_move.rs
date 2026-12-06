@@ -149,12 +149,26 @@ async fn a_collection_used_elsewhere_refuses_the_move_with_who_uses_it() {
     assert!(err(&app, &other, "move_end", json!({"name": "b", "to": "staff", "new_title": "x", "confirm": "b", "note": "x"})).contains("只有最初"));
 }
 
+/// Into system `c` as it is made now (its content in its own database), and as an older version made it (its content
+/// in data.db, as `site`'s is here): the move between two systems whose content is in data.db is every existing
+/// install's.
 #[tokio::test]
 async fn a_move_that_fails_half_way_leaves_both_as_they_were() {
+    for older in [false, true] {
+        a_move_that_fails_half_way_into(older).await;
+    }
+}
+
+async fn a_move_that_fails_half_way_into(older: bool) {
     let app = app_at(&format!("https://{HOST}"));
     let (_, worker) = two_ends(&app).await;
     ok(&app, &builder(), "create_system", json!({"name": "c", "title": "丙", "note": "x"}));
+    if older {
+        as_before(&app, "c");
+    }
     let c = app.system("c").unwrap();
+    assert_eq!(cms_harness::owncoll::moved::is_moved(&c.read()).unwrap(), !older);
+    assert!(!cms_harness::owncoll::moved::is_moved(&app.site().read()).unwrap());
     // The other system's database refuses site files: its accounts and records are in by then.
     c.conn().execute_batch("CREATE TRIGGER no_files BEFORE INSERT ON site_files BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
     let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "c", "confirm": "b", "note": "x"}));

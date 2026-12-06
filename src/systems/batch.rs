@@ -66,6 +66,8 @@ struct State {
     open: Option<(u64, Instant)>,
     /// The last batch's number.
     last: u64,
+    /// How many runs the open batch has taken.
+    runs: usize,
     /// The batches with runs waiting for their end: how many wait, and how it ended once it has.
     waits: HashMap<u64, (usize, Option<End>)>,
     /// What the open batch's runs signalled, in the order they ended: sent once it is committed.
@@ -179,6 +181,7 @@ impl System {
         let mut state = self.batches.state();
         if let Some((number, began)) = state.open {
             if may_join && began.elapsed() < BUDGET && writer.in_transaction() {
+                state.runs += 1;
                 drop(state);
                 return Joined { writer: Some(writer), sys: self, batch: Some((number, began, true)) };
             }
@@ -201,7 +204,7 @@ impl System {
         let mut state = self.batches.state();
         state.last += 1;
         let (number, began) = (state.last, Instant::now());
-        state.open = Some((number, began));
+        (state.open, state.runs) = (Some((number, began)), 1);
         drop(state);
         Joined { writer: Some(writer), sys: self, batch: Some((number, began, false)) }
     }
@@ -266,9 +269,12 @@ impl System {
                         End::Lost(e)
                     }
                 },
-                None => match writer.execute_batch("COMMIT") {
-                    Ok(()) => End::Kept,
-                    Err(e) => {
+                None => match (Instant::now(), writer.execute_batch("COMMIT")) {
+                    (committing, Ok(())) => {
+                        crate::owncoll::moved::timing::here_only(began, committing, state.runs);
+                        End::Kept
+                    }
+                    (_, Err(e)) => {
                         // A commit that failed may leave the transaction open (a deferred constraint): undone here.
                         if writer.in_transaction() {
                             let _ = writer.execute_batch("ROLLBACK");

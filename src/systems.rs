@@ -128,7 +128,7 @@ impl System {
             let until = until.min(std::time::Instant::now() + std::time::Duration::from_secs(30));
             let mut app = pool.take(Some(until))?;
             app.stop_at(Some(until));
-            let done = crate::appdata::migrate(conn, &mut *app, || crate::appdata::backup(&self.home, &self.name));
+            let done = crate::appdata::migrate(conn, &mut *app, || crate::appdata::backup(&self.home, &self.name, crate::owncoll::moved::is_moved(conn)?));
             pool.give(app);
             done?;
             own.checked = Some(writes);
@@ -828,7 +828,8 @@ pub fn starting(app: &App) {
 }
 
 /// Makes a new system: its own database (`systems/<name>/data.db`) with a system's tables, its folder for uploads,
-/// and its line in the ledger. Empty: no 端, no pages, no accounts.
+/// and its line in the ledger. Empty: no 端, no pages, no accounts. Its content is in its own database from the
+/// start, when that is SQLite (`owncoll::moved::start`).
 /// `people`: how its 端 take accounts — `Shared` (one list of people for the whole system, each with their roles,
 /// every 端 letting in whom it lets in: a system made new) or `PerEnd` (each 端 its own list, as an 端 moved in
 /// from `site` brings it).
@@ -868,6 +869,12 @@ pub fn create_with(app: &App, name: &str, title: &str, people: People) -> Result
             return Err(e);
         }
     };
+    // Its content in its own database from its first moment, before the ledger lists it (`owncoll::moved::start`).
+    if let Err(e) = crate::owncoll::moved::start(&conn, &app.data_dir, name) {
+        drop(conn);
+        undo();
+        return Err(format!("没有建成系统“{name}”：{e}"));
+    }
     // The new database is nobody else's yet: holding it while the ledger is written makes nobody wait.
     let added = app.ledger().conn().execute("INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, 'sqlite', ?3)", db::params![name, title, location]);
     if let Err(e) = added {

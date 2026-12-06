@@ -868,13 +868,33 @@ fn on_disk() -> (std::path::PathBuf, cms_harness::Shared) {
     (dir, app)
 }
 
+/// System `site` with its content in its own database: there from its first moment, as a new data folder makes it
+/// (`on_disk`); or made as an older version made it (`as_before`, `by_command`) and moved by the command.
+fn site_in_its_own_database(app: &cms_harness::Shared, by_command: bool) -> std::sync::Arc<cms_harness::System> {
+    let sys = app.system("site").unwrap();
+    if by_command {
+        cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    }
+    assert!(cms_harness::owncoll::moved::is_moved(&sys.read()).unwrap());
+    sys
+}
+
 /// A system whose content is in its own database goes out whole: that database, its collections plain tables in it
 /// as every take-out has them, with what another program wrote there a moment before, and nothing of the harness;
 /// no second copy of the content beside it. The back end that goes with it answers its routes as the harness did,
 /// a function's `sql` on a collection's table and `db.*` on the rows it wrote included.
 #[tokio::test]
 async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_on_its_own() {
+    for by_command in [false, true] {
+        a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_on_its_own_made(by_command).await;
+    }
+}
+
+async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_on_its_own_made(by_command: bool) {
     let (env, app) = on_disk();
+    if by_command {
+        as_before(&app, "site");
+    }
     let b = builder();
     let fields = json!([
         { "name": "item", "title": "货", "type": "text", "required": true },
@@ -913,8 +933,7 @@ async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_o
     let link = format!("<p>配 <a href=\"/_r/{}\">军鼓</a></p>", first["id"]);
     ok(&app, &b, "create_record", json!({ "collection": "orders", "data": { "item": "底鼓", "qty": 5, "body": link }, "note": "t" }));
     publish_all(&app);
-    let sys = app.system("site").unwrap();
-    cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    let sys = site_in_its_own_database(&app, by_command);
     // What the system puts on its tables itself once its content is there: kept as it is.
     ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/002-own.sql", "content": "CREATE INDEX own_by_qty ON orders(qty);\nCREATE TABLE tally(n INTEGER NOT NULL);\nINSERT INTO tally(n) VALUES (0);\nCREATE TRIGGER own_tally AFTER INSERT ON orders BEGIN UPDATE tally SET n = n + 1; END;", "note": "t" }));
     publish_all(&app);
@@ -1002,13 +1021,21 @@ async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_o
 /// moment, each of its commits whole or not at all, and the JSON lists what the tables have.
 #[tokio::test]
 async fn a_moved_system_taken_out_while_another_program_writes_goes_out_as_one_moment_of_its_database() {
+    for by_command in [false, true] {
+        a_moved_system_taken_out_while_another_program_writes_goes_out_as_one_moment_of_its_database_made(by_command).await;
+    }
+}
+
+async fn a_moved_system_taken_out_while_another_program_writes_goes_out_as_one_moment_of_its_database_made(by_command: bool) {
     let (env, app) = on_disk();
+    if by_command {
+        as_before(&app, "site");
+    }
     let b = builder();
     ok(&app, &b, "create_collection", json!({ "name": "tasks", "title": "任务", "public_read": true, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
     ok(&app, &b, "create_record", json!({ "collection": "tasks", "data": { "title": "一" }, "note": "t" }));
     publish_all(&app);
-    let sys = app.system("site").unwrap();
-    cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    let sys = site_in_its_own_database(&app, by_command);
     // Two rows a commit, every few milliseconds as long as the take-outs last. A commit that waited past its busy
     // timeout (while a take-out held the lock) is let go, as the other program would.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1053,13 +1080,21 @@ async fn a_moved_system_taken_out_while_another_program_writes_goes_out_as_one_m
 /// take-out is refused, saying which, and goes once the row is put right there.
 #[tokio::test]
 async fn a_moved_system_is_not_taken_out_while_the_harness_holds_back_a_row_of_its_database() {
+    for by_command in [false, true] {
+        a_moved_system_is_not_taken_out_while_the_harness_holds_back_a_row_of_its_database_made(by_command).await;
+    }
+}
+
+async fn a_moved_system_is_not_taken_out_while_the_harness_holds_back_a_row_of_its_database_made(by_command: bool) {
     let (env, app) = on_disk();
+    if by_command {
+        as_before(&app, "site");
+    }
     let b = builder();
     ok(&app, &b, "create_collection", json!({ "name": "tasks", "title": "任务", "public_read": true, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
     let first = ok(&app, &b, "create_record", json!({ "collection": "tasks", "data": { "title": "一" }, "note": "t" }));
     publish_all(&app);
-    let sys = app.system("site").unwrap();
-    cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    let sys = site_in_its_own_database(&app, by_command);
     let other = cms_harness::db::Connection::open(env.join("systems/site/app.db")).unwrap();
     let past = cms_harness::owncoll::moved::TOP_ID + 1;
     other.execute("INSERT INTO tasks(id, title) VALUES (?1, '太大')", [past]).unwrap();

@@ -136,7 +136,10 @@ fn the_only_end_of_a_system_takes_its_own_data_and_back_end_along() {
     on_app(&app, "shop", "INSERT INTO p(name) VALUES ('鼓');");
     let out = ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x" }));
     assert_eq!(out["app_data"], true, "{out}");
-    assert!(!dir.join("systems/shop/app.db").exists());
+    // A system made new keeps its content in its own database (`owncoll::moved::start`): the back end's tables are
+    // copied into the new system's and leave `shop`'s, which stays as a system's own database with no data.
+    let left = cms_harness::db::Connection::open(dir.join("systems/shop/app.db")).unwrap().tables().unwrap();
+    assert!(!left.contains(&"p".to_string()), "{left:?}");
     assert_eq!(names(&app, "staff"), ["鼓"]);
     let files = ok(&app, &reader(), "list_site_files", json!({ "system": "staff" }))["items"].to_string();
     assert!(files.contains("_server/migrations/001-p.sql") && files.contains("b/index.html"), "{files}");
@@ -205,6 +208,34 @@ fn migrations_are_applied_all_or_none_after_the_data_is_copied_aside() {
     migration("003-half.sql", "ALTER TABLE p ADD COLUMN half TEXT; COMMIT;");
     assert!(err(&app, &b, "publish", json!({ "system": "shop", "note": "x" })).contains("COMMIT"));
     assert!(!raw().has_column("p", "half").unwrap());
+}
+
+/// A system whose content is in data.db, as an older version made it, whose back end's only table is named
+/// `_collections`: that table is its own data, copied aside before its next migration as any other. (In a system whose
+/// content is in its own database, `_collections` is the harness's.)
+#[test]
+fn a_back_end_table_named_collections_on_a_system_not_moved_is_copied_aside_before_a_migration() {
+    let (app, dir) = server();
+    as_before(&app, "shop");
+    let b = builder();
+    let migration = |name: &str, sql: &str| {
+        ok(&app, &b, "write_site_file", json!({ "system": "shop", "path": format!("_server/migrations/{name}"), "content": sql, "note": "x" }));
+        ok(&app, &b, "publish", json!({ "system": "shop", "note": "x" }));
+    };
+    let saved = || -> Vec<PathBuf> {
+        let all = std::fs::read_dir(dir.join("backups")).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
+        all.into_iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("before-migration-shop-app-") && p.to_string_lossy().ends_with(".db")).collect()
+    };
+    migration("001-own.sql", "CREATE TABLE _collections(name TEXT PRIMARY KEY, n INTEGER); INSERT INTO _collections VALUES ('鼓', 1);");
+    assert!(saved().is_empty(), "nothing to copy before the first");
+    migration("002-more.sql", "ALTER TABLE _collections ADD COLUMN m INTEGER;");
+    let started = std::time::Instant::now();
+    while saved().is_empty() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "its own table `_collections` was not copied aside before 002");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let kept: String = cms_harness::db::Connection::open(&saved()[0]).unwrap().query_row("SELECT name FROM _collections", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, "鼓");
 }
 
 #[test]

@@ -308,10 +308,19 @@ impl Drop for Draft {
     }
 }
 
-/// Whether system `name`'s own data has tables of its own (beyond the migrations' record). One on a server is
-/// not looked at, and says so.
-pub fn has_tables(home: &Path, name: &str) -> Result<bool, String> {
-    has_own_tables(home, name, false)
+/// Whether system `name`'s own data has tables of its own (beyond the migrations' record), its content's tables
+/// counted. In a system whose content is there (`moved`: `owncoll::moved::is_moved`), `_collections` is the
+/// harness's, not data: a system made new has it from its first moment (`owncoll::moved::start`). One on a server
+/// is not looked at, and says so.
+pub fn has_tables(home: &Path, name: &str, moved: bool) -> Result<bool, String> {
+    let Some(from) = file(home, name) else {
+        return Err(not_here(name, "它不能跟着搬到别的系统"));
+    };
+    if !from.exists() {
+        return Ok(false);
+    }
+    let tables = Connection::open(&from).and_then(|c| c.tables()).map_err(|e| format!("打不开系统 {name} 自己的数据：{}", unopened(e, &from)))?;
+    Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_") && !(moved && t == "_collections")))
 }
 
 /// `has_tables`, for a system whose content is in its own database (`content`: `owncoll::moved::is_moved`) without
@@ -1017,9 +1026,9 @@ fn unmark(app: &mut dyn Driver, name: &str) -> bool {
 /// A copy of system `name`'s own data as it is, in the backups folder: taken before its tables change. Nothing
 /// when it holds no table yet, and nothing for a database on a server: that one's backups are its owner's (the
 /// publish says so, `outside_note`).
-pub fn backup(home: &Path, name: &str) -> Result<(), String> {
+pub fn backup(home: &Path, name: &str, moved: bool) -> Result<(), String> {
     let Some(from) = file(home, name) else { return Ok(()) };
-    if !has_tables(home, name)? {
+    if !has_tables(home, name, moved)? {
         return Ok(());
     }
     let to = copy_to(home, name, &from)?;
@@ -1122,8 +1131,8 @@ struct Before {
 
 impl Before {
     /// `None` when there is nothing to copy yet. Taken with the write lock held, before any change.
-    fn take(home: &Path, name: &str, from: &Path, to: PathBuf) -> Result<Option<Before>, String> {
-        if !has_tables(home, name)? {
+    fn take(home: &Path, name: &str, moved: bool, from: &Path, to: PathBuf) -> Result<Option<Before>, String> {
+        if !has_tables(home, name, moved)? {
             return Ok(None);
         }
         let failed = |e: rusqlite::Error| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{}", unopened(e, from));
@@ -1370,7 +1379,7 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
         false => None,
     };
     let before = match to {
-        Some((from, to)) => Before::take(home, name, &from, to)?,
+        Some((from, to)) => Before::take(home, name, moved, &from, to)?,
         None => None,
     };
     let mut staged = Staged { app, did: vec![], later: vec![], before, moved, mine_after };
@@ -2254,7 +2263,7 @@ mod tests {
         let w = rusqlite::Connection::open(&file).unwrap();
         w.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
         let to = home.join("before.db");
-        let held = Before::take(&home, "nowal", &file, to.clone()).unwrap();
+        let held = Before::take(&home, "nowal", false, &file, to.clone()).unwrap();
         // The migrations' commit, while the copy's read would be held.
         w.execute_batch("PRAGMA busy_timeout = 200; BEGIN IMMEDIATE; INSERT INTO t VALUES (2); COMMIT;").unwrap();
         drop(held);
@@ -2272,7 +2281,7 @@ mod tests {
         let w = rusqlite::Connection::open(&file).unwrap();
         w.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
         let to = home.join("before.db");
-        let held = Before::take(&home, "held", &file, to.clone()).unwrap().expect("held");
+        let held = Before::take(&home, "held", false, &file, to.clone()).unwrap().expect("held");
         // Held for as long as the test likes, as while the copy is made: a write goes through without waiting.
         w.execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE; INSERT INTO t VALUES (2); COMMIT;").unwrap();
         held.save();
@@ -2292,11 +2301,11 @@ mod tests {
         let to = home.join("before.db");
         let part = home.join("before.db.part");
         // A stop from here until the copy is whole leaves this for the next start to find.
-        let held = Before::take(&home, "parted", &file, to.clone()).unwrap().expect("held");
+        let held = Before::take(&home, "parted", false, &file, to.clone()).unwrap().expect("held");
         assert!(part.exists());
         drop(held);
         assert!(!part.exists() && !to.exists(), "a publish not kept leaves nothing");
-        Before::take(&home, "parted", &file, to.clone()).unwrap().expect("held").save();
+        Before::take(&home, "parted", false, &file, to.clone()).unwrap().expect("held").save();
         assert!(!part.exists() && to.exists());
         let _ = std::fs::remove_dir_all(home);
     }

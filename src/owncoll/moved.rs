@@ -612,7 +612,7 @@ fn redo(data: &Connection, pool: &crate::owndb::Pool) -> Result<(), String> {
 /// Where a moved system's batches spend their time, for whoever measures them (`HC_OWNCOLL_TIMING=1`, any build):
 /// summed here and said in the server's log every 1,000 batches (`HC_OWNCOLL_TIMING=200`: every 200), as averages
 /// a batch, in microseconds.
-mod timing {
+pub(crate) mod timing {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -665,6 +665,28 @@ mod timing {
         let (at_once, runs) = (COUNTS[1].swap(0, Relaxed), COUNTS[2].swap(0, Relaxed));
         let phases: Vec<String> = NAMES.iter().zip(&SUMS).map(|(name, sum)| format!("{name} {:.0}", sum.swap(0, Relaxed) as f64 / n as f64)).collect();
         eprintln!("{} moved batches: {n} ({at_once} committed at once, {runs} runs exchanged); µs a batch: {}", crate::appdata::utc_now(), phases.join(", "));
+    }
+
+    /// Open and commit, a commit only here: a batch of a system not moved, or of a moved one that sent nothing there.
+    static HERE_ONLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Of them: batches, runs.
+    static HERE_ONLY_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// A batch committed only here (`systems::batch`), said in the moved batches' words beside them, every as many.
+    pub fn here_only(opened: Instant, committing: Instant, runs: usize) {
+        if !on() {
+            return;
+        }
+        HERE_ONLY[0].fetch_add(committing.saturating_duration_since(opened).as_micros() as u64, Relaxed);
+        HERE_ONLY[1].fetch_add(committing.elapsed().as_micros() as u64, Relaxed);
+        HERE_ONLY_COUNTS[1].fetch_add(runs as u64, Relaxed);
+        if HERE_ONLY_COUNTS[0].fetch_add(1, Relaxed) + 1 < every() {
+            return;
+        }
+        let n = HERE_ONLY_COUNTS[0].swap(0, Relaxed).max(1);
+        let runs = HERE_ONLY_COUNTS[1].swap(0, Relaxed);
+        let [open, commit] = [&HERE_ONLY[0], &HERE_ONLY[1]].map(|sum| sum.swap(0, Relaxed) as f64 / n as f64);
+        eprintln!("{} not moved batches: {n} ({runs} runs); µs a batch: {} {open:.0}, {} {commit:.0}", crate::appdata::utc_now(), NAMES[OPEN], NAMES[COMMIT]);
     }
 }
 
@@ -1790,6 +1812,27 @@ pub fn held(data: &Connection) -> Result<(Vec<Value>, i64), String> {
     let mut st = data.prepare("SELECT tbl, id, why FROM own_held ORDER BY tbl, id LIMIT 200").map_err(db)?;
     let rows = st.query_map([], |r| Ok(json!({ "collection": r.get::<_, String>(0)?, "id": r.get::<_, i64>(1)?, "why": r.get::<_, String>(2)? }))).map_err(db)?;
     Ok((rows.collect::<Result<_, _>>().map_err(db)?, all))
+}
+
+/// A system made new (`systems::create_with`, a new data folder's `site` in `store::open_environment_as`): its
+/// content in its own database from its first moment, by `move_in`'s move with nothing to rehearse on, when that
+/// database is SQLite. Whether it is there: not for one whose own database is on a server, which keeps its content in
+/// data.db this round. On a system already moved, nothing (a new folder started again after a stop); on one that
+/// holds a collection or a record already, nothing either: it was there before (a folder whose ledger is gone), and
+/// is not converted.
+pub fn start(data: &Connection, home: &std::path::Path, name: &str) -> Result<bool, String> {
+    if sqlite_only(name).is_err() {
+        return Ok(false);
+    }
+    if is_moved(data)? {
+        return Ok(true);
+    }
+    let held = data.query_row("SELECT EXISTS(SELECT 1 FROM collections) OR EXISTS(SELECT 1 FROM records)", [], |r| r.get::<_, bool>(0)).map_err(db)?;
+    if held {
+        return Ok(false);
+    }
+    fill(data, &mut *open(home, name, LONG)?, name)?;
+    Ok(true)
 }
 
 /// `cms-harness move-content <system>`: the system's live collections go into tables of its own database, which is
