@@ -11,7 +11,7 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 ## Writes after the move
 
-- From then on every write of live content (a publish, a scheduled one included, a visitor's submit, change or delete, a function's `db.create`, `db.update` and `db.delete`) is committed there first, then in `data.db`, whose copy every page and `db.query` still read; a function run that writes a record runs alone, never in a batch with others.
+- From then on every write of live content (a publish, a scheduled one included, a visitor's submit, change or delete, a function's `db.create`, `db.update` and `db.delete`) is committed there first, then in `data.db`, whose copy every page and `db.query` still read; function runs that write records share batches as on a system not moved: a batch commits once there, then once in `data.db`, and a run undone is undone on both sides.
 
 ## Other programs writing those rows
 
@@ -73,7 +73,8 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 ## Measured
 
-- Measured on a Mac (release build, `data.db` flushed with F_FULLFSYNC, the system's database with a plain fsync), function runs that create one record, moved against not moved: about 200 runs a second however many come at once (1, 4 or 16), against about 235, 770 and 2,550 not moved: on a moved system a run that writes a record never shares a commit, and each waits for both files to be flushed.
+- Measured on a Mac (release build, `data.db` flushed with F_FULLFSYNC, the system's database with a plain fsync), function runs that create one record, three rounds of 3 s at 1, 4 and 16 runs at once: moved 114 to 175, 613 to 644 and 2,181 to 2,290 runs a second, against 164 to 218, 650 to 676 and 2,173 to 2,318 not moved. Before runs that write records shared batches, on the same Mac the same day: moved 140 to 147, 150 to 160 and 144 to 154; not moved 156 to 160, 584 to 633 and 2,119 to 2,145.
+- On this Mac the system's database's flush (a plain fsync) costs little beside data.db's (F_FULLFSYNC): each batch still waits for both, one after the other, and on a disk where the two cost the same a moved system's batches take longer than one not moved. Not measured here.
 - A new draft costs the same on both (about 4 ms).
 - A definition published on a collection of 100,000 live records (same Mac, release build, each on a fresh site), not moved against moved: a field added 0.12 s against 0.40 s; a field added with a default (every record converted) 5.56 s against 5.93 s; a text field made rich text 1.09 s against 1.34 s. Moved, every row there is written again in the release's transaction there, and another program's writes wait for it.
 - The command moved 100,000 live records in about 2 s, a visitor's write meanwhile waiting at most 0.5 s; 1,000,000 in 11 s, one write waiting 4.95 s, close to the 5 s after which it is refused.
