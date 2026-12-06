@@ -11,7 +11,7 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 ## Writes after the move
 
-- From then on every write of live content (a publish, a scheduled one included, a visitor's submit, change or delete, a function's `db.create`, `db.update` and `db.delete`) is committed there first, then in `data.db`, whose copy every page and `db.query` still read; a function run that writes a record runs alone, never in a batch with others.
+- From then on every write of live content (a publish, a scheduled one included, a visitor's submit, change or delete, a function's `db.create`, `db.update` and `db.delete`) is committed there first, then in `data.db`, whose copy every page and `db.query` still read; function runs that write records share batches as on a system not moved, a batch committing once there and once in `data.db`, and a run undone is undone on both sides. A batch whose new records all took record numbers set aside there (below) commits on both sides at the same time; any other write, there first.
 
 ## Other programs writing those rows
 
@@ -31,7 +31,10 @@ SQLite only. Every line below is what it does today, with the figures as measure
 - The check before a publish does not foresee that refusal, nor a conflict: it does not look there.
 - Publish the migration alone first, then the records once the site has caught up with its rows (a draft of a record the migration changed is written again over the live values first, as the publish asks).
 - After a migration published alone the site shows those rows as before until the next catch-up: the next read, or the server's tick within 20 s.
-- A function run that wrote by `sql` and then writes a record copies in whatever waits itself, another program's lines included, within its own time; with more than its time allows, it fails and keeps its `sql` part.
+- Rows of a collection's table a function run changes by `sql` are copied in by the run itself, with whatever waits (another program's lines included): before its next `db` call, so `db.get` reads them and `db.create` numbers past them, and before its own database commits, so the next run's `db.create` does too. A run that wrote there also sends its `db` records there in that same transaction: one commit there, then data.db's. Refused, or past its time (and past 2 s), the whole run is undone, `sql` part included; so while the site cannot catch up (above), such a run fails. A run whose `sql` writes only tables that are no collection's copies nothing.
+- Such a run copies at the harness's writer: on a reader it is run again there once its `sql` changes a collection's rows (the server then sends that function to the writer first); a run that called a service goes there before any `sql`.
+- The other way round is not covered: a `db` write and then `sql` in one run do not see each other, and a row the `sql` adds may take the number of the record the `db` call made, and the run is then refused in the words below.
+- A trial (the preview) copies nothing in: there a `db` call does not see what the trial's `sql` wrote.
 - A record one run writes both by `sql` and by `db` is refused, in words that say so: one way per record in a run.
 
 ## Rows held back
@@ -50,9 +53,20 @@ SQLite only. Every line below is what it does today, with the figures as measure
 - Both hold a collection's rows from both sides in memory at once: about 0.4 GB per 100,000 rows moved (the command's own process: 0.4 GB for 100,000 rows, 3.8 GB for 1,000,000); where memory is smaller, that is the limit first.
 - Move a system far behind back after the running server has caught up.
 
-## A stop between the two commits
+## Between the two commits
 
-- A stop between the two commits is caught up at the next start (and after a restore on a running server), a release's files and settings with it: published again as the person who published it, if its drafts have not changed since.
+- A write committed there first: between the two commits another program sees it there and the site does not yet. A stop between them is caught up at the next start (and after a restore on a running server), a release's files and settings with it: published again as the person who published it, if its drafts have not changed since.
+- A batch committed on both sides at the same time: while the two commits run, another program may see its rows there before the site shows them, or the site may show them before they are there. Its runs are answered once both are done.
+- Such a batch whose commit there fails while data.db's holds is written there again at once, in a transaction of its own. Should that fail too, its runs are still answered (their records are in `data.db`), and the next look there writes them (every 0.1 s on a site with readers; the server's tick, every 20 s); a record another program changes there before that keeps the other program's change live, and the run's becomes its draft.
+- Such a batch stopped between the two commits, the system's database having kept it and `data.db` not: the next start copies it in, as above.
+- `data.db` having kept it and the system's database not: `data.db` lists its records (`own_sent`, with the batch's number, which the system's database has in `_hc_batch` when it kept the batch). Until the next start another program does not see them there, its new rows there take numbers past theirs, and it may change a record the batch changed. The next start, before it serves, writes the batch there under its own record numbers and copies in what the other program wrote meanwhile; on a record both changed the other program's change stays live and the batch's becomes the record's draft.
+- After such a stop, start this build or a later one: an earlier one does not read the list, leaves those records out of the system's database, and may miss what another program changed there after the stop.
+
+## Record numbers set aside
+
+- Each time the harness writes there it sets every collection table's next number (`sqlite_sequence`) 1,000 past the highest record number `data.db` has given. A batch whose new records all took numbers up to the one there when it began commits on both sides at the same time: another program's rows there cannot take those numbers, even if the commit there is lost. Any other batch commits there first: one with more new records than that leaves room for, and the first after another program added a row there or a function's `sql` wrote there.
+- So another program's next row there skips up to 1,000 numbers, and the harness's records made after it take numbers past it. A record made in the admin takes the next number, as before, and so does a row a function's `sql` adds: a statement that writes, at the harness's writer, first gives the numbers set aside back while no other program has taken one.
+- A row another program numbers itself (an `INSERT` that names its id) within those numbers is not kept from them: should it take the number of a record whose commit there was lost (above), the next start keeps the other program's row under that number.
 
 ## A collection's definition
 
@@ -93,15 +107,17 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 - `cms-harness take-out <system>` takes a moved system out whole. Its own database goes out as `data/app.db`, with the collections in it as the tables they are, and there is no `data/collections.db`: the content goes out once.
 - It is taken while the server runs, the system's writer held meanwhile. What other programs wrote there before it is copied in first; the content then comes from one copy of the system's database taken in one go, so a commit another program makes meanwhile is in it whole or not at all.
-- Nothing of the harness goes with it: `_hc_changes`, `_hc_releases`, `_hc_history`, `_hc_migrations` and every `_hc_` trigger are dropped from the copy, and `_collections` is a plain table there.
+- Nothing of the harness goes with it: `_hc_changes`, `_hc_releases`, `_hc_batch`, `_hc_history`, `_hc_migrations` and every `_hc_` trigger are dropped from the copy, and `_collections` is a plain table there.
 - The collection tables keep every column, `_owner`, `_slug`, `_version`, `_submitted_at`, `_updated_at`, `_i18n` and `_page` included. Times are written as in every take-out (`2026-12-05T10:00:00Z`), a link only the harness understood (`/_r/<id>`) becomes the record's page, and the indexes and triggers the system's migrations put on those tables are kept.
 - `_ids` holds the next record number, and each table's own numbering (`sqlite_sequence`) starts past it, so a row another program adds never takes a record's number.
 - Without the harness's triggers, a row written with `sql` or by another program gets no `_updated_at` and no new `_version`. `standalone/server.mjs`'s `db.create` and `db.update` still set them, and number past what such a row took.
 
 ## Measured
 
-- Measured on a Mac (release build, `data.db` flushed with F_FULLFSYNC, the system's database with a plain fsync), function runs that create one record, moved against not moved: about 200 runs a second however many come at once (1, 4 or 16), against about 235, 770 and 2,550 not moved: on a moved system a run that writes a record never shares a commit, and each waits for both files to be flushed.
-- A new draft costs the same on both (about 4 ms).
+- Measured on a Mac (release build, `data.db` flushed with F_FULLFSYNC, the system's database with a plain fsync), function runs that create one record, three rounds of 3 s at 1, 4 and 16 runs at once: moved 114 to 175, 613 to 644 and 2,181 to 2,290 runs a second, against 164 to 218, 650 to 676 and 2,173 to 2,318 not moved. Before runs that write records shared batches, on the same Mac the same day: moved 140 to 147, 150 to 160 and 144 to 154; not moved 156 to 160, 584 to 633 and 2,119 to 2,145.
+- With batches committed on both sides at the same time (same Mac, same way but three rounds of 8 s, the day after): moved 151 to 156, 559 to 573 and 2,036 to 2,051 runs a second, against 156 to 165, 580 to 589 and 2,048 to 2,109 not moved. A batch's commit took 4.89 to 5.07 ms, of which `data.db`'s 4.77 to 5.01 ms and the system's database's 0.19 to 0.44 ms at the same time (`HC_OWNCOLL_TIMING=1`). At 1 run at once (`HC_OWNCOLL_TIMING=200`, five windows of 200 batches of one run each) a batch spent 0.65 to 0.70 ms on its run, 0.19 to 0.21 ms exchanging there, 0.04 to 0.05 ms beginning there and 0.03 ms listing it, then 4.85 to 4.96 ms committing: `data.db`'s 4.72 to 4.81 ms, the system's database's 0.38 to 0.52 ms at the same time. Beginning, exchanging and listing, about 0.27 ms, are what a run not moved does not do.
+- On this Mac the system's database's flush (a plain fsync) costs little beside data.db's (F_FULLFSYNC), so the two at the same time buy little here. On a Linux server, both databases flushed alike: one commit took 2.15 ms (median), two one after the other 2.95 ms, two at the same time 0.89 to 0.92 ms; there, with batches committed there first, function runs that create one record at 1, 4 and 16 at once: moved 133 to 142, 373 to 406 and 610 to 663 runs a second (median 6.8 to 7.3, 9.5 to 10.4 and 23.1 to 24.9 ms; 99th percentile at 16, 44.6 and 49.6 ms), not moved 211 to 238, 613 to 640 and 1,083 to 1,095. Batches committed on both sides at the same time are not measured there yet.
+- A new draft: about 5 ms not moved, 5.6 to 6.0 ms moved (same Mac, the build of the batches at the same time).
 - A definition published on a collection of 100,000 live records (same Mac, release build, each on a fresh site), not moved against moved: a field added 0.12 s against 0.40 s; a field added with a default (every record converted) 5.56 s against 5.93 s; a text field made rich text 1.09 s against 1.34 s. Moved, every row there is written again in the release's transaction there, and another program's writes wait for it.
 - A surface whose collection holds 100,000 live records moved into another system (same Mac, release build, the backups of both systems before it included, two runs): about 2.9 s with both systems' content in `data.db`, 3.0 s from a system whose content is in its own database, 3.5 s into one, 3.5 to 3.6 s between two. Into one, every row is written there in the move's transaction; another program's writes wait for it on both sides.
 - The command moved 100,000 live records in about 2 s, a visitor's write meanwhile waiting at most 0.5 s; 1,000,000 in 11 s, one write waiting 4.95 s, close to the 5 s after which it is refused.

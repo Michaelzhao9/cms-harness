@@ -232,6 +232,10 @@ impl Driver for Sqlite {
         Some(self.wrote)
     }
 
+    fn writes(&mut self, text: &str) -> bool {
+        self.conn.prepare(text).map_or(true, |st| !st.readonly())
+    }
+
     fn batch(&mut self, text: &str) -> Result<(), Fail> {
         self.turn()?;
         let done = self.conn.execute_batch(text).map_err(|e| self.fail(e, true));

@@ -1650,6 +1650,11 @@ pub struct Own<'a> {
     /// A trial has its savepoint.
     began: bool,
     wrote: bool,
+    /// It changed rows of a collection's table since `taken` last looked (`owncoll::moved::take_in`): the system's
+    /// log there grew past `top` (watched once `watch_log` is called).
+    ahead: bool,
+    watch: bool,
+    top: Option<i64>,
     /// Why what it wrote cannot be kept: the run ends as failed.
     ended: Option<String>,
     /// It read without the write lock and another run wrote before it came to write (`Ends::Stale`).
@@ -1681,7 +1686,7 @@ impl<'a> Own<'a> {
             Some(named) => format!("{named}.{:023x}", rand::random::<u128>() >> 36),
             None => format!("{:032x}", rand::random::<u128>()),
         };
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false, lock_first, id }
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, ended: None, stale: false, lock_first, id }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1712,6 +1717,7 @@ impl<'a> Own<'a> {
             Some(false) => {
                 let (pool, app) = self.lent.take().expect("lent");
                 pool.give(app);
+                self.top = None;
                 false
             }
             Some(true) => {
@@ -1725,6 +1731,52 @@ impl<'a> Own<'a> {
     /// It wrote to its own database.
     pub fn wrote(&self) -> bool {
         self.wrote
+    }
+
+    /// Its transaction there takes the write lock first (`lock_first`): it is not run again.
+    pub fn locks_first(&self) -> bool {
+        self.lock_first
+    }
+
+    /// The system's content is in this database (`owncoll::moved`): from now on its statements are watched for the
+    /// lines they add to the log there (`ahead`). Not a trial's.
+    pub fn watch_log(&mut self) {
+        self.watch = !self.dry;
+    }
+
+    /// It changed rows of a collection's table there that data.db has not taken in (`watch_log`, `taken`).
+    pub fn ahead(&self) -> bool {
+        self.ahead
+    }
+
+    /// The connection it changed a collection's rows on since this was last asked, its transaction open: for
+    /// data.db to take them in (`owncoll::moved::take_in`).
+    pub fn taken(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        match std::mem::take(&mut self.ahead) {
+            true => self.open(),
+            false => None,
+        }
+    }
+
+    /// The connection it wrote on, its transaction open (with the write lock): for data.db's records to go there in
+    /// it, and its rows to come in, before it commits (`owncoll::moved::take_in`).
+    pub fn writing(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        self.ahead = false;
+        match self.wrote {
+            true => self.open(),
+            false => None,
+        }
+    }
+
+    fn open(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        if self.dry || self.ended.is_some() {
+            return None;
+        }
+        let (_, app) = self.lent.as_mut()?;
+        match app.in_transaction() {
+            true => Some(&mut **app),
+            false => None,
+        }
     }
 
     /// It is to be run again from the start, with the write lock taken first: nothing it did can be kept.
@@ -1790,15 +1842,38 @@ impl<'a> Own<'a> {
         }
         let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;
         let (text, want) = (a[0].as_str().unwrap_or_default(), a[2].as_str().unwrap_or("all"));
-        let (out, open) = match self.conn(data, deadline) {
-            Err(e) => (Err(e), true),
+        let (watch, top) = (self.watch, self.top);
+        // The log's top before its first statement, and after each that wrote; one that cannot be read counts as
+        // grown, so data.db looks there itself (`taken`).
+        let (out, open, top, grew) = match self.conn(data, deadline) {
+            Err(e) => (Err(e), true, top, false),
             Ok(app) => {
                 app.stop_at(Some(deadline));
-                let out = if want == "many" { many(app, text, &a[1]) } else { sql(app, text, &a[1], Want::parse(want)) };
+                let top = match (watch, top) {
+                    (true, None) => Some(crate::owncoll::moved::logged(app).unwrap_or(-1)),
+                    _ => top,
+                };
+                // At the harness's writer, a statement that writes there finds the record numbers set aside given
+                // back first (`owncoll::moved::give_back`): what it adds is numbered as with none set aside.
+                let given = match watch && !data.read_only() && app.writes(text) {
+                    true => crate::owncoll::moved::give_back(data, app),
+                    false => Ok(()),
+                };
+                let out = match given {
+                    Err(e) => Err(e),
+                    Ok(()) if want == "many" => many(app, text, &a[1]),
+                    Ok(()) => sql(app, text, &a[1], Want::parse(want)),
+                };
+                let now = match (&out, top) {
+                    (Ok((_, true)), Some(_)) => Some(crate::owncoll::moved::logged(app).unwrap_or(i64::MAX)),
+                    _ => None,
+                };
                 app.stop_at(None);
-                (out, app.in_transaction())
+                let grew = matches!((now, top), (Some(now), Some(was)) if now > was);
+                (out, app.in_transaction(), now.max(top), grew)
             }
         };
+        (self.top, self.ahead) = (top, self.ahead || grew);
         let out = match out {
             Ok((v, wrote)) => {
                 self.wrote |= wrote;

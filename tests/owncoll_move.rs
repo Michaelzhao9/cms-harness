@@ -382,11 +382,10 @@ async fn at_once(app: &Shared, paths: Vec<String>) -> Vec<(String, axum::http::S
 }
 
 /// Runs of a function that writes a record, on a moved system, sharing batches: one whose statement ends the whole
-/// transaction (`kill`) undoes the runs before it in its batch. A run that joined a batch is stopped at its write
-/// (rule (a)) and run again alone, so no record reaches the system's database from a batch that is then undone:
-/// every run answered 200 has its record once, here and there.
+/// transaction (`kill`) undoes the runs before it in its batch, there too (the batch's transaction there is undone
+/// with data.db's), and they are run again alone: every run answered 200 has its record once, here and there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_joined_run_that_writes_a_record_on_a_moved_system_is_run_again_alone_and_kept_once() {
+async fn runs_whose_batch_a_later_run_undid_on_a_moved_system_are_run_again_and_kept_once_on_both_sides() {
     let dir = dir();
     let (app, _) = site(&dir);
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
@@ -425,8 +424,8 @@ async fn a_joined_run_that_writes_a_record_on_a_moved_system_is_run_again_alone_
         }
         again += alone(&app) - before;
     }
-    println!("runs stopped in a batch and run again alone: {again}");
-    assert!(again >= 1, "in 4 rounds no run that wrote a record joined a batch");
+    println!("runs undone with their batch and run again alone: {again}");
+    assert!(again >= 1, "in 4 rounds no batch was undone by a later run");
     // Nothing waits to be copied either way, and each record is there once on both sides.
     moved::catch_up(&sys).unwrap();
     let (here, there) = both(&app, &dir);
@@ -442,6 +441,365 @@ async fn a_joined_run_that_writes_a_record_on_a_moved_system_is_run_again_alone_
     }
     assert!(!here.contains(&"kill".to_string()) && !there.contains(&"kill".to_string()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The commits the SQLite file `db` has had since its write-ahead log last began, with the log's salt (as in
+/// `tests/batch.rs`).
+fn logged(db: &Path) -> (u32, u64) {
+    let Ok(log) = std::fs::read(format!("{}-wal", db.display())) else { return (0, 0) };
+    if log.len() < 32 {
+        return (0, 0);
+    }
+    let at = |b: &[u8], i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
+    let (page, salt) = (at(&log, 8) as usize, (at(&log, 16), at(&log, 20)));
+    let mut commits = 0;
+    for frame in log[32..].chunks_exact(24 + page) {
+        if (at(frame, 8), at(frame, 12)) != salt {
+            break;
+        }
+        commits += u64::from(at(frame, 4) != 0);
+    }
+    (salt.0, commits)
+}
+
+/// A moved site with `_fn/one.js`, which creates a note titled `n` (and fails when asked to), taught as a function
+/// that writes and is quick, so that its runs may share batches.
+fn batched_site(dir: &Path) -> Shared {
+    let (app, _) = site(dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { if (req.query.fail) throw new Error('on purpose'); return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    app.site().fn_writes.lock().unwrap().insert("/_fn/one".to_string());
+    app.site().fn_quick.lock().unwrap().insert("/_fn/one".to_string());
+    app
+}
+
+/// Runs of a function that writes a record on a moved system share a commit as they do on one not moved: one
+/// commit there and one here for a batch, there first. One that fails is undone on both sides, the others kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn runs_that_write_records_on_a_moved_system_share_one_commit_there_and_one_here() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    let (data, there) = (dir.join("systems/site/data.db"), dir.join("systems/site/app.db"));
+    // Both logs emptied and kept from restarting: data.db's on the writer, which runs use; the system's by a
+    // connection held open, so that one closing there does not end the log.
+    app.conn().execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let held = app_db(&dir);
+    held.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let (before_here, before_there) = (logged(&data), logged(&there));
+    let paths = (0..32).map(|i| format!("/_fn/one?n=b{i}{}", if i == 11 { "&fail=1" } else { "" })).collect();
+    for (p, status, body) in at_once(&app, paths).await {
+        match p.contains("fail") {
+            true => assert_eq!(status.as_u16(), 500, "{p}: {body}"),
+            false => assert_eq!(status.as_u16(), 200, "{p}: {body}"),
+        }
+    }
+    let (after_here, after_there) = (logged(&data), logged(&there));
+    let (here_commits, there_commits) = (after_here.1 - before_here.1, after_there.1 - before_there.1);
+    println!("31 runs kept, 1 failed: {here_commits} commits here, {there_commits} there");
+    for (before, after) in [(before_here, after_here), (before_there, after_there)] {
+        assert!(before.0 == 0 || before.0 == after.0, "a log began again: {before:?} {after:?}");
+    }
+    assert!(here_commits < 31 && there_commits < 31, "{here_commits} commits here, {there_commits} there: no batch shared one");
+    drop(held);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let titles = |c: &Connection, sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    let here = titles(&app.conn(), "SELECT json_extract(published, '$.title') FROM records WHERE collection = 'notes' AND published IS NOT NULL");
+    let there = titles(&app_db(&dir), "SELECT title FROM notes");
+    for i in 0..32 {
+        let want = usize::from(i != 11);
+        let t = format!("b{i}");
+        assert_eq!((here.iter().filter(|h| **h == t).count(), there.iter().filter(|h| **h == t).count()), (want, want), "{t}");
+    }
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Batches that write records on a moved system commit there and here at once, once the system's database has ids
+/// set aside past data.db's (`moved::RESERVE`), on a system moved before a batch's records were listed too: every
+/// record once on both sides. A record made in the admin then takes the id after the last one, not one past those set
+/// aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn batches_on_a_moved_system_commit_both_sides_at_once_and_a_record_made_in_the_admin_takes_the_next_id() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    // As a system moved by a build before the list and the token: neither table.
+    app.conn().execute_batch("DROP TABLE IF EXISTS own_sent").unwrap();
+    app_db(&dir).execute_batch("DROP TABLE IF EXISTS _hc_batch").unwrap();
+    for round in 0..3 {
+        let paths = (0..16).map(|i| format!("/_fn/one?n=r{round}-{i}")).collect();
+        for (p, status, body) in at_once(&app, paths).await {
+            assert_eq!(status.as_u16(), 200, "{p}: {body}");
+        }
+    }
+    let (together, in_turn) = app.system("site").unwrap().moved_commits();
+    println!("{together} batches at once, {in_turn} in turn");
+    assert!(together > 0, "no batch committed both sides at once ({in_turn} in turn)");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let titles = |c: &Connection, sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    let here = titles(&app.conn(), "SELECT json_extract(published, '$.title') FROM records WHERE collection = 'notes' AND published IS NOT NULL");
+    let there = titles(&app_db(&dir), "SELECT title FROM notes");
+    for t in (0..3).flat_map(|r| (0..16).map(move |i| format!("r{r}-{i}"))) {
+        assert_eq!((here.iter().filter(|h| **h == t).count(), there.iter().filter(|h| **h == t).count()), (1, 1), "{t}");
+    }
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let last = count(&app.conn(), "SELECT max(id) FROM records");
+    ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "后台新建", "stars": 2}, "note": "x"}));
+    assert_eq!(count(&app.conn(), "SELECT id FROM records WHERE json_extract(draft, '$.title') = '后台新建'"), last + 1);
+    // So does a row a function's `sql` adds, after a batch set numbers aside again.
+    for (p, status, body) in at_once(&app, vec!["/_fn/one?n=再一批".to_string()]).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    }
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/raw.js", "content": "export default function (req) { return sql.run('INSERT INTO notes(title, stars) VALUES (?, 1)', [req.query.t]).last_id }", "note": "t"}));
+    publish_all(&app);
+    let (status, body) = ask(&app, "/_fn/raw?t=直接").await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert_eq!(body.as_i64(), Some(last + 3), "{body}");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that writes a record, joins a batch on a moved system and goes on past the time the batch may wait is
+/// stopped at its next write, undone, and run again alone: its records once on both sides, as every other run's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_stopped_in_its_batch_on_a_moved_system_is_run_again_alone_and_kept_once_on_both_sides() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/slow.js", "content": "export default function (req) { db.create('notes', { title: 'a ' + req.query.n }); const until = Date.now() + Number(req.query.ms || 0); while (Date.now() < until) {} return db.create('notes', { title: 'b ' + req.query.n }) }", "note": "t"}));
+    publish_all(&app);
+    app.site().fn_writes.lock().unwrap().insert("/_fn/slow".to_string());
+    app.site().fn_quick.lock().unwrap().insert("/_fn/slow".to_string());
+    let paths = (0..12).map(|i| if i == 2 { "/_fn/slow?n=s&ms=60".to_string() } else { format!("/_fn/one?n=q{i}") }).collect();
+    for (p, status, body) in at_once(&app, paths).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    }
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let titles = |c: &Connection, sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    let here = titles(&app.conn(), "SELECT json_extract(published, '$.title') FROM records WHERE collection = 'notes' AND published IS NOT NULL");
+    let there = titles(&app_db(&dir), "SELECT title FROM notes");
+    for t in (0..12).filter(|i| *i != 2).map(|i| format!("q{i}")).chain(["a s".to_string(), "b s".to_string()]) {
+        assert_eq!((here.iter().filter(|h| **h == t).count(), there.iter().filter(|h| **h == t).count()), (1, 1), "{t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child of `a_batch_stopped_between_its_two_commits_on_a_moved_system_is_caught_up_whole_at_start`: runs that
+/// write records, sharing batches, stopped by `HC_TEST_OWNCOLL_CRASH` right after the system's database committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn child_runs_batches() {
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let app = open(Path::new(&dir));
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    app.site().fn_writes.lock().unwrap().insert("/_fn/one".to_string());
+    app.site().fn_quick.lock().unwrap().insert("/_fn/one".to_string());
+    let _ = at_once(&app, (0..16).map(|i| format!("/_fn/one?n=c{i}")).collect()).await;
+    unreachable!("stopped between the two commits");
+}
+
+#[test]
+fn a_batch_stopped_between_its_two_commits_on_a_moved_system_is_caught_up_whole_at_start() {
+    let dir = dir();
+    drop(batched_site(&dir));
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_runs_batches", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", &dir)
+        .env("HC_TEST_OWNCOLL_CRASH", "between")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the child was to stop: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unreachable"), "it stopped inside a run: {}", String::from_utf8_lossy(&out.stderr));
+    // The system's database has the first batch, more than one run of it; data.db none.
+    let there = count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'c%'");
+    assert!(there > 1, "{there} runs' records there: the first commit there was not a batch's");
+    let app = open(&dir);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') LIKE 'c%'"), 0);
+    // The next start copies them in, every one, once.
+    systems::starting(&app);
+    let (here, there_now) = both(&app, &dir);
+    assert_eq!(here, there_now);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') LIKE 'c%' AND published IS NOT NULL"), there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `batched_site` with `_fn/two.js`, which sets record `id`'s stars to `s` and creates a note titled `n`, and eight
+/// runs of `_fn/one` already kept (`w0`…`w7`), so that the system's database has record numbers set aside and the
+/// next batches commit both sides at once; the id of a record written in the admin.
+async fn two_site(dir: &Path) -> i64 {
+    let app = batched_site(dir);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/two.js", "content": "export default function (req) { db.update('notes', Number(req.query.id), { stars: Number(req.query.s) }); return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
+    publish_all(&app);
+    for (p, status, body) in at_once(&app, (0..8).map(|i| format!("/_fn/one?n=w{i}")).collect()).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    }
+    let id = count(&app.conn(), "SELECT id FROM records WHERE slug = '后台一'");
+    id
+}
+
+/// Each of `titles` once among the live notes here and once in the system's table.
+fn once_both(app: &Shared, dir: &Path, titles: &[String]) {
+    let read = |c: &Connection, sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    let here = read(&app.conn(), "SELECT json_extract(published, '$.title') FROM records WHERE collection = 'notes' AND published IS NOT NULL");
+    let there = read(&app_db(dir), "SELECT title FROM notes");
+    for t in titles {
+        assert_eq!((here.iter().filter(|h| *h == t).count(), there.iter().filter(|h| *h == t).count()), (1, 1), "{t}");
+    }
+}
+
+/// `child_runs_rounds` in a process of its own, with `HC_TEST_OWNCOLL_CRASH` set to `crash`.
+fn rounds_in_a_child(dir: &Path, crash: &str, id: i64) -> (bool, String, String) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_runs_rounds", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", dir)
+        .env("HC_TEST_OWNCOLL_CRASH", crash)
+        .env("HC_TEST_OWNCOLL_ID", id.to_string())
+        .output()
+        .unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The child of the tests of batches committed both sides at once on a moved system (`two_site`): four rounds of
+/// sixteen `_fn/two` runs on record `HC_TEST_OWNCOLL_ID`, each answer said (`answered 200 k0-3`). A stop between the
+/// two commits ends it inside a round. A commit there that fails: every answered run's note once on both sides, and
+/// both sides alike, at once ("there-fails": made good in the batch) or after a look ("redo-fails").
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn child_runs_rounds() {
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let (dir, crash) = (PathBuf::from(dir), std::env::var("HC_TEST_OWNCOLL_CRASH").unwrap_or_default());
+    let id: i64 = std::env::var("HC_TEST_OWNCOLL_ID").unwrap().parse().unwrap();
+    let app = open(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    app.site().fn_writes.lock().unwrap().insert("/_fn/two".to_string());
+    app.site().fn_quick.lock().unwrap().insert("/_fn/two".to_string());
+    let mut kept = vec![];
+    for round in 0..4 {
+        let paths = (0..16).map(|i| format!("/_fn/two?id={id}&s={}&n=k{round}-{i}", round * 100 + i)).collect();
+        for (p, status, _) in at_once(&app, paths).await {
+            let n = p.rsplit("n=").next().unwrap().to_string();
+            println!("answered {} {n}", status.as_u16());
+            if status.is_success() {
+                kept.push(n);
+            }
+        }
+    }
+    assert!(!["here-only", "there-only"].contains(&crash.as_str()), "never stopped between the two commits");
+    let (here, there) = match crash.as_str() {
+        "there-fails" => both(&app, &dir),
+        _ => alike_soon(&app, &dir).await,
+    };
+    assert_eq!(here, there);
+    once_both(&app, &dir, &kept);
+    let (together, in_turn) = app.system("site").unwrap().moved_commits();
+    assert!(together > 0, "no batch at once ({in_turn} in turn)");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    println!("alike after {together} batches at once");
+}
+
+/// A batch committed at once whose commit in data.db held and whose commit in the system's database was lost to a
+/// stop, after another batch kept on both sides. Before the next start another program adds a row there and changes
+/// the record the lost batch changed (lines of the log that take the numbers the lost batch's had there). The start writes the lost batch there again under its own record numbers, which the other program's row
+/// did not take; copies that row and that change in; keeps the other program's change on the record both changed,
+/// the batch's becoming its draft. Every record once on both sides, the two alike, nothing left listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batch_kept_here_and_lost_there_on_a_moved_system_is_written_there_at_start_without_taking_another_programs_numbers() {
+    let dir = dir();
+    let id = two_site(&dir).await;
+    let (ended, out, err) = rounds_in_a_child(&dir, "here-only", id);
+    assert!(!ended && !err.contains("never stopped"), "the child was to stop between the two commits: {err}");
+    let answered: Vec<String> = out.lines().filter_map(|l| l.strip_prefix("answered 200 ")).map(str::to_string).collect();
+    // data.db has the second batch at once, the system's database not.
+    let data = Connection::open(dir.join("systems/site/data.db")).unwrap();
+    let read = |c: &Connection, sql: &str| -> Vec<(i64, String)> { c.prepare(sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap() };
+    let here = read(&data, "SELECT id, json_extract(published, '$.title') FROM records WHERE json_extract(published, '$.title') LIKE 'k%'");
+    let there = read(&app_db(&dir), "SELECT id, title FROM notes WHERE title LIKE 'k%'");
+    let lost: Vec<&(i64, String)> = here.iter().filter(|r| !there.contains(r)).collect();
+    assert!(!lost.is_empty(), "nothing lost there");
+    let ours: i64 = data.query_row("SELECT json_extract(published, '$.stars') FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    let theirs_before: i64 = app_db(&dir).query_row("SELECT stars FROM notes WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    assert_ne!(ours, theirs_before, "the lost batch changed the record");
+    drop(data);
+    let other = app_db(&dir);
+    other.execute("INSERT INTO notes(title, stars) VALUES ('别的程序加的', 5)", []).unwrap();
+    let theirs = other.last_insert_rowid();
+    other.execute("UPDATE notes SET stars = 77 WHERE id = ?1", [id]).unwrap();
+    drop(other);
+    assert!(lost.iter().all(|(n, _)| *n < theirs), "another program's row took {theirs}, a number the lost batch had: {lost:?}");
+
+    let app = open(&dir);
+    systems::starting(&app);
+    let (here_now, there_now) = both(&app, &dir);
+    assert_eq!(here_now, there_now);
+    let mut titles: Vec<String> = here.iter().map(|(_, t)| t.clone()).chain(answered).chain((0..8).map(|i| format!("w{i}"))).collect();
+    titles.push("别的程序加的".into());
+    once_both(&app, &dir, &titles);
+    for (n, t) in &lost {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE id = {n} AND title = '{t}'")), 1, "{t} not there under {n}");
+    }
+    assert_eq!(count(&app.conn(), &format!("SELECT count(*) FROM records WHERE id = {theirs} AND json_extract(published, '$.title') = '别的程序加的'")), 1);
+    assert_eq!(count(&app.conn(), &format!("SELECT json_extract(published, '$.stars') FROM records WHERE id = {id}")), 77);
+    assert_eq!(count(&app.conn(), &format!("SELECT json_extract(draft, '$.stars') FROM records WHERE id = {id}")), ours);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_sent"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch committed at once whose commit in the system's database held and whose commit in data.db was lost to a
+/// stop, after another batch kept on both sides: the start copies it in, every record once on both sides, and the
+/// next record takes a number past them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batch_kept_there_and_lost_here_at_once_on_a_moved_system_is_copied_in_at_start() {
+    let dir = dir();
+    let id = two_site(&dir).await;
+    let (ended, out, err) = rounds_in_a_child(&dir, "there-only", id);
+    assert!(!ended && !err.contains("never stopped"), "the child was to stop between the two commits: {err}");
+    let answered: Vec<String> = out.lines().filter_map(|l| l.strip_prefix("answered 200 ")).map(str::to_string).collect();
+    let data = Connection::open(dir.join("systems/site/data.db")).unwrap();
+    let here = count(&data, "SELECT count(*) FROM records WHERE json_extract(published, '$.title') LIKE 'k%'");
+    drop(data);
+    let read = |c: &Connection, sql: &str| -> Vec<(i64, String)> { c.prepare(sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap() };
+    let there = read(&app_db(&dir), "SELECT id, title FROM notes WHERE title LIKE 'k%'");
+    assert!(there.len() as i64 > here, "{} there, {here} here: nothing lost here", there.len());
+
+    let app = open(&dir);
+    systems::starting(&app);
+    let (here_now, there_now) = both(&app, &dir);
+    assert_eq!(here_now, there_now);
+    let titles: Vec<String> = there.iter().map(|(_, t)| t.clone()).chain(answered).chain((0..8).map(|i| format!("w{i}"))).collect();
+    once_both(&app, &dir, &titles);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    let (status, body) = ask(&app, "/_fn/one?n=之后").await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let after = body.as_i64().unwrap_or_else(|| body["id"].as_i64().unwrap());
+    assert!(there.iter().all(|(n, _)| *n < after), "{after}");
+    let (here_now, there_now) = alike_soon(&app, &dir).await;
+    assert_eq!(here_now, there_now);
+    once_both(&app, &dir, &["之后".to_string()]);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch whose commit in the system's database fails while data.db's holds, both at once: written there again in
+/// the batch, every run answered and its note once on both sides; or, that failing too, at the next look, which comes
+/// soon (`System::catch_up_soon`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_there_that_fails_at_once_on_a_moved_system_is_made_good_and_every_run_answered() {
+    for crash in ["there-fails", "redo-fails"] {
+        let dir = dir();
+        let id = two_site(&dir).await;
+        let (ended, out, err) = rounds_in_a_child(&dir, crash, id);
+        assert!(ended, "{crash}: {out}\n{err}");
+        assert!(out.contains("alike after") && !out.lines().any(|l| l.starts_with("answered") && !l.starts_with("answered 200")), "{crash}: {out}");
+        // Made good in the batch, or left for the next look: said in the server's log only then.
+        assert_eq!(err.contains("再写过去也没有成功"), crash == "redo-fails", "{crash}: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// What a function run does on a moved system besides being batched: a trial (a visit tried with `try_requests`,
@@ -716,6 +1074,153 @@ fn a_move_back_whose_rows_do_not_read_back_equal_is_refused_on_the_copies_and_no
     assert!(moved::is_moved(&app.conn()).unwrap());
     assert_eq!(both(&app, &dir), before);
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name = 'notes'"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A moved site with server functions that write a collection's rows with `sql` and then use `db` on them, in one
+/// run and in the next (found by the take-out work, against the standalone server, which answers 200 to each).
+async fn sql_then_db_site(dir: &Path) -> Shared {
+    let (app, _) = site(dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    for (name, content) in [
+        ("both", "export default function (req) { sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['从sql' + req.query.i, 1]); return db.create('notes', { title: '从db' + req.query.i, stars: 2 }) }"),
+        ("seen", "export default function () { const made = sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['看得见', 3]); return { got: db.get('notes', made.last_id) } }"),
+        ("only", "export default function (req) { sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', [req.query.t, 4]); return {} }"),
+        ("next", "export default function (req) { return db.create('notes', { title: req.query.t, stars: 5 }) }"),
+        ("svc", "export default function (req) { services.call('out', '/fast'); sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', [req.query.t, 6]); return {} }"),
+        ("biz", "export default function (req) { sql.run('INSERT INTO biz(t) VALUES (?)', [req.query.t]); return {} }"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/_fn/{name}.js"), "content": content, "note": "t"}));
+    }
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-biz.sql", "content": "CREATE TABLE biz(id INTEGER PRIMARY KEY, t TEXT NOT NULL);", "note": "t"}));
+    let routes: Vec<serde_json::Value> = ["both", "seen", "only", "next", "svc", "biz"].iter().map(|f| json!({"method": "GET", "path": format!("/api/{f}"), "fn": f})).collect();
+    write_routes(&app, "site", &serde_json::Value::Array(routes).to_string());
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    app
+}
+
+/// `sql` adds a row to a collection's table and `db.create` then adds a record to it, in one run, three runs in a
+/// row: all kept, each with a number of its own, alike on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_adds_a_row_with_sql_and_then_a_record_with_db_on_a_moved_system_keeps_both() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/both?i={i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 3).unwrap());
+    }
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    for t in ["从sql0", "从db0", "从sql1", "从db1", "从sql2", "从db2"] {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
+        assert!(here.iter().any(|l| l.contains(&format!("|'{t}'|"))), "{t}: {here:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that adds a row with `sql` and then a record with `db` commits once in the system's own database: the
+/// record goes there in the run's own transaction, with nothing between that commit and data.db's that can refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_adds_a_row_with_sql_and_a_record_with_db_on_a_moved_system_commits_once_there() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    app.site().fn_writes.lock().unwrap().insert("/_server/_fn/both".to_string());
+    let there = dir.join("systems/site/app.db");
+    let held = app_db(&dir);
+    held.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let before = logged(&there);
+    let (status, _, body) = get(&app, "/api/both?i=0", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let after = logged(&there);
+    assert!(before.0 == 0 || before.0 == after.0, "the log began again: {before:?} {after:?}");
+    assert_eq!(after.1 - before.1, 1, "commits there");
+    drop(held);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `db.get` in a run reads the row its `sql` just added to a collection's table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_get_in_a_run_on_a_moved_system_reads_the_row_its_sql_just_added() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    let (status, _, body) = get(&app, "/api/seen", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert_eq!(body["got"]["title"], "看得见", "{body}");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that adds a row with `sql` alone, and the next run's `db.create` right after, before any catch-up: the
+/// record takes a number past the row's, and both are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_create_right_after_a_run_whose_sql_added_a_row_on_a_moved_system_is_kept() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/only?t=s{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "{body}");
+        let (status, _, body) = get(&app, &format!("/api/next?t=d{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 5).unwrap());
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    for t in ["s0", "d0", "s1", "d1", "s2", "d2"] {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that writes by `sql` only to a table of the system's own that is no collection's has nothing for data.db
+/// to take in: it is answered and kept while data.db cannot catch up (a collection's table renamed there under a
+/// change waiting in its log).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_writes_only_a_table_of_its_own_by_sql_on_a_moved_system_is_kept_while_the_site_cannot_catch_up() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    let there = app_db(&dir);
+    there.execute_batch("INSERT INTO notes(title, stars) VALUES ('别的程序', 7); ALTER TABLE notes RENAME TO notes_gone;").unwrap();
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/biz?t=b{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 3).unwrap());
+    }
+    assert_eq!(count(&there, "SELECT count(*) FROM biz"), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A service on this machine, registered as `out`, that answers at once.
+async fn service(app: &Shared) {
+    std::env::set_var("HC_FETCH_ALLOW_PRIVATE", "1");
+    let answer = |_: axum::extract::Request| async { axum::response::Response::builder().header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap() };
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, axum::Router::new().fallback(answer)).await.unwrap() });
+    let form = cms_harness::services::Form { name: "out".into(), base, auth: "none".into(), ..Default::default() };
+    cms_harness::services::save(&app.conn(), &app.data_dir, &form).unwrap();
+}
+
+/// A run that calls a service and then adds a row with `sql` (it is not run again: it moves to the writer before
+/// its `sql`), and the next run's `db.create` right after: both kept, alike on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_create_right_after_a_run_that_called_a_service_and_added_a_row_with_sql_on_a_moved_system_is_kept() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    service(&app).await;
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/svc?t=v{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "{body}");
+        let (status, _, body) = get(&app, &format!("/api/next?t=e{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 5).unwrap());
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    for t in ["v0", "e0", "v1", "e1", "v2", "e2"] {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

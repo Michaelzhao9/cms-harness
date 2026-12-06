@@ -119,18 +119,7 @@ impl System {
     /// `until`: the caller's own time limit, past which the look at what is to be done is not waited for.
     pub fn own_pool(&self, conn: &Connection, until: std::time::Instant) -> Result<Arc<crate::owndb::Pool>, String> {
         let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
-        if own.closed {
-            return Err(format!("系统“{}”自己的数据正在被换下来（恢复备份、搬动），这次没有动它：稍后再试。", self.name));
-        }
-        let pool = match &own.pool {
-            Some(p) => p.clone(),
-            None => {
-                let (home, name) = (self.home.clone(), self.name.clone());
-                let p = Arc::new(crate::owndb::Pool::new(move |until| crate::appdata::connect_until(&home, &name, until)));
-                own.pool = Some(p.clone());
-                p
-            }
-        };
+        let pool = self.pool_of(&mut own)?;
         let writes = self.cache.writes();
         if own.checked != Some(writes) {
             // Every run of the system waits for this: the look at what is to be done not past the caller's limit or
@@ -145,6 +134,25 @@ impl System {
             own.checked = Some(writes);
         }
         Ok(pool)
+    }
+
+    /// The pool `own_pool` lends from, its migrations not looked at: for a system whose content is in its own
+    /// database (`owncoll::moved`), whose collection tables no migration makes. Closed as the runs' are.
+    pub fn own_conns(&self) -> Result<Arc<crate::owndb::Pool>, String> {
+        self.pool_of(&mut self.own.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn pool_of(&self, own: &mut OwnState) -> Result<Arc<crate::owndb::Pool>, String> {
+        if own.closed {
+            return Err(format!("系统“{}”自己的数据正在被换下来（恢复备份、搬动），这次没有动它：稍后再试。", self.name));
+        }
+        Ok(own
+            .pool
+            .get_or_insert_with(|| {
+                let (home, name) = (self.home.clone(), self.name.clone());
+                Arc::new(crate::owndb::Pool::new(move |until| crate::appdata::connect_until(&home, &name, until)))
+            })
+            .clone())
     }
 
     /// Whether the last run of function `func` only read the system's own tables.

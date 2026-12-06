@@ -175,6 +175,10 @@ pub trait Driver: Send {
     /// One statement, `params` in place of its `?` in order: rows (`All`, `One`) or what it changed (`Run`); and
     /// whether it wrote.
     fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail>;
+    /// Whether statement `text` would write, as the database says before it runs; true where it cannot say.
+    fn writes(&mut self, _text: &str) -> bool {
+        true
+    }
     /// Whether the open transaction has written anything, as the database itself says: a statement that looks like
     /// a read may write (`SELECT place_order(?)`). `None` when it cannot say for certain. A transaction is given
     /// back unkept only when this says it wrote nothing (`appdata::Own::pause`).
