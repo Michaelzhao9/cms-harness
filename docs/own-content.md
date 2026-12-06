@@ -62,6 +62,8 @@ SQLite only. Every line below is what it does today, with the figures as measure
 - A change another program made there that the site has not caught up with yet is copied in first and converted with the rest.
 - Refused whole, nothing changed on either side, in words that say why: a new collection named as a table the system already has there; a unique field whose values repeat there, rows held back included; a field taken away, or whose type there changes, that another program's index, trigger or view on the table uses (in SQLite's words). Otherwise what another program made on a table (an index, a trigger, a view) stays.
 - A collection deleted keeps its table, its rows and its line in `_collections` there, as the harness keeps a deleted collection's records: another program may go on writing it, and restored the collection comes back with every row, those written meanwhile too.
+- A column added, or made again for a type that changes there, goes last in the table: another program that writes or reads by position (`INSERT ... VALUES` with no column names, `SELECT *` read by place) sees the new order.
+- A deleted collection's name stays taken, as with the content in `data.db`: restored, it changes like any other.
 - The check before a publish does not look there: these refusals come only at the publish.
 - A release stopped between its two commits is finished at the next start as any other, each value converted once.
 
@@ -73,4 +75,5 @@ SQLite only. Every line below is what it does today, with the figures as measure
 
 - Measured on a Mac (release build, `data.db` flushed with F_FULLFSYNC, the system's database with a plain fsync), function runs that create one record, moved against not moved: about 200 runs a second however many come at once (1, 4 or 16), against about 235, 770 and 2,550 not moved: on a moved system a run that writes a record never shares a commit, and each waits for both files to be flushed.
 - A new draft costs the same on both (about 4 ms).
+- A definition published on a collection of 100,000 live records (same Mac, release build, each on a fresh site), not moved against moved: a field added 0.12 s against 0.40 s; a field added with a default (every record converted) 5.56 s against 5.93 s; a text field made rich text 1.09 s against 1.34 s. Moved, every row there is written again in the release's transaction there, and another program's writes wait for it.
 - The command moved 100,000 live records in about 2 s, a visitor's write meanwhile waiting at most 0.5 s; 1,000,000 in 11 s, one write waiting 4.95 s, close to the 5 s after which it is refused.
