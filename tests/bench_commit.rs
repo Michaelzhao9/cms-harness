@@ -512,3 +512,50 @@ fn a_definition_published_on_many_rows_moved_and_not() {
         }
     }
 }
+
+/// An 端 (`b`) whose collection holds `HC_BENCH_ROWS` live records (100,000 by default) moved into another system
+/// (`move_end`), each way on a fresh environment: neither system keeping its content in its own database, the one
+/// it leaves, the one it goes to, both. How long the move takes (the backups of both systems before it included).
+/// Run alone: `cargo test --release --test bench_commit an_end_moved -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn an_end_moved_with_many_rows_moved_and_not() {
+    let rows: usize = std::env::var("HC_BENCH_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    println!();
+    println!("{} {}: {rows} live rows", std::env::consts::OS, std::env::consts::ARCH);
+    for (from, to) in [(false, false), (true, false), (false, true), (true, true)] {
+        let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = Folder(base.join(format!("hc-bench-end-{}-{nanos}", std::process::id())));
+        let dir = &folder.0;
+        std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+        let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
+        let site = cms_harness::store::open(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+        let app = cms_harness::App::new(ledger, site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        let who = builder();
+        ok(&app, &who, "set_end", json!({ "name": "b", "title": "b", "note": "bench" }));
+        ok(&app, &who, "create_collection", json!({ "name": "posts", "title": "Posts", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }], "note": "bench" }));
+        ok(&app, &who, "write_site_file", json!({ "path": "b/index.html", "content": "{% for p in collection('posts') %}{{ p.title }}{% endfor %}", "note": "bench" }));
+        ok(&app, &who, "publish", json!({ "note": "bench" }));
+        app.conn()
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+                 INSERT INTO records(collection, published, slug) SELECT 'posts', json_object('title', 'post ' || i, 'body', 'a body of a few words, ' || i), 'post-' || i FROM n"
+            ))
+            .unwrap();
+        ok(&app, &who, "create_system", json!({ "name": "staff", "title": "Staff", "note": "bench" }));
+        ok(&app, &who, "create_collection", json!({ "system": "staff", "name": "docs", "title": "Docs", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
+        ok(&app, &who, "publish", json!({ "system": "staff", "note": "bench" }));
+        for (moved, name) in [(from, "site"), (to, "staff")] {
+            if moved {
+                cms_harness::owncoll::moved::move_in(&app.system(name).unwrap()).unwrap();
+            }
+        }
+        let started = Instant::now();
+        ok(&app, &who, "move_end", json!({ "name": "b", "to": "staff", "confirm": "b", "note": "bench" }));
+        let took = started.elapsed().as_secs_f64();
+        let said = |m: bool| if m { "in its own database" } else { "in data.db" };
+        println!("  from {} to {}: {took:.2} s", said(from), said(to));
+    }
+}
