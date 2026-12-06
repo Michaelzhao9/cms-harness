@@ -31,7 +31,9 @@ SQLite only. Every line below is what it does today, with the figures as measure
 - The check before a publish does not foresee that refusal, nor a conflict: it does not look there.
 - Publish the migration alone first, then the records once the site has caught up with its rows (a draft of a record the migration changed is written again over the live values first, as the publish asks).
 - After a migration published alone the site shows those rows as before until the next catch-up: the next read, or the server's tick within 20 s.
-- A function run that wrote by `sql` and then writes a record copies in whatever waits itself, another program's lines included, within its own time; with more than its time allows, it fails and keeps its `sql` part.
+- What a function run writes by `sql` to a collection's table is copied in by the run itself: before its next `db` call (so `db.get` reads the row and `db.create` numbers past it) and at its end (so the next run's `db.create` numbers past it too). It copies whatever waits, another program's lines included, within its own time; past its time before a `db` call the whole run is undone, `sql` part included; past it at its end the run fails and keeps its `sql` part.
+- Such a run is at the harness's writer for that: on a reader it is run again there once it writes by `sql` (the server then sends that function to the writer first), and one that called a service goes there before its `sql`.
+- A trial (the preview) copies nothing in: there a `db` call does not see what the trial's `sql` wrote.
 - A record one run writes both by `sql` and by `db` is refused, in words that say so: one way per record in a run.
 
 ## Rows held back

@@ -1688,13 +1688,13 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                 }
                 Ask::Data(op, args) => {
                     alone |= not_in_batch(op.as_str());
-                    if RECORDS.contains(&op.as_str()) {
-                        content_moved.get_or_init(|| crate::owncoll::moved::is_moved(conn).unwrap_or(true));
-                    }
+                    let moved_here = (RECORDS.contains(&op.as_str()) || op == "sql") && *content_moved.get_or_init(|| crate::owncoll::moved::is_moved(conn).unwrap_or(true));
                     // The system's own database needs no turn at the writer: each run has a connection of its own
                     // there (`appdata::Own`). A run that holds a write there and then moves to the writer may meet a
                     // run at the writer that waits for that write: the one at the writer gives up when its time is up.
-                    if WRITES.contains(&op.as_str()) {
+                    // Where the system's content is there too, data.db takes in what `sql` writes (`moved::take_in`),
+                    // at the writer: a run that is not run again goes there before its `sql`, the rest once it wrote.
+                    if WRITES.contains(&op.as_str()) || (op == "sql" && moved_here && own.locks_first()) {
                         if let (Some(on), None) = (reading, writer.get()) {
                             if asked == 0 && !on.at_once {
                                 wrote = true;
@@ -1730,6 +1730,19 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                     }
                     // Where it reads and writes: the writer, once it has moved there.
                     let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
+                    // What its `sql` wrote there since, before anything else: its `db` calls read those rows.
+                    if op != "sql" && content_moved.get() == Some(&true) && !at.read_only() {
+                        if let Some(app) = own.taken() {
+                            // On the run's clock, as its statements are.
+                            app.stop_at(Some(clock.deadline()));
+                            let _ = at.stop_at(Some(clock.deadline()));
+                            let took = crate::owncoll::moved::take_in(at, &mut *app);
+                            app.stop_at(None);
+                            if let Err(e) = took {
+                                return halt(&mut stopped, &clock, e.said);
+                            }
+                        }
+                    }
                     let inside = at.in_transaction();
                     // `crypto` reads and writes nothing, and a service's requests have a limit of their own.
                     calls += u32::from(op != "crypto" && op != "service");
@@ -1743,6 +1756,15 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             wrote = true;
                             again = Again::AtWriter;
                             return halt(&mut stopped, &clock, "这次运行读过的数据被别的运行改了，换到写入的连接上重新运行。".to_string());
+                        }
+                        // It wrote there: data.db is to take that in, at the writer (above). On a reader it moves
+                        // there; either way it is a run that writes, as the server learns (`calls::learn`).
+                        if moved_here && own.wrote() {
+                            wrote = true;
+                            if writer.get().is_none() && asked == 0 && reading.is_some_and(|on| !on.at_once) {
+                                again = Again::AtWriter;
+                                return halt(&mut stopped, &clock, "这次运行写了系统自己的数据库，换到写入的连接上重新运行。".to_string());
+                            }
                         }
                         out
                     } else if op == "signal" {

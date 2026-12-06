@@ -1635,6 +1635,8 @@ pub struct Own<'a> {
     /// A trial has its savepoint.
     began: bool,
     wrote: bool,
+    /// A statement wrote since `taken` last looked (`owncoll::moved::take_in`).
+    ahead: bool,
     /// Why what it wrote cannot be kept: the run ends as failed.
     ended: Option<String>,
     /// It read without the write lock and another run wrote before it came to write (`Ends::Stale`).
@@ -1666,7 +1668,7 @@ impl<'a> Own<'a> {
             Some(named) => format!("{named}.{:023x}", rand::random::<u128>() >> 36),
             None => format!("{:032x}", rand::random::<u128>()),
         };
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false, lock_first, id }
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, ended: None, stale: false, lock_first, id }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1710,6 +1712,24 @@ impl<'a> Own<'a> {
     /// It wrote to its own database.
     pub fn wrote(&self) -> bool {
         self.wrote
+    }
+
+    /// Its transaction there takes the write lock first (`lock_first`): it is not run again.
+    pub fn locks_first(&self) -> bool {
+        self.lock_first
+    }
+
+    /// The connection its statements wrote on since this was last asked, their transaction open: for data.db to
+    /// take in what they wrote (`owncoll::moved::take_in`). Not a trial's (the drafts' copy).
+    pub fn taken(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        if !std::mem::take(&mut self.ahead) || self.dry || self.ended.is_some() {
+            return None;
+        }
+        let (_, app) = self.lent.as_mut()?;
+        match app.in_transaction() {
+            true => Some(&mut **app),
+            false => None,
+        }
     }
 
     /// It is to be run again from the start, with the write lock taken first: nothing it did can be kept.
@@ -1787,6 +1807,7 @@ impl<'a> Own<'a> {
         let out = match out {
             Ok((v, wrote)) => {
                 self.wrote |= wrote;
+                self.ahead |= wrote;
                 Ok(v)
             }
             Err(Fail { said, ends: Ends::Statement }) => Err(said),

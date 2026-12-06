@@ -857,6 +857,108 @@ fn a_move_back_whose_rows_do_not_read_back_equal_is_refused_on_the_copies_and_no
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A moved site with server functions that write a collection's rows with `sql` and then use `db` on them, in one
+/// run and in the next (found by the take-out work, against the standalone server, which answers 200 to each).
+async fn sql_then_db_site(dir: &Path) -> Shared {
+    let (app, _) = site(dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    for (name, content) in [
+        ("both", "export default function () { sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['从sql', 1]); return db.create('notes', { title: '从db', stars: 2 }) }"),
+        ("seen", "export default function () { const made = sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['看得见', 3]); return { got: db.get('notes', made.last_id) } }"),
+        ("only", "export default function (req) { sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', [req.query.t, 4]); return {} }"),
+        ("next", "export default function (req) { return db.create('notes', { title: req.query.t, stars: 5 }) }"),
+        ("svc", "export default function (req) { services.call('out', '/fast'); sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', [req.query.t, 6]); return {} }"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/_fn/{name}.js"), "content": content, "note": "t"}));
+    }
+    let routes: Vec<serde_json::Value> = ["both", "seen", "only", "next", "svc"].iter().map(|f| json!({"method": "GET", "path": format!("/api/{f}"), "fn": f})).collect();
+    write_routes(&app, "site", &serde_json::Value::Array(routes).to_string());
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    app
+}
+
+/// `sql` adds a row to a collection's table and `db.create` then adds a record to it, in one run: both kept, each
+/// with a number of its own, alike on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_adds_a_row_with_sql_and_then_a_record_with_db_on_a_moved_system_keeps_both() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    let (status, _, body) = get(&app, "/api/both", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let ids = |c: &Connection, t: &str| count(c, &format!("SELECT count(*) FROM notes WHERE title = '{t}'"));
+    assert_eq!((ids(&app_db(&dir), "从sql"), ids(&app_db(&dir), "从db")), (1, 1));
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.contains("|'从sql'|")) && here.iter().any(|l| l.contains("|'从db'|")), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `db.get` in a run reads the row its `sql` just added to a collection's table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_get_in_a_run_on_a_moved_system_reads_the_row_its_sql_just_added() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    let (status, _, body) = get(&app, "/api/seen", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert_eq!(body["got"]["title"], "看得见", "{body}");
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that adds a row with `sql` alone, and the next run's `db.create` right after, before any catch-up: the
+/// record takes a number past the row's, and both are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_create_right_after_a_run_whose_sql_added_a_row_on_a_moved_system_is_kept() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/only?t=s{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "{body}");
+        let (status, _, body) = get(&app, &format!("/api/next?t=d{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 5).unwrap());
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    for t in ["s0", "d0", "s1", "d1", "s2", "d2"] {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A service on this machine, registered as `out`, that answers at once.
+async fn service(app: &Shared) {
+    std::env::set_var("HC_FETCH_ALLOW_PRIVATE", "1");
+    let answer = |_: axum::extract::Request| async { axum::response::Response::builder().header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap() };
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, axum::Router::new().fallback(answer)).await.unwrap() });
+    let form = cms_harness::services::Form { name: "out".into(), base, auth: "none".into(), ..Default::default() };
+    cms_harness::services::save(&app.conn(), &app.data_dir, &form).unwrap();
+}
+
+/// A run that calls a service and then adds a row with `sql` (it is not run again: it moves to the writer before
+/// its `sql`), and the next run's `db.create` right after: both kept, alike on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_create_right_after_a_run_that_called_a_service_and_added_a_row_with_sql_on_a_moved_system_is_kept() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    service(&app).await;
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/svc?t=v{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "{body}");
+        let (status, _, body) = get(&app, &format!("/api/next?t=e{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 5).unwrap());
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    for t in ["v0", "e0", "v1", "e1", "v2", "e2"] {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn its_own_database_lists_the_collections_apart_a_script_writes_their_rows_and_no_one_changes_their_tables_or_definitions() {
     let dir = dir();
