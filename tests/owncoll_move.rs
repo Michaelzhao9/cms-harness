@@ -863,34 +863,39 @@ async fn sql_then_db_site(dir: &Path) -> Shared {
     let (app, _) = site(dir);
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
     for (name, content) in [
-        ("both", "export default function () { sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['从sql', 1]); return db.create('notes', { title: '从db', stars: 2 }) }"),
+        ("both", "export default function (req) { sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['从sql' + req.query.i, 1]); return db.create('notes', { title: '从db' + req.query.i, stars: 2 }) }"),
         ("seen", "export default function () { const made = sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['看得见', 3]); return { got: db.get('notes', made.last_id) } }"),
         ("only", "export default function (req) { sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', [req.query.t, 4]); return {} }"),
         ("next", "export default function (req) { return db.create('notes', { title: req.query.t, stars: 5 }) }"),
         ("svc", "export default function (req) { services.call('out', '/fast'); sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', [req.query.t, 6]); return {} }"),
+        ("biz", "export default function (req) { sql.run('INSERT INTO biz(t) VALUES (?)', [req.query.t]); return {} }"),
     ] {
         ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/_fn/{name}.js"), "content": content, "note": "t"}));
     }
-    let routes: Vec<serde_json::Value> = ["both", "seen", "only", "next", "svc"].iter().map(|f| json!({"method": "GET", "path": format!("/api/{f}"), "fn": f})).collect();
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-biz.sql", "content": "CREATE TABLE biz(id INTEGER PRIMARY KEY, t TEXT NOT NULL);", "note": "t"}));
+    let routes: Vec<serde_json::Value> = ["both", "seen", "only", "next", "svc", "biz"].iter().map(|f| json!({"method": "GET", "path": format!("/api/{f}"), "fn": f})).collect();
     write_routes(&app, "site", &serde_json::Value::Array(routes).to_string());
     publish_all(&app);
     moved::move_in(&app.system("site").unwrap()).unwrap();
     app
 }
 
-/// `sql` adds a row to a collection's table and `db.create` then adds a record to it, in one run: both kept, each
-/// with a number of its own, alike on both sides.
+/// `sql` adds a row to a collection's table and `db.create` then adds a record to it, in one run, three runs in a
+/// row: all kept, each with a number of its own, alike on both sides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_adds_a_row_with_sql_and_then_a_record_with_db_on_a_moved_system_keeps_both() {
     let dir = dir();
     let app = sql_then_db_site(&dir).await;
-    let (status, _, body) = get(&app, "/api/both", None).await;
-    assert_eq!(status.as_u16(), 200, "{body}");
-    let ids = |c: &Connection, t: &str| count(c, &format!("SELECT count(*) FROM notes WHERE title = '{t}'"));
-    assert_eq!((ids(&app_db(&dir), "从sql"), ids(&app_db(&dir), "从db")), (1, 1));
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/both?i={i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 3).unwrap());
+    }
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
-    assert!(here.iter().any(|l| l.contains("|'从sql'|")) && here.iter().any(|l| l.contains("|'从db'|")), "{here:?}");
+    for t in ["从sql0", "从db0", "从sql1", "从db1", "从sql2", "从db2"] {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
+        assert!(here.iter().any(|l| l.contains(&format!("|'{t}'|"))), "{t}: {here:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -924,6 +929,23 @@ async fn db_create_right_after_a_run_whose_sql_added_a_row_on_a_moved_system_is_
     for t in ["s0", "d0", "s1", "d1", "s2", "d2"] {
         assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that writes by `sql` only to a table of the system's own that is no collection's has nothing for data.db
+/// to take in: it is answered and kept while data.db cannot catch up (a collection's table renamed there under a
+/// change waiting in its log).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_writes_only_a_table_of_its_own_by_sql_on_a_moved_system_is_kept_while_the_site_cannot_catch_up() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    let there = app_db(&dir);
+    there.execute_batch("INSERT INTO notes(title, stars) VALUES ('别的程序', 7); ALTER TABLE notes RENAME TO notes_gone;").unwrap();
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/biz?t=b{i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 3).unwrap());
+    }
+    assert_eq!(count(&there, "SELECT count(*) FROM biz"), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

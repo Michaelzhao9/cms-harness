@@ -273,9 +273,7 @@ fn open(home: &std::path::Path, name: &str, wait: Duration) -> Result<Box<dyn Dr
 pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) -> Result<(), NotPushed> {
     let Some((home, name)) = located(data).map_err(failed)? else { return Ok(()) };
     let defs = release.is_some_and(|r| !r.defs.is_empty());
-    // A run that wrote there by `sql` has its rows taken in even with nothing to send: the next write here numbers
-    // its new records past them.
-    if !defs && sql.is_none() && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+    if !defs && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
     // The content API's words for a busy file (503, CONTENT-API.md section 9): the driver's speak of a function run.
@@ -302,15 +300,22 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
     Ok(())
 }
 
-/// In a function run, what its `sql` wrote to the system's own database (`app`, the run's transaction there, with
-/// the write lock) taken into data.db's transaction `data`, as `push` takes it at the run's end: the run's `db`
-/// calls after it read those rows, and number new records past them. Refused as `push` is. Nothing for a system
-/// whose content is in data.db.
-pub fn take_in(data: &Connection, app: &mut dyn Driver) -> Result<(), NotPushed> {
-    match located(data).map_err(failed)? {
-        Some(_) => exchange(data, app, Both::Refuse, true),
-        None => Ok(()),
+/// In a function run, the rows its `sql` changed in a collection's table (`app`: the run's transaction in the
+/// system's own database, with the write lock) taken into data.db's transaction `data`, with whatever else waits
+/// there, until `until` (`WAIT` at least): before the run's next `db` call, which then reads those rows and numbers
+/// new records past them, and before that transaction commits (`appdata::Own::finish`). Refused as `push` is: then
+/// nothing of the run is to be kept. Nothing for a system whose content is in data.db.
+pub fn take_in(data: &Connection, app: &mut dyn Driver, until: Instant) -> Result<(), NotPushed> {
+    if located(data).map_err(failed)?.is_none() {
+        return Ok(());
     }
+    let until = until.max(Instant::now() + WAIT);
+    app.stop_at(Some(until));
+    let _ = data.stop_at(Some(until));
+    let took = exchange(data, app, Both::Refuse, true);
+    app.stop_at(None);
+    let _ = data.stop_at(None);
+    took
 }
 
 /// The transaction in the system's own database of a batch of function runs at the writer (`systems::batch`), on
@@ -367,8 +372,7 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
     if !data.in_transaction() || located(data).map_err(failed)?.is_none() {
         return Ok(None);
     }
-    // As in `push`: a run that wrote there by `sql` (the first of its batch: `func::ALONE`) has its rows taken in.
-    if sql.is_none() && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+    if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(None);
     }
     let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY)));

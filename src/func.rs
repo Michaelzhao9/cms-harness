@@ -1689,6 +1689,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                 Ask::Data(op, args) => {
                     alone |= not_in_batch(op.as_str());
                     let moved_here = (RECORDS.contains(&op.as_str()) || op == "sql") && *content_moved.get_or_init(|| crate::owncoll::moved::is_moved(conn).unwrap_or(true));
+                    if op == "sql" && moved_here {
+                        own.watch_log();
+                    }
                     // The system's own database needs no turn at the writer: each run has a connection of its own
                     // there (`appdata::Own`). A run that holds a write there and then moves to the writer may meet a
                     // run at the writer that waits for that write: the one at the writer gives up when its time is up.
@@ -1733,12 +1736,10 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                     // What its `sql` wrote there since, before anything else: its `db` calls read those rows.
                     if op != "sql" && content_moved.get() == Some(&true) && !at.read_only() {
                         if let Some(app) = own.taken() {
-                            // On the run's clock, as its statements are.
-                            app.stop_at(Some(clock.deadline()));
-                            let _ = at.stop_at(Some(clock.deadline()));
-                            let took = crate::owncoll::moved::take_in(at, &mut *app);
-                            app.stop_at(None);
-                            if let Err(e) = took {
+                            if let Err(e) = crate::owncoll::moved::take_in(at, app, clock.deadline()) {
+                                if e.settle {
+                                    sys.catch_up_soon();
+                                }
                                 return halt(&mut stopped, &clock, e.said);
                             }
                         }
@@ -1757,9 +1758,10 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             again = Again::AtWriter;
                             return halt(&mut stopped, &clock, "这次运行读过的数据被别的运行改了，换到写入的连接上重新运行。".to_string());
                         }
-                        // It wrote there: data.db is to take that in, at the writer (above). On a reader it moves
-                        // there; either way it is a run that writes, as the server learns (`calls::learn`).
-                        if moved_here && own.wrote() {
+                        // It changed a collection's rows there: data.db is to take them in, at the writer (above). On
+                        // a reader it moves there; either way it is a run that writes, as the server learns
+                        // (`calls::learn`).
+                        if moved_here && own.ahead() {
                             wrote = true;
                             if writer.get().is_none() && asked == 0 && reading.is_some_and(|on| !on.at_once) {
                                 again = Again::AtWriter;
@@ -2005,6 +2007,19 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // transaction): neither can the rest.
     if let (Some(e), Again::No) = (own.ended(), again) {
         out.fail(e.to_string());
+    }
+    // A collection's rows its `sql` changed since its last data call, taken into data.db before its own database
+    // commits (`owncoll::moved::take_in`): refused, nothing of the run is kept.
+    if keep && again == Again::No && out.error.is_none() && content_moved.get() == Some(&true) {
+        let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
+        if let Some(app) = own.taken().filter(|_| !at.read_only()) {
+            if let Err(e) = crate::owncoll::moved::take_in(at, app, clock.deadline()) {
+                if e.settle {
+                    sys.catch_up_soon();
+                }
+                out.fail(e.said);
+            }
+        }
     }
     let keep = keep && out.error.is_none();
     // The system's own database first, the harness's after: the first is the one that can refuse (a server gone, a
