@@ -551,10 +551,12 @@ fn a_release_on_a_moved_system_goes_there_first_and_one_refused_changes_neither_
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
 
-    // A collection's definition does not change while moved.
+    // A collection's definition goes there with its release, the draft of a record still waiting.
     ok(&app, &builder(), "update_collection", json!({"name": "notes", "delete": "none", "note": "改规则"}));
-    let e = err(&app, &builder(), "publish", json!({"note": "n", "targets": ["collection:notes"]}));
-    assert!(e.contains("集合的结构"), "{e}");
+    ok(&app, &builder(), "publish", json!({"note": "n", "targets": ["collection:notes"]}));
+    assert_eq!(kept_def(&dir, "notes"), Some(live_def(&app, "notes")));
+    assert_eq!(both(&app, &dir), (here.clone(), here));
+    assert_eq!(ok(&app, &reader(), "get_record", json!({"id": one}))["status"], "changed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2064,5 +2066,579 @@ fn a_record_made_here_past_the_top_id_takes_another_programs_change() {
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     assert!(here.iter().any(|l| l.starts_with(&format!("{past}|'过顶'|3|"))), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The data folder a released 0.6.2 left after moving system `site`'s content (`moved_by_0_6_2`).
+fn fixture_0_6_2() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/moved-0.6.2")
+}
+
+/// How the fixture was made, once, at e24143a, whose src/ is v0.6.2's byte for byte (`git diff v0.6.2 e24143a --
+/// src` is empty): system `site` as `site` makes it, moved, a release written there, a row another program changed
+/// that is held back, and a row it added after that, which the folder has not looked at. Run later, it makes that
+/// later program's folder, not 0.6.2's: kept to say how it was made, not to be run again.
+#[test]
+#[ignore]
+fn make_the_0_6_2_fixture() {
+    let dir = dir();
+    {
+        let (app, _) = site(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        let sys = app.system("site").unwrap();
+        moved::move_in(&sys).unwrap();
+        ok(&app, &builder(), "update_record", json!({"id": id_of(&app, "后台一"), "data": {"stars": 3}, "note": "x"}));
+        publish_all(&app);
+        app_db(&dir).execute("UPDATE notes SET tags = '[\"丙\"]' WHERE title = '后台二'", []).unwrap();
+        moved::catch_up(&sys).unwrap();
+        assert_eq!(held_ids(&app), [id_of(&app, "后台二")]);
+        app_db(&dir).execute("INSERT INTO notes(title, stars) VALUES ('外面的', 2)", []).unwrap();
+        app.conn().checkpoint().unwrap();
+        app.ledger().conn().checkpoint().unwrap();
+    }
+    let to = fixture_0_6_2();
+    let _ = std::fs::remove_dir_all(&to);
+    copy_folder(&dir, &to);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file under `from` to the same place under `to`; none may be a write-ahead log, which a copy would not keep
+/// with its database.
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().to_string();
+        assert!(!name.ends_with("-wal") && !name.ends_with("-shm"), "{} has a write-ahead log left", from.display());
+        match e.file_type().unwrap().is_dir() {
+            true => copy_folder(&e.path(), &to.join(&name)),
+            false => drop(std::fs::copy(e.path(), to.join(&name)).unwrap()),
+        }
+    }
+}
+
+// A collection's definition published while the content is in the system's database: the table there follows it.
+
+/// Collection `name`'s live definition here.
+fn live_def(app: &Shared, name: &str) -> cms_harness::schema::CollectionDef {
+    let text: String = app.conn().query_row("SELECT published FROM collections WHERE name = ?1", [name], |r| r.get(0)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Each live record of collection `name` as one line, from data.db and from its table there, with every field of its
+/// live definition and what a record carries beside them: what a move asks the two to read back as. The records of
+/// `except` (rows held back there, whose live copy here is not what the row there holds) are left out.
+fn alike(app: &Shared, dir: &Path, name: &str, except: &[i64]) -> (Vec<String>, Vec<String>) {
+    let def = live_def(app, name);
+    let read = |c: &Connection, sql: &str| c.prepare(sql).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let fields = |each: &dyn Fn(&str) -> String| def.fields.iter().map(|f| each(&f.name)).collect::<Vec<_>>().join(", ");
+    let not = except.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    let here = read(
+        &app.conn(),
+        &format!(
+            "SELECT concat_ws('|', id, {}, version, quote(slug), quote(owner), quote(updated_at)) FROM records WHERE collection = '{name}' AND published IS NOT NULL \
+             AND id NOT IN ({not}) ORDER BY id",
+            fields(&|f| format!("quote(json_extract(published, '$.{f}'))"))
+        ),
+    );
+    let there = read(
+        &app_db(dir),
+        &format!("SELECT concat_ws('|', id, {}, _version, quote(_slug), quote(_owner), quote(_updated_at)) FROM \"{name}\" WHERE id NOT IN ({not}) ORDER BY id", fields(&|f| format!("quote(\"{f}\")"))),
+    );
+    (here, there)
+}
+
+/// The columns of table `name` there, by name.
+fn columns_there(dir: &Path, name: &str) -> Vec<String> {
+    let c = app_db(dir);
+    let mut st = c.prepare(&format!("SELECT name FROM pragma_table_info('{name}') ORDER BY name")).unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// The columns a move makes for `def` (`owncoll::columns`), by name.
+fn columns_of(def: &cms_harness::schema::CollectionDef) -> Vec<String> {
+    let mut out: Vec<String> = cms_harness::owncoll::columns(def).into_iter().map(String::from).collect();
+    out.sort();
+    out
+}
+
+/// What there is of `kind` (index, trigger) on table `name` there, by name.
+fn on_table(dir: &Path, kind: &str, name: &str) -> Vec<String> {
+    let c = app_db(dir);
+    let mut st = c.prepare("SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = ?2 ORDER BY name").unwrap();
+    st.query_map([kind, name], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// The definition the system's database keeps for collection `name` (`_collections`).
+fn kept_def(dir: &Path, name: &str) -> Option<cms_harness::schema::CollectionDef> {
+    use cms_harness::db::OptionalExtension;
+    let text: Option<String> = app_db(dir).query_row("SELECT definition FROM _collections WHERE name = ?1", [name], |r| r.get(0)).optional().unwrap();
+    text.map(|t| serde_json::from_str(&t).unwrap())
+}
+
+const LOG_TRIGGERS: [&str; 4] = ["in", "out", "up", "v"];
+
+/// Table `name` there as SQLite has it: each column (name, type, not null, default, key), in no order (one made
+/// again goes last), and each index and trigger of the harness's with its SQL.
+fn shape(dir: &Path, name: &str) -> (Vec<String>, Vec<String>) {
+    let c = app_db(dir);
+    let read = |sql: &str| c.prepare(sql).unwrap().query_map([name], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let mut cols = read("SELECT concat_ws('|', name, type, \"notnull\", quote(dflt_value), pk) FROM pragma_table_info(?1)");
+    cols.sort();
+    let objects = read("SELECT concat_ws('|', type, name, sql) FROM sqlite_master WHERE tbl_name = ?1 AND (substr(name, 1, 4) = '_hc_' OR substr(name, 1, 3) = 'hc:') ORDER BY name");
+    (cols, objects)
+}
+
+/// `shape` of collection `name`'s table as a move (`move-content`) makes it for its live definition here, on a site
+/// of its own: made whole by the move, not changed by a release.
+fn shape_made_new(app: &Shared, name: &str) -> (Vec<String>, Vec<String>) {
+    let def = live_def(app, name);
+    let other = dir();
+    let fresh = open(&other);
+    ok(&fresh, &builder(), "create_collection", json!({"name": name, "title": def.title, "note": "x", "fields": def.fields, "indexes": def.indexes}));
+    publish_all(&fresh);
+    moved::move_in(&fresh.system("site").unwrap()).unwrap();
+    let made = live_def(&fresh, name);
+    assert_eq!((made.fields, made.indexes), (def.fields, def.indexes));
+    let out = shape(&other, name);
+    let _ = std::fs::remove_dir_all(&other);
+    out
+}
+
+#[test]
+fn a_folder_whose_content_the_released_0_6_2_moved_works_with_no_command_and_its_definitions_publish() {
+    let dir = dir();
+    copy_folder(&fixture_0_6_2(), &dir);
+    let app = open(&dir);
+    systems::starting(&app);
+    // What another program did while it was stopped: the row it added is live, the one it changed held still.
+    let (two, outside, member) = (id_of(&app, "后台二"), id_of(&app, "外面的"), id_of(&app, "会员的"));
+    assert_eq!(held_ids(&app), [two]);
+    let (here, there) = alike(&app, &dir, "notes", &[two]);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{outside}|'外面的'|2|"))), "{here:?}");
+    // A record's release, as there.
+    ok(&app, &builder(), "update_record", json!({"id": member, "data": {"stars": 2}, "note": "x"}));
+    publish_all(&app);
+    // A definition: the table there follows it, the row held back as it was.
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "mood", "title": "心情", "type": "text", "default": "好"}]}));
+    publish_all(&app);
+    assert_eq!(columns_there(&dir, "notes"), columns_of(&live_def(&app, "notes")));
+    assert_eq!(kept_def(&dir, "notes"), Some(live_def(&app, "notes")));
+    let (here, there) = alike(&app, &dir, "notes", &[two]);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{member}|'会员的'|2|"))) && here.iter().all(|l| l.contains("|'好'|")), "{here:?}");
+    assert_eq!(held_ids(&app), [two]);
+    assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE id = {two} AND tags = '[\"丙\"]'")), 1);
+    // Another program's change of the new field is copied in.
+    app_db(&dir).execute("UPDATE notes SET mood = '坏' WHERE id = ?1", [outside]).unwrap();
+    moved::catch_up(&app.system("site").unwrap()).unwrap();
+    let (here, there) = alike(&app, &dir, "notes", &[two]);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{outside}|'外面的'|")) && l.contains("|'坏'|")), "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_collection_published_new_on_a_moved_system_makes_its_table_there_with_no_record_in_the_release() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let log = count(&app_db(&dir), "SELECT coalesce(max(n), 0) FROM _hc_changes");
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "indexes": [["kind", "name"]], "fields": [
+        {"name": "name", "title": "名字", "type": "text", "required": true}, {"name": "code", "title": "编号", "type": "text", "unique": true},
+        {"name": "kind", "title": "类别", "type": "select", "options": ["甲", "乙"], "index": true}, {"name": "about", "title": "关于", "type": "relation", "target": "notes"}]}));
+    publish_all(&app);
+    let def = live_def(&app, "posts");
+    assert_eq!(columns_there(&dir, "posts"), columns_of(&def));
+    assert_eq!(kept_def(&dir, "posts"), Some(def));
+    assert_eq!(on_table(&dir, "index", "posts"), ["hc:posts:code", "hc:posts:kind", "hc:posts:kind+name"]);
+    let mut triggers: Vec<String> = LOG_TRIGGERS.iter().chain(&["roomin", "roomup"]).map(|t| format!("_hc_{t}_posts")).collect();
+    triggers.sort();
+    assert_eq!(on_table(&dir, "trigger", "posts"), triggers);
+    assert_eq!(count(&app_db(&dir), "SELECT coalesce(max(n), 0) FROM _hc_changes"), log, "the release wrote lines in the log");
+    // Another program's first row takes an id past every one here, and goes live.
+    let top = count(&app.conn(), "SELECT max(id) FROM records");
+    let first: i64 = app_db(&dir).query_row("INSERT INTO posts(name, kind) VALUES ('外面的', '甲') RETURNING id", [], |r| r.get(0)).unwrap();
+    assert!(first > top, "{first} <= {top}");
+    moved::catch_up(&app.system("site").unwrap()).unwrap();
+    // A record made here goes there.
+    ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "后台的", "kind": "乙"}, "note": "x"}));
+    publish_all(&app);
+    let (here, there) = alike(&app, &dir, "posts", &[]);
+    assert_eq!(here, there);
+    assert_eq!(here.len(), 2, "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_collection_with_its_records_and_a_migration_goes_there_in_one_release() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
+    for name in ["一", "二"] {
+        ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": name}, "note": "x"}));
+    }
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-extra.sql", "content": "CREATE TABLE extra(n INTEGER);", "note": "t"}));
+    publish_all(&app);
+    let (here, there) = alike(&app, &dir, "posts", &[]);
+    assert_eq!(here, there);
+    assert_eq!(here.len(), 2, "{here:?}");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name = 'extra'"), 1);
+    assert_eq!(kept_def(&dir, "posts"), Some(live_def(&app, "posts")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_collection_named_as_a_table_the_system_has_there_is_refused_and_nothing_changes() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    app_db(&dir).execute_batch("CREATE TABLE orders(x TEXT); INSERT INTO orders VALUES ('mine');").unwrap();
+    ok(&app, &builder(), "create_collection", json!({"name": "orders", "title": "订单", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
+    let e = err(&app, &builder(), "publish", json!({"note": "n"}));
+    assert!(e.contains("orders") && e.contains("已经有一张"), "{e}");
+    assert!(pending(&app).contains(&"collection:orders".to_string()), "{:?}", pending(&app));
+    assert_eq!(columns_there(&dir, "orders"), ["x"]);
+    assert_eq!(kept_def(&dir, "orders"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_index_changed_on_a_moved_system_changes_its_table_there_and_nothing_else() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let before = alike(&app, &dir, "notes", &[]);
+    let log = count(&app_db(&dir), "SELECT coalesce(max(n), 0) FROM _hc_changes");
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "change_fields": [{"name": "stars", "index": true}], "indexes": [["done", "stars"]]}));
+    publish_all(&app);
+    assert_eq!(on_table(&dir, "index", "notes"), ["hc:notes:done+stars", "hc:notes:stars", "hc:notes:title"]);
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
+    assert_eq!(kept_def(&dir, "notes"), Some(live_def(&app, "notes")));
+    assert_eq!(alike(&app, &dir, "notes", &[]), before);
+    assert_eq!(count(&app_db(&dir), "SELECT coalesce(max(n), 0) FROM _hc_changes"), log, "the release wrote lines in the log");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fields_added_taken_away_renamed_and_brought_back_on_a_moved_system_change_its_table_and_keep_every_row() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let one = id_of(&app, "后台一");
+    // A field cannot be renamed: `stars` goes and `score` comes, `done` goes, `mood` comes with a default.
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "remove_fields": ["stars", "done"], "confirm": 3,
+        "add_fields": [{"name": "score", "title": "分数", "type": "number"}, {"name": "mood", "title": "心情", "type": "text", "default": "好"}]}));
+    publish_all(&app);
+    assert_eq!(columns_there(&dir, "notes"), columns_of(&live_def(&app, "notes")));
+    assert_eq!(kept_def(&dir, "notes"), Some(live_def(&app, "notes")));
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
+    assert_eq!(here.len(), 3, "{here:?}");
+    assert!(here.iter().all(|l| l.contains("|'好'|")), "{here:?}");
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
+    // A field taken away keeps its values in the harness, as anywhere: brought back, it has them on both sides.
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "stars", "title": "评分", "type": "number"}]}));
+    publish_all(&app);
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE id = {one} AND stars = 5")), 1, "{there:?}");
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
+    // The table's triggers know the new fields: another program's change of one is copied in, its version raised.
+    let version = count(&app.conn(), &format!("SELECT version FROM records WHERE id = {one}"));
+    app_db(&dir).execute("UPDATE notes SET mood = '坏' WHERE id = ?1", [one]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), &format!("SELECT version FROM records WHERE id = {one} AND json_extract(published, '$.mood') = '坏'")), version + 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A moved site whose notes have a plain text field `memo` holding what rich text writes otherwise (after a builder
+/// the release is published again as, at start); drafts waiting that make it rich text and change the member's record.
+/// Its records' ids: (one, two, member).
+fn memo_site(dir: &Path) -> (Shared, i64, i64, i64) {
+    let (app, _) = site(dir);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "memo", "title": "备注", "type": "text"}]}));
+    let (one, two, member) = (id_of(&app, "后台一"), id_of(&app, "后台二"), id_of(&app, "会员的"));
+    for (id, memo) in [(one, "a<b"), (two, "c&d")] {
+        ok(&app, &builder(), "update_record", json!({"id": id, "data": {"memo": memo}, "note": "x"}));
+    }
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "change_fields": [{"name": "memo", "type": "richtext"}]}));
+    ok(&app, &builder(), "update_record", json!({"id": member, "data": {"stars": 1}, "note": "x"}));
+    (app, one, two, member)
+}
+
+/// Records `ids`' memo here and there.
+fn memos(app: &Shared, dir: &Path, ids: &[i64]) -> Vec<(String, String)> {
+    ids.iter()
+        .map(|id| {
+            let here: String = app.conn().query_row("SELECT json_extract(published, '$.memo') FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+            (here, app_db(dir).query_row("SELECT memo FROM notes WHERE id = ?1", [id], |r| r.get(0)).unwrap())
+        })
+        .collect()
+}
+
+/// Each memo converted once, on both sides.
+fn once() -> Vec<(String, String)> {
+    [("a&lt;b", "a&lt;b"), ("c&amp;d", "c&amp;d")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// The child of `a_retyped_field_converts_each_value_once_also_when_the_release_stopped_between_its_two_commits`: the
+/// waiting release, stopped by `HC_TEST_OWNCOLL_CRASH` right after the system's database committed.
+#[test]
+#[ignore]
+fn child_publishes_a_definition() {
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let app = open(Path::new(&dir));
+    let _ = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "半路的结构"}));
+    unreachable!("stopped between the two commits");
+}
+
+/// `memo_site`, its release stopped between the two commits; the app opened again, before its start.
+fn a_definition_stopped(dir: &Path) -> (Shared, i64, i64, i64) {
+    let (one, two, member) = {
+        let (_, one, two, member) = memo_site(dir);
+        (one, two, member)
+    };
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_publishes_a_definition", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", dir)
+        .env("HC_TEST_OWNCOLL_CRASH", "between")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the child was to stop: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unreachable"), "it stopped inside the release: {}", String::from_utf8_lossy(&out.stderr));
+    let app = open(dir);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的结构'"), 0);
+    assert!(kept_def(dir, "notes").unwrap().fields.iter().any(|f| f.name == "memo" && f.kind == cms_harness::schema::FieldType::Richtext));
+    (app, one, two, member)
+}
+
+#[test]
+fn a_retyped_field_converts_each_value_once_also_when_the_release_stopped_between_its_two_commits() {
+    let dir = dir();
+    let (app, one, two, _) = memo_site(&dir);
+    publish_all(&app);
+    assert_eq!(memos(&app, &dir, &[one, two]), once());
+    assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"));
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Stopped between the two commits: the next start finishes it, each value converted once.
+    let dir = self::dir();
+    let (app, one, two, member) = a_definition_stopped(&dir);
+    systems::starting(&app);
+    assert_eq!(pending(&app), Vec::<String>::new());
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的结构'"), 1);
+    assert_eq!(memos(&app, &dir, &[one, two]), once());
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{member}|'会员的'|1|"))), "{here:?}");
+    systems::starting(&app);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM releases WHERE note = '半路的结构'"), 1);
+    assert_eq!(alike(&app, &dir, "notes", &[]), (here.clone(), here));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Its definition changed again before the start: not published again; published later, converted once still.
+    let dir = self::dir();
+    let (app, one, two, _) = a_definition_stopped(&dir);
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "extra", "title": "另外", "type": "text"}]}));
+    systems::starting(&app);
+    assert!(pending(&app).contains(&"collection:notes".to_string()), "{:?}", pending(&app));
+    publish_all(&app);
+    assert_eq!(memos(&app, &dir, &[one, two]), once());
+    assert_eq!(columns_there(&dir, "notes"), columns_of(&live_def(&app, "notes")));
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_field_made_unique_and_not_retyped_or_given_other_rules_on_a_moved_system_leaves_its_table_as_one_made_new() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    let changes = [
+        // The only unique field made not unique: its index and the two triggers that keep room for it go.
+        json!({"change_fields": [{"name": "title", "unique": false}]}),
+        // Two made unique.
+        json!({"change_fields": [{"name": "title", "unique": true}, {"name": "stars", "unique": true}]}),
+        // One of two made not unique, and rules that are not the column's: required, a default, options, a title.
+        json!({"change_fields": [{"name": "stars", "unique": false, "required": true, "title": "星"}, {"name": "done", "default": true}, {"name": "tags", "options": ["甲", "乙", "丙"]}]}),
+        // A number made text: its column there made again (SQLite changes no column's type), each value kept.
+        json!({"change_fields": [{"name": "stars", "type": "text"}]}),
+    ];
+    for change in changes {
+        let mut args = change.clone();
+        args["name"] = json!("notes");
+        args["note"] = json!("x");
+        ok(&app, &builder(), "update_collection", args);
+        publish_all(&app);
+        assert_eq!(shape(&dir, "notes"), shape_made_new(&app, "notes"), "{change}");
+        assert_eq!(kept_def(&dir, "notes"), Some(live_def(&app, "notes")));
+        let (here, there) = alike(&app, &dir, "notes", &[]);
+        assert_eq!(here, there, "{change}");
+        assert_eq!(here.len(), 3);
+    }
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE typeof(stars) = 'text'"), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_row_held_back_there_stays_as_it_is_through_a_definition_change_and_goes_live_with_one_that_lets_it() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let two = id_of(&app, "后台二");
+    let c = app_db(&dir);
+    c.execute("UPDATE notes SET tags = '[\"丙\"]' WHERE id = ?1", [two]).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app), [two]);
+    let row = |id: i64| -> String {
+        app_db(&dir).query_row("SELECT concat_ws('|', title, stars, tags, _version, _updated_at) FROM notes WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+    };
+    let (raw, live) = (row(two), alike(&app, &dir, "notes", &[two]).0);
+    // A change that does not let it in: published, and the row there as another program left it, held.
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "memo", "title": "备注", "type": "text"}]}));
+    publish_all(&app);
+    assert_eq!(held_ids(&app), [two]);
+    assert_eq!(row(two), raw);
+    let (here, there) = alike(&app, &dir, "notes", &[two]);
+    assert_eq!(here, there);
+    assert_eq!(here.len(), live.len());
+    let tags_here = |id: i64| -> String { app.conn().query_row("SELECT json_extract(published, '$.tags') FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap() };
+    assert_eq!(tags_here(two), "[\"甲\"]");
+    // One that lets it in: it goes live with the release.
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "change_fields": [{"name": "tags", "options": ["甲", "乙", "丙"]}]}));
+    publish_all(&app);
+    assert!(held_ids(&app).is_empty(), "{:?}", held_ids(&app));
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
+    assert!(here.iter().any(|l| l.starts_with(&format!("{two}|'后台二'|4|NULL|'[\"丙\"]'|"))), "{here:?}");
+    // A field made unique over values a held row repeats there: refused in words, nothing changes.
+    c.execute("INSERT INTO notes(title, stars, tags) VALUES ('重复', 5, '[\"丁\"]')", []).unwrap();
+    moved::catch_up(&sys).unwrap();
+    assert_eq!(held_ids(&app).len(), 1);
+    let before = (alike(&app, &dir, "notes", &held_ids(&app)), kept_def(&dir, "notes"), on_table(&dir, "index", "notes"));
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "change_fields": [{"name": "stars", "unique": true}]}));
+    let e = err(&app, &builder(), "publish", json!({"note": "n"}));
+    assert!(e.contains("stars") && e.contains('5'), "{e}");
+    assert_eq!((alike(&app, &dir, "notes", &held_ids(&app)), kept_def(&dir, "notes"), on_table(&dir, "index", "notes")), before);
+    assert!(pending(&app).contains(&"collection:notes".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_collection_deleted_on_a_moved_system_keeps_its_table_there_and_comes_back_whole() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": [{"name": "name", "title": "名字", "type": "text"}]}));
+    ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "甲"}, "note": "x"}));
+    publish_all(&app);
+    ok(&app, &builder(), "delete_collection", json!({"name": "posts", "confirm": 1, "note": "x"}));
+    publish_all(&app);
+    // Off the site; there, the table, its rows and its definition as they were.
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM collections WHERE name = 'posts' AND deleted = 1"), 1);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM posts WHERE name = '甲'"), 1);
+    assert!(kept_def(&dir, "posts").is_some());
+    // Another program goes on writing it, and the harness on releasing the rest.
+    app_db(&dir).execute("INSERT INTO posts(name) VALUES ('外面的')", []).unwrap();
+    moved::catch_up(&sys).unwrap();
+    ok(&app, &builder(), "update_record", json!({"id": id_of(&app, "后台一"), "data": {"stars": 1}, "note": "x"}));
+    publish_all(&app);
+    // Brought back: every row, the one written meanwhile too.
+    let v = ok(&app, &reader(), "list_versions", json!({"target": "collection:posts"}));
+    ok(&app, &builder(), "restore_version", json!({"target": "collection:posts", "version_id": v[1]["id"], "note": "恢复"}));
+    publish_all(&app);
+    let (here, there) = alike(&app, &dir, "posts", &[]);
+    assert_eq!(here, there);
+    assert_eq!(here.len(), 2, "{here:?}");
+    // And moved back, all of it.
+    moved::move_out(&sys).unwrap();
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE collection = 'posts' AND published IS NOT NULL"), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_collection_deleted_then_restored_with_other_fields_on_a_moved_system_ends_alike_on_both_sides() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let fields = json!([{"name": "name", "title": "名字", "type": "text"}, {"name": "n", "title": "数", "type": "number"}]);
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "read": "public", "note": "x", "fields": fields}));
+    ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "甲", "n": 1}, "note": "x"}));
+    publish_all(&app);
+    ok(&app, &builder(), "delete_collection", json!({"name": "posts", "confirm": 1, "note": "x"}));
+    publish_all(&app);
+    // Written there while it was deleted.
+    app_db(&dir).execute("INSERT INTO posts(name, n) VALUES ('外面的', 2)", []).unwrap();
+    moved::catch_up(&sys).unwrap();
+    // Its name is not free, as with the content in data.db: it is restored, then changed.
+    let e = err(&app, &builder(), "create_collection", json!({"name": "posts", "title": "文章", "note": "x", "fields": fields}));
+    assert!(e.contains("已删除"), "{e}");
+    let v = ok(&app, &reader(), "list_versions", json!({"target": "collection:posts"}));
+    ok(&app, &builder(), "restore_version", json!({"target": "collection:posts", "version_id": v[1]["id"], "note": "恢复"}));
+    publish_all(&app);
+    ok(&app, &builder(), "update_collection", json!({"name": "posts", "note": "x", "remove_fields": ["n"], "confirm": 2, "add_fields": [{"name": "code", "title": "编号", "type": "text", "unique": true}]}));
+    ok(&app, &builder(), "create_record", json!({"collection": "posts", "data": {"name": "乙", "code": "b"}, "note": "x"}));
+    publish_all(&app);
+    assert_eq!(kept_def(&dir, "posts"), Some(live_def(&app, "posts")));
+    assert_eq!(shape(&dir, "posts"), shape_made_new(&app, "posts"));
+    let (here, there) = alike(&app, &dir, "posts", &[]);
+    assert_eq!(here, there);
+    assert_eq!(here.len(), 3, "{here:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_programs_index_trigger_and_view_on_a_collection_table_stay_and_one_on_a_field_taken_away_stops_the_release() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    app_db(&dir)
+        .execute_batch(
+            "CREATE INDEX mine ON notes(stars); CREATE VIEW best AS SELECT title FROM notes WHERE stars > 4; CREATE TABLE seen(t TEXT);
+             CREATE TRIGGER mine_seen AFTER INSERT ON notes BEGIN INSERT INTO seen VALUES (new.title); END;",
+        )
+        .unwrap();
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "memo", "title": "备注", "type": "text"}]}));
+    publish_all(&app);
+    assert_eq!(columns_there(&dir, "notes"), columns_of(&live_def(&app, "notes")));
+    assert!(on_table(&dir, "index", "notes").contains(&"mine".to_string()) && on_table(&dir, "trigger", "notes").contains(&"mine_seen".to_string()));
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM best"), 2);
+    ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "新的"}, "note": "x"}));
+    publish_all(&app);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM seen WHERE t = '新的'"), 1);
+    // Taking away a field another program's index is on: refused in words, nothing changes.
+    let before = (columns_there(&dir, "notes"), kept_def(&dir, "notes"));
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "remove_fields": ["stars"], "confirm": 3}));
+    let e = err(&app, &builder(), "publish", json!({"note": "n"}));
+    assert!(e.contains("stars") && e.contains("别的程序"), "{e}");
+    assert_eq!((columns_there(&dir, "notes"), kept_def(&dir, "notes")), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_change_another_program_made_there_just_before_a_definition_release_is_converted_with_the_rest() {
+    let dir = dir();
+    let (app, one, two, _) = memo_site(&dir);
+    // Not looked at here yet: the release copies it in first, and converts it as it converts the others.
+    app_db(&dir).execute("UPDATE notes SET memo = 'x<y' WHERE id = ?1", [one]).unwrap();
+    publish_all(&app);
+    assert_eq!(memos(&app, &dir, &[one, two]), [("x&lt;y".to_string(), "x&lt;y".to_string()), ("c&amp;d".to_string(), "c&amp;d".to_string())]);
+    let (here, there) = alike(&app, &dir, "notes", &[]);
+    assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
 }

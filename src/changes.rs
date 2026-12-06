@@ -1309,25 +1309,32 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     // Whoever starts it (the publish page, a schedule, an approved request, a publish with no list), a front end's
     // page that came in as it was goes live with the setting that says so, or the release is refused whole.
     crate::site::as_is_along(conn, &chosen)?;
+    // A definition that goes live on a system whose content lives in its own database converts the records as that
+    // database has them (`owncoll::moved`): what another program wrote there is copied in first.
+    let structure = chosen.iter().any(|t| matches!(t, Target::Collection(_)));
+    if commit && structure {
+        crate::owncoll::moved::before_release(conn)?;
+    }
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     // Asked inside the transaction, which holds the write lock: the command cannot move the content between the
     // answer and the commit (`owncoll::moved::fill` takes the same lock first).
     let moved = crate::owncoll::moved::is_moved(&tx)?;
-    // A system whose content lives in its own database keeps its collections' tables there as they were made at the
-    // move (`owncoll::moved`): a collection's definition does not change while it is there.
-    if let Some(c) = chosen.iter().find(|t| matches!(t, Target::Collection(_))).filter(|_| moved) {
-        return Err(format!("发布被拦下，什么都没有上线：这个系统的内容在它自己的数据库里，集合的结构（{c}）现在不能改。先用 cms-harness move-content <系统> --back 搬回 harness，改完再搬过去。"));
-    }
+    // There, each collection's records are converted from the definition its table there follows.
+    let followed = match moved && structure {
+        true => crate::owncoll::moved::followed(&tx)?,
+        false => Default::default(),
+    };
     // A system whose content lives in its own database: what a start needs to publish this again if that database
     // keeps its records and this file does not (`owncoll::moved::replay`), with the drafts as they are before it.
-    let again = match commit && moved {
+    let mut again = match commit && moved {
         true => Some(crate::owncoll::moved::Release {
             harness: ledger.query_row("SELECT value FROM site_settings WHERE key = 'harness_id'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default(),
             actor: actor.name.clone(),
             note: note.to_string(),
             targets: chosen.iter().map(Target::to_string).collect(),
             fingerprint: fingerprint(&tx, &chosen)?,
+            defs: vec![],
         }),
         false => None,
     };
@@ -1408,9 +1415,17 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         match target {
             Target::Collection(name) if !s.draft_deleted => {
                 let new = parse_def(name, s.draft.as_deref().unwrap_or_default())?;
-                if let Some(old) = &s.published {
-                    let changed = migrate_records(&tx, name, &parse_def(name, old)?, &new, &doomed, &mut problems)?;
+                let old = match (followed.get(name), &s.published) {
+                    (Some(there), _) => Some(there.clone()),
+                    (None, Some(live)) => Some(parse_def(name, live)?),
+                    (None, None) => None,
+                };
+                if let Some(old) = &old {
+                    let changed = migrate_records(&tx, name, old, &new, &doomed, &mut problems)?;
                     rewritten.extend(changed.into_iter().map(|(id, before)| (id, before, name.clone())));
+                }
+                if let Some(again) = again.as_mut() {
+                    again.defs.push(new);
                 }
                 tx.execute(&format!("UPDATE collections SET published = draft, deleted = 0, {clear} WHERE name = ?1"), [name]).map_err(fail)?;
                 touched.push(name.clone());

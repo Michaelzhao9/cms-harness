@@ -350,6 +350,13 @@ fn changes() -> usize {
 /// A site in a folder of its own whose collection `posts` holds `rows` live records and a function `/_fn/one` that
 /// creates one, moved into its own database (`move-content`), prepared by this process.
 fn moved_site(rows: usize, what: &str) -> (Folder, cms_harness::Shared) {
+    let (folder, app) = site_of(rows, what);
+    cms_harness::owncoll::moved::move_in(&app.system("site").unwrap()).unwrap();
+    (folder, app)
+}
+
+/// `moved_site`, not moved.
+fn site_of(rows: usize, what: &str) -> (Folder, cms_harness::Shared) {
     let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let folder = Folder(base.join(format!("hc-bench-{what}-{}-{nanos}", std::process::id())));
@@ -369,7 +376,6 @@ fn moved_site(rows: usize, what: &str) -> (Folder, cms_harness::Shared) {
              INSERT INTO records(collection, published, slug) SELECT 'posts', json_object('title', 'post ' || i, 'body', 'a body of a few words, ' || i), 'post-' || i FROM n"
         ))
         .unwrap();
-    cms_harness::owncoll::moved::move_in(&app.system("site").unwrap()).unwrap();
     (folder, app)
 }
 
@@ -473,4 +479,36 @@ async fn a_catch_up_of_many_changes_and_the_writes_meanwhile() {
     let (after, status) = write(n + 1).await;
     println!("  a write after: {after}");
     assert_eq!(status, StatusCode::OK);
+}
+
+/// A definition published on a collection of `HC_BENCH_ROWS` live records (100,000 by default), not moved and moved
+/// (`move-content`), each change on a fresh site: a field added, one added with a default (every record converted),
+/// and a text field made rich text (every value converted). How long each publish takes. Run alone:
+/// `cargo test --release --test bench_commit a_definition_published -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn a_definition_published_on_many_rows_moved_and_not() {
+    let rows: usize = std::env::var("HC_BENCH_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    println!();
+    println!("{} {}: {rows} live rows", std::env::consts::OS, std::env::consts::ARCH);
+    let changes = [
+        ("a field added", json!({ "add_fields": [{ "name": "note", "title": "Note", "type": "text" }] })),
+        ("a field added with a default", json!({ "add_fields": [{ "name": "mood", "title": "Mood", "type": "text", "default": "good" }] })),
+        ("text made rich text", json!({ "change_fields": [{ "name": "body", "type": "richtext" }] })),
+    ];
+    for (what, change) in changes {
+        for moved in [false, true] {
+            let (_folder, app) = site_of(rows, "defs");
+            if moved {
+                cms_harness::owncoll::moved::move_in(&app.system("site").unwrap()).unwrap();
+            }
+            let mut args = change.clone();
+            args["name"] = json!("posts");
+            args["note"] = json!("bench");
+            ok(&app, &builder(), "update_collection", args);
+            let started = Instant::now();
+            ok(&app, &builder(), "publish", json!({ "note": "bench" }));
+            println!("  {what}, {}: {:.2} s", if moved { "moved" } else { "not moved" }, started.elapsed().as_secs_f64());
+        }
+    }
 }

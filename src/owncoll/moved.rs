@@ -15,7 +15,7 @@
 //! ponytail: a push opens a connection of its own to the system's database (the run's pool needs the `System`); a
 //! system that writes often would take one from `System::own_pool` instead.
 
-use super::{cells, columns, create, definitions_table, record, Kind};
+use super::{cells, columns, create, definitions_table, field_type, record, Kind};
 use crate::db::{params, Connection, OptionalExtension};
 use crate::owndb::{Begin, Driver, Want};
 use crate::schema::CollectionDef;
@@ -270,7 +270,8 @@ fn open(home: &std::path::Path, name: &str, wait: Duration) -> Result<Box<dyn Dr
 /// (`WAIT` at least).
 pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) -> Result<(), NotPushed> {
     let Some((home, name)) = located(data).map_err(failed)? else { return Ok(()) };
-    if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+    let defs = release.is_some_and(|r| !r.defs.is_empty());
+    if !defs && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
     // The content API's words for a busy file (503, CONTENT-API.md section 9): the driver's speak of a function run.
@@ -280,7 +281,12 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
     if let Some(until) = sql {
         app.stop_at(Some(until.max(Instant::now() + WAIT)));
     }
-    if let Err(e) = exchange(data, &mut *app, Both::Refuse, sql.is_some()).and_then(|()| note_release(data, &mut *app, release)) {
+    // A table changed goes through every row of it: the time a move has.
+    if defs {
+        app.stop_at(Some(Instant::now() + LONG));
+    }
+    let done = follow(data, &mut *app, release).and_then(|()| exchange(data, &mut *app, Both::Refuse, sql.is_some())).and_then(|()| note_release(data, &mut *app, release));
+    if let Err(e) = done {
         app.rollback();
         return Err(e);
     }
@@ -300,9 +306,11 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
 /// collection's table, and the release is told to publish them alone first (`MIGRATED`, after a conflict's own
 /// words; in place of the catching-up ones, never to try again later, which a schedule would do for ever).
 pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Release>, mine_after: Option<i64>) -> Result<(), NotPushed> {
-    if located(data).map_err(failed)?.is_none() || !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+    let defs = release.is_some_and(|r| !r.defs.is_empty());
+    if located(data).map_err(failed)?.is_none() || !defs && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
     }
+    follow(data, app, release)?;
     if let Err(mut e) = exchange(data, app, Both::Refuse, false) {
         // Only a conflict (`settle`) or the catching-up refusal can be the migrations' doing; a held row's words
         // stand alone. A conflict keeps its words, naming the record, with the way out after them; the catching-up
@@ -319,6 +327,154 @@ pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Relea
         return Err(e);
     }
     note_release(data, app, release)
+}
+
+/// Before a release that puts a definition live on a moved system (`changes::run_publish`): data.db caught up with
+/// the system's database, so that the records the release converts are what that database holds. A catch-up that
+/// fails stops the release.
+pub fn before_release(data: &Connection) -> Result<(), String> {
+    caught_up(data, WAIT, Some(LONG)).map_err(|e| format!("发布被拦下，什么都没有上线：系统自己数据库里的改动没能先抄过来（{e}），稍后再发布。"))
+}
+
+/// The definitions the system's database's tables follow (`_collections`), which a moved system's release converts its
+/// records from (`changes::run_publish`): data.db's live ones, but after a release that stopped between its two
+/// commits (`replay`), whose are there already and whose converted rows the catch-up copied in. None for a system
+/// whose content is in data.db.
+pub fn followed(data: &Connection) -> Result<BTreeMap<String, CollectionDef>, String> {
+    let Some((home, name)) = located(data)? else { return Ok(BTreeMap::new()) };
+    moved_defs(&mut *open(&home, &name, WAIT)?)
+}
+
+/// The tables there made to follow the definitions a release puts live (`Release::defs`), in its transaction there,
+/// before its records are written (`exchange`): a new collection's table made as a move makes it, a changed one's
+/// changed in place (`change`), and `_collections` with them. Each row data.db has live is written as it has it now
+/// (the release converted it, `changes::migrate_records`); a row held back, or one changed there since data.db last
+/// looked, is left as it is for `exchange`, and one held back is looked at again under the new definition: still
+/// held, the release does not write over it. Nothing goes in the log: a table's triggers are made after its rows, so
+/// that `exchange` does not take the release's own rows for another program's.
+fn follow(data: &Connection, app: &mut dyn Driver, release: Option<&Release>) -> Result<(), NotPushed> {
+    let Some(release) = release else { return Ok(()) };
+    let fail = |e: String| failed(e);
+    let wrote = |e: crate::owndb::Fail| failed(said(e));
+    let there = moved_defs(app).map_err(fail)?;
+    let changing: Vec<&CollectionDef> = release.defs.iter().filter(|d| there.get(&d.name) != Some(*d)).collect();
+    if changing.is_empty() {
+        return Ok(());
+    }
+    let seen: i64 = setting(data, SEEN).map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0);
+    let top = top(data).map_err(fail)?;
+    let mine: HashSet<i64> = release.targets.iter().filter_map(|t| t.strip_prefix("record:")?.parse().ok()).collect();
+    app.batch("DROP TRIGGER IF EXISTS _hc_collections_in; DROP TRIGGER IF EXISTS _hc_collections_up; DROP TRIGGER IF EXISTS _hc_collections_out;").map_err(wrote)?;
+    for def in changing {
+        let name = &def.name;
+        let made = create(Kind::Sqlite, def);
+        match there.get(name) {
+            Some(old) => change(app, old, def).map_err(fail)?,
+            None => {
+                if !few(app, "SELECT name FROM sqlite_master WHERE lower(name) = lower(?)", &[json!(name)]).map_err(fail)?.is_empty() {
+                    return Err(failed(format!("系统自己的数据库里已经有一张叫 {name} 的表，和集合同名：这次发布没有做。先在那边给那张表换个名字，或者给集合换个名字。")));
+                }
+                app.batch(&made[0]).map_err(wrote)?;
+            }
+        }
+        let held = |data: &Connection| -> Result<Vec<(i64, bool)>, NotPushed> {
+            let mut st = data.prepare("SELECT id, draft FROM own_held WHERE tbl = ?1 ORDER BY id").map_err(|e| failed(db(e)))?;
+            st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))
+        };
+        let mut left: HashSet<i64> = held(data)?.into_iter().map(|(id, _)| id).collect();
+        let lit = format!("'{}'", name.replace('\'', "''"));
+        each(app, &format!("SELECT n, id FROM _hc_changes WHERE tbl = {lit} AND n >= ? ORDER BY n"), "n", seen.saturating_add(1), &mut |page| {
+            left.extend(page.iter().filter_map(|r| r["id"].as_i64()));
+        })
+        .map_err(fail)?;
+        let sql = upsert(def);
+        for (_, rec) in live(data, "collection = ?1", crate::db::Value::Text(name.clone())).map_err(fail)? {
+            if !rec["id"].as_i64().is_some_and(|id| left.contains(&id)) {
+                app.run(&sql, &cells(def, &rec), Want::Run).map_err(|e| failed(format!("集合 {name} 的记录 {} 写不进系统自己的数据库：{}", rec["id"], e.said)))?;
+            }
+        }
+        let repeats = repeats(app, def).map_err(fail)?;
+        if !repeats.is_empty() {
+            return Err(failed(format!("系统自己的数据库里，唯一的字段有重复的值（算上没放到网站上的行），建不了唯一的索引：{}。先在那边改掉重复的，再发布。", repeats.join("；"))));
+        }
+        app.batch(&made[1..].join(";\n")).map_err(wrote)?;
+        app.batch(&log_triggers(def)).map_err(wrote)?;
+        app.run("INSERT INTO sqlite_sequence(name, seq) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?1)", &[json!(name), json!(top)], Want::Run).map_err(wrote)?;
+        app.run("UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1 AND seq < ?2", &[json!(name), json!(top)], Want::Run).map_err(wrote)?;
+        app.run("INSERT INTO _collections(name, definition) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET definition = excluded.definition", &[json!(name), json!(json!(def).to_string())], Want::Run)
+            .map_err(wrote)?;
+        for (id, _) in held(data)? {
+            copy_in(data, def, id, row_of(app, def, id)?.as_deref()).map_err(fail)?;
+        }
+        for (id, _) in held(data)?.into_iter().filter(|(id, draft)| !draft && !mine.contains(id)) {
+            data.execute("DELETE FROM own_out WHERE id = ?1", [id]).map_err(|e| failed(db(e)))?;
+        }
+    }
+    app.batch(DEFS_FIXED).map_err(wrote)
+}
+
+/// Table `new.name` there changed in place from `old`'s definition to `new`'s, its rows kept: the log's triggers and
+/// the `hc:` indexes taken away (they name its columns; `follow` makes them again after the rows), and each field's
+/// column taken away, added, or, where its type there changes, made again with its values (SQLite changes no column's
+/// type). What another program made on the table stays; one on a column that goes stops the release, in SQLite's words.
+fn change(app: &mut dyn Driver, old: &CollectionDef, new: &CollectionDef) -> Result<(), String> {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let t = q(&new.name);
+    let ours = few(app, "SELECT type, name FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND (substr(name, 1, 4) = '_hc_' OR substr(name, 1, 3) = 'hc:')", &[json!(new.name)])?;
+    for o in &ours {
+        app.batch(&format!("DROP {} {}", o["type"].as_str().unwrap_or_default().to_uppercase(), q(o["name"].as_str().unwrap_or_default()))).map_err(said)?;
+    }
+    let refused = |f: &str, e: crate::owndb::Fail| {
+        format!("系统自己的数据库里，集合 {} 的字段 {f} 改不了（{}）：别的程序在这张表上建的索引、触发器或视图用到它时会这样，先在那边去掉它们，再发布。", new.name, e.said.trim_end_matches('。'))
+    };
+    for f in old.fields.iter().filter(|f| new.field(&f.name).is_none()) {
+        app.batch(&format!("ALTER TABLE {t} DROP COLUMN {}", q(&f.name))).map_err(|e| refused(&f.name, e))?;
+    }
+    for f in &new.fields {
+        let ty = field_type(Kind::Sqlite, f);
+        let c = q(&f.name);
+        match old.field(&f.name) {
+            None => app.batch(&format!("ALTER TABLE {t} ADD COLUMN {c} {ty}")).map_err(said)?,
+            Some(o) if field_type(Kind::Sqlite, o) != ty => {
+                let kept = q("_hc_retyped");
+                app.batch(&format!("ALTER TABLE {t} ADD COLUMN {kept} {ty}; UPDATE {t} SET {kept} = {c}; ALTER TABLE {t} DROP COLUMN {c}; ALTER TABLE {t} RENAME COLUMN {kept} TO {c};"))
+                    .map_err(|e| refused(&f.name, e))?;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// A row of `def`'s table there written as data.db has the record (`cells`): added, or over the one with its id.
+fn upsert(def: &CollectionDef) -> String {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let cols = columns(def);
+    format!(
+        "INSERT INTO {}({}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {}",
+        q(&def.name),
+        cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "),
+        vec!["?"; cols.len()].join(", "),
+        cols[1..].iter().map(|c| format!("{c} = excluded.{c}", c = q(c))).collect::<Vec<_>>().join(", "),
+    )
+}
+
+/// The values of `def`'s unique fields that more than one row of its table there holds, a few of each field, said.
+fn repeats(app: &mut dyn Driver, def: &CollectionDef) -> Result<Vec<String>, String> {
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let mut out = vec![];
+    for f in def.fields.iter().filter(|f| f.unique) {
+        let twice = format!("SELECT {c} AS v FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1 LIMIT 3", q(&def.name), c = q(&f.name));
+        for r in few(app, &twice, &[])? {
+            out.push(format!("集合 {} 的 {} 有两条以上是 {}", def.name, f.name, r["v"]));
+        }
+    }
+    Ok(out)
+}
+
+/// The highest record id data.db has given, the deleted ones' too: where every collection table's next id starts.
+fn top(data: &Connection) -> Result<i64, String> {
+    data.query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0))", [], |r| r.get(0)).map_err(db)
 }
 
 /// A new record's id, given by `insert` (data.db's AUTOINCREMENT), kept from both sides on a moved system: a draft is
@@ -368,6 +524,8 @@ pub struct Release {
     pub targets: Vec<String>,
     /// `changes::fingerprint` of the targets' drafts before the release: replayed only while they are still so.
     pub fingerprint: String,
+    /// The definitions it puts live: the tables there follow them in its transaction there (`follow`).
+    pub defs: Vec<CollectionDef>,
 }
 
 /// A release's line in the system's database, written in its transaction, and its token in data.db's: a start that
@@ -647,9 +805,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool) -> R
         write_out(data, app, &defs, *id)?;
     }
     // Every collection table's next id past every id data.db has given.
-    let top: i64 = data
-        .query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0))", [], |r| r.get(0))
-        .map_err(|e| failed(db(e)))?;
+    let top = top(data).map_err(failed)?;
     app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(top)], Want::Run).map_err(|e| failed(said(e)))?;
     // What was written there, and what was copied here (its outbox rows are not to go back there).
     data.execute("DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
@@ -797,15 +953,7 @@ fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, Co
     let Some(def) = defs.get(&collection) else {
         return Err(failed(format!("集合 {collection} 还不在系统自己的数据库里：这次的改动没有存下。")));
     };
-    let cols = columns(def);
-    let sql = format!(
-        "INSERT INTO {}({}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {}",
-        q(&def.name),
-        cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "),
-        vec!["?"; cols.len()].join(", "),
-        cols[1..].iter().map(|c| format!("{c} = excluded.{c}", c = q(c))).collect::<Vec<_>>().join(", "),
-    );
-    app.run(&sql, &cells(def, &rec), Want::Run).map(drop).map_err(|e| failed(format!("系统自己的数据库没有收下这次的改动：{}", e.said)))
+    app.run(&upsert(def), &cells(def, &rec), Want::Run).map(drop).map_err(|e| failed(format!("系统自己的数据库没有收下这次的改动：{}", e.said)))
 }
 
 /// Copies record `id` of `def`'s collection as the system's database has it (`row`, in `columns` order; `None`:
@@ -1071,9 +1219,7 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
             return Err(format!("系统自己的数据库里已经有一张叫 {taken} 的表，和集合同名：没有搬。"));
         }
         app.batch(&format!("{};\n{CHANGES}", definitions_table(Kind::Sqlite))).map_err(said)?;
-        let top: i64 = data
-            .query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0))", [], |r| r.get(0))
-            .map_err(db)?;
+        let top = top(data)?;
         let (mut repeats, mut moved) = (vec![], 0);
         for (cname, def) in &defs {
             let made = create(Kind::Sqlite, def);
@@ -1085,12 +1231,7 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
                 app.run(&insert, &cells(def, rec), Want::Run).map_err(|e| format!("集合 {cname} 的记录 {} 搬不进去：{}", rec["id"], e.said))?;
             }
             moved += records.len();
-            for f in def.fields.iter().filter(|f| f.unique) {
-                let twice = format!("SELECT {c} AS v FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1 LIMIT 3", q(cname), c = q(&f.name));
-                for r in few(app, &twice, &[])? {
-                    repeats.push(format!("集合 {cname} 的 {} 有两条以上是 {}", f.name, r["v"]));
-                }
-            }
+            repeats.extend(self::repeats(app, def)?);
             if repeats.is_empty() {
                 app.batch(&made[1..].join(";\n")).map_err(said)?;
             }
