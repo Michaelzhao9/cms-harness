@@ -1199,6 +1199,7 @@ async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_o
 /// `_collections` there (docs/own-content.md): it does not go out, as a deleted collection of data.db's does not.
 #[tokio::test]
 async fn a_deleted_collection_does_not_go_out_of_a_system_whose_content_is_in_its_own_database() {
+    let mut all = vec![];
     for by_command in [false, true] {
         let (env, app) = on_disk();
         if by_command {
@@ -1229,12 +1230,12 @@ async fn a_deleted_collection_does_not_go_out_of_a_system_whose_content_is_in_it
             db.tables().unwrap().contains(&"zzgone".to_string()).then(|| "its table".to_string()),
             read(&dir, "README.md").contains("zzgone").then(|| "the README names it".to_string()),
         ];
-        let wrong: Vec<String> = wrong.into_iter().flatten().collect();
-        assert!(wrong.is_empty(), "by_command {by_command}: the deleted collection went out: {wrong:?}");
+        all.extend(wrong.into_iter().flatten().map(|w| format!("by_command {by_command}: {w}")));
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(env);
     }
+    assert!(all.is_empty(), "the deleted collection went out: {all:?}");
 }
 
 /// Another program writing the system's database all through a take-out: what goes out is that database at one

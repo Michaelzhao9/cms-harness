@@ -1156,6 +1156,13 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
     }
 }
 
+/// A mismatch noted in `wrong`, for a test that goes through all its variants before it says what was wrong.
+fn same<T: PartialEq + std::fmt::Debug>(wrong: &mut Vec<String>, got: T, want: T, what: &str) {
+    if got != want {
+        wrong.push(format!("{what}: {got:?}, not {want:?}"));
+    }
+}
+
 /// A move into a system made for it, stopped with the two own databases changed places; then another program makes a
 /// table at the source's path (the new system's file now), or puts a file of its own there. Whether the files changed
 /// places is known from the move's mark, not guessed from what they hold: the source's database goes back whole to its
@@ -1163,8 +1170,10 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
 /// both stay as they are, the mark too, and nothing of the source's database is taken away.
 #[tokio::test]
 async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program_puts_at_the_source_s_path() {
+    let mut wrong = vec![];
     for made in BOTH {
         for replaced in [false, true] {
+            let w = &mut wrong;
             let dir = dir();
             {
                 let app = open(&dir);
@@ -1188,23 +1197,28 @@ async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program
             }
             let app = open(&dir);
             systems::starting(&app);
+            let v = format!("{made:?} {}", if replaced { "a file put there" } else { "a table made there" });
+            let lab = dir.join("systems/lab/app.db").exists();
             if replaced {
-                assert_eq!(marks(&app).len(), 1, "{made:?}: the mark stays");
-                assert!(app.system("lab").is_some(), "{made:?}");
-                assert_eq!(inode(&dir, "lab"), file, "{made:?}");
-                assert_eq!(back_end(&dir, "lab"), theirs, "{made:?}: the source's database whole where the move left it");
-                assert_eq!(count(&app_db(&dir, "lab"), "SELECT count(*) FROM items"), 1, "{made:?}");
+                same(w, marks(&app).len(), 1, &format!("{v}: marks"));
+                same(w, app.system("lab").is_some() && lab, true, &format!("{v}: the system made for it is there"));
+                if lab {
+                    same(w, inode(&dir, "lab"), file, &format!("{v}: the source's file where the move left it"));
+                    same(w, back_end(&dir, "lab"), theirs.clone(), &format!("{v}: the source's back end whole"));
+                    same(w, strings(&app_db(&dir, "lab"), "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'items'"), vec!["items".to_string()], &format!("{v}: the source's collection table"));
+                }
             } else {
-                assert!(marks(&app).is_empty(), "{made:?}");
-                assert!(app.system("lab").is_none() && !dir.join("systems/lab").exists(), "{made:?}");
-                assert_eq!(inode(&dir, "shop"), file, "{made:?}: its own database back in its place");
-                assert_eq!(back_end(&dir, "shop"), theirs, "{made:?}");
-                assert_eq!(state(&app, &dir), before, "{made:?}");
-                assert!(get_text(&app, "/x/").await.contains("鼓"), "{made:?}");
+                same(w, marks(&app).len(), 0, &format!("{v}: marks"));
+                same(w, app.system("lab").is_none() && !dir.join("systems/lab").exists(), true, &format!("{v}: the system made for it taken out"));
+                same(w, inode(&dir, "shop"), file, &format!("{v}: its own database back in its place"));
+                same(w, back_end(&dir, "shop"), theirs.clone(), &format!("{v}: its back end"));
+                same(w, state(&app, &dir), before, &format!("{v}: everything as before"));
+                same(w, get_text(&app, "/x/").await.contains("鼓"), true, &format!("{v}: its page"));
             }
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Another program holds the source's own database open (idle, having read it): the two files do not change places,
@@ -1212,7 +1226,10 @@ async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program
 /// into the system made for it instead, and that program's connection reads a whole file after.
 #[tokio::test]
 async fn a_back_end_another_program_holds_open_is_copied_into_a_system_made_for_it() {
+    let mut wrong = vec![];
     for made in BOTH {
+        let w = &mut wrong;
+        let was = w.len();
         let dir = dir();
         let app = open(&dir);
         cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
@@ -1221,19 +1238,23 @@ async fn a_back_end_another_program_holds_open_is_copied_into_a_system_made_for_
         assert!(count(&other, "SELECT count(*) FROM sqlite_master") > 0);
         let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
         let out = ok(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
-        assert_eq!(out["app_data"], true, "{out}");
-        assert_eq!(inode(&dir, "shop"), file, "{made:?}: copied, the file where it was");
-        assert_eq!(back_end(&dir, "lab"), theirs, "{made:?}");
-        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{made:?}");
-        assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{made:?}");
-        assert!(marks(&app).is_empty(), "{made:?}");
-        assert!(get_text(&app, "/x/").await.contains("鼓"), "{made:?}");
-        assert_eq!(count(&other, "SELECT count(*) FROM sqlite_master WHERE name IN ('items', 'stock')"), 0, "{made:?}");
-        assert_eq!(strings(&other, "PRAGMA integrity_check"), ["ok"], "{made:?}");
+        let v = format!("{made:?}");
+        same(w, out["app_data"].clone(), json!(true), &format!("{v}: app_data"));
+        same(w, inode(&dir, "shop"), file, &format!("{v}: copied, the file where it was"));
+        same(w, back_end(&dir, "lab"), theirs, &format!("{v}: the back end in the system made for it"));
+        same(w, back_end(&dir, "shop"), vec![], &format!("{v}: none left in the source's"));
+        same(w, rows(&dir, "lab", "items"), live(&app, "lab", "items"), &format!("{v}: the rows"));
+        same(w, marks(&app).len(), 0, &format!("{v}: marks"));
+        same(w, get_text(&app, "/x/").await.contains("鼓"), true, &format!("{v}: its page"));
+        same(w, count(&other, "SELECT count(*) FROM sqlite_master WHERE name IN ('items', 'stock')"), 0, &format!("{v}: what the other program reads"));
+        same(w, strings(&other, "PRAGMA integrity_check"), vec!["ok".to_string()], &format!("{v}: the other program's file"));
         drop(other);
-        both_write(&app, &dir, "lab", "items");
+        if w.len() == was {
+            both_write(&app, &dir, "lab", "items");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The child of a test whose move runs in a process of its own, with what the test set: the move `HC_TEST_MOVE_ARGS`.
@@ -1251,7 +1272,9 @@ fn child_moves() {
 /// say, not refused.
 #[tokio::test]
 async fn a_back_end_goes_into_a_system_made_for_it_where_files_cannot_change_places() {
+    let mut wrong = vec![];
     for made in BOTH {
+        let w = &mut wrong;
         let dir = dir();
         {
             let app = open(&dir);
@@ -1266,16 +1289,22 @@ async fn a_back_end_goes_into_a_system_made_for_it_where_files_cannot_change_pla
             .env("HC_TEST_MOVE_ARGS", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}).to_string())
             .output()
             .unwrap();
-        assert!(out.status.success(), "{made:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let v = format!("{made:?}");
+        if !out.status.success() {
+            w.push(format!("{v}: the move failed: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+            let _ = std::fs::remove_dir_all(dir);
+            continue;
+        }
         let app = open(&dir);
-        assert_eq!(inode(&dir, "shop"), file, "{made:?}: copied, the file where it was");
-        assert_eq!(back_end(&dir, "lab"), theirs, "{made:?}");
-        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{made:?}");
-        assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{made:?}");
-        assert!(marks(&app).is_empty(), "{made:?}");
-        assert!(get_text(&app, "/x/").await.contains("鼓"), "{made:?}");
+        same(w, inode(&dir, "shop"), file, &format!("{v}: copied, the file where it was"));
+        same(w, back_end(&dir, "lab"), theirs, &format!("{v}: the back end in the system made for it"));
+        same(w, back_end(&dir, "shop"), vec![], &format!("{v}: none left in the source's"));
+        same(w, rows(&dir, "lab", "items"), live(&app, "lab", "items"), &format!("{v}: the rows"));
+        same(w, marks(&app).len(), 0, &format!("{v}: marks"));
+        same(w, get_text(&app, "/x/").await.contains("鼓"), true, &format!("{v}: its page"));
         let _ = std::fs::remove_dir_all(dir);
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A back end that goes as a file, while another program reads an older state of it and a write since is still in

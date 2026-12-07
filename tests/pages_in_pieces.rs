@@ -254,6 +254,7 @@ async fn the_pages_are_listed_a_piece_of_records_at_a_time() {
 /// path, not from how many came before.
 #[tokio::test]
 async fn a_page_published_or_taken_down_between_two_pieces_moves_no_other_page() {
+    let mut wrong = vec![];
     for added in [true, false] {
         let app = app();
         let site = app.site();
@@ -279,8 +280,21 @@ async fn a_page_published_or_taken_down_between_two_pieces_moves_no_other_page()
         }
         let want: Vec<String> = (1..=5000).map(|i| format!("/p{i:05}")).collect();
         assert!(pieces > 2, "{pieces} pieces");
-        assert!(listed == want, "added {added}: {} listed, {} of them once", listed.len(), listed.iter().collect::<std::collections::BTreeSet<_>>().len());
+        if listed != want {
+            wrong.push(format!("{}: {} listed, {} of them once", if added { "one published" } else { "one taken down" }, listed.len(), listed.iter().collect::<std::collections::BTreeSet<_>>().len()));
+        }
+        // A run of them from the middle, as a file of the sitemap's index reads it: from the 100th page file on.
+        let mut run = vec![];
+        let mut pages = cms_harness::site::Pages::new(&conn, false).unwrap().between(&conn, 101, 201).unwrap();
+        while let Some(groups) = pages.next(&conn).unwrap() {
+            run.extend(groups.into_iter().flatten().map(|(_, path, _)| path));
+        }
+        let from = if added { 100 } else { 102 };
+        if run != (from..from + 100).map(|i| format!("/p{i:05}")).collect::<Vec<_>>() {
+            wrong.push(format!("a run from the middle: {:?} … {:?}", run.first(), run.last()));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// Records put in without a slug are given one at a start a piece at a time: 3,000 of 16 KB each (about 48 MB of
