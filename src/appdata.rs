@@ -1956,7 +1956,10 @@ impl<'a> Own<'a> {
                 (out, app.in_transaction(), top, grew, given)
             }
         };
-        (self.top, self.ahead, self.given) = (top, self.ahead || grew, self.given.max(given));
+        // A statement after which the log grew wrote, whatever the driver said of it (`SELECT bump()` on a server):
+        // the run's commit takes it in too (`writing`). On a server the run's transaction sees no other program's
+        // lines meanwhile (Postgres's snapshot; MySQL's locking reads).
+        (self.top, self.ahead, self.given, self.wrote) = (top, self.ahead || grew, self.given.max(given), self.wrote || grew);
         let out = match out {
             Ok((v, wrote)) => {
                 self.wrote |= wrote;

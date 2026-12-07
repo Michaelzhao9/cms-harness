@@ -989,17 +989,20 @@ async fn after_a_run_that_wrote_by_sql_another_programs_row_is_numbered_past_wha
 }
 
 /// So too after a run whose `sql` statements were handed the numbers and wrote no collection's row (an UPDATE that
-/// matches none, a statement that fails, one refused), which the function goes on past: no line in the log, so no
+/// matches none, a row of a table that is no collection's, a statement that fails, one refused), which the function
+/// goes on past: no line in the log, so no
 /// pass, and still they are set aside again before it commits; another program's next row is numbered past what
 /// data.db gives next, and the next runs that make records are not refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn after_a_run_whose_sql_wrote_no_collection_row_another_programs_row_is_numbered_past_what_data_db_gives_next() {
     let dir = dir();
     let app = batched_site(&dir);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-biz.sql", "content": "CREATE TABLE biz(id INTEGER PRIMARY KEY, t TEXT NOT NULL);", "note": "t"}));
+    with_fn(&app, "biz", "export default function () { return sql.run('INSERT INTO biz(t) VALUES (?)', ['x']).changes }");
     with_fn(&app, "none", "export default function () { return sql.run('UPDATE notes SET stars = stars WHERE id = -1').changes }");
     with_fn(&app, "bad", "export default function () { try { sql.run('INSERT INTO notes(nosuch) VALUES (1)') } catch (e) { return 'caught' } return 'not' }");
     with_fn(&app, "refused", "export default function () { try { sql.run('CREATE TABLE zz(a)') } catch (e) { return 'caught' } return 'not' }");
-    for f in ["none", "bad", "refused"] {
+    for f in ["none", "biz", "bad", "refused"] {
         let (status, body) = ask(&app, &format!("/_fn/{f}")).await;
         assert_eq!(status.as_u16(), 200, "{f}: {body}");
         assert_ne!(body, json!("not"), "{f}");
@@ -3930,7 +3933,10 @@ fn a_catch_up_that_keeps_failing_is_said_once_then_once_a_minute_then_once_it_go
             Some((n.parse().ok()?, ms.trim_end_matches(" ms").parse().ok()?))
         })
         .unwrap_or_else(|| panic!("{log}"));
-    let said = log.lines().filter(|l| !l.starts_with("first: ") && l.contains(e.as_str())).count();
+    // Said, whatever the error: a look that fails for another reason meanwhile (its time ran out, the Mac busy) is
+    // said as one more that keeps failing.
+    let said = log.lines().filter(|l| !l.starts_with("first: ") && l.contains("追不上")).count();
+    assert!(log.lines().any(|l| l.contains("追不上了") && l.contains(e.as_str())), "{log}");
     let back = log.lines().filter(|l| l.contains("又追上了")).count();
     assert!(looks >= 50, "{looks} looks: {log}");
     assert!((2..=2 + usize::try_from(ms / 300).unwrap()).contains(&said), "said {said} times in {looks} looks over {ms} ms: {log}");
@@ -3938,7 +3944,7 @@ fn a_catch_up_that_keeps_failing_is_said_once_then_once_a_minute_then_once_it_go
     let data = Connection::open(dir.join("systems/site/data.db")).unwrap();
     assert_eq!(usize::try_from(count(&data, "SELECT count(*) FROM said")).unwrap(), said, "{log}");
     assert_eq!(count(&data, "SELECT count(*) FROM site_settings WHERE key = 'own_failed'"), 0);
-    eprintln!("{looks} looks over {ms} ms, said {said} times and once back:\n{}", log.lines().filter(|l| l.contains(e.as_str()) || l.contains("又追上了")).collect::<Vec<_>>().join("\n"));
+    eprintln!("{looks} looks over {ms} ms, said {said} times and once back:\n{}", log.lines().filter(|l| l.contains("追不上") || l.contains("又追上了")).collect::<Vec<_>>().join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
