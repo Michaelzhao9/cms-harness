@@ -676,13 +676,16 @@ async fn a_quick_pass_a_moved_systems_database_refuses_after_its_run_was_kept_ha
     let dir = dir();
     let app = batched_site(&dir);
     app_db(&dir).execute_batch("CREATE TRIGGER no_boom BEFORE INSERT ON notes WHEN new.title LIKE 'boom%' BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;").unwrap();
-    // Run again because its batch was undone (`calls::UNDONE`), not because it was cut from a batch too old.
-    let alone = |app: &Shared| -> usize {
-        let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 200).unwrap();
-        log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("所在的一批整个撤回")).count()
-    };
-    let mut again = 0;
-    for round in 0..4 {
+    // Runs run again because their batch was undone (`calls::UNDONE`), not because one was cut from a batch too old;
+    // counted in the whole log (`func::log` gives the last 100 lines).
+    let alone = |app: &Shared| count(&app.conn(), "SELECT count(*) FROM fn_log WHERE path = '/_fn/one' AND logs LIKE '%所在的一批整个撤回%'");
+    // The path needs the refused run to join a batch after the batch's first run, within `BUDGET`, with a run waiting
+    // behind it: how runs fall into batches no test can set, so rounds until it was taken, up to 25 (the log keeps
+    // `func::LOG_ROWS`, 500 lines: 25 rounds of 16 and the reruns of one stay under it).
+    let (mut again, mut rounds) = (0, 0);
+    while again == 0 && rounds < 25 {
+        let round = rounds;
+        rounds += 1;
         let before = alone(&app);
         let paths = (0..16).map(|i| match i {
             5 => format!("/_fn/one?n=boom{round}"),
@@ -694,16 +697,15 @@ async fn a_quick_pass_a_moved_systems_database_refuses_after_its_run_was_kept_ha
         }
         again += alone(&app) - before;
     }
-    println!("runs run again alone: {again}");
+    println!("runs run again alone: {again} in {rounds} rounds");
+    assert!(again >= 1, "in {rounds} rounds no batch was undone by a write there that failed after its run was kept");
     // Each refused run says why in the function log, once.
-    let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 500).unwrap();
-    let refused = log.as_array().into_iter().flatten().filter(|l| l.to_string().contains("没有收下")).count();
-    assert_eq!(refused, 4, "{log}");
-    assert!(again >= 1, "in 4 rounds no batch was undone by a write there that failed after its run was kept");
+    let refused = count(&app.conn(), "SELECT count(*) FROM fn_log WHERE path = '/_fn/one' AND (coalesce(error, '') || logs) LIKE '%没有收下%'");
+    assert_eq!(refused, rounds, "{}", cms_harness::func::log(&app.conn(), Some("/_fn/one"), 100).unwrap());
     let (here, there) = alike_soon(&app, &dir).await;
     assert_eq!(here, there);
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
-    once_both(&app, &dir, &(0..4).flat_map(|r| (0..16).filter(|i| *i != 5).map(move |i| format!("b{r}-{i}"))).collect::<Vec<_>>());
+    once_both(&app, &dir, &(0..rounds).flat_map(|r| (0..16).filter(|i| *i != 5).map(move |i| format!("b{r}-{i}"))).collect::<Vec<_>>());
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'boom%'"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1115,7 +1117,7 @@ async fn a_trial_on_a_moved_system_writes_nothing_there_and_a_run_refused_there_
     let (app, _) = site(&dir);
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
     ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
-    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/up.js", "content": "export default function (req) { const t = Date.now() + Number(req.query.wait || 0); while (Date.now() < t) {} db.update('notes', Number(req.query.id), { stars: 9 }); return db.create('notes', { title: req.query.n }) }", "note": "t"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/up.js", "content": "export default function (req) { if (req.query.hold) services.call('out', '/hold'); db.update('notes', Number(req.query.id), { stars: 9 }); return db.create('notes', { title: req.query.n }) }", "note": "t"}));
     publish_all(&app);
     let sys = app.system("site").unwrap();
     moved::move_in(&sys).unwrap();
@@ -1129,13 +1131,10 @@ async fn a_trial_on_a_moved_system_writes_nothing_there_and_a_run_refused_there_
 
     let id: i64 = app.conn().query_row("SELECT id FROM records WHERE slug = '后台一'", [], |r| r.get(0)).unwrap();
     // Changed there while the run is under way: after its reader looked (`System::look_outside`), before it writes.
-    let slow = tokio::spawn({
-        let app = app.clone();
-        async move { ask(&app, &format!("/_fn/up?id={id}&n=跟着写的&wait=400")).await }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    app_db(&dir).execute("UPDATE notes SET title = '外面改的' WHERE id = ?1", [id]).unwrap();
-    let (status, body) = slow.await.unwrap();
+    // The run asks a service on this machine first, which makes the change before it answers: nothing timed.
+    let changed = changes_there_when_asked(&app, dir.join("systems/site/app.db"), id).await;
+    let (status, body) = ask(&app, &format!("/_fn/up?id={id}&n=跟着写的&hold=1")).await;
+    assert_eq!(changed.load(std::sync::atomic::Ordering::SeqCst), 1, "the run asked the service once, before it wrote");
     assert_eq!(status.as_u16(), 500, "{body}");
     let line = cms_harness::func::log(&app.conn(), Some("/_fn/up"), 1).unwrap()[0].clone();
     assert!(line["error"].as_str().is_some_and(|e| e.contains("别的程序改过")), "{line}");
@@ -1518,6 +1517,28 @@ async fn service(app: &Shared) {
     tokio::spawn(async move { axum::serve(tcp, axum::Router::new().fallback(answer)).await.unwrap() });
     let form = cms_harness::services::Form { name: "out".into(), base, auth: "none".into(), ..Default::default() };
     cms_harness::services::save(&app.conn(), &app.data_dir, &form).unwrap();
+}
+
+/// A service on this machine, registered as `out`, that changes record `id`'s row in the system's database (`app_db`)
+/// as another program would, before it answers: a run that asks it has its reader's look behind it and its write
+/// still to come. How many times it was asked.
+async fn changes_there_when_asked(app: &Shared, app_db: PathBuf, id: i64) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    std::env::set_var("HC_FETCH_ALLOW_PRIVATE", "1");
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answer = {
+        let asked = asked.clone();
+        move |_: axum::extract::Request| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Connection::open(&app_db).unwrap().execute("UPDATE notes SET title = '外面改的' WHERE id = ?1", [id]).unwrap();
+            async { axum::response::Response::builder().header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap() }
+        }
+    };
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, axum::Router::new().fallback(answer)).await.unwrap() });
+    let form = cms_harness::services::Form { name: "out".into(), base, auth: "none".into(), ..Default::default() };
+    cms_harness::services::save(&app.conn(), &app.data_dir, &form).unwrap();
+    asked
 }
 
 /// A run that calls a service and then adds a row with `sql` (it is not run again: it moves to the writer before
