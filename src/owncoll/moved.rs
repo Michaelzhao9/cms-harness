@@ -1545,7 +1545,7 @@ pub fn settle_soon(data: &Connection) -> bool {
 fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Result<(), String> {
     let Some((home, name, kind)) = place(data)? else { return Ok(()) };
     if kind != Kind::Sqlite {
-        return caught_up_there(data, &home, &name);
+        return caught_up_there(data, &home, &name, wait);
     }
     let tried = (|| {
         let mut app = open(&home, &name, wait)?;
@@ -1569,10 +1569,13 @@ fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Resul
 }
 
 /// `caught_up` on a server (`server::caught_up`), on a connection kept from one catch-up to the next, a system's
-/// each (one at a time: dropped when it fails, opened when there is none). The connection, its first answer and
-/// each statement wait `WAIT`, `LONG` at most. A failure but data.db's write lock (`SHORT`) is kept for the
-/// publish page, as on SQLite.
-fn caught_up_there(data: &Connection, home: &std::path::Path, name: &str) -> Result<(), String> {
+/// each (one at a time: dropped when it fails, opened when there is none). The connection waits `WAIT`; the log's
+/// first answer `wait`, `WAIT` at least: the system's writer is held meanwhile, so for the background look (`SHORT`,
+/// and a write's `settle`) a server that does not answer, or a log another program holds, holds a write here about
+/// `WAIT`, not `LONG`, while a catch-up that must happen (a start's, a take-out's, a backup's: `LONG`) waits for it.
+/// After that answer, `LONG`: a long log is read whole. A failure but data.db's write lock (`SHORT`) is kept for
+/// the publish page, as on SQLite.
+fn caught_up_there(data: &Connection, home: &std::path::Path, name: &str, wait: Duration) -> Result<(), String> {
     static KEPT: std::sync::Mutex<BTreeMap<PathBuf, Box<dyn Driver>>> = std::sync::Mutex::new(BTreeMap::new());
     let key = PathBuf::from(data.path().unwrap_or_default());
     let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
@@ -1581,7 +1584,7 @@ fn caught_up_there(data: &Connection, home: &std::path::Path, name: &str) -> Res
             Some(app) => app,
             None => open(home, name, WAIT)?,
         };
-        app.stop_at(Some(Instant::now() + LONG));
+        app.stop_at(Some(Instant::now() + wait.max(WAIT)));
         server::caught_up(data, &mut *app)?;
         app.stop_at(None);
         KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app);
@@ -2315,11 +2318,11 @@ pub fn held(data: &Connection) -> Result<(Vec<Value>, i64), String> {
 }
 
 /// A system made new (`systems::create_with`, a new data folder's `site` in `store::open_environment_as`): its
-/// content in its own database from its first moment, by `move_in`'s move with nothing to rehearse on, when that
-/// database is SQLite. Whether it is there: not for one whose own database is on a server, which keeps its content in
-/// data.db this round. On a system already moved, nothing (a new folder started again after a stop); on one that
-/// holds a collection or a record already, nothing either: it was there before (a folder whose ledger is gone), and
-/// is not converted.
+/// content in its own database from its first moment, by `move_in`'s move with nothing to rehearse on, SQLite or a
+/// server. Whether it is there: not when the server does not answer or refuses the harness's triggers (said in the
+/// log; `move-content` moves it later). On a system already moved, nothing (a new folder started again after a
+/// stop); on one that holds a collection or a record already, nothing either: it was there before (a folder whose
+/// ledger is gone), and is not converted.
 pub fn start(data: &Connection, home: &std::path::Path, name: &str) -> Result<bool, String> {
     let Ok(kind) = kind_named(name) else { return Ok(false) };
     if is_moved(data)? {

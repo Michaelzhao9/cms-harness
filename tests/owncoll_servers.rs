@@ -1262,6 +1262,79 @@ fn a_read_on_a_server_never_waits_for_a_look_there_and_another_programs_write_is
     }
 }
 
+/// 5d: a look there with nothing due (the catch-up's, on its thread, which holds the system's writer) waits a short
+/// while at most: another program holding the log for 8 s holds a write here for about 2 s, not 8 (nor a minute).
+#[test]
+fn a_look_there_holds_the_systems_writer_briefly_when_another_program_holds_the_log() {
+    use std::time::{Duration, Instant};
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let m = Moved::empty(kind, &url, "brief");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        while sys.catching_up() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut holder = m.harness();
+        holder.batch(if kind == Kind::Postgres { "BEGIN; LOCK TABLE _hc_changes IN ACCESS EXCLUSIVE MODE" } else { "LOCK TABLES _hc_changes WRITE" }).unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            holder.batch(if kind == Kind::Postgres { "COMMIT" } else { "UNLOCK TABLES" }).unwrap();
+            holder
+        });
+        std::thread::sleep(cms_harness::cache::FRESH + Duration::from_millis(20));
+        drop(sys.read());
+        assert!(sys.catching_up(), "{kind:?}: no look began");
+        std::thread::sleep(Duration::from_millis(300));
+        let at = Instant::now();
+        drop(sys.conn());
+        let waited = at.elapsed();
+        drop(held.join().unwrap());
+        eprintln!("{kind:?}: a write waited {waited:?} for a look");
+        assert!(waited < Duration::from_secs(4), "{kind:?}: a write waited {waited:?} for a look");
+        while sys.catching_up() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// After review: a catch-up that must happen (a start's, a take-out's, a backup's: `moved::catch_up`) waits for the
+/// log as long as a move does, not the background look's 2 s: a log another program holds for 4 s, and it goes through.
+#[test]
+fn a_catch_up_that_must_happen_waits_for_a_log_held_a_few_seconds() {
+    use cms_harness::owncoll::moved;
+    use std::time::Duration;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let m = Moved::empty(kind, &url, "patient");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        while sys.catching_up() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut holder = m.harness();
+        holder.batch(if kind == Kind::Postgres { "BEGIN; LOCK TABLE _hc_changes IN ACCESS EXCLUSIVE MODE" } else { "LOCK TABLES _hc_changes WRITE" }).unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            holder.batch(if kind == Kind::Postgres { "COMMIT" } else { "UNLOCK TABLES" }).unwrap();
+            holder
+        });
+        let tried = moved::catch_up(&sys);
+        drop(held.join().unwrap());
+        tried.unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// 5c: `move-content` to a server and back runs on a connection of its own: the system's pooled connections have
 /// none of its limits on them afterwards.
 #[test]
@@ -1546,8 +1619,20 @@ fn an_end_move_into_a_system_whose_content_is_on_a_server_is_refused_until_it_is
         moved::move_out(&staff).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
         ok(&app, &builder(), "move_end", move_b);
         assert_eq!(ok(&app, &builder(), "list_ends", json!({"system": "staff"})).as_array().map(Vec::len), Some(1), "{kind:?}");
-        drop((staff, app));
+        // A system made for an 端 whose own database is on a server keeps its content in data.db, as one did before:
+        // the 端's collections come into it there.
+        let annex = Moved::empty(kind, &url, "endmade");
+        std::env::set_var("HC_SYSTEM_DB_ANNEX", url_as(&annex.url, &format!("hc_h_{}", annex.tag), &format!("hc_{}", annex.tag)));
+        ok(&app, &builder(), "set_end", json!({"name": "c", "title": "c 端", "note": "x"}));
+        publish_all(&app);
+        ok(&app, &builder(), "move_end", json!({"name": "c", "to": "annex", "new_title": "附楼", "confirm": "c", "note": "x"}));
+        let made = app.system("annex").unwrap();
+        assert!(!moved::is_moved(&made.read()).unwrap(), "{kind:?}");
+        assert_eq!(ok(&app, &builder(), "list_ends", json!({"system": "annex"})).as_array().map(Vec::len), Some(1), "{kind:?}");
+        drop((made, staff, app));
         std::env::remove_var("HC_SYSTEM_DB_STAFF");
+        std::env::remove_var("HC_SYSTEM_DB_ANNEX");
+        annex.gone();
         m.gone();
         let _ = std::fs::remove_dir_all(dir);
     }

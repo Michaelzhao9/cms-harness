@@ -1500,6 +1500,11 @@ pub(super) fn release_line(kind: Kind) -> &'static str {
 /// then in data.db. Then the lines copied are swept away there, a failure of that said in the log only.
 pub(super) fn caught_up(data: &Connection, db: &mut dyn Driver) -> Result<(), String> {
     let kind = kind_of(db)?;
+    // Its first answer within the caller's wait (`caught_up_there`: the background look's `WAIT`): a server that does
+    // not answer, or a log another program holds, holds the system's writer that long at most. Once it answers, a
+    // move's wait: a long log is read whole.
+    super::few(db, "SELECT 1 AS one FROM _hc_changes LIMIT 1", &[])?;
+    db.stop_at(Some(std::time::Instant::now() + super::LONG));
     let copied = copied(data)?;
     let due = due_lines(db, &copied).map_err(super::said)?;
     if !due.is_empty() || super::outbox(data)? || super::holds(data)? {

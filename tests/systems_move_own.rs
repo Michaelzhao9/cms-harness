@@ -1571,6 +1571,26 @@ async fn a_system_whose_database_is_on_a_server_lets_no_end_out_and_no_back_end_
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An 端 with a back end of its own, its system's content in its own database, does not go into a system made for it
+/// whose own database is on a server: refused before anything there is asked, naming the variable that holds the
+/// address and not the address; the system made for it is gone, nothing changed.
+#[tokio::test]
+async fn a_back_end_is_refused_a_system_made_for_it_whose_database_is_on_a_server() {
+    // Nothing listens there: the refusal must not need it.
+    std::env::set_var("HC_SYSTEM_DB_YONDER", "postgres://yonder-user:yonder-secret@127.0.0.1:1/yonder-db");
+    let dir = dir();
+    let app = open(&dir);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    shop(&app, Some(Made::New));
+    let before = state(&app, &dir);
+    let said = err(&app, &builder(), "move_end", json!({"name": "x", "to": "yonder", "new_title": "远处", "confirm": "x", "note": "x"}));
+    assert!(said.contains("HC_SYSTEM_DB_YONDER") && said.contains("不能跟着搬到别的系统") && !said.contains("yonder-secret"), "{said}");
+    assert!(app.system("yonder").is_none());
+    assert_eq!(state(&app, &dir), before);
+    assert!(marks(&app).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// What a move holds at once does not grow with what it moves: its site files' history (40 versions of 2 MB), the
 /// rows held back (40 of 1 MB, and one over a live record's) and an upload of 64 MB are never all in memory, the
 /// moving thread at most `MOST` bytes past what it held before.

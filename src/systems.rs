@@ -842,7 +842,8 @@ pub fn starting(app: &App) {
 
 /// Makes a new system: its own database (`systems/<name>/data.db`) with a system's tables, its folder for uploads,
 /// and its line in the ledger. Empty: no 端, no pages, no accounts. Its content is in its own database from the
-/// start, when that is SQLite (`owncoll::moved::start`).
+/// start (`owncoll::moved::start`), on a server too, except in a system made for an 端 (`PerEnd`, `systems::moving`):
+/// an 端 brings its collections into data.db, not into a server.
 /// `people`: how its 端 take accounts — `Shared` (one list of people for the whole system, each with their roles,
 /// every 端 letting in whom it lets in: a system made new) or `PerEnd` (each 端 its own list, as an 端 moved in
 /// from `site` brings it).
@@ -883,7 +884,12 @@ pub fn create_with(app: &App, name: &str, title: &str, people: People) -> Result
         }
     };
     // Its content in its own database from its first moment, before the ledger lists it (`owncoll::moved::start`).
-    if let Err(e) = crate::owncoll::moved::start(&conn, &app.data_dir, name) {
+    // Not on a server for an 端 moved in: its collections come into data.db (`owncoll::moved::ends_move`).
+    let started = match people == People::PerEnd && crate::appdata::file(&app.data_dir, name).is_none() {
+        true => Ok(false),
+        false => crate::owncoll::moved::start(&conn, &app.data_dir, name),
+    };
+    if let Err(e) = started {
         drop(conn);
         undo();
         return Err(format!("没有建成系统“{name}”：{e}"));
