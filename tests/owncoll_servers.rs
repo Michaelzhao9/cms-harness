@@ -726,3 +726,36 @@ fn the_sweep_on_a_server_takes_copied_lines_and_leaves_held_and_changed_ones() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// What one look whether the log changed costs (run by hand: `--ignored`): the count and the sum of its stamps, one
+/// query on a connection kept for it, with 0, 1,000 and 100,000 lines not yet swept; the median and the slowest of
+/// 200, in ms, as this machine reaches the server.
+#[test]
+#[ignore]
+fn bench_a_look_at_the_log_on_a_server() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::new(kind, &url, "look", &[&drums("snares")]);
+        let mut look = m.harness();
+        let mut made = 0;
+        for lines in [0, 1_000, 100_000] {
+            while made < lines {
+                let values: Vec<String> = (made..(made + 1_000).min(lines)).map(|i| format!("('snares', {}, {})", i + 1, i + 1)).collect();
+                exec(&mut *m.h, kind, &format!("INSERT INTO _hc_changes(tbl, id, n) VALUES {}", values.join(", ")));
+                made += values.len();
+            }
+            let mut took: Vec<f64> = (0..200)
+                .map(|_| {
+                    let at = std::time::Instant::now();
+                    look.run("SELECT count(*) AS c, coalesce(sum(n), 0) AS s FROM _hc_changes", &[], Want::One).unwrap();
+                    at.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            let version = rows(&mut *m.h, if kind == Kind::Postgres { "SELECT current_setting('server_version') AS v" } else { "SELECT VERSION() AS v" })[0]["v"].clone();
+            eprintln!("LOOK {kind:?} {version}: {lines} lines: median {:.3} ms, slowest {:.3} ms", took[100], took[199]);
+        }
+        drop(look);
+        m.gone();
+    }
+}
