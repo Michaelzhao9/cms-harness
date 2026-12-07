@@ -848,8 +848,12 @@ pub fn switch(app: Shared, version: &str, back: bool, incomplete: bool) -> Resul
             false => format!("{version} 不比现在运行的 {me} 新，不是升级。"),
         });
     }
-    let asked = "先演练这个版本，演练通过了才能切换。";
-    let report = last(&app.data_dir).filter(|r| r.version == version && r.from == me).ok_or(asked)?;
+    let report = match last(&app.data_dir).filter(|r| r.version == version && r.from == me) {
+        Some(r) => r,
+        // A version that cannot run on this data folder at all (below its floor, older than the installed program)
+        // cannot be rehearsed either: refused in those words, not sent to a rehearsal that would be refused too.
+        None => return Err(upgrade::runnable(&app.data_dir, version).err().unwrap_or_else(|| "先演练这个版本，演练通过了才能切换。".into())),
+    };
     if !report.passed {
         return Err(format!("最近一次演练没有通过，所以不切换。{}", report.error.unwrap_or_default()));
     }
@@ -1074,6 +1078,21 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["before-restore-20260101.zip", "before-upgrade-0.5.1-20261103-000000.db", "before-upgrade-0.6.0-20261102-000000.db", "before-upgrade-0.7.0-20261104-000000.db"]);
+    }
+
+    /// Going back to a version the data folder can no longer be opened by is refused for that, not for a rehearsal
+    /// that could never be run; a version it can go to is asked for its rehearsal.
+    #[cfg(unix)]
+    #[test]
+    fn going_back_below_the_folders_floor_is_refused_in_those_words() {
+        let app = App::new(crate::store::setup_ledger(Connection::open_in_memory().unwrap()).unwrap(), crate::store::setup(Connection::open_in_memory().unwrap()).unwrap(), dir("switch-floor"), "http://127.0.0.1:4200".into(), "t".into());
+        let me = upgrade::me();
+        upgrade::raise_floor(&app.data_dir, &me).unwrap();
+        let said = switch(app.clone(), "0.0.1", true, false).unwrap_err();
+        assert!(said.contains("最低只能用") && said.contains(&me) && !said.contains("演练"), "{said}");
+        let said = switch(app.clone(), "99.0.0", false, false).unwrap_err();
+        assert!(!said.contains("最低只能用"), "{said}");
+        let _ = std::fs::remove_dir_all(&app.data_dir);
     }
 
     #[test]
