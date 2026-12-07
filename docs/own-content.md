@@ -62,8 +62,9 @@ SQLite only. Every line below is what it does today, with the figures as measure
 ## The move and the move back
 
 - While the command moves the content, writes wait for it and may be refused (503): run it at a quiet time.
-- Each way has 60 s: on a Mac about 5,000,000 live rows for the move (1,000,000 took 11 to 12 s) and about 7,000,000 for the move back (8 s), which first copies in what other programs wrote there; past that it stops, in words of its own.
-- Both hold a collection's rows from both sides in memory at once: about 0.4 GB per 100,000 rows moved (the command's own process: 0.4 GB for 100,000 rows, 3.8 GB for 1,000,000); where memory is smaller, that is the limit first.
+- Each way waits up to 60 s for the write lock of the system's database (another program writing there); without it, it stops in words of its own and nothing has moved. Once it has the lock its work has no time limit, as a migration of a SQLite file has none.
+- Each way first rehearses on copies of both databases, holding nothing; then it copies, holding the write locks of `data.db` and of the system's database. On a Mac (release build, 1,000,000 live rows, a write sent every 200 ms meanwhile, the Mac's load average 6 to 13): the move took 11.8 s in all (11.9 s in another run), holding the locks for about 5 s of it (the longest a write waited: 5.1 s, 4.9 s in the other run); the move back, which first copies in what other programs wrote there, 8.1 s (9.0 s in another run, no writes sent), about 3.5 s of it holding them (the longest wait 3.4 s).
+- Both hold a collection's rows from both sides in memory at once: about 0.4 GB per 100,000 rows moved (the command's own process: 0.4 GB for 100,000 rows, 3.8 GB for 1,000,000); where memory is smaller, that is the limit.
 - Move a system far behind back after the running server has caught up.
 
 ## Between the two commits

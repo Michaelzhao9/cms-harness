@@ -282,6 +282,13 @@ impl System {
         });
     }
 
+    /// Whether a catch-up `catch_up_soon` began is still at work: a test waits for it to end, whatever the machine's
+    /// speed.
+    #[doc(hidden)]
+    pub fn catching_up(&self) -> bool {
+        self.own_catching.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Its content in its own database: at most every `FRESH`, a request that reads looks whether that database has
     /// a change data.db has not (another program's write, `owncoll::moved::behind`), on a connection kept for that,
     /// and has data.db caught up in the background (`catch_up_soon`). For a system whose content is in data.db, one
