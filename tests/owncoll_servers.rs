@@ -2232,6 +2232,9 @@ fn in_a_batch_not_known_there_a_run_that_wrote_nothing_there_is_told_to_try_agai
         let (slow_said, tell_said) = (slow.1.to_string(), tell.1.to_string());
         assert!(slow.0.as_u16() == 500 && slow_said.contains("不要马上再提交"), "{kind:?}: {slow:?}");
         assert!(tell.0.as_u16() == 500 && tell_said.contains("再试") && !tell_said.contains("不要马上再提交"), "{kind:?}: {tell:?}");
+        // Its line in the function log says the same: to try again, not that it may be kept there.
+        let line = cms_harness::func::log(&app.conn(), Some("/_fn/tell"), 1).unwrap().to_string();
+        assert!(line.contains("再试") && !line.contains("再做一次") && !line.contains("可能已经存下"), "{kind:?}: {line}");
         moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
         drop((sys, app, on));
         m.gone();

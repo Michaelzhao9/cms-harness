@@ -239,10 +239,12 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             // there stays, and the log says so; the visitor is told it failed, as before batches.
             (Ran::Answered(_, run), end) => {
                 // Not known only for a run whose records went there: one that wrote nothing there was undone here with
-                // its batch, and nothing of it can come back.
+                // its batch, and nothing of it can come back. Its line says so, not the batch's words (which say not to
+                // do it again).
                 let (cause, unknown) = match &end {
                     End::Lost(e) => (format!("（{e}）"), false),
-                    End::Unknown(e) => (format!("（{e}）"), run.as_ref().is_some_and(|r| r.1.there)),
+                    End::Unknown(e) if run.as_ref().is_some_and(|r| r.1.there) => (format!("（{e}）"), true),
+                    End::Unknown(_) => (format!("（{NOT_THERE}）"), false),
                     _ => (String::new(), false),
                 };
                 let kept_own = run.as_ref().is_some_and(|r| r.1.kept_own);
@@ -317,6 +319,9 @@ const LEARNT: usize = 10_000;
 const QUICK: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// What a run in a batch whose commit failed is told (the error itself goes to the function log).
+/// Why a run that wrote nothing in the system's own database was not kept, its batch's commit there not known.
+const NOT_THERE: &str = "同一批的运行在系统自己的数据库那边提交时没有等到回答；这次运行没有往那边写东西，这里撤回了，那边也没有它的东西";
+
 pub const NOT_KEPT: &str = "这次的改动没有存下：和它一起提交的一批没能写进数据库。请再试一次。";
 
 /// What the function log says of a run whose batch went to the system's own database and was perhaps kept there, not
