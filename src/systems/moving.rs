@@ -851,7 +851,7 @@ fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), St
     let mut gone = vec![("versions", versions, vargs)];
     gone.extend(picks(plan).into_iter().rev().map(|(t, c, a, _)| (t, c, a)));
     for (table, cond, args) in gone {
-        in_pieces(&ss, &format!("DELETE FROM {table}"), table, &cond, args)?;
+        in_pieces(ss, &format!("DELETE FROM {table}"), table, &cond, args)?;
     }
     // Its outbox's lines of the records that went (the deletes just put them there), and the rows held back.
     if crate::owncoll::moved::is_moved(ss)? {
