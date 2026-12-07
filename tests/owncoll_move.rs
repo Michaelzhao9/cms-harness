@@ -708,6 +708,32 @@ async fn a_quick_pass_a_moved_systems_database_refuses_after_its_run_was_kept_ha
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A moved system's batches hand their quick passes to one thread of the system's, kept between them: none starts
+/// one of its own. Rounds of runs at once until it has been lent a batch's connection twice (a run kept while another
+/// waits to join), however the runs fall into batches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_moved_systems_batches_write_there_on_one_thread_kept_between_them() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    let sys = app.system("site").unwrap();
+    for round in 0..50 {
+        if sys.away_threads().1 >= 2 {
+            break;
+        }
+        let paths = (0..16).map(|i| format!("/_fn/one?n=k{round}-{i}")).collect();
+        for (p, status, body) in at_once(&app, paths).await {
+            assert_eq!(status.as_u16(), 200, "{p}: {body}");
+        }
+    }
+    let (started, lent) = sys.away_threads();
+    assert!(lent >= 2, "in 50 rounds of 16 runs at once, a batch's connection was lent fewer than twice: {lent}");
+    assert_eq!(started, 1, "threads started for {lent} lendings of a batch's connection");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A row another program adds there while a batch waits for the writer is copied in by the batch's first pass, which
 /// then is no quick one (the log has a line past `own_seen`): on both sides as soon as the batch is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
