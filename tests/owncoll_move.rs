@@ -814,10 +814,11 @@ async fn a_run_that_makes_more_records_than_were_set_aside_is_kept_beside_anothe
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same while another program holds the write lock there, its row written and not yet committed: the run numbers
-/// its records `RESERVE` past what is committed there, not past that row, and both are kept.
+/// The same while another program holds the write lock there, and adds more rows than were ever set aside before it
+/// lets go: the run waits for the lock, then numbers its records past every one of those rows. Nothing rests on a
+/// margin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_run_that_makes_more_records_than_were_set_aside_while_another_program_writes_there_is_kept() {
+async fn a_run_that_makes_more_records_than_were_set_aside_while_another_program_writes_there_waits_for_it() {
     let dir = dir();
     let app = batched_site(&dir);
     with_lots(&app);
@@ -831,18 +832,80 @@ async fn a_run_that_makes_more_records_than_were_set_aside_while_another_program
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let held = app_db(&dir);
     held.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let theirs = count(&held, "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id");
-    assert_eq!(theirs, set_aside + 1);
-    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    assert_eq!(count(&held, "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id"), set_aside + 1);
+    // Past the moment the run makes its records, 1,001 rows more, then the commit: 500 ms of the run's wait.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    held.execute_batch("WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 1001) INSERT INTO notes(title, stars) SELECT '别的程序' || i, 2 FROM k").unwrap();
+    let theirs = count(&held, "SELECT max(id) FROM notes");
     held.execute_batch("COMMIT").unwrap();
     let (status, body) = run.await.unwrap();
-    assert_eq!(status.as_u16(), 200, "{n} records: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap());
-    assert!(body.as_array().is_some_and(|ids| ids.len() as i64 == n && !ids.contains(&json!(theirs))), "{body}");
-    assert_eq!(body[0], json!(set_aside + 1000 + 1), "{body}");
+    assert_eq!(status.as_u16(), 200, "{n} records: {}\n{}", body.to_string().chars().take(300).collect::<String>(), cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap());
+    assert!(body.as_array().is_some_and(|ids| ids.len() as i64 == n), "{body}");
+    assert_eq!(body[0], json!(theirs + 1), "numbered past their last, {theirs}");
     let (here, there) = alike_soon(&app, &dir).await;
     assert_eq!(here, there);
-    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title = '别的程序'"), 1);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE '别的程序%'"), 1002);
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The wait for that lock has its limit: held by another program past it, the run is refused, in words that say so,
+/// and nothing of it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_past_the_numbers_set_aside_waits_for_another_programs_write_lock_a_limited_time() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_lots(&app);
+    let next = next_here(&app);
+    let set_aside = count(&app_db(&dir), "SELECT seq FROM sqlite_sequence WHERE name = 'notes'");
+    let n = set_aside - next + 2;
+    let run = tokio::spawn({
+        let app = app.clone();
+        async move { ask(&app, &format!("/_fn/lots?n={n}&w=1000")).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let held = app_db(&dir);
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    count(&held, "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id");
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    held.execute_batch("COMMIT").unwrap();
+    let (status, body) = run.await.unwrap();
+    let line = cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 1).unwrap()[0].clone();
+    assert_eq!(status.as_u16(), 500, "{body}");
+    assert!(line["error"].as_str().is_some_and(|e| e.contains("占着写，等了 2 秒也没轮到")), "{line}");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), 0);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM records WHERE json_extract(published, '$.title') LIKE 'm%'"), 0);
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run past the numbers set aside in a batch whose transaction there holds the write lock (this process's own):
+/// it does not wait for it, and numbers its records right past what is committed there, as nobody else can write
+/// there until that transaction commits with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_past_the_numbers_set_aside_in_a_batch_holding_the_lock_there_numbers_past_what_is_committed() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_lots(&app);
+    app.system("site").unwrap().batch_budget_for_test(std::time::Duration::from_secs(10));
+    let set_aside = count(&app_db(&dir), "SELECT seq FROM sqlite_sequence WHERE name = 'notes'");
+    let start = |p: &'static str| {
+        let app = app.clone();
+        tokio::spawn(async move { ask(&app, p).await })
+    };
+    // The first is under way 600 ms, the second waits behind it and joins its batch.
+    let first = start("/_fn/lots?n=10&i=a&w=600");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let second = start("/_fn/lots?n=1100&i=b");
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    let log = cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap();
+    assert_eq!((first.0.as_u16(), second.0.as_u16()), (200, 200), "{}\n{log}", second.1.to_string().chars().take(300).collect::<String>());
+    assert_eq!(second.1[0], json!(set_aside + 1), "{log}");
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM fn_log WHERE path = '/_fn/lots' AND logs LIKE '%所在的一批整个撤回%'"), 0, "{log}");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), 1110);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

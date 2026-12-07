@@ -188,6 +188,12 @@ pub trait Driver: Send {
     /// a read may write (`SELECT place_order(?)`). `None` when it cannot say for certain. A transaction is given
     /// back unkept only when this says it wrote nothing (`appdata::Own::pause`).
     fn written(&mut self) -> Option<bool>;
+    /// Another connection of this process to the same database holds its turn to write (SQLite's one write lock a
+    /// file, taken in turns here): a batch's transaction there, a run's own. False where the database has no such
+    /// turn (a server's writers take row locks).
+    fn held_here(&self) -> bool {
+        false
+    }
     /// Just before the commit of a transaction that wrote: what names it to another connection (`committed`), when
     /// the database can say afterwards whether it was kept; `None` when it cannot. `id`: the commit's own, new each
     /// time; `run`: which run, when it has the harness's data to keep too, for `appdata::settle` to find it by. One
