@@ -1281,8 +1281,8 @@ fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str
     rt.set_memory_limit(engine.held + memory);
     if let Some(kept) = &engine.kept {
         // The limit above counts what is in use. What was in use and is not any more stays with the engine until
-        // the memory is put back, for blocks of the same size only: a script that goes from size to size would
-        // hold many times its limit. No more than four times, then it is told its memory ran out.
+        // the memory is put back, for blocks of the same size only: chunks up to four times the limit, and past
+        // them blocks of their own for a script that goes from size to size (`Heap::bound`).
         // SAFETY: the engine is not at work.
         unsafe { (*kept.heap.get()).bound(4 * (engine.held + memory)) };
         // The memory comes back with the threshold it was kept with, a little over what the engine holds: a run

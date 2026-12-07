@@ -4,9 +4,9 @@
 //!
 //! Small blocks are cut from chunks and go back to a list for their size; nothing is joined again, since a
 //! `restore` makes the whole of it new after every run. A large block is an allocation of its own, given back to
-//! the system as soon as the engine lets go of it. Once the heap is kept, so is every block of more than `OWN`:
-//! what a run gives back of those is the system's to use again for any size, not only for its own, so that a run
-//! whose blocks change size as it goes does not run out of room with little in use.
+//! the system as soon as the engine lets go of it. So is a small one when the bound leaves no room for another
+//! chunk while what is in use is within it: the lists hold room for other sizes only, and a run whose blocks change
+//! size as it goes would otherwise run out of room with little in use.
 
 use rquickjs::allocator::Allocator;
 use std::alloc::{self, Layout};
@@ -36,8 +36,6 @@ const CHUNK: usize = 1 << 20;
 const FINE: usize = 1024;
 /// A block of more than this is an allocation of its own.
 const LARGE: usize = 256 * 1024;
-/// Once the heap is kept, a block of more than this is an allocation of its own too.
-const OWN: usize = 256;
 /// The bit of a block's room that says it is an allocation of its own (rooms are multiples of 16).
 const MINE: usize = 1;
 const CLASSES: usize = FINE / 16 + 4 * 8;
@@ -68,6 +66,7 @@ struct Chunk {
 
 struct Kept {
     small: Small,
+    free: usize,
     image: Vec<Box<[u8]>>,
 }
 
@@ -82,21 +81,6 @@ const SPARE: usize = 32;
 const SPARE_ALL: usize = 256;
 static SPARES: AtomicUsize = AtomicUsize::new(0);
 
-/// How much the heaps of all threads gave the system back since glibc was last asked to let go of what it holds
-/// free, 64 MB: blocks given back stay with glibc's arenas, and once runs keep their memory most blocks of a big one
-/// are the system's (`OWN`), so a few big runs left the program holding hundreds of MB for good.
-const TRIM: usize = 64 << 20;
-static GIVEN: AtomicUsize = AtomicUsize::new(0);
-
-fn given(n: usize) {
-    if n > 0 && GIVEN.fetch_add(n, Ordering::Relaxed) + n >= TRIM && GIVEN.swap(0, Ordering::Relaxed) >= TRIM {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        unsafe {
-            libc::malloc_trim(0);
-        }
-    }
-}
-
 /// See the module.
 pub struct Heap {
     small: Small,
@@ -106,25 +90,23 @@ pub struct Heap {
     held: usize,
     bound: usize,
     kept: Option<Kept>,
+    /// What the blocks on the lists of `small` take, heads and all: held, but of use to blocks of their size only.
+    free: usize,
     /// Chunks no run holds anything in, the next to cut from (`SPARE`). Not counted in `held` until one is.
     spare: Vec<*mut u8>,
     /// How many spare chunks all heaps keep (`SPARE_ALL`): `SPARES`, but for a test's heaps.
     spares: &'static AtomicUsize,
-    /// What it gave the system back since it last said so (`given`).
-    gave: usize,
     /// How many chunks were asked of the system.
     #[cfg(test)]
     asked: usize,
 }
 
-/// Spare chunks let go: the system's again. How many bytes that gave back.
-fn free_spares(spares: &AtomicUsize, spare: &mut Vec<*mut u8>) -> usize {
-    let gave = spare.len() * CHUNK;
+/// Spare chunks let go: the system's again.
+fn free_spares(spares: &AtomicUsize, spare: &mut Vec<*mut u8>) {
     spares.fetch_sub(spare.len(), Ordering::Relaxed);
     for base in spare.drain(..) {
         unsafe { alloc::dealloc(base, chunk_layout()) };
     }
-    gave
 }
 
 fn chunk_layout() -> Layout {
@@ -144,9 +126,9 @@ impl Heap {
             held: 0,
             bound: usize::MAX,
             kept: None,
+            free: 0,
             spare: Vec::new(),
             spares: &SPARES,
-            gave: 0,
             #[cfg(test)]
             asked: 0,
         }))
@@ -160,11 +142,17 @@ impl Heap {
 
     /// Whether a block of `n` bytes (a multiple of 16) is an allocation of its own.
     fn own(&self, n: usize) -> bool {
-        n > LARGE || (n > OWN && self.kept.is_some())
+        n > LARGE
     }
 
-    /// The most the engine may hold from now on, whatever it has given back for use again: asking for more is
-    /// refused, which the engine tells its script as memory run out.
+    /// What is in use: all that is held but the blocks on the lists.
+    fn in_use(&self) -> usize {
+        self.held.saturating_sub(self.free)
+    }
+
+    /// The most the engine may have in use from now on: asking for more is refused, which the engine tells its
+    /// script as memory run out. What it holds is twice that at most: chunks up to the bound, and for what their
+    /// lists have no room for, blocks of its own (`take`).
     pub fn bound(&mut self, most: usize) {
         self.bound = most;
     }
@@ -192,28 +180,18 @@ impl Heap {
         let Some(n) = size.max(1).checked_next_multiple_of(ALIGN) else { return null_mut() };
         unsafe {
             if self.own(n) {
-                let Some(layout) = large_layout(n) else { return null_mut() };
-                if self.held.saturating_add(layout.size()) > self.bound {
-                    return null_mut();
-                }
-                let base = if zeroed { alloc::alloc_zeroed(layout) } else { alloc::alloc(layout) };
-                if base.is_null() {
-                    return null_mut();
-                }
-                self.held += layout.size();
-                self.link(base as *mut Link);
-                let head = base.add(LINK) as *mut Head;
-                head.write(Head { room: n | MINE, asked: n });
-                return base.add(LINK + HEAD);
+                return self.take_own(n, zeroed);
             }
             let (class, room) = class_of(n);
             let mut p = self.small.free[class];
             if !p.is_null() {
                 self.small.free[class] = *(p as *mut *mut u8);
+                self.free = self.free.saturating_sub(HEAD + room);
             } else {
                 let need = HEAD + room;
                 if (self.small.end as usize - self.small.at as usize) < need && !self.grow() {
-                    return null_mut();
+                    // As many chunks as the bound lets be, much of them perhaps on the lists of other sizes.
+                    return self.take_own(n, zeroed);
                 }
                 (*(self.small.at as *mut Head)).room = room;
                 p = self.small.at.add(HEAD);
@@ -224,6 +202,25 @@ impl Heap {
                 ptr::write_bytes(p, 0, n);
             }
             p
+        }
+    }
+
+    /// A block of `n` bytes (a multiple of 16) that is an allocation of its own, while what is in use is within
+    /// the bound.
+    unsafe fn take_own(&mut self, n: usize, zeroed: bool) -> *mut u8 {
+        let Some(layout) = large_layout(n) else { return null_mut() };
+        if self.in_use().saturating_add(layout.size()) > self.bound {
+            return null_mut();
+        }
+        unsafe {
+            let base = if zeroed { alloc::alloc_zeroed(layout) } else { alloc::alloc(layout) };
+            if base.is_null() {
+                return null_mut();
+            }
+            self.held += layout.size();
+            self.link(base as *mut Link);
+            (base.add(LINK) as *mut Head).write(Head { room: n | MINE, asked: n });
+            base.add(LINK + HEAD)
         }
     }
 
@@ -290,12 +287,12 @@ impl Heap {
                 self.unlink(link);
                 let layout = large_layout(room).unwrap();
                 self.held -= layout.size();
-                self.gave += layout.size();
                 alloc::dealloc(link as *mut u8, layout);
             } else {
                 let class = class_of(room).0;
                 *(p as *mut *mut u8) = self.small.free[class];
                 self.small.free[class] = p;
+                self.free += HEAD + room;
             }
         }
     }
@@ -309,7 +306,7 @@ impl Heap {
             if own && self.own(n) {
                 // Stays a block of its own: the system moves it, or lets it grow where it is.
                 let (Some(old), Some(new)) = (large_layout(room), large_layout(n)) else { return null_mut() };
-                if (self.held - old.size()).saturating_add(new.size()) > self.bound {
+                if self.in_use().saturating_sub(old.size()).saturating_add(new.size()) > self.bound {
                     return null_mut();
                 }
                 let link = p.sub(HEAD + LINK) as *mut Link;
@@ -375,7 +372,7 @@ impl Heap {
             return false;
         }
         let image = self.bytes().into_iter().map(|(_, bytes)| bytes.into_boxed_slice()).collect();
-        self.kept = Some(Kept { small: self.small, image });
+        self.kept = Some(Kept { small: self.small, free: self.free, image });
         true
     }
 
@@ -384,17 +381,15 @@ impl Heap {
     /// calls it holds nothing of the engine's that was made since: no value, no context in use.
     pub fn restore(&mut self) {
         let Some(kept) = &self.kept else { return };
-        let mut gave = std::mem::take(&mut self.gave);
         unsafe {
             while !self.large.is_null() {
                 let link = self.large;
                 self.large = (*link).next;
                 let room = (*(link.add(1) as *mut Head)).room & !MINE;
                 alloc::dealloc(link as *mut u8, large_layout(room).unwrap());
-                gave += room;
             }
             // What the run before left and this one did not need.
-            gave += free_spares(self.spares, &mut self.spare);
+            free_spares(self.spares, &mut self.spare);
             for c in self.chunks.drain(kept.image.len()..) {
                 let base = c.base;
                 // One more kept by all heaps, if they may.
@@ -409,7 +404,6 @@ impl Heap {
                     self.spare.push(base);
                 } else {
                     alloc::dealloc(base, chunk_layout());
-                    gave += CHUNK;
                 }
             }
             for (c, image) in self.chunks.iter_mut().zip(&kept.image) {
@@ -421,8 +415,8 @@ impl Heap {
             }
         }
         self.small = kept.small;
+        self.free = kept.free;
         self.held = self.chunks.len() * CHUNK;
-        given(gave);
     }
 }
 
@@ -438,7 +432,7 @@ impl Drop for Heap {
             for base in self.chunks.drain(..).map(|c| c.base) {
                 alloc::dealloc(base, chunk_layout());
             }
-            given(self.gave + free_spares(self.spares, &mut self.spare));
+            free_spares(self.spares, &mut self.spare);
         }
     }
 }
@@ -510,7 +504,7 @@ mod tests {
     #[test]
     fn blocks_keep_what_is_written_through_every_take_give_and_change_of_size() {
         takes_gives_and_changes(false);
-        // Kept, blocks over `OWN` are allocations of their own: between the two kinds too.
+        // And kept, as a run has it.
         takes_gives_and_changes(true);
     }
 
@@ -571,29 +565,30 @@ mod tests {
     }
 
     #[test]
-    fn once_kept_blocks_that_change_size_as_a_run_goes_do_not_run_it_out_of_room() {
-        let heap = Heap::shared();
-        let mut arena = Arena(heap.clone());
-        let h = || unsafe { &mut *heap.get() };
-        fill(arena.alloc(64), 64, 1);
-        assert!(h().keep());
-        let held = h().held();
-        h().bound(held + 8 * CHUNK);
-        // As in `it_takes_no_more_than_its_bound_whatever_was_given_back`, which a heap not kept refuses: each lot
-        // given back is of use to the next, whatever its size.
-        for size in (300..LARGE).step_by(4096) {
-            let lot: Vec<*mut u8> = (0..2 * CHUNK / size).map(|_| arena.alloc(size)).collect();
-            assert!(lot.iter().all(|p| !p.is_null()), "{size} refused, with {} held", h().held());
-            lot.into_iter().for_each(|p| unsafe { arena.dealloc(p) });
-            assert_eq!(h().held(), held, "{size}: what was given back is not held");
+    fn blocks_that_change_size_as_a_run_goes_do_not_run_it_out_of_room() {
+        for kept in [false, true] {
+            let heap = Heap::shared();
+            let mut arena = Arena(heap.clone());
+            let h = || unsafe { &mut *heap.get() };
+            if kept {
+                fill(arena.alloc(64), 64, 1);
+                assert!(h().keep());
+            }
+            let held = h().held();
+            h().bound(held + 8 * CHUNK);
+            // Each lot given back before the next is taken: nothing on the lists is of use to the next size, and
+            // never more than two chunks' worth is in use.
+            for size in (300..LARGE).step_by(4096) {
+                let lot: Vec<*mut u8> = (0..2 * CHUNK / size).map(|_| arena.alloc(size)).collect();
+                assert!(lot.iter().all(|p| !p.is_null()), "kept {kept}: {size} refused, with {} held", h().held());
+                lot.into_iter().for_each(|p| unsafe { arena.dealloc(p) });
+                assert!(h().held() <= held + 8 * CHUNK && h().large.is_null(), "kept {kept}: {size}, the blocks of their own went back");
+            }
+            if kept {
+                h().restore();
+                assert!(h().large.is_null() && h().held() == held);
+            }
         }
-        // Small ones are still cut from the chunks, and all of it goes back with the run.
-        let small: Vec<*mut u8> = (0..1000).map(|_| arena.alloc(OWN)).collect();
-        assert!(h().large.is_null() && small.iter().all(|p| h().holds(*p as usize)));
-        let own = arena.alloc(OWN + 1);
-        assert!(!h().large.is_null() && !h().holds(own as usize));
-        h().restore();
-        assert!(h().large.is_null() && h().held() == held);
     }
 
     #[test]
@@ -633,7 +628,7 @@ mod tests {
         fill(arena.alloc(64), 64, 1);
         assert!(h().keep());
         let (held, asked) = (h().held(), h().asked);
-        // Five chunks' worth and a little, of blocks cut from chunks (not over `OWN`): the same again asks the
+        // Five chunks' worth and a little, of blocks cut from chunks: the same again asks the
         // system for nothing.
         let run = |arena: &mut Arena| (0..5 * CHUNK / 256 + 9).map(|_| arena.alloc(240)).collect::<Vec<_>>();
         let first = run(&mut arena);
@@ -715,33 +710,38 @@ mod tests {
     }
 
     #[test]
-    fn it_takes_no_more_than_its_bound_whatever_was_given_back() {
+    fn what_it_has_in_use_is_within_its_bound_and_what_it_holds_within_twice_that() {
         let heap = Heap::shared();
         let mut arena = Arena(heap.clone());
         let h = || unsafe { &mut *heap.get() };
         h().bound(8 * CHUNK);
-        // Blocks of one size after another, each lot given back before the next is taken: nothing given back is
-        // of use to the next size, and the bound is met with little in use.
-        let mut refused = false;
-        'sizes: for size in (1040..LARGE).step_by(4096) {
-            let mut lot = Vec::new();
-            for _ in 0..(2 * CHUNK / size) {
-                let p = arena.alloc(size);
-                if p.is_null() {
-                    refused = true;
-                    break 'sizes;
-                }
-                lot.push(p);
-            }
+        // Blocks of one size after another, each lot given back before the next is taken: past the chunks the
+        // bound lets be, blocks of their own.
+        for size in (1040..LARGE).step_by(4096) {
+            let lot: Vec<*mut u8> = (0..2 * CHUNK / size).map(|_| arena.alloc(size)).collect();
+            assert!(lot.iter().all(|p| !p.is_null()), "{size} refused, with {} held", h().held());
+            assert!(h().held() <= 2 * 8 * CHUNK, "held {}", h().held());
             lot.into_iter().for_each(|p| unsafe { arena.dealloc(p) });
         }
-        assert!(refused && h().held() <= 8 * CHUNK, "held {}", h().held());
+        // Blocks kept in use: refused once they are as much as the bound.
+        let mut lot = Vec::new();
+        loop {
+            let p = arena.alloc(5000);
+            if p.is_null() {
+                break;
+            }
+            lot.push(p);
+            assert!(lot.len() * 5000 <= 8 * CHUNK, "{} in use", lot.len());
+        }
+        assert!(lot.len() * 5000 > 6 * CHUNK, "refused with only {} in use", lot.len());
+        assert!(h().in_use() <= 8 * CHUNK && h().held() <= 2 * 8 * CHUNK, "in use {}, held {}", h().in_use(), h().held());
+        lot.into_iter().for_each(|p| unsafe { arena.dealloc(p) });
         // A large block over the bound is refused too, and one that would grow past it stays as it is.
         assert!(arena.alloc(9 * CHUNK).is_null());
         h().bound(usize::MAX);
         let p = arena.alloc(2 * LARGE);
         fill(p, 2 * LARGE, 7);
-        h().bound(h().held() + LARGE);
+        h().bound(h().in_use() + LARGE);
         assert!(unsafe { arena.realloc(p, 4 * LARGE) }.is_null());
         assert!(all(p, 2 * LARGE, 7));
         assert!(arena.calloc(usize::MAX, 2).is_null() && arena.alloc(usize::MAX - 4).is_null());
