@@ -598,9 +598,9 @@ pub enum Unkept {
     /// A write there that a quick pass handed on failed, or the log there had a line the batch did not write
     /// (`There::again`): its runs are run again, a run at a time, each with its own look there.
     Again(String),
-    /// Kept there, or perhaps (its commit got no answer that asking after it found out), and not here: its runs are
-    /// told it is not known whether they were kept and not to do them again; what of it is there, the next
-    /// catch-up copies in.
+    /// Kept there, or perhaps (its commit got no answer that asking after it found out), and not here: its runs whose
+    /// records went there are told it is not known whether they were kept and not to do them again, the others that
+    /// they were not kept (`calls`); what of it is there, the next catch-up copies in.
     Unknown(String),
 }
 
@@ -1243,25 +1243,28 @@ pub struct Pushed<'a> {
 }
 
 impl Pushed<'_> {
-    /// The run is kept here: its savepoint there is let go into the batch's transaction.
-    pub fn keep(mut self) {
+    /// The run is kept here: its savepoint there is let go into the batch's transaction. Whether it wrote records
+    /// there, now the batch's.
+    pub fn keep(mut self) -> bool {
         self.kept = true;
-        if let Some(t) = self.sys.there().as_mut() {
-            let mut run = std::mem::take(&mut t.run);
-            if let Some(pass) = t.pending.take() {
-                t.hand_on(pass, self.sys.joining());
-                t.sent.append(&mut run);
-                return;
-            }
-            if !std::mem::take(&mut t.savepoint) {
-                return;
-            }
-            let Some(app) = t.app.as_mut() else { return };
-            match app.batch("RELEASE SAVEPOINT hc_run") {
-                Ok(()) => t.sent.append(&mut run),
-                Err(e) => drop(t.broken.get_or_insert(format!("系统自己的数据库里没能留下一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", said(e).trim_end_matches('。')))),
-            }
+        let mut there = self.sys.there();
+        let Some(t) = there.as_mut() else { return false };
+        let mut run = std::mem::take(&mut t.run);
+        let wrote = !run.is_empty();
+        if let Some(pass) = t.pending.take() {
+            t.hand_on(pass, self.sys.joining());
+            t.sent.append(&mut run);
+            return wrote;
         }
+        if !std::mem::take(&mut t.savepoint) {
+            return wrote;
+        }
+        let Some(app) = t.app.as_mut() else { return wrote };
+        match app.batch("RELEASE SAVEPOINT hc_run") {
+            Ok(()) => t.sent.append(&mut run),
+            Err(e) => drop(t.broken.get_or_insert(format!("系统自己的数据库里没能留下一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", said(e).trim_end_matches('。')))),
+        }
+        wrote
     }
 }
 

@@ -238,9 +238,11 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             // A run that kept something in its own database committed its batch itself, after that: what it kept
             // there stays, and the log says so; the visitor is told it failed, as before batches.
             (Ran::Answered(_, run), end) => {
+                // Not known only for a run whose records went there: one that wrote nothing there was undone here with
+                // its batch, and nothing of it can come back.
                 let (cause, unknown) = match &end {
                     End::Lost(e) => (format!("（{e}）"), false),
-                    End::Unknown(e) => (format!("（{e}）"), true),
+                    End::Unknown(e) => (format!("（{e}）"), run.as_ref().is_some_and(|r| r.1.there)),
                     _ => (String::new(), false),
                 };
                 let kept_own = run.as_ref().is_some_and(|r| r.1.kept_own);

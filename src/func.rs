@@ -680,6 +680,10 @@ pub struct Outcome {
     pub logged: bool,
     /// What it kept in its own database is committed: its batch is committed at once, after it (`Joined::finish`).
     pub kept_own: bool,
+    /// Its records went into its batch's transaction in its own database (`owncoll::moved::Pushed::keep`): a batch
+    /// whose commit there is not known is not known for it; for a run of the batch that wrote nothing there, it is
+    /// not kept (its writes here were undone with the batch) and may be done again.
+    pub there: bool,
     /// It did what a run in a batch may not (`ALONE`): it joins none until a run of it does not.
     pub alone: bool,
     /// What it signalled, in a batch: handed to the batch as the run ends (`Joined::finish`), and sent when it is
@@ -2388,7 +2392,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             Err(e) => out.fail(db(e)),
             Ok(()) => {
                 if let Some(pushed) = pushed {
-                    pushed.keep();
+                    out.there = pushed.keep();
                 }
                 (out.logged, out.kept_own) = (log_here, own_kept);
                 // In a batch they wait for its commit (`Joined::finish`).

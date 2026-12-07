@@ -2186,6 +2186,59 @@ fn a_run_whose_commit_there_got_no_answer_is_told_it_is_not_known_not_to_try_aga
     }
 }
 
+/// After review: when a batch's commit there is not known, only a run whose records went there is told it is not
+/// known. A run of the same batch that wrote nothing there (a notice) was undone here with the batch, nothing of it
+/// can come back, and it is told it was not kept, to try again. Before, every run of the batch was told not to.
+#[test]
+fn in_a_batch_not_known_there_a_run_that_wrote_nothing_there_is_told_to_try_again() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let m = Moved::empty(kind, &url, "runmixed");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 5000}}"#, "note": "t"}));
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/slow.js", "content": "export default function (req) { const end = Date.now() + 600; while (Date.now() < end) {} return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/tell.js", "content": "export default function () { notify('有新留言'); return { ok: true } }", "note": "t"}));
+        publish_all(&app);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        // Each run once first (the engines made ready), then both known to write and to be quick.
+        for f in ["/_fn/slow?n=first", "/_fn/tell"] {
+            assert_eq!(runtime.block_on(ask(&app, f)).0.as_u16(), 200, "{kind:?}: {f}");
+        }
+        for f in ["/_fn/slow", "/_fn/tell"] {
+            app.site().fn_writes.lock().unwrap().insert(f.to_string());
+            app.site().fn_quick.lock().unwrap().insert(f.to_string());
+        }
+        // The notice waits behind the slow run and joins its batch, which takes runs for 10 s here. A reader's look
+        // there (once in `FRESH`) starts a catch-up that ends an open batch: one is made now, and its catch-up let
+        // end, so that the two runs come before the next.
+        sys.batch_budget_for_test(std::time::Duration::from_secs(10));
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        drop(app.site().read());
+        while sys.catching_up() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        moved::lose_next_answer_for_test(false);
+        let (slow, tell) = runtime.block_on(async {
+            let a = app.clone();
+            let slow = tokio::spawn(async move { ask(&a, "/_fn/slow?n=both").await });
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let tell = ask(&app, "/_fn/tell").await;
+            (slow.await.unwrap(), tell)
+        });
+        let (slow_said, tell_said) = (slow.1.to_string(), tell.1.to_string());
+        assert!(slow.0.as_u16() == 500 && slow_said.contains("不要马上再提交"), "{kind:?}: {slow:?}");
+        assert!(tell.0.as_u16() == 500 && tell_said.contains("再试") && !tell_said.contains("不要马上再提交"), "{kind:?}: {tell:?}");
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The silence after which a connection is given up, as `after` until dropped.
 struct Silent;
 
