@@ -810,7 +810,7 @@ fn pages(db: &mut dyn Driver, kind: Kind, def: &CollectionDef, take: &mut dyn Fn
 
 /// `move-content --back` from a server: what the tables there have is copied into data.db, and data.db is what is
 /// live again; then the collection tables, `_collections` and the bookkeeping leave the database there. How many live
-/// records data.db has.
+/// records data.db has. Refused when `_hc_place` there does not hold this data.db's name.
 ///
 /// Every writer of the collection tables there is held off first (`lock`), waiting for one already writing to
 /// commit, and until the end: every row there is copied (a full read, not the log alone, so a change no trigger saw,
@@ -824,6 +824,14 @@ pub fn move_back(data: &Connection, db: &mut dyn Driver) -> Result<i64, String> 
     let tx = data.savepoint("hc_own_back").map_err(super::db)?;
     if !super::is_moved(data)? {
         return Err("系统的内容本来就在 harness 这里。".into());
+    }
+    // This data.db's content, not another's that the address names (`leftovers`).
+    let token = match present(db, kind, &["_hc_place"])?.is_empty() {
+        true => None,
+        false => super::few(db, "SELECT token FROM _hc_place", &[])?.first().and_then(|r| r["token"].as_str().map(String::from)),
+    };
+    if token.is_none() || token != super::setting(data, PLACE)? {
+        return Err("系统自己的数据库里的内容不是这份数据搬进去的（另一个 harness 的，或者地址指错了数据库）：没有搬回，什么都没有动。".into());
     }
     // Read before anything is locked: Postgres fixes what a transaction sees at its first read.
     let defs = defs_there(db)?;

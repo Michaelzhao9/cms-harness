@@ -901,6 +901,13 @@ fn a_move_to_a_server_that_stopped_is_taken_away_and_one_changed_since_or_not_it
         assert!(e.contains("之后又被改过"), "{kind:?}: {e}");
         assert_eq!(int(&rows(&mut *o, "SELECT count(*) AS n FROM gear WHERE stars = 9")[0]["n"]), 1, "{kind:?}");
 
+        // As a move back that stopped before the tables went left it: the log as data.db noted it.
+        let log = rows(&mut *m.h, "SELECT count(*) AS c, coalesce(sum(n), 0) AS s FROM _hc_changes");
+        data.execute("INSERT INTO site_settings(key, value) VALUES ('own_left', ?1)", [format!("{}:{}", int(&log[0]["c"]), int(&log[0]["s"]))]).unwrap();
+        moved(&data, &mut m);
+        assert_eq!(setting(&data, "own_left"), None, "{kind:?}");
+        m.grant("gear");
+
         // Another data.db's, whatever its log says.
         exec(&mut *m.h, kind, "DELETE FROM _hc_changes");
         let other_dir = scratch::dir();
@@ -923,6 +930,43 @@ fn a_move_to_a_server_that_stopped_is_taken_away_and_one_changed_since_or_not_it
     }
 }
 
+/// 5b: a move to a server that fails leaves nothing there (Postgres: its one transaction undone; MySQL, which kept its
+/// table changes: taken away at once) and data.db as it was: two live records with one unique title, which the
+/// unique index there refuses. Put right, it moves. A move back to a database whose content is not this data.db's
+/// (`_hc_place` holds another's name: another harness's, or an address that names the wrong database) is refused,
+/// nothing copied in and nothing taken away there.
+#[test]
+fn a_failed_move_to_a_server_leaves_nothing_and_a_move_back_from_another_data_dbs_content_is_refused() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let dir = scratch::dir();
+        let data = gear_site(&dir);
+        let mut m = Moved::empty(kind, &url, "failed");
+        let three = "json_extract(published, '$.title') = '三'";
+        data.execute(&format!("UPDATE records SET published = json_set(published, '$.title', '二') WHERE {three}"), []).unwrap();
+        let e = server::move_in(&data, &mut *m.h, "site").unwrap_err();
+        assert!(e.contains("gear"), "{kind:?}: {e}");
+        assert_eq!(m.objects(), 0, "{kind:?}: left there");
+        assert_eq!(setting(&data, "content_home"), None, "{kind:?}");
+        data.execute("UPDATE records SET published = json_set(published, '$.title', '三') WHERE id = (SELECT max(id) FROM records WHERE collection = 'gear')", []).unwrap();
+        assert_eq!(server::move_in(&data, &mut *m.h, "site").unwrap_or_else(|e| panic!("{kind:?}: {e}")), (1, 3), "{kind:?}");
+
+        let (objects, before) = (m.objects(), gear(&data));
+        let ours = setting(&data, "own_place").unwrap();
+        data.execute("UPDATE site_settings SET value = 'another' WHERE key = 'own_place'", []).unwrap();
+        let e = server::move_back(&data, &mut *m.h).unwrap_err();
+        assert!(e.contains("不是这份数据"), "{kind:?}: {e}");
+        assert_eq!((m.objects(), gear(&data)), (objects, before), "{kind:?}");
+        assert_eq!(setting(&data, "content_home").as_deref(), Some("site"), "{kind:?}");
+        data.execute("UPDATE site_settings SET value = ?1 WHERE key = 'own_place'", [ours]).unwrap();
+        server::move_back(&data, &mut *m.h).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(m.objects(), 0, "{kind:?}");
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// 5b: the move back waits for another program's write there that is not committed yet, and takes it: it holds every
 /// writer of the collection tables off before it reads (Postgres: `LOCK TABLE` before the transaction's first read;
 /// MySQL: `LOCK TABLES`). Certain: the test sees the move back wait in the server's own lists, then commits.
@@ -942,8 +986,8 @@ fn a_move_back_from_a_server_waits_for_another_programs_open_write_and_takes_it(
         let (mut h, home) = (m.harness(), dir.clone());
         let back = std::thread::spawn(move || server::move_back(&data_db(&home), &mut *h));
         let waiting = match kind {
-            Kind::Postgres => "SELECT count(*) AS n FROM pg_locks WHERE NOT granted",
-            _ => "SELECT count(*) AS n FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock'",
+            Kind::Postgres => "SELECT count(*) AS n FROM pg_locks l JOIN pg_database d ON d.oid = l.database WHERE NOT l.granted AND d.datname = 'hc_waitback'",
+            _ => "SELECT count(*) AS n FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND DB = 'hc_waitback'",
         };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while int(&rows(&mut *m.admin, waiting)[0]["n"]) == 0 {
