@@ -94,6 +94,39 @@ async fn the_review_page_tries_a_migration_on_a_held_table_no_longer_than_its_li
     }
 }
 
+/// F6. A migration that could not be tried is not one that takes nothing. MySQL tries none; on Postgres one whose
+/// table another session holds is not tried in the try's time. What a publish agreed to beforehand asks after
+/// (`changes::would_lose`) says so, and that a server's data is not copied aside: a person is asked each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_could_not_be_tried_is_a_persons_to_agree_to() {
+    let would_lose = |app: &cms_harness::Shared| {
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let sys = a.site();
+            let conn = sys.conn();
+            cms_harness::changes::would_lose(&conn, &["file:_server/migrations/002-c.sql".to_string()])
+        })
+    };
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        draft_change(&app);
+        let mut holder = (kind.name == "Postgres").then(|| hold(&kind));
+        let lost = would_lose(&app).await.unwrap();
+        if let Some(h) = holder.as_mut() {
+            h.rollback();
+        }
+        assert_eq!(lost.len(), 2, "{}: {lost:?}", kind.name);
+        assert!(lost[0].contains("做之前看不出它会改掉什么"), "{}: {lost:?}", kind.name);
+        assert!(lost[1].contains("harness 不备份它"), "{}: {lost:?}", kind.name);
+        assert!(!changed(&kind), "{}: nothing was changed by the look", kind.name);
+        // Tried, and it only adds a column: nothing to ask a person about.
+        if kind.name == "Postgres" {
+            assert_eq!(would_lose(&app).await.unwrap(), Vec::<String>::new(), "{}", kind.name);
+        }
+    }
+}
+
 /// E8. A publish waits for its migrations, and the counts and the record around them, `MIGRATING` at most: with
 /// another session holding the table, it is stopped then, said so, and nothing goes live. Once the other session
 /// lets go, the same publish keeps it.
@@ -135,12 +168,27 @@ async fn migrations_found_undone_at_first_use_wait_for_a_held_table_a_minute_at_
         owndb::connect(&kind.url, "site").unwrap().batch("ALTER TABLE t DROP COLUMN c; DELETE FROM _hc_migrations WHERE name = '002-c.sql'").unwrap();
         let mut holder = hold(&kind);
         let started = Instant::now();
-        let run = tokio::time::timeout(MIGRATING + Duration::from_secs(30), get(&app, "/api/n", None)).await;
+        // Three runs at once (F7): the two that wait behind the first are past their own limit when it ends, and do
+        // not each try the migration for a minute of their own, one after another.
+        let runs: Vec<_> = (0..3).map(|_| tokio::spawn({
+            let app = app.clone();
+            async move { get(&app, "/api/n", None).await }
+        })).collect();
+        let all = tokio::time::timeout(MIGRATING + Duration::from_secs(30), async {
+            let mut out = vec![];
+            for run in runs {
+                out.push(run.await.unwrap());
+            }
+            out
+        })
+        .await;
         let took = started.elapsed();
         holder.rollback();
-        let (status, _, body) = run.unwrap_or_else(|_| panic!("{}: the run still waited after {took:?}", kind.name));
-        println!("{}: run with an undone migration on a held table: {took:?}: {status} {body}", kind.name);
-        assert_ne!(status.as_u16(), 200, "{}: {body}", kind.name);
+        let all = all.unwrap_or_else(|_| panic!("{}: the runs still waited after {took:?}", kind.name));
+        for (status, _, body) in all {
+            println!("{}: run with an undone migration on a held table: {took:?}: {status} {body}", kind.name);
+            assert_ne!(status.as_u16(), 200, "{}: {body}", kind.name);
+        }
         assert!(took < MIGRATING + Duration::from_secs(15), "{}: {took:?}", kind.name);
         assert!(!changed(&kind), "{}", kind.name);
         // Asked again with nothing in the way, it is done.
@@ -303,6 +351,35 @@ fn what_cannot_be_read_of_an_address_is_said_without_it() {
     assert!(e.contains("sslrootcert") && !e.contains("zzroot") && !e.contains("nowhere"), "{e}");
 }
 
+/// E14. MySQL: a lost commit asked after with its row held ends the connection its ticket names only on the server
+/// run the ticket was given in. After a restart that number is another session's (and nothing of the transaction
+/// is open): it is left alone, and the answer is "not known" until the row is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asking_after_a_lost_commit_on_mysql_ends_no_session_of_another_server_run() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let mut held = owndb::connect(&kind.url, "site").unwrap();
+        held.begin(Begin::Write).unwrap();
+        held.run("INSERT INTO t VALUES (14)", &[], Want::Run).unwrap();
+        let ticket = held.ticket(&format!("{}.e14", app.harness_id), None).unwrap();
+        let (who, id) = ticket.split_once(':').unwrap();
+        let (conn, since) = who.split_once('@').expect("a ticket says which run of the server gave it");
+        let mut asker = owndb::connect(&kind.url, "site").unwrap();
+        // The ticket as a run of the server an hour older would have given it.
+        let older = format!("{conn}@{}:{id}", since.parse::<i64>().unwrap() - 3600);
+        assert_eq!(asker.committed(&older), None, "held: not known");
+        assert!(held.run("SELECT 1 AS one", &[], Want::One).is_ok(), "the session that has the number now was ended");
+        // As it was given: that session is ended, its transaction with it.
+        let started = Instant::now();
+        while asker.committed(&ticket) != Some(false) {
+            assert!(started.elapsed() < Duration::from_secs(60), "never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(held.commit().is_err());
+    }
+}
+
 /// E17. MySQL names the database user and the harness's host in a refusal for want of rights (`'user'@'host'`),
 /// which goes to the function log: said without them.
 #[test]
@@ -313,16 +390,17 @@ fn a_refusal_for_want_of_rights_names_no_user() {
     root.batch(kind.reset).unwrap();
     root.batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
     root.batch("DROP USER IF EXISTS 'hczzuser'@'%'").unwrap();
-    root.batch("CREATE USER 'hczzuser'@'%' IDENTIFIED BY 'hc-test-only'").unwrap();
-    // On the database the address names (through ODBC too: `UID=root`).
+    // With the password the address has for root: the limited user connects, and it is its statement that is refused
+    // (a refused connection would be said without the user too, and nothing of a statement tested).
+    let pw = kind.url.split_once("root:").and_then(|(_, rest)| rest.split_once('@')).map(|(pw, _)| pw.replace('\'', "''")).expect("an address of the form mysql://root:password@host");
+    root.batch(&format!("CREATE USER 'hczzuser'@'%' IDENTIFIED BY '{pw}'")).unwrap();
     root.batch("GRANT SELECT ON t TO 'hczzuser'@'%'").unwrap();
-    let url = kind.url.replacen("root:", "hczzuser:", 1).replacen("UID=root;", "UID=hczzuser;", 1);
-    let said = match owndb::connect(&url, "site") {
-        Err(e) => e,
-        Ok(mut limited) => limited.run("INSERT INTO t VALUES (1)", &[], Want::Run).err().map(|e| e.said).unwrap_or_default(),
-    };
+    let limited = owndb::connect(&kind.url.replacen("root:", "hczzuser:", 1), "site");
+    let said = limited.map(|mut db| db.run("INSERT INTO t VALUES (1)", &[], Want::Run).err().map(|e| e.said).unwrap_or_default());
     root.batch("DROP USER 'hczzuser'@'%'").unwrap();
-    assert!(!said.is_empty() && !said.contains("hczzuser"), "{said}");
+    let said = said.unwrap_or_else(|e| panic!("the limited user did not connect: {e}"));
+    assert!(said.contains("没有权限") || said.contains("denied") || said.contains("权限"), "a refusal for want of rights: {said}");
+    assert!(!said.contains("hczzuser"), "{said}");
 }
 
 /// E17. SQLite's words for a file it cannot open name the file, which a `sqlite:` address names: said without it.

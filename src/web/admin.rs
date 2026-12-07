@@ -827,7 +827,8 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
         let discard = matches!(target, Target::File(_)) && entry.is_none() && actor.can(changes::own_scope(&target));
         items.push(json!({
             "target": name, "kind": p["kind"], "kind_label": kind_label(p["kind"].as_str().unwrap_or_default()),
-            "did": migration.map(|c| &c.did), "loses": migration.is_some_and(|c| !c.lost.is_empty()),
+            "did": migration.map(|c| &c.did), "loses": migration.is_some_and(|c| !c.lost.is_empty()), "untried": migration.is_some_and(|c| c.untried),
+            "aside": migration.map(|_| crate::appdata::aside(&app.sys.home, &app.sys.name)),
             "crumb": crumb, "pairs": pairs, "summary": summary, "actor": p["actor"], "note": p["note"], "can": can,
             "checked": can && checked.as_ref().is_none_or(|c| c.contains(name)), "need": missing_scopes(&actor, &target),
             "entry": entry, "href": super::chat::place(&target), "picture": picture, "discard": discard, "held_back": p["held_back"] == true,

@@ -687,8 +687,13 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 没有同意，什么都没做。	Not agreed: nothing was done.
 同意了，可是没有做成：	Agreed, but it could not be done: 
 正在做…	Doing it…
-这次发布会删掉数据，同意之前请看清楚。发布时会先把现在的数据备份一份。	This release deletes data: read what goes before you agree. Publishing first copies the data as it is now.
-这一步会删掉数据。发布时先把现在的数据备份一份，放在数据文件夹的 backups 里。	This step deletes data. Publishing first copies the data as it is now into backups in the data folder.
+这次发布里的迁移会删掉数据，或者没能先试、看不出会删什么。同意之前请看清楚。	A migration in this release deletes data, or could not be tried, so what it deletes cannot be seen. Read this before you agree.
+这一步会删掉数据。	This step deletes data. 
+这会儿没能先看迁移会改掉什么（{}）	What the migrations would change could not be looked at just now ({})
+{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么	{} cannot try a change to a table and undo it: it is done at publish, and what it changes cannot be seen before
+{} 秒里没有试完（表很大，或者有别的会话正占着要改的表），没有再等：发布时才做，最多等 {} 秒，做之前看不出它会改掉什么	Not tried within {} seconds (a big table, or another session holds the table to change), and not waited for: it is done at publish, waiting {} seconds at most, and what it changes cannot be seen before
+发布时先把现在的数据备份一份，放在数据文件夹的 backups 里	Publishing first copies the data as it is now into backups in the data folder
+这个数据库在服务器上，harness 不备份它：要留一份，同意之前自己先备份	This database is on a server and the harness does not back it up: to keep a copy, make one before you agree
 迁移 {} 在现在的数据上做不成：{}	Migration {} cannot be applied to the data as it is now: {}
 迁移 {} 做不成：里面有不许写的语句（连别的数据库、改设置，或者自己开始、结束事务，比如 COMMIT、ROLLBACK、BEGIN、SAVEPOINT）	Migration {} cannot be applied: it holds a statement that is not allowed (attaching another database, changing a setting, or beginning or ending a transaction itself, such as COMMIT, ROLLBACK, BEGIN, SAVEPOINT)
 迁移 {} 已经在这个系统的数据上做过了，现在的内容和当时不一样，再发布也不会重做一遍：把它改回原样（file:{} 用 discard_draft 放弃改动），新的改动写成下一个迁移，用一个新的文件名	Migration {} was already applied to this system's data and its text is no longer what was applied; publishing will not apply it again: put it back as it was (discard_draft on file:{}) and write the new change as the next migration, under a new file name
