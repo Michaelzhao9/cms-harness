@@ -3,7 +3,7 @@
 
 use crate::db::Connection;
 use crate::site::{blob_path, Blob, BlobHash};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -370,7 +370,8 @@ pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usi
     sweep_named(&named(conn)?, files, grace, &mut |_| {})
 }
 
-fn sweep_named(named: &HashSet<BlobHash>, files: &Path, grace: Duration, between: &mut dyn FnMut(&Path)) -> Result<usize, String> {
+fn sweep_named(named: &Connection, files: &Path, grace: Duration, between: &mut dyn FnMut(&Path)) -> Result<usize, String> {
+    let is_named = |hash: &BlobHash| named.query_row("SELECT EXISTS (SELECT 1 FROM named WHERE hash = ?1)", [hash.as_str()], |r| r.get::<_, bool>(0)).map_err(|e| format!("读取哪些内容有引用失败：{e}"));
     put_back(files, grace);
     for (_, p) in entries(&files.join(TMP)) {
         if older(&p, STALE) {
@@ -393,7 +394,7 @@ fn sweep_named(named: &HashSet<BlobHash>, files: &Path, grace: Duration, between
         }
         for (name, p) in entries(&dir) {
             let Some(hash) = BlobHash::parse(&name).filter(|h| h.as_str().starts_with(&folder)) else { continue };
-            if named.contains(&hash) || !older(&p, grace) {
+            if !older(&p, grace) || is_named(&hash)? {
                 continue;
             }
             between(&p);
@@ -438,24 +439,29 @@ pub(crate) struct Namer {
     pub current: bool,
 }
 
-/// Every row of `conn` that names bytes (`NAMERS`).
-pub(crate) fn namers(conn: &Connection) -> Result<Vec<Namer>, String> {
+/// Each row of `conn` that names bytes (`NAMERS`), to `each` as it is read, never all at once: until `each` says
+/// to stop.
+pub(crate) fn each_namer(conn: &Connection, each: &mut dyn FnMut(Namer) -> Result<bool, String>) -> Result<(), String> {
     let fail = |e: crate::db::Error| format!("读取站点文件的引用失败：{e}");
     let mut stmt = conn.prepare(NAMERS).map_err(fail)?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? == 1))).map_err(fail)?;
-    let mut out = vec![];
-    for row in rows {
-        let (path, json, current) = row.map_err(fail)?;
-        if let Ok(blob) = serde_json::from_str::<Blob>(&json) {
-            out.push(Namer { blob, path, current });
+    stmt.each([], fail, |r| {
+        let (path, json, current) = (r.get::<_, String>(0).map_err(fail)?, r.get::<_, String>(1).map_err(fail)?, r.get::<_, i64>(2).map_err(fail)? == 1);
+        match serde_json::from_str::<Blob>(&json) {
+            Ok(blob) => each(Namer { blob, path, current }),
+            Err(_) => Ok(true),
         }
-    }
-    Ok(out)
+    })
 }
 
-/// Every blob a row of `conn` names (`NAMERS`).
-pub(crate) fn named(conn: &Connection) -> Result<HashSet<BlobHash>, String> {
-    Ok(namers(conn)?.into_iter().map(|n| n.blob.blob).collect())
+/// Every blob a row of `conn` names (`NAMERS`), each once: a table `named(hash)` in a database of its own on the
+/// disk (SQLite's private temporary one, gone when it is closed), never all in memory.
+pub(crate) fn named(conn: &Connection) -> Result<Connection, String> {
+    let fail = |e: crate::db::Error| format!("记下哪些内容有引用失败：{e}");
+    let named = Connection::open("").and_then(|n| n.execute_batch("CREATE TABLE named(hash TEXT PRIMARY KEY) WITHOUT ROWID").map(|()| n)).map_err(fail)?;
+    named.execute_batch("BEGIN").map_err(fail)?;
+    each_namer(conn, &mut |n| named.execute("INSERT OR IGNORE INTO named(hash) VALUES (?1)", [n.blob.blob.as_str()]).map(|_| true).map_err(fail))?;
+    named.execute_batch("COMMIT").map_err(fail)?;
+    Ok(named)
 }
 
 /// The largest zip sent in one request: what the proxy in front lets through (the servers' nginx is set to

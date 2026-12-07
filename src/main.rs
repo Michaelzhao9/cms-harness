@@ -314,7 +314,7 @@ fn main() -> ExitCode {
                         println!("{} 个改动还没发布，没有拿出来：拿出来的是线上的样子。", t.pending);
                     }
                     if !t.site.skipped.is_empty() {
-                        println!("这些地址没有拿到页面或文件（括号里是状态码），README.md 里也写了：{}", t.site.skipped.join("、"));
+                        println!("这些地址没有拿到页面或文件（括号里是状态码），README.md 里也写了：{}", cms_harness::export::said(&t.site.skipped, t.site.skipped_all));
                     }
                     ExitCode::SUCCESS
                 }
@@ -359,10 +359,10 @@ fn main() -> ExitCode {
                 Ok(s) => {
                     println!("已导出到 {}：{} 个页面，{} 个文件，{} 个上传文件。", dir.display(), s.pages, s.files, s.uploads);
                     if !s.need_server.is_empty() {
-                        println!("这些页面有表单或登录，那部分还要靠服务器：{}", s.need_server.join("、"));
+                        println!("这些页面有表单或登录，那部分还要靠服务器：{}", cms_harness::export::said(&s.need_server, s.need_server_all));
                     }
                     if !s.skipped.is_empty() {
-                        println!("这些地址没有拿到页面或文件，没有导出（括号里是状态码）：{}", s.skipped.join("、"));
+                        println!("这些地址没有拿到页面或文件，没有导出（括号里是状态码）：{}", cms_harness::export::said(&s.skipped, s.skipped_all));
                     }
                     ExitCode::SUCCESS
                 }
@@ -504,43 +504,13 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
         }
     };
     runtime.block_on(async move {
-        // Scheduled publishes: checked every 20 seconds.
+        // Scheduled publishes and the other chores: every 20 seconds.
         let ticker = app.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+            let (mut tick, ticking) = (tokio::time::interval(std::time::Duration::from_secs(20)), std::sync::Arc::default());
             loop {
                 tick.tick().await;
-                let a = ticker.clone();
-                let ran = tokio::task::spawn_blocking(move || {
-                    // Every system, one after another.
-                    for sys in a.systems() {
-                        // Members' files no live record has held for a day go too.
-                        if let Err(e) = cms_harness::media::sweep(&sys) {
-                            eprintln!("系统“{}”清理会员文件出错：{e}", sys.name);
-                        }
-                        // Site files' bytes no row has named for a month, and uploads left unfinished for a day.
-                        if let Err(e) = cms_harness::blobs::sweep(&sys) {
-                            eprintln!("系统“{}”清理站点文件出错：{e}", sys.name);
-                        }
-                        // Changes older than a week are forgotten.
-                        if let Err(e) = cms_harness::feed::prune(&sys.conn()) {
-                            eprintln!("系统“{}”清理变化记录出错：{e}", sys.name);
-                        }
-                        sys.settle_when_due();
-                        // A look whether another program wrote in the system's own database (`System::read`), which
-                        // has data.db catch up in the background, for a site no one reads: its writes wait for that.
-                        drop(sys.read());
-                        // The system's writer first, then the ledger (`App::ledger`).
-                        let conn = sys.conn();
-                        if let Err(e) = cms_harness::schedule::run_due(&a.ledger().read(), &conn) {
-                            eprintln!("系统“{}”定时发布出错：{e}", sys.name);
-                        }
-                    }
-                })
-                .await;
-                if let Err(e) = ran {
-                    eprintln!("定时发布出错：{e}");
-                }
+                cms_harness::schedule::tick(&ticker, &ticking, std::time::Duration::from_secs(20)).await;
             }
         });
         // Notifications: what waits to be sent goes out every few seconds.

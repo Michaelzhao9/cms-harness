@@ -814,6 +814,9 @@ pub fn open_all(app: &App) -> Result<(), String> {
             Err(e) => eprintln!("系统“{name}”没有打开：{e}"),
         }
     }
+    // A move left two systems' own databases changed places: neither is read from or written to until it is put
+    // right (`moving::hold`), here too, where no start puts it right (a command, a second server).
+    moving::hold(app);
     Ok(())
 }
 
@@ -825,6 +828,12 @@ pub fn open_all(app: &App) -> Result<(), String> {
 /// (`asked`) or a second one is still to come (`again`).
 fn next_look(now: std::time::Instant, next: std::time::Duration, asked: Option<std::time::Instant>, again: Option<std::time::Instant>) -> std::time::Instant {
     [Some(now + next), asked, again.filter(|again| *again > now)].into_iter().flatten().min().unwrap_or(now + next)
+}
+
+/// What a stopped move holds (`moving::hold`) looked at again: after a restore put in another ledger, with its own
+/// marks, and the archive's files.
+pub(crate) fn hold_moves(app: &App) {
+    moving::hold(app);
 }
 
 pub fn starting(app: &App) {
@@ -912,7 +921,7 @@ pub fn create_with(app: &App, name: &str, title: &str, people: People) -> Result
 
 /// Deletes system `name` and everything in it, for good: its database, its uploads, its own data (`app.db`, in its
 /// folder), its line in the ledger. A backup of it, its own data included, is taken first (`backup::save_system`),
-/// and nothing is deleted when that fails. `site` stays.
+/// and nothing is deleted when that fails. `site` stays, and so does a system a move not put right yet names.
 pub fn delete(app: &App, name: &str) -> Result<Value, String> {
     if name == SITE {
         return Err("系统 site 不能删。".into());
@@ -921,6 +930,10 @@ pub fn delete(app: &App, name: &str) -> Result<Value, String> {
         let known: Vec<String> = app.systems().iter().map(|s| s.name.clone()).collect();
         return Err(format!("没有叫“{name}”的系统。现有的系统：{}。", known.join("、")));
     };
+    // A move not put right names it: its folder may hold the other system's own database, which would go with it.
+    if let Some(end) = moving::marked_with(app, name) {
+        return Err(format!("没有删“{name}”：端“{end}”的一次挪端停在了一半，还没理好，这个系统的文件夹里可能放着另一个系统自己的数据库（服务器日志里说了为什么）：先把那里说的问题解决，重启一次让它理好，再删。"));
+    }
     let saved = crate::backup::save_system(app, &system).map_err(|e| format!("没有删“{name}”：删之前要先备份它，这份备份没有写成（{e}）。"))?;
     take_out(app, name, system)?;
     Ok(json!({ "name": name, "deleted": true, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))

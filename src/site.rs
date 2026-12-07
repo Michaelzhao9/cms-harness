@@ -334,46 +334,100 @@ fn template_error(e: &minijinja::Error) -> String {
     format!("{at}{detail}。")
 }
 
-/// The live site's pages for `sitemap.xml`: every published `.html` file except the ones other files extend, include
-/// or import (layouts and fragments), names starting with `_`, `404.html` and the account pages. Each with the
-/// date of the release that last changed it. Built from the published state, so it is current after each publish
-/// (the site keeps it until then: `sitemap_deps`).
-pub fn sitemap(conn: &Connection, origin: &str) -> Result<String, String> {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-    let Some(langs) = crate::langs::load(conn, false) else {
-        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
-        for (url, lastmod) in public_paths(conn)? {
-            out.push_str(&format!("  <url><loc>{}{}</loc>", esc(origin), esc(&crate::routes::encode(&url))));
-            if let Some(d) = lastmod {
-                out.push_str(&format!("<lastmod>{d}</lastmod>"));
-            }
-            out.push_str("</url>\n");
-        }
-        out.push_str("</urlset>\n");
-        return Ok(out);
-    };
-    // Every language's version of every page, each listing its siblings (hreflang).
+/// How many addresses a sitemap file lists at most, as the protocol allows: past them `sitemap.xml` is an index of
+/// files (`sitemap_part`).
+pub const SITEMAP_MOST: usize = 50_000;
+
+const URLSET: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n";
+const URLSET_LANGS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n";
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The `<url>` lines of `groups` onto `out`: each page, in a site of more than one language each language's version
+/// of it, listing its siblings (hreflang).
+fn url_lines(out: &mut String, origin: &str, langs: Option<&crate::langs::Languages>, groups: &[LangGroup]) {
     let scheme = if origin.starts_with("https://") { "https" } else { "http" };
-    let groups = language_groups(conn, &langs)?;
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n");
-    for group in &groups {
-        let abs = |code: &str, path: &str| match langs.get(code).and_then(|l| l.domain.clone()) {
-            Some(d) => format!("{scheme}://{d}{}", crate::routes::encode(path)),
-            None => format!("{origin}{}", crate::routes::encode(path)),
-        };
+    let abs = |code: &str, path: &str| match langs.and_then(|l| l.get(code)).and_then(|l| l.domain.clone()) {
+        Some(d) => format!("{scheme}://{d}{}", crate::routes::encode(path)),
+        None => format!("{origin}{}", crate::routes::encode(path)),
+    };
+    for group in groups {
         for (code, path, lastmod) in group {
-            out.push_str(&format!("  <url><loc>{}</loc>", esc(&abs(code, path))));
+            out.push_str(&format!("  <url><loc>{}</loc>", xml_escape(&abs(code, path))));
             if let Some(d) = lastmod {
                 out.push_str(&format!("<lastmod>{d}</lastmod>"));
             }
-            for (c, p, _) in group {
-                out.push_str(&format!("<xhtml:link rel=\"alternate\" hreflang=\"{c}\" href=\"{}\"/>", esc(&abs(c, p))));
+            if langs.is_some() {
+                for (c, p, _) in group {
+                    out.push_str(&format!("<xhtml:link rel=\"alternate\" hreflang=\"{c}\" href=\"{}\"/>", xml_escape(&abs(c, p))));
+                }
             }
             out.push_str("</url>\n");
         }
     }
+}
+
+/// The live site's public pages for `sitemap.xml`: every published `.html` file except the ones other files extend,
+/// include or import (layouts and fragments), names starting with `_`, `404.html` and the account pages, each with
+/// the date of the release that last changed it; and the record pages (`Pages`). Built from the published state, so
+/// it is current after each publish (the site keeps it until then: `sitemap_deps`). One file of them all while they
+/// are `SITEMAP_MOST` addresses at most, as it always was; past that an index of files of a run of them each
+/// (`sitemap_part`), at the site's root (`/sitemap-1.xml`, …), as the protocol wants a sitemap's addresses to be
+/// below its own.
+pub fn sitemap(conn: &Connection, origin: &str) -> Result<String, String> {
+    let mut pages = Pages::new(conn, true)?;
+    let mut out = String::from(if pages.langs.is_some() { URLSET_LANGS } else { URLSET });
+    let mut listed = 0;
+    while let Some(groups) = pages.next(conn)? {
+        listed += groups.iter().map(Vec::len).sum::<usize>();
+        if listed > SITEMAP_MOST {
+            let parts = pages.units(conn)?.div_ceil(pages.per_file());
+            let mut index = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+            for k in 1..=parts {
+                index.push_str(&format!("  <sitemap><loc>{}/sitemap-{k}.xml</loc></sitemap>\n", xml_escape(origin)));
+            }
+            index.push_str("</sitemapindex>\n");
+            return Ok(index);
+        }
+        url_lines(&mut out, origin, pages.langs.as_ref(), &groups);
+    }
     out.push_str("</urlset>\n");
     Ok(out)
+}
+
+/// File `k` (from 1) of the sitemap's index (`sitemap`): the pages of its own run of `Pages::per_file` units, read
+/// from there. None when the sitemap is one file, or it has no file `k`.
+pub fn sitemap_part(conn: &Connection, origin: &str, k: usize) -> Result<Option<String>, String> {
+    let mut pages = Pages::new(conn, true)?;
+    let per = pages.per_file();
+    let units = pages.units(conn)?;
+    if k == 0 || (k - 1) * per >= units {
+        return Ok(None);
+    }
+    // Only a sitemap past `SITEMAP_MOST` addresses has files.
+    let mut listed = 0;
+    loop {
+        let Some(groups) = pages.next(conn)? else { return Ok(None) };
+        listed += groups.iter().map(Vec::len).sum::<usize>();
+        if listed > SITEMAP_MOST {
+            break;
+        }
+    }
+    let mut pages = Pages::new(conn, true)?.between(conn, (k - 1) * per, k * per)?;
+    let mut out = String::from(if pages.langs.is_some() { URLSET_LANGS } else { URLSET });
+    while let Some(groups) = pages.next(conn)? {
+        url_lines(&mut out, origin, pages.langs.as_ref(), &groups);
+    }
+    out.push_str("</urlset>\n");
+    Ok(Some(out))
+}
+
+/// The number of the sitemap file at `rel` (`sitemap-<k>.xml`, `k` from 1, written as a number is).
+pub fn sitemap_part_at(rel: &str) -> Option<usize> {
+    let k = rel.strip_prefix("sitemap-")?.strip_suffix(".xml")?;
+    k.bytes().all(|b| b.is_ascii_digit()).then(|| k.parse().ok()).flatten().filter(|_| !k.starts_with('0'))
 }
 
 /// What `sitemap` is made from, as the page cache names it (`cache`): every published page file (its address, its
@@ -386,102 +440,241 @@ pub fn sitemap_deps(conn: &Connection) -> Result<std::collections::BTreeSet<Stri
     Ok(files.into_iter().map(|path| format!("f:{path}")).chain(["records".to_string()]).collect())
 }
 
-/// One page in each of its languages: (language, path, last change).
+/// One page in each of its languages: (language, path, last change). In a site of one language (or listed as one,
+/// `Pages::new`) a page has one, its language "".
 pub type LangGroup = Vec<(String, String, Option<String>)>;
 
-/// Each public page in every language it exists in: (language, path as served under that language's own host or
-/// prefix, last change). Pages are grouped by the default language's version.
-pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Result<Vec<LangGroup>, String> {
-    let default = langs.default_code().unwrap_or_default().to_string();
-    let files = public_paths(conn)?;
-    let records = crate::routes::public_pages(conn);
-    let mut groups: Vec<LangGroup> = vec![];
-    // Page files: the same path under every language.
-    for (path, lastmod) in files.iter().filter(|(p, _)| !records.iter().any(|(r, _)| r == p)) {
-        let mut g = vec![(default.clone(), path.clone(), lastmod.clone())];
+/// How many records or files a piece of `Pages` reads at most.
+const PIECE: usize = 4096;
+
+/// Every public page of the live site, a piece at a time (`next`): its page files, then each public collection's
+/// record pages a piece of records at a time (`routes::public_pages_in`), so that neither is in memory whole. Each
+/// place a page may come from is a unit, counted in order whether or not it gives one: the built-in welcome, each
+/// published `.html` file by path, each live record of each public collection with record pages by id. A sitemap
+/// file is a run of them (`sitemap_part`). The sitemap, llms.txt and an export list these.
+pub struct Pages {
+    /// The site's languages, when its pages are listed in each (`new`).
+    pub langs: Option<crate::langs::Languages>,
+    /// What other files pull in (`pulled_in`): not pages.
+    used: std::collections::HashSet<String>,
+    ends: Vec<crate::ends::End>,
+    /// The public collections with record pages; `walked`, those whose pages are not all inside a surface only
+    /// members enter, which have units.
+    public: Vec<CollectionDef>,
+    walked: Vec<usize>,
+    at: At,
+    /// The units passed, and the one to stop before.
+    unit: usize,
+    end: usize,
+}
+
+enum At {
+    Welcome,
+    /// The page files after this path (from the first: `None`). By path, not by how many came before: a file
+    /// published or taken down between two pieces moves no other.
+    Files(Option<String>),
+    /// The records of `walked[.0]` after record `.1`.
+    Records(usize, i64),
+}
+
+impl Pages {
+    /// The live site's pages, from the first. `languages`: each page in each of the site's languages, where it has
+    /// more than one; else each page once, at its default language's address.
+    pub fn new(conn: &Connection, languages: bool) -> Result<Pages, String> {
+        let ends = crate::ends::load(conn, false);
+        let public: Vec<CollectionDef> = crate::routes::routable_public(conn).into_iter().map(|(d, _)| d).collect();
+        let walked = (0..public.len()).filter(|&i| !crate::ends::closed(&ends, crate::routes::pattern(&public[i]).trim_start_matches('/'))).collect();
+        let langs = if languages { crate::langs::load(conn, false) } else { None };
+        Ok(Pages { langs, used: pulled_in(conn, Mode::Live)?, ends, public, walked, at: At::Welcome, unit: 0, end: usize::MAX })
+    }
+
+    /// How many units a sitemap file holds: as many as keep it within `SITEMAP_MOST` addresses and as many links
+    /// between languages (`L` languages: each unit `L` addresses, each listing `L`).
+    pub fn per_file(&self) -> usize {
+        let l = self.langs.as_ref().map_or(1, |l| l.list.len().max(1));
+        (SITEMAP_MOST / (l * l)).max(1)
+    }
+
+    fn files(conn: &Connection) -> Result<usize, String> {
+        conn.query_row("SELECT count(*) FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html'", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
+            .map_err(|e| format!("读取站点文件失败：{e}"))
+    }
+
+    fn records(conn: &Connection, name: &str) -> Result<usize, String> {
+        conn.query_row("SELECT count(*) FROM records WHERE collection = ?1 AND published IS NOT NULL", [name], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
+            .map_err(|e| format!("读取记录失败：{e}"))
+    }
+
+    /// How many units there are.
+    pub fn units(&self, conn: &Connection) -> Result<usize, String> {
+        let mut n = 1 + Self::files(conn)?;
+        for &i in &self.walked {
+            n += Self::records(conn, &self.public[i].name)?;
+        }
+        Ok(n)
+    }
+
+    /// The pages of units `from` to before `to` only.
+    pub fn between(mut self, conn: &Connection, from: usize, to: usize) -> Result<Pages, String> {
+        (self.unit, self.end) = (from, to);
+        if from == 0 {
+            return Ok(self);
+        }
+        let mut rest = from - 1;
+        let files = Self::files(conn)?;
+        if rest < files {
+            let after = match rest {
+                0 => None,
+                _ => Some(
+                    conn.query_row("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path LIMIT 1 OFFSET ?1", [rest as i64 - 1], |r| r.get(0))
+                        .map_err(|e| format!("读取站点文件失败：{e}"))?,
+                ),
+            };
+            self.at = At::Files(after);
+            return Ok(self);
+        }
+        rest -= files;
+        for (w, &i) in self.walked.iter().enumerate() {
+            let name = &self.public[i].name;
+            let n = Self::records(conn, name)?;
+            if rest < n {
+                let after = match rest {
+                    0 => i64::MIN,
+                    _ => conn
+                        .query_row("SELECT id FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1 OFFSET ?2", crate::db::params![name, rest as i64 - 1], |r| r.get(0))
+                        .map_err(|e| format!("读取记录失败：{e}"))?,
+                };
+                self.at = At::Records(w, after);
+                return Ok(self);
+            }
+            rest -= n;
+        }
+        self.at = At::Records(self.walked.len(), i64::MIN);
+        Ok(self)
+    }
+
+    /// The next piece of pages: of at most `PIECE` units, and of records' text about 4 MB. A piece may have none
+    /// (its units gave no page). None after the last.
+    pub fn next(&mut self, conn: &Connection) -> Result<Option<Vec<LangGroup>>, String> {
+        loop {
+            if self.unit >= self.end {
+                return Ok(None);
+            }
+            let room = (self.end - self.unit).min(PIECE);
+            match self.at {
+                At::Welcome => {
+                    (self.unit, self.at) = (self.unit + 1, At::Files(None));
+                    // A site without its own home page still has the built-in welcome.
+                    let home = exists(conn, Mode::Live, "index.html") && !self.used.contains("index.html") && !crate::ends::closed(&self.ends, "");
+                    return Ok(Some(if home { vec![] } else { vec![self.group("/", None)] }));
+                }
+                At::Files(ref after) => {
+                    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
+                    let paths: Vec<String> = conn
+                        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' AND (?2 IS NULL OR path > ?2) ORDER BY path LIMIT ?1")
+                        .and_then(|mut s| s.query_map(crate::db::params![room as i64, after], |r| r.get(0))?.collect())
+                        .map_err(fail)?;
+                    if paths.is_empty() {
+                        self.at = At::Records(0, i64::MIN);
+                        continue;
+                    }
+                    (self.unit, self.at) = (self.unit + paths.len(), At::Files(paths.last().cloned()));
+                    let mut out = vec![];
+                    for path in &paths {
+                        let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path == "404.html" || path.rsplit('/').next() == Some(FALLBACK) || path.starts_with("account/");
+                        if hidden || self.used.contains(path) {
+                            continue;
+                        }
+                        let url = match path.strip_suffix("index.html") {
+                            Some(dir) => format!("/{dir}"),
+                            None => format!("/{}", path.trim_end_matches(".html")),
+                        };
+                        // Pages of a surface only members may enter are not public. In each language a record's page
+                        // is listed as the record's: a page file at the same address is not listed again.
+                        if crate::ends::closed(&self.ends, url.trim_start_matches('/')) || (self.langs.is_some() && crate::routes::is_record_page(conn, &self.public, &url)) {
+                            continue;
+                        }
+                        let lastmod: Option<String> = conn
+                            .query_row(
+                                "SELECT max(r.created_at) FROM versions v JOIN releases r ON r.id = v.release_id WHERE v.target = ?1",
+                                [format!("file:{path}")],
+                                |r| r.get(0),
+                            )
+                            .map_err(fail)?;
+                        out.push(self.group(&url, lastmod.map(|d| d.chars().take(10).collect())));
+                    }
+                    return Ok(Some(out));
+                }
+                At::Records(w, after) => {
+                    let Some(&i) = self.walked.get(w) else {
+                        self.end = self.unit;
+                        return Ok(None);
+                    };
+                    let def = &self.public[i];
+                    // Each language's address of each record, where it is in that language; with one, the default's.
+                    let currents: Vec<crate::langs::Current> = match &self.langs {
+                        Some(langs) => langs.list.iter().map(|l| crate::langs::Current::new(langs, &l.code, l.domain.is_some())).collect(),
+                        None => vec![],
+                    };
+                    let asked: Vec<Option<&crate::langs::Current>> = match currents.is_empty() {
+                        true => vec![None],
+                        false => currents.iter().map(Some).collect(),
+                    };
+                    let Some((last, pages)) = crate::routes::public_pages_in(conn, def, after, room, &asked)? else {
+                        self.at = At::Records(w + 1, i64::MIN);
+                        continue;
+                    };
+                    (self.unit, self.at) = (self.unit + pages.len(), At::Records(w, last));
+                    let mut out = vec![];
+                    for (urls, at) in pages {
+                        let g: LangGroup = urls
+                            .into_iter()
+                            .zip(&asked)
+                            .filter_map(|(url, cur)| {
+                                let url = url?;
+                                let prefix = cur.map_or("", |c| c.prefix.as_str());
+                                let open = !crate::ends::closed(&self.ends, url.strip_prefix(prefix).unwrap_or(&url).trim_start_matches('/'));
+                                open.then(|| (cur.map_or(String::new(), |c| c.code.clone()), url, at.clone()))
+                            })
+                            .collect();
+                        if !g.is_empty() {
+                            out.push(g);
+                        }
+                    }
+                    return Ok(Some(out));
+                }
+            }
+        }
+    }
+
+    /// A page file's address in each language: the same path under each one's prefix (or its own domain).
+    fn group(&self, path: &str, lastmod: Option<String>) -> LangGroup {
+        let Some(langs) = &self.langs else { return vec![(String::new(), path.to_string(), lastmod)] };
+        let mut g = vec![(langs.default_code().unwrap_or_default().to_string(), path.to_string(), lastmod.clone())];
         for l in langs.list.iter().skip(1) {
             let prefix = if l.domain.is_some() { String::new() } else { format!("/{}", l.code) };
             g.push((l.code.clone(), format!("{prefix}{path}"), lastmod.clone()));
         }
-        groups.push(g);
+        g
     }
-    // Record pages: each language's own address, where the record is in that language. Not the ones inside a surface
-    // only members may enter (`public_paths` leaves those out of the page files above).
-    let ends = crate::ends::load(conn, false);
-    for (def, _) in crate::routes::routable_public(conn) {
-        let rows: Vec<(i64, String, Option<String>)> = conn
-            .prepare("SELECT id, published, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id")
-            .and_then(|mut s| s.query_map([&def.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
-            .map_err(|e| format!("读取记录失败：{e}"))?;
-        let docs: Vec<Value> = rows.iter().map(|(_, doc, _)| serde_json::from_str(doc).unwrap_or(Value::Null)).collect();
-        let records: Vec<(i64, &Value)> = rows.iter().zip(&docs).map(|((id, _, _), doc)| (*id, doc)).collect();
-        // Each language's addresses of all the records, looked up together.
-        let mut by_lang = vec![];
-        for l in &langs.list {
-            let cur = crate::langs::Current::new(langs, &l.code, l.domain.is_some());
-            let urls = crate::routes::urls_for_in(conn, Mode::Live, &def, &records, Some(&cur));
-            let open = |p: &String| !crate::ends::closed(&ends, p.strip_prefix(&cur.prefix).unwrap_or(p).trim_start_matches('/'));
-            by_lang.push(urls.into_iter().map(|u| u.filter(open)).collect::<Vec<_>>());
-        }
-        for (i, (_, _, at)) in rows.iter().enumerate() {
-            let at = at.as_ref().map(|d| d.chars().take(10).collect::<String>());
-            let g: LangGroup = langs.list.iter().zip(&by_lang).filter_map(|(l, urls)| Some((l.code.clone(), urls[i].clone()?, at.clone()))).collect();
-            if !g.is_empty() {
-                groups.push(g);
-            }
-        }
-    }
-    Ok(groups)
 }
 
 /// `llms.txt`: the live site's public pages as a plain list an AI assistant can read in one request, in the form
-/// assistants look for (a title, then links). The same pages as the sitemap, and current for as long.
+/// assistants look for (a title, then links). The same pages as the sitemap, each once, and current for as long.
 pub fn llms(conn: &Connection, origin: &str, name: &str) -> Result<String, String> {
     let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = format!("# {}\n\n> {origin}\n\n## Pages\n\n", one_line(name));
-    for (url, lastmod) in public_paths(conn)? {
-        let shown = crate::routes::decode(&url).replace(['[', ']'], "");
-        out.push_str(&format!("- [{}]({origin}{}){}\n", one_line(&shown), crate::routes::encode(&url), lastmod.map_or(String::new(), |d| format!(": {d}"))));
+    let mut pages = Pages::new(conn, false)?;
+    while let Some(groups) = pages.next(conn)? {
+        for (_, url, lastmod) in groups.iter().flatten() {
+            let shown = crate::routes::decode(url).replace(['[', ']'], "");
+            out.push_str(&format!("- [{}]({origin}{}){}\n", one_line(&shown), crate::routes::encode(url), lastmod.as_ref().map_or(String::new(), |d| format!(": {d}"))));
+        }
     }
     out.push_str(&format!("\n## More\n\n- [Sitemap]({origin}/sitemap.xml)\n"));
     Ok(out)
-}
-
-/// Every public page of the live site, with the date it last changed: page files (not layouts or fragments) and
-/// record pages. The sitemap and the static export list these.
-pub fn public_paths(conn: &Connection) -> Result<Vec<(String, Option<String>)>, String> {
-    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
-    let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path").map_err(fail)?;
-    let files: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.filter_map(|r| r.ok()).collect();
-    let used = pulled_in(conn, Mode::Live)?;
-    let mut urls: Vec<(String, Option<String>)> = vec![];
-    for path in &files {
-        let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path == "404.html" || path.rsplit('/').next() == Some(FALLBACK) || path.starts_with("account/");
-        if hidden || used.contains(path) {
-            continue;
-        }
-        let url = match path.strip_suffix("index.html") {
-            Some(dir) => format!("/{dir}"),
-            None => format!("/{}", path.trim_end_matches(".html")),
-        };
-        let lastmod: Option<String> = conn
-            .query_row(
-                "SELECT max(r.created_at) FROM versions v JOIN releases r ON r.id = v.release_id WHERE v.target = ?1",
-                [format!("file:{path}")],
-                |r| r.get(0),
-            )
-            .map_err(fail)?;
-        urls.push((url, lastmod.map(|d| d.chars().take(10).collect())));
-    }
-    urls.extend(crate::routes::public_pages(conn));
-    // Pages of a surface only members may enter are not public.
-    let ends = crate::ends::load(conn, false);
-    urls.retain(|(u, _)| !crate::ends::closed(&ends, u.trim_start_matches('/')));
-    // A site without its own home page still has the built-in welcome.
-    if !urls.iter().any(|(u, _)| u == "/") {
-        urls.insert(0, ("/".into(), None));
-    }
-    Ok(urls)
 }
 
 /// Template names a source pulls in with `extends`, `include`, `import` or `from`.
@@ -506,12 +699,22 @@ pub fn referenced(src: &str) -> Vec<String> {
 /// and the sitemap do not take it for a page of its own; nor does the site, asked for one by its own address,
 /// when it cannot be drawn alone (`web::site`).
 pub fn pulled_in(conn: &Connection, mode: Mode) -> Result<std::collections::HashSet<String>, String> {
+    // Sixty-four sources at a time, by path: a site's pages are never all read at once.
     let sql = match mode {
-        Mode::Live => "SELECT published FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html'",
-        Mode::Preview => "SELECT coalesce(draft, published) FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL AND path LIKE '%.html'",
+        Mode::Live => "SELECT path, published FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' AND path > ?1 ORDER BY path LIMIT 64",
+        Mode::Preview => "SELECT path, coalesce(draft, published) FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL AND path LIKE '%.html' AND path > ?1 ORDER BY path LIMIT 64",
     };
-    let sources: Vec<String> = conn.prepare(sql).and_then(|mut s| s.query_map([], |r| r.get(0))?.collect()).map_err(|e| format!("读取站点文件失败：{e}"))?;
-    Ok(sources.iter().flat_map(|json| referenced(&serde_json::from_str::<String>(json).unwrap_or_default())).collect())
+    let mut out = std::collections::HashSet::new();
+    let mut after = String::new();
+    loop {
+        let sources: Vec<(String, String)> = conn
+            .prepare(sql)
+            .and_then(|mut s| s.query_map([&after], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .map_err(|e| format!("读取站点文件失败：{e}"))?;
+        let Some((last, _)) = sources.last() else { return Ok(out) };
+        after = last.clone();
+        out.extend(sources.iter().flat_map(|(_, json)| referenced(&serde_json::from_str::<String>(json).unwrap_or_default())));
+    }
 }
 
 /// The default `robots.txt`: everything but the system's own paths, and where the sitemap is.

@@ -66,6 +66,7 @@ pub enum Plan {
 fn shared_path(method: &Method, path: &str) -> bool {
     let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
     under("/api") || under("/uploads") || under("/account") || under("/_hc") || path == "/mcp" || path == "/sitemap.xml" || path == "/robots.txt"
+        || path.strip_prefix('/').and_then(crate::site::sitemap_part_at).is_some()
         || (*method == Method::POST && path.matches('/').count() == 2 && path.ends_with("/new"))
 }
 
