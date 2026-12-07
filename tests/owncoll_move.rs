@@ -775,23 +775,33 @@ async fn right_after_a_move_another_programs_row_is_numbered_past_what_data_db_g
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A function that makes `n` records by one `db.create` of a list, after waiting `w` ms (another program adds its row
+/// there meanwhile, after any look the run's start makes there), with time for it (5 s a run).
+fn with_lots(app: &Shared) {
+    ok(app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 5000}}"#, "note": "t"}));
+    with_fn(app, "lots", "export default function (req) { const end = Date.now() + Number(req.query.w || 0); while (Date.now() < end) {} return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'm' + (req.query.i || '') + '.' + i, stars: 1 }))) }");
+}
+
+/// data.db's next record number.
+fn next_here(app: &Shared) -> i64 {
+    count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1")
+}
+
 /// A run that makes more records than were set aside, while another program's row there sits just past them and is
 /// not copied in yet: its records are kept, none takes that row's number, and the row is kept too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_run_that_makes_more_records_than_were_set_aside_is_kept_beside_another_programs_row() {
     let dir = dir();
     let app = batched_site(&dir);
-    // It waits 300 ms (its limit is 500) before it makes them: another program adds its row there meanwhile, after any look the
-    // run's start makes there.
-    with_fn(&app, "lots", "export default function (req) { const end = Date.now() + 300; while (Date.now() < end) {} return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'm' + i, stars: 1 }))) }");
-    let next = count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1");
+    with_lots(&app);
+    let next = next_here(&app);
     let theirs = count(&app_db(&dir), "SELECT seq FROM sqlite_sequence WHERE name = 'notes'") + 1;
     let n = theirs - next + 1;
     let run = tokio::spawn({
         let app = app.clone();
-        async move { ask(&app, &format!("/_fn/lots?n={n}")).await }
+        async move { ask(&app, &format!("/_fn/lots?n={n}&w=1500")).await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(count(&app_db(&dir), "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id"), theirs);
     let (status, body) = run.await.unwrap();
     assert_eq!(status.as_u16(), 200, "{n} records: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap());
@@ -812,21 +822,20 @@ async fn a_run_that_makes_more_records_than_were_set_aside_is_kept_beside_anothe
 async fn a_run_that_makes_more_records_than_were_set_aside_while_another_program_writes_there_is_kept() {
     let dir = dir();
     let app = batched_site(&dir);
-    ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 3000}}"#, "note": "t"}));
-    with_fn(&app, "lots", "export default function (req) { const end = Date.now() + 300; while (Date.now() < end) {} return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'm' + i, stars: 1 }))) }");
-    let next = count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1");
+    with_lots(&app);
+    let next = next_here(&app);
     let set_aside = count(&app_db(&dir), "SELECT seq FROM sqlite_sequence WHERE name = 'notes'");
     let n = set_aside - next + 2;
     let run = tokio::spawn({
         let app = app.clone();
-        async move { ask(&app, &format!("/_fn/lots?n={n}")).await }
+        async move { ask(&app, &format!("/_fn/lots?n={n}&w=1500")).await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let held = app_db(&dir);
     held.execute_batch("BEGIN IMMEDIATE").unwrap();
     let theirs = count(&held, "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id");
     assert_eq!(theirs, set_aside + 1);
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
     held.execute_batch("COMMIT").unwrap();
     let (status, body) = run.await.unwrap();
     assert_eq!(status.as_u16(), 200, "{n} records: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap());
@@ -836,6 +845,65 @@ async fn a_run_that_makes_more_records_than_were_set_aside_while_another_program
     assert_eq!(here, there);
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title = '别的程序'"), 1);
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch of runs that each make more records than are left set aside: the first numbers them under the write lock
+/// there, the later ones while the batch's own transaction there holds it. All are kept, alike on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batch_of_runs_that_each_make_more_records_than_were_set_aside_is_kept() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_lots(&app);
+    for (p, status, body) in at_once(&app, (0..8).map(|i| format!("/_fn/lots?n=1100&i={i}")).collect()).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {}\n{}", body.to_string().chars().take(200).collect::<String>(), cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 20).unwrap());    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), 8 * 1100);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Small runs at once, and then a run that makes more records than are left set aside: all are kept, alike on both
+/// sides. (Seen here: the big run found the write lock there free, so the way taken when this process holds it, a
+/// batch's transaction there, is not reached by this test.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn small_runs_at_once_and_then_one_past_the_numbers_set_aside_are_kept() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_lots(&app);
+    let mut paths: Vec<String> = (0..7).map(|i| format!("/_fn/lots?n=10&i=s{i}")).collect();
+    paths.push("/_fn/lots?n=1100&i=big".to_string());
+    for (p, status, body) in at_once(&app, paths).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {}\n{}", body.to_string().chars().take(200).collect::<String>(), cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 20).unwrap());
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), 7 * 10 + 1100);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A system moved by an older build, with nothing recorded as set aside and the numbers there at data.db's last: a
+/// run's create takes a number past another program's row added meanwhile, and both are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn on_a_system_moved_with_nothing_set_aside_a_runs_create_takes_a_number_past_another_programs_row() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_lots(&app);
+    let next = next_here(&app);
+    app.conn().execute("DELETE FROM site_settings WHERE key = 'own_reserved'", []).unwrap();
+    app_db(&dir).execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name IN (SELECT name FROM _collections)", [next - 1]).unwrap();
+    let run = tokio::spawn({
+        let app = app.clone();
+        async move { ask(&app, "/_fn/lots?n=1&w=1500").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let theirs = count(&app_db(&dir), "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id");
+    assert_eq!(theirs, next);
+    let (status, body) = run.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap());
+    assert_eq!(body, json!([theirs + 1]));
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
