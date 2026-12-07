@@ -2071,3 +2071,56 @@ fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// After review: a batched run whose records' writes there take longer than the wait for a lock there (2 s; another
+/// program's trigger there makes each new row slow) is kept, alike on both sides: past the lock, a batch's writes
+/// there have no limit, as a release's. Before, it was stopped at 2 s, and the run again alone too. The connection
+/// the batch had goes back to the pool with the server's own lock waits.
+#[test]
+fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept_on_a_server() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "slowrun");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        let limits = || {
+            let pool = sys.own_conns().unwrap();
+            let mut c = pool.take(Some(std::time::Instant::now() + std::time::Duration::from_secs(5))).unwrap();
+            let got = rows(&mut *c, match kind {
+                Kind::Postgres => "SELECT current_setting('lock_timeout') AS a, current_setting('statement_timeout') AS b",
+                _ => "SELECT @@SESSION.lock_wait_timeout AS a, @@SESSION.innodb_lock_wait_timeout AS b",
+            });
+            pool.give(c);
+            got
+        };
+        let before = limits();
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/many.js", "content": "export default function (req) { return db.create('notes', Array.from({ length: 100 }, (_, i) => ({ title: req.query.n + i, stars: 1 }))).length }", "note": "t"}));
+        publish_all(&app);
+        app.site().fn_writes.lock().unwrap().insert("/_fn/many".to_string());
+        app.site().fn_quick.lock().unwrap().insert("/_fn/many".to_string());
+        let slow: &[&str] = match kind {
+            Kind::Postgres => &[
+                "CREATE FUNCTION slow_notes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.03); RETURN NULL; END $$",
+                "CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW EXECUTE PROCEDURE slow_notes()",
+            ],
+            _ => &["CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW SET @slow = SLEEP(0.03)"],
+        };
+        for sql in slow {
+            m.h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let began = std::time::Instant::now();
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/many?n=慢"));
+        let took = began.elapsed();
+        assert_eq!((status.as_u16(), body.clone()), (200, json!(100)), "{kind:?}: after {took:?}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/many"), 5).unwrap());
+        assert!(took > std::time::Duration::from_secs(2), "{kind:?}: the writes there took {took:?}: not past the wait");
+        assert_eq!(limits(), before, "{kind:?}: the batch's connection back in the pool");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (102, &there), "{kind:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

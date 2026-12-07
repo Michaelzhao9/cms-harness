@@ -1034,6 +1034,25 @@ async fn a_run_whose_read_of_the_log_failed_once_still_copies_in_what_its_next_s
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// After review: a batched run whose records' writes there take longer than the wait for the lock there (2 s;
+/// another program's trigger there makes each new row slow) is kept, alike on both sides: past the lock, a batch's
+/// writes there have no limit, as a release's. Before, its pass was stopped at 2 s, and the run again alone too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "many", "export default function (req) { return db.create('notes', Array.from({ length: 100 }, (_, i) => ({ title: req.query.n + i, stars: 1 }))).length }");
+    app_db(&dir).execute_batch("CREATE TRIGGER slow_notes AFTER INSERT ON notes BEGIN SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT x FROM c); END;").unwrap();
+    let began = std::time::Instant::now();
+    let (status, body) = ask(&app, "/_fn/many?n=慢").await;
+    let took = began.elapsed();
+    assert_eq!((status.as_u16(), body.clone()), (200, json!(100)), "after {took:?}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/many"), 5).unwrap());
+    assert!(took > std::time::Duration::from_secs(2), "the writes there took {took:?}: not past the wait");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// So in a site made new, whose content is in its own database from its first moment: a collection published
 /// after the move, empty or with records, has its numbers set aside there with it, and another program's first row
 /// in it is numbered past what data.db gives next.

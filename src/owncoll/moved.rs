@@ -589,6 +589,7 @@ impl There {
         let done = match together {
             false => {
                 let there = app.commit().map_err(said);
+                server::lock_wait_out(&mut *app);
                 pool.give(app);
                 match there {
                     Err(e) => {
@@ -640,6 +641,7 @@ impl There {
                     timing::spent(timing::HERE, at, Instant::now());
                     (there.join().unwrap_or_else(|_| Err("系统自己的数据库提交时出错了".into())), done)
                 });
+                server::lock_wait_out(&mut *app);
                 pool.give(app);
                 match (there, here) {
                     (Ok(()), here) => here.map(|()| Kept::AtOnce),
@@ -684,7 +686,8 @@ impl There {
     /// Undone there (the pool ends what a connection comes back with).
     pub fn undo(mut self) {
         self.take_back();
-        if let Some(app) = self.app.take() {
+        if let Some(mut app) = self.app.take() {
+            server::lock_wait_out(&mut *app);
             self.pool.give(app);
         }
     }
@@ -888,7 +891,8 @@ fn write_pass(app: &mut dyn Driver, names: &dyn Fn(&str) -> bool, found: &mut Fo
         return;
     }
     let at = Instant::now();
-    app.stop_at(Some(at + WAIT));
+    // Under the batch's lock there: no limit (`push_run`).
+    app.stop_at(None);
     let wrote = job
         .outs
         .iter()
@@ -1047,11 +1051,15 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
         let beginning = Instant::now();
         let pool = sys.own_conns().map_err(failed)?;
         let mut app = pool.take(Some(Instant::now() + WAIT)).map_err(busy)?;
+        // As `push`: the wait for the lock there (SQLite's, at the start; a server's, at each row another holds) and
+        // the server's first answers have `WAIT`, the batch's work after it none (`owndb::SILENT` on a server).
         app.stop_at(Some(Instant::now() + WAIT));
-        if let Err(e) = app.begin(writes(kind)) {
+        if let Err(e) = app.begin(writes(kind)).and_then(|()| server::lock_wait_in(&mut *app, kind, WAIT).map_err(crate::owndb::Fail::run)) {
+            server::lock_wait_out(&mut *app);
             pool.give(app);
             return Err(busy(said(e)));
         }
+        app.stop_at(None);
         // Under the write lock there: the token past both sides' last, the log's last line, the numbers set aside.
         // None on a server, where a batch commits there first (`reserved` 0: `There::commit` in turn) and takes no
         // token, and its passes are whole ones (`server::exchange`).
@@ -1103,10 +1111,7 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
                 t.join();
                 let There { app, known, .. } = &mut *t;
                 match app.as_deref_mut() {
-                    Some(app) => {
-                        app.stop_at(Some(Instant::now() + WAIT));
-                        known.ready(data, app).map_err(failed)?
-                    }
+                    Some(app) => known.ready(data, app).map_err(failed)?,
                     None => false,
                 }
             }
@@ -1120,7 +1125,8 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
             t.join();
             let There { app, known, again, savepoint, .. } = &mut *t;
             let Some(app) = app.as_deref_mut().filter(|_| again.is_none()) else { return Ok(Some(Pushed { sys, kept: false })) };
-            app.stop_at(Some(sql.map_or(Instant::now() + WAIT, |until| until.max(Instant::now() + WAIT))));
+            // A run that wrote there by `sql` keeps its own time, as in `push`.
+            app.stop_at(sql.map(|until| until.max(Instant::now() + WAIT)));
             app.batch("SAVEPOINT hc_run").map_err(|e| failed(said(e)))?;
             *savepoint = true;
             exchange(data, app, Both::Refuse, sql.is_some(), Some(known))
