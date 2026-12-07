@@ -110,17 +110,21 @@ pub struct Heap {
     spare: Vec<*mut u8>,
     /// How many spare chunks all heaps keep (`SPARE_ALL`): `SPARES`, but for a test's heaps.
     spares: &'static AtomicUsize,
+    /// What it gave the system back since it last said so (`given`).
+    gave: usize,
     /// How many chunks were asked of the system.
     #[cfg(test)]
     asked: usize,
 }
 
-/// Spare chunks let go: the system's again.
-fn free_spares(spares: &AtomicUsize, spare: &mut Vec<*mut u8>) {
+/// Spare chunks let go: the system's again. How many bytes that gave back.
+fn free_spares(spares: &AtomicUsize, spare: &mut Vec<*mut u8>) -> usize {
+    let gave = spare.len() * CHUNK;
     spares.fetch_sub(spare.len(), Ordering::Relaxed);
     for base in spare.drain(..) {
         unsafe { alloc::dealloc(base, chunk_layout()) };
     }
+    gave
 }
 
 fn chunk_layout() -> Layout {
@@ -142,6 +146,7 @@ impl Heap {
             kept: None,
             spare: Vec::new(),
             spares: &SPARES,
+            gave: 0,
             #[cfg(test)]
             asked: 0,
         }))
@@ -285,6 +290,7 @@ impl Heap {
                 self.unlink(link);
                 let layout = large_layout(room).unwrap();
                 self.held -= layout.size();
+                self.gave += layout.size();
                 alloc::dealloc(link as *mut u8, layout);
             } else {
                 let class = class_of(room).0;
@@ -378,7 +384,7 @@ impl Heap {
     /// calls it holds nothing of the engine's that was made since: no value, no context in use.
     pub fn restore(&mut self) {
         let Some(kept) = &self.kept else { return };
-        let mut gave = 0;
+        let mut gave = std::mem::take(&mut self.gave);
         unsafe {
             while !self.large.is_null() {
                 let link = self.large;
@@ -388,7 +394,7 @@ impl Heap {
                 gave += room;
             }
             // What the run before left and this one did not need.
-            free_spares(self.spares, &mut self.spare);
+            gave += free_spares(self.spares, &mut self.spare);
             for c in self.chunks.drain(kept.image.len()..) {
                 let base = c.base;
                 // One more kept by all heaps, if they may.
@@ -432,7 +438,7 @@ impl Drop for Heap {
             for base in self.chunks.drain(..).map(|c| c.base) {
                 alloc::dealloc(base, chunk_layout());
             }
-            free_spares(self.spares, &mut self.spare);
+            given(self.gave + free_spares(self.spares, &mut self.spare));
         }
     }
 }
