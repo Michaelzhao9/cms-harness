@@ -134,6 +134,51 @@ fn a_run_does_not_get_the_random_numbers_the_run_before_it_got() {
 }
 
 #[test]
+fn a_run_is_not_stopped_to_look_for_circles_until_half_its_room_is_in_use() {
+    // An engine's memory put back is its threshold put back too, a little over what the engine itself holds: a run
+    // that makes much was stopped again and again on its way up. A circle is freed only when circles are looked
+    // for, so one still there after 4 MB were made says nobody looked.
+    let app = app();
+    file(
+        &app,
+        "_fn/circle.js",
+        r#"export default () => {
+  let a = { big: 'x'.repeat(1000) }; a.self = a;
+  const seen = new WeakRef(a); a = null;
+  const held = []; for (let i = 0; i < 40000; i++) held.push({ i, s: 'y'.repeat(60) + i });
+  return { there: seen.deref() !== undefined, made: held.length };
+};"#,
+    );
+    for _ in 0..3 {
+        let r = run(&app, "/_fn/circle");
+        assert_eq!(r["status"], 200, "{r}");
+        assert_eq!(r["body"], json!({ "there": true, "made": 40000 }), "circles were looked for under half the room");
+    }
+    assert!(engine_kept());
+}
+
+#[test]
+fn a_run_that_leaves_circles_behind_gets_their_room_back_before_its_own_runs_out() {
+    // Three times the room in circles, each let go: found when half the room is in use, and never out of memory.
+    let app = app();
+    file(
+        &app,
+        "_fn/circles.js",
+        r#"export default () => {
+  let made = 0;
+  for (let i = 0; i < 96; i++) { let a = { big: 'z'.repeat(1 << 20) + i }; a.self = a; a = null; made++; }
+  return made;
+};"#,
+    );
+    for plain in [false, true] {
+        engine_plain(plain);
+        let r = run(&app, "/_fn/circles");
+        assert_eq!((r["status"].as_i64(), &r["body"]), (Some(200), &json!(96)), "plain {plain}: {r}");
+    }
+    engine_plain(false);
+}
+
+#[test]
 fn a_run_that_throws_away_what_its_box_gives_takes_it_from_no_other() {
     // `__host` and `__log` are closures of the program's: the engine drops one when the script holds it no more.
     let app = app();

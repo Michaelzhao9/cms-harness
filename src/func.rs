@@ -1285,6 +1285,11 @@ fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str
         // hold many times its limit. No more than four times, then it is told its memory ran out.
         // SAFETY: the engine is not at work.
         unsafe { (*kept.heap.get()).bound(4 * (engine.held + memory)) };
+        // The memory comes back with the threshold it was kept with, a little over what the engine holds: a run
+        // that makes much would stop to look for circles each time what it holds grew by half, all the way up (an
+        // engine whose contexts are made new keeps the highest threshold any run of its reached). Nothing a run
+        // leaves outlives it here, so circles are looked for once half the run's room is in use, not before.
+        rt.set_gc_threshold(engine.held + memory / 2);
     }
     let ticking = clock.clone();
     rt.set_interrupt_handler(Some(Box::new(move || ticking.stops())));
