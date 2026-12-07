@@ -712,10 +712,11 @@ pub fn routable_public(conn: &Connection) -> Vec<(CollectionDef, String)> {
 pub type PageOf = (Vec<Option<String>>, Option<String>);
 
 /// The live records of collection `?1` after record `?2` by id, `?3` at most: none past the one their published text
-/// passes 4 MB with.
+/// passes 4 MB with. Their sizes are summed with `octet_length`, which SQLite answers without reading the text, so
+/// only the records kept are read (with `length(CAST(… AS BLOB))` every text of the `?3` was).
 const LIVE_PIECE: &str = "SELECT id, published, updated_at FROM records WHERE id IN (
-    SELECT id FROM (SELECT id, sum(length(CAST(published AS BLOB))) OVER (ORDER BY id) - length(CAST(published AS BLOB)) AS before
-    FROM (SELECT id, published FROM records WHERE published IS NOT NULL AND collection = ?1 AND id > ?2 ORDER BY id LIMIT ?3))
+    SELECT id FROM (SELECT id, sum(size) OVER (ORDER BY id) - size AS before
+    FROM (SELECT id, octet_length(published) AS size FROM records WHERE published IS NOT NULL AND collection = ?1 AND id > ?2 ORDER BY id LIMIT ?3))
     WHERE before < 4194304) ORDER BY id";
 
 /// The live record pages of collection `def` a visitor may read without signing in, a piece at a time: the records

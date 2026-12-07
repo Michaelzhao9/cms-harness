@@ -208,7 +208,7 @@ fn own(system: &crate::System) -> crate::db::Result<Option<Connection>> {
 /// The archive: `backup.json` (`format` 1 is one database as `harness.db`, 2 the ledger and the systems, with the
 /// systems' names and titles), the databases under their names, then the uploads, each folder under its name, then
 /// the bytes of site files stored by reference (`files`), each folder under its name.
-/// One system's bytes of site files an archive holds: those its copied database names (`blobs::namers`), each with
+/// One system's bytes of site files an archive holds: those its copied database names (`blobs::each_namer`), each with
 /// a site file that names it and whether that file's live copy or draft does.
 struct Named<'a> {
     at: String,
@@ -235,7 +235,7 @@ impl<W: Write> Write for Hashing<W> {
     }
 }
 
-/// What of system `name`'s site files' bytes (in `dir`) the rows of `conn` name (`blobs::namers`): each once, with a
+/// What of system `name`'s site files' bytes (in `dir`) the rows of `conn` name (`blobs::each_namer`): each once, with a
 /// file that names it, a live copy or draft first.
 fn named_in<'a>(conn: &Connection, name: &'a str, dir: &Path) -> Result<Named<'a>, String> {
     let hashes = Connection::open("")
