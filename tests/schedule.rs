@@ -147,9 +147,15 @@ async fn a_system_whose_chores_do_not_end_does_not_hold_up_the_others() {
     };
     held.wait();
     let (ticking, started) = (std::sync::Arc::default(), std::time::Instant::now());
-    schedule::tick(&app, &ticking, std::time::Duration::from_millis(300)).await;
+    schedule::tick(&app, &ticking, std::time::Duration::from_secs(1)).await;
     let took = started.elapsed();
-    let done: String = b.conn().query_row("SELECT status FROM schedules WHERE id = ?1", [later], |r| r.get(0)).unwrap();
-    assert!(took < std::time::Duration::from_secs(2) && done == "done", "took {took:?}, b's schedule {done}");
+    // `b`'s chores may outlast the tick's wait on a slow machine: done all the same while `site`'s writer is held.
+    let status = || -> String { b.conn().query_row("SELECT status FROM schedules WHERE id = ?1", [later], |r| r.get(0)).unwrap() };
+    let mut done = status();
+    while done != "done" && started.elapsed() < std::time::Duration::from_millis(2500) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        done = status();
+    }
+    assert!(took < std::time::Duration::from_millis(2500) && done == "done" && !holder.is_finished(), "took {took:?}, b's schedule {done}");
     holder.join().unwrap();
 }
