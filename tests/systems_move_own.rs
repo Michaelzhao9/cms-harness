@@ -1602,3 +1602,36 @@ async fn a_move_holds_a_piece_of_what_it_moves_at_once_never_all_of_it() {
     assert!(most < MOST, "the move held {} MB at once", most >> 20);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The uploads a move copies are listed one by one in a file beside the target's own, each before it is copied: the
+/// move's mark in the ledger names that file, and stays small whatever the number of uploads. A move stopped after
+/// the target's commit is undone at the next start, every copy taken out again, and the list.
+#[tokio::test]
+async fn a_moves_mark_stays_small_whatever_it_copies_and_a_stop_takes_every_copy_out() {
+    let dir = dir();
+    both_moved(&dir, Made::New);
+    {
+        let app = open(&dir);
+        let site = app.system("site").unwrap();
+        let names: Vec<String> = (0..300).map(|i| format!("many{i:03}.png")).collect();
+        for n in &names {
+            std::fs::write(site.uploads().join(n), b"x").unwrap();
+        }
+        let title = names.iter().map(|n| format!("{}{n}", site.upload_url())).collect::<Vec<_>>().join(" ");
+        ok(&app, &builder(), "create_record", json!({"collection": "tasks", "data": {"title": title}, "note": "x"}));
+        publish_all(&app);
+    }
+    let before = state(&open(&dir), &dir);
+    stopped_at(&dir, "end_target");
+    let app = open(&dir);
+    let staff = app.system("staff").unwrap();
+    assert!(files_under(&staff.uploads()).len() > 300, "the copies are there");
+    let mark: String = app.ledger().read().query_row("SELECT value FROM site_settings WHERE key = 'end_move:b'", [], |r| r.get(0)).unwrap();
+    assert!(mark.len() < 4096, "the mark has {} bytes", mark.len());
+    systems::starting(&app);
+    assert_eq!(state(&app, &dir), before, "both as they were, no copy left");
+    assert!(marks(&app).is_empty());
+    let lists: Vec<_> = std::fs::read_dir(&staff.dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".uploads")).collect();
+    assert!(lists.is_empty(), "{lists:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}

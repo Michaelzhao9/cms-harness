@@ -29,7 +29,8 @@ use crate::reach;
 use crate::App;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::io::{BufRead, Write};
+use std::path::Path;
 
 fn db(e: crate::db::Error) -> String {
     format!("读写数据库失败：{e}")
@@ -167,22 +168,15 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
             return Err(format!("没有挪：{e}。两个系统都和之前一样。"));
         }
     };
-    // The files copied, in the mark: a move undone at the next start takes them out of the target again.
-    let copied = copy_uploads(from, target, &s, &plan, &early).and_then(|c| {
-        let names: Vec<String> = c.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        remark(app, &plan.end, "uploads", json!(names)).map(|()| c.clone()).inspect_err(|_| {
-            for f in &c {
-                let _ = std::fs::remove_file(f);
-            }
-        })
-    });
+    // The files copied, named in a list beside the target's data (the mark names the list, not the files: it stays
+    // small whatever is copied). A move undone at the next start takes them out of the target again (`unmade`).
+    let list = target.dir.join(format!("moving-{token}.uploads"));
+    let copied = remark(app, &plan.end, "uploads", json!(list)).and_then(|()| copy_uploads(from, target, &s, &plan, &early, &list));
     // Whether a commit was made: refused before, nothing is left to put right.
     let begun = std::cell::Cell::new(false);
     let done = copied.as_ref().map_err(String::clone).and_then(|_| carry(app, &s, &t, from, target, &plan, &token, &begun));
     let Ok(counts) = done else {
-        for f in copied.iter().flatten() {
-            let _ = std::fs::remove_file(f);
-        }
+        unmade(target, &list);
         let back = match (closed.is_some(), plan.swapped) {
             (true, false) => crate::appdata::relocate(&theirs, &own),
             (true, true) => flushed(&theirs).and_then(|()| flushed(&own)).and_then(|()| exchange(&theirs, &own)),
@@ -200,6 +194,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
         return Err(format!("没有挪：{}。两个系统都和之前一样。", done.err().unwrap_or_default()));
     };
     let copied = copied.unwrap_or_default();
+    let _ = std::fs::remove_file(&list);
     drop(closed);
     drop((s, t));
     match counts.left {
@@ -210,8 +205,8 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     // too, and stays where it was as well.)
     // ponytail: the back office's uploads the moved records show are copied, not moved; sweep the old system's
     // uploads no record or page names any more if the space matters.
-    for name in &plan.member_files {
-        let _ = std::fs::remove_file(from.uploads().join(crate::media::MEMBER_DIR).join(name));
+    if let Err(e) = members_gone(from, target, end) {
+        eprintln!("挪端“{end}”挪好了，会员的文件在系统“{}”那边还留着一份：{e}", from.name);
     }
     from.cache.clear();
     target.cache.clear();
@@ -221,7 +216,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     crate::site::forget_checks(&target.conn());
     Ok(json!({
         "end": end, "from": from.name, "to": target.name, "files": plan.files, "collections": plan.collections,
-        "records": counts.records, "members": counts.members, "uploads": copied.len(), "owners_cleared": counts.owners_cleared, "app_data": plan.app,
+        "records": counts.records, "members": counts.members, "uploads": copied, "owners_cleared": counts.owners_cleared, "app_data": plan.app,
         "backups": backups.iter().filter_map(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
     }))
 }
@@ -343,8 +338,6 @@ struct Plan {
     files: usize,
     collections: Vec<String>,
     views: Vec<String>,
-    /// Members' files (names) of its accounts.
-    member_files: Vec<String>,
     /// Whether each system keeps its content in its own database (`owncoll::moved`): the one it leaves, the one it
     /// goes to.
     s_moved: bool,
@@ -385,7 +378,6 @@ impl Plan {
             files: 0,
             collections: names("collections"),
             views: names("views"),
-            member_files: vec![],
             s_moved: false,
             t_moved: false,
             swapped: mark["swapped"].as_bool().unwrap_or(false),
@@ -526,8 +518,7 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
     if let Some((n, _)) = timers(t).into_iter().find(|(n, _)| mine.contains(n)) {
         return Err(format!("要去的系统里已经有叫“{n}”的定时任务了：先改掉一边的名字再挪。"));
     }
-    let member_files = column(s, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(end.into())])?;
-    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, member_files, s_moved, t_moved, swapped: false, fresh: Value::Null })
+    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, s_moved, t_moved, swapped: false, fresh: Value::Null })
 }
 
 /// Whether a function's address goes with 端 `end`: in its folder, or in `_server/` when the back end goes too.
@@ -1088,8 +1079,11 @@ fn settle_one(app: &App, end: &str, start: bool) {
         return;
     };
     if made_it {
+        if let Some(list) = mark["uploads"].as_str() {
+            let _ = std::fs::remove_file(list);
+        }
         if !witnessed(&from.conn(), end, &token) {
-            match finish(&from, &plan, &token) {
+            match finish(&from, &to, &plan, &token) {
                 Ok(()) => eprintln!("{} 挪端“{end}”停在了两个系统的提交之间：系统“{}”那边已经有了，这边（系统“{}”）现在也拿掉了。", crate::appdata::utc_now(), to.name, from.name),
                 Err(e) => failed(&from.name, e),
             }
@@ -1108,8 +1102,10 @@ fn settle_one(app: &App, end: &str, start: bool) {
                 failed(&to.name, e);
             }
         }
-        for file in mark["uploads"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let _ = std::fs::remove_file(file);
+        // The files it copied, named in a list (`copy_uploads`); a mark of an earlier version names each one.
+        match &mark["uploads"] {
+            Value::String(list) => unmade(&to, Path::new(list)),
+            v => v.as_array().into_iter().flatten().filter_map(Value::as_str).for_each(|f| drop(std::fs::remove_file(f))),
         }
         // Their own databases changed places: back, unless they are where they were. The source's holds its back
         // end (`swaps` asks for one), the one made new nothing. Their logs written into them first: another program
@@ -1168,21 +1164,18 @@ fn settle_one(app: &App, end: &str, start: bool) {
 }
 
 /// The source's half of a move the target's data.db committed, on system `from`'s data.db: what `leave` takes out,
-/// witnessed; its accounts' files after.
-fn finish(from: &System, plan: &Plan, token: &str) -> Result<(), String> {
+/// witnessed; its accounts' files after, as `to` lists them (`members_gone`).
+fn finish(from: &System, to: &System, plan: &Plan, token: &str) -> Result<(), String> {
     let conn = from.conn();
     let tx = conn.unchecked_transaction().map_err(db)?;
-    let files: Vec<String> = column(&tx, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(plan.end.clone())])?;
     leave(&tx, None, plan)?;
     if plan.swapped {
         put_settings(&tx, &plan.fresh)?;
     }
     witness(&tx, &plan.end, token)?;
     tx.commit().map_err(db)?;
-    for name in files {
-        let _ = std::fs::remove_file(from.uploads().join(crate::media::MEMBER_DIR).join(name));
-    }
     crate::site::forget_checks(&conn);
+    members_gone(from, to, &plan.end)?;
     Ok(())
 }
 
@@ -1290,19 +1283,33 @@ fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobH
 
 /// The uploads the moved records and pages show and the moved accounts' own files, copied into the new system's
 /// folder, and the bytes moved site files are stored by (`site-files`, `put_blobs`) that were not put in before.
-/// Returns the uploads made (removed again if the move fails).
-fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put: &BTreeMap<crate::site::BlobHash, u64>) -> Result<Vec<PathBuf>, String> {
+/// Returns how many uploads it copied, each named in `list` first (taken out again by `unmade` if the move fails).
+fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put: &BTreeMap<crate::site::BlobHash, u64>, list: &Path) -> Result<usize, String> {
     let old = from.upload_url();
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    let mut named = |text: &str| {
+    let mut out = std::fs::File::create(list).map_err(|e| format!("复制的文件的清单写不了：{e}"))?;
+    let mut copied = 0;
+    // Each file copied when it is found, not gathered first: one found again is there already and is left. Named in
+    // the list before it is there, so a stop in the middle of a copy leaves nothing the list does not name.
+    let mut copy = |name: &str| -> Result<(), String> {
+        let (src, dst) = (from.uploads().join(name), target.uploads().join(name));
+        if !src.is_file() || dst.exists() {
+            return Ok(());
+        }
+        writeln!(out, "{name}").map_err(|e| format!("复制的文件的清单写不了：{e}"))?;
+        dst.parent().map_or(Ok(()), crate::store::private_dir).and_then(|_| std::fs::copy(&src, &dst).map(drop)).map_err(|e| format!("复制上传的文件 {name} 失败：{e}"))?;
+        copied += 1;
+        Ok(())
+    };
+    let mut named = |text: &str| -> Result<(), String> {
         for (at, _) in text.match_indices(old.as_str()) {
             let rest = &text[at + old.len()..];
             let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '/')).unwrap_or(rest.len());
             let name = &rest[..end];
             if !name.starts_with('~') && !name.contains("..") && !name.is_empty() {
-                names.insert(name.to_string());
+                copy(name)?;
             }
         }
+        Ok(())
     };
     // The records a piece at a time (`backend::each_row`): never all their text at once.
     let mut args = vec![];
@@ -1310,7 +1317,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
     backend::each_row(s, "records", "published, draft", &format!("collection IN ({coll})"), &args, &mut |_, texts| {
         for t in &texts {
             if let Cell::Text(t) = t {
-                named(t);
+                named(t)?;
             }
         }
         Ok(())
@@ -1320,7 +1327,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
         if let [Cell::Text(path), texts @ ..] = row.as_slice() {
             for t in texts.iter().filter(|_| !crate::site::is_binary(path)) {
                 if let Cell::Text(t) = t {
-                    named(t);
+                    named(t)?;
                 }
             }
         }
@@ -1330,31 +1337,41 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
     let files = in_folders(&plan.folders, &mut fargs);
     backend::each_row(s, "site_files", "path, published, draft", &files, &fargs, &mut text_of)?;
     backend::each_row(s, "versions", "substr(target, 6), doc, prev", &format!("target IN (SELECT 'file:' || path FROM site_files WHERE {files})"), &fargs, &mut text_of)?;
+    // Its accounts' files (`media::MEMBER_DIR`) the same way.
+    backend::each_row(s, "member_files", "name", MEMBERS, &[Cell::Text(plan.end.clone())], &mut |_, row| match row.as_slice() {
+        [Cell::Text(n)] => copy(&format!("{}/{n}", crate::media::MEMBER_DIR)),
+        _ => Ok(()),
+    })?;
     // Named since they were put in before the writers (`carry_over`).
     let blobs: BTreeMap<crate::site::BlobHash, u64> = blobs_of(s, plan)?.into_iter().filter(|(h, size)| put.get(h) != Some(size)).collect();
-    names.extend(plan.member_files.iter().map(|n| format!("{}/{n}", crate::media::MEMBER_DIR)));
-    let mut made = vec![];
-    for name in names {
-        let (src, dst) = (from.uploads().join(&name), target.uploads().join(&name));
-        if !src.is_file() || dst.exists() {
-            continue;
-        }
-        let copied = dst.parent().map_or(Ok(()), crate::store::private_dir).and_then(|_| std::fs::copy(&src, &dst).map(drop));
-        if let Err(e) = copied {
-            for f in &made {
-                let _ = std::fs::remove_file(f);
+    put_blobs(from, target, &blobs)?;
+    Ok(copied)
+}
+
+/// The files a move copied into system `to`, named in `list` (`copy_uploads`), taken out of it again; the list too.
+fn unmade(to: &System, list: &Path) {
+    if let Ok(f) = std::fs::File::open(list) {
+        for name in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            if !name.is_empty() && !name.contains("..") {
+                let _ = std::fs::remove_file(to.uploads().join(name));
             }
-            return Err(format!("复制上传的文件 {name} 失败：{e}"));
         }
-        made.push(dst);
     }
-    if let Err(e) = put_blobs(from, target, &blobs) {
-        for f in &made {
-            let _ = std::fs::remove_file(f);
+    let _ = std::fs::remove_file(list);
+}
+
+/// The files of `member_files` that are 端 `?1`'s accounts'.
+const MEMBERS: &str = "member_id IN (SELECT id FROM members WHERE surface = ?1)";
+
+/// The files of 端 `end`'s accounts (`media::MEMBER_DIR`) system `to` has, taken out of system `from`'s: they went
+/// with them. A piece at a time, as they are listed there.
+fn members_gone(from: &System, to: &System, end: &str) -> Result<(), String> {
+    backend::each_row(&to.read(), "member_files", "name", MEMBERS, &[Cell::Text(end.into())], &mut |_, row| {
+        if let [Cell::Text(n)] = row.as_slice() {
+            let _ = std::fs::remove_file(from.uploads().join(crate::media::MEMBER_DIR).join(n));
         }
-        return Err(e);
-    }
-    Ok(made)
+        Ok(())
+    })
 }
 
 /// What an option's document splits into: (what stays, what goes).
