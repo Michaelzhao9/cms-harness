@@ -31,7 +31,8 @@ postgres = "0.19"
 # whose zlib-rs backend (below) is the one built.
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring", "buffer-pool"] }
 rand = "0.8"
-rquickjs = "0.14"
+# `allocator`: a run's engine is made on memory of its own, put back whole after each run (`heap`).
+rquickjs = { version = "0.14", features = ["allocator"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
 # `backup`: a copy of a system's own data read from one held state while others write (`appdata::Before`).

@@ -50,6 +50,7 @@ pub mod canvas;
 pub mod export;
 pub mod feed;
 pub mod func;
+mod heap;
 pub mod calls;
 pub mod hand;
 pub mod hooks;

@@ -4,7 +4,7 @@
 
 mod common;
 
-use cms_harness::func::engine_runs;
+use cms_harness::func::{engine_kept, engine_plain, engine_runs};
 use cms_harness::Shared;
 use common::*;
 use serde_json::{json, Value};
@@ -41,6 +41,18 @@ fn then_fresh(app: &Shared, path: &str) -> Value {
 
 #[test]
 fn a_run_leaves_nothing_for_the_next_one_on_its_thread() {
+    leaves_nothing(false);
+}
+
+/// The same of an engine that gets a new context for every run: what a thread has when its engine's memory cannot
+/// be kept.
+#[test]
+fn a_run_in_a_context_made_new_leaves_nothing_for_the_next_one_on_its_thread() {
+    leaves_nothing(true);
+}
+
+fn leaves_nothing(plain: bool) {
+    engine_plain(plain);
     let app = app();
     file(&app, "_fn/_count.js", "let n = 0; export const next = () => ++n;");
     file(&app, "_fn/look.js", LOOK);
@@ -75,6 +87,7 @@ export default () => {
     assert_eq!(run(&app, "/_fn/look")["body"], fresh());
     let made = engine_runs();
     assert!(made >= 1, "this thread keeps the engine the run used");
+    assert_eq!(engine_kept(), !plain, "the engine whose memory is put back, unless the test asked for the other");
     // It spoilt its own answer too (`JSON.stringify`), but it ended well.
     let r = then_fresh(&app, "/_fn/spoil");
     assert!(r["status"] == 200 && r["error"].is_null(), "{r}");
@@ -82,12 +95,18 @@ export default () => {
 
     // Nothing of a callback for later reaches the run after.
     then_fresh(&app, "/_fn/final");
-    // An engine left with a job waiting, or with a run it did not finish, is not kept.
+    // An engine with a context made new for each run is not kept once a job is left waiting in it, or a run it did
+    // not finish. One whose memory is put back is kept: nothing of such a run is in what the next one finds.
     // (Which limit `grow` meets first, time or memory, is the machine's to say.)
     for (path, fails) in [("/_fn/behind", false), ("/_fn/spin", true), ("/_fn/grow", true), ("/_fn/throws", true)] {
+        let before = engine_runs();
         let r = then_fresh(&app, path);
         assert_eq!(r["error"].is_string(), fails, "{path}: {r}");
-        assert_eq!(engine_runs(), 1, "{path}: the engine it ran in was let go, and the next run made a new one");
+        if plain {
+            assert_eq!(engine_runs(), 1, "{path}: the engine it ran in was let go, and the next run made a new one");
+        } else {
+            assert_eq!(engine_runs(), before + 2, "{path}: the engine it ran in ran the next one too");
+        }
     }
 
     // A run has all its room whatever the one before it held: the engine gives back what each run let go of.
@@ -96,6 +115,93 @@ export default () => {
         assert_eq!((&r["status"], &r["body"]), (&json!(200), &json!(20)), "{r}");
     }
     assert!(engine_runs() >= 3, "on one engine");
+}
+
+#[test]
+fn a_run_does_not_get_the_random_numbers_the_run_before_it_got() {
+    // An engine's memory put back is the context's seed put back with it: every run would begin the same series.
+    let app = app();
+    file(&app, "_fn/dice.js", "export default () => [Math.random(), Math.random(), Math.random()];");
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..20 {
+        let r = run(&app, "/_fn/dice");
+        assert_eq!(r["status"], 200, "{r}");
+        let three = r["body"].as_array().unwrap();
+        assert!(three.iter().all(|x| (0.0..1.0).contains(&x.as_f64().unwrap())) && three[0] != three[1] && three[1] != three[2], "{r}");
+        assert!(seen.insert(r["body"].to_string()), "a run got the numbers an earlier one got: {r}");
+    }
+    assert!(engine_kept() && engine_runs() == 20, "all on the one engine whose memory is put back");
+}
+
+#[test]
+fn a_run_is_not_stopped_to_look_for_circles_until_half_its_room_is_in_use() {
+    // An engine's memory put back is its threshold put back too, a little over what the engine itself holds: a run
+    // that makes much was stopped again and again on its way up. A circle is freed only when circles are looked
+    // for, so one still there after 4 MB were made says nobody looked.
+    let app = app();
+    file(
+        &app,
+        "_fn/circle.js",
+        r#"export default () => {
+  let a = { big: 'x'.repeat(1000) }; a.self = a;
+  const seen = new WeakRef(a); a = null;
+  const held = []; for (let i = 0; i < 40000; i++) held.push({ i, s: 'y'.repeat(60) + i });
+  return { there: seen.deref() !== undefined, made: held.length };
+};"#,
+    );
+    for _ in 0..3 {
+        let r = run(&app, "/_fn/circle");
+        assert_eq!(r["status"], 200, "{r}");
+        assert_eq!(r["body"], json!({ "there": true, "made": 40000 }), "circles were looked for under half the room");
+    }
+    assert!(engine_kept());
+}
+
+#[test]
+fn a_run_that_leaves_circles_behind_gets_their_room_back_before_its_own_runs_out() {
+    // Three times the room in circles, each let go: found when half the room is in use, and never out of memory.
+    let app = app();
+    file(
+        &app,
+        "_fn/circles.js",
+        r#"export default () => {
+  let made = 0;
+  for (let i = 0; i < 96; i++) { let a = { big: 'z'.repeat(1 << 20) + i }; a.self = a; a = null; made++; }
+  return made;
+};"#,
+    );
+    for plain in [false, true] {
+        engine_plain(plain);
+        let r = run(&app, "/_fn/circles");
+        assert_eq!((r["status"].as_i64(), &r["body"]), (Some(200), &json!(96)), "plain {plain}: {r}");
+    }
+    engine_plain(false);
+}
+
+#[test]
+fn a_run_that_throws_away_what_its_box_gives_takes_it_from_no_other() {
+    // `__host` and `__log` are closures of the program's: the engine drops one when the script holds it no more.
+    let app = app();
+    file(
+        &app,
+        "_fn/strip.js",
+        r#"export default () => {
+  delete globalThis.__host; delete globalThis.__log;
+  globalThis.__call = null; globalThis.__run = null; globalThis.db = null; globalThis.console = null; globalThis.crypto = null; globalThis.reply = null;
+  // Enough made and let go for the engine to collect what nothing holds.
+  for (let i = 0; i < 20000; i++) ({ a: [i, {}], b: 'x'.repeat(100) });
+  return typeof __host;
+};"#,
+    );
+    file(&app, "_fn/asks.js", "export default () => { console.log('still here'); return reply(201, { id: crypto.randomUUID().length, call: typeof __call }); };");
+    for round in 0..5 {
+        let r = run(&app, "/_fn/strip");
+        assert_eq!((&r["status"], &r["body"]), (&json!(200), &json!("undefined")), "{r}");
+        let r = run(&app, "/_fn/asks");
+        assert_eq!((&r["status"], &r["body"]), (&json!(201), &json!({ "id": 36, "call": "function" })), "round {round}: {r}");
+        assert!(r["logs"].to_string().contains("still here"), "round {round}: {r}");
+    }
+    assert!(engine_kept() && engine_runs() == 10, "all on the one engine whose memory is put back");
 }
 
 #[tokio::test]
