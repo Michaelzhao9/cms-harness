@@ -2098,6 +2098,8 @@ fn a_run_at_the_writer_that_changes_a_collections_row_by_sql_reads_it_by_db_and_
         let (status, body) = runtime.block_on(ask(&app, &format!("/_fn/upd?s=6&id={one}")));
         assert_eq!((status.as_u16(), body.as_f64()), (200, Some(6.0)), "{kind:?}: {body}");
         assert_eq!(note(&app, "一"), (one, Some(6.0), None), "{kind:?}");
+        // Learnt as a run that writes (`calls::learn`), though its `db` call took the rows in before its end.
+        assert!(app.site().fn_writes.lock().unwrap().contains("/_fn/upd"), "{kind:?}: not learnt as a run that writes");
         let (status, body) = runtime.block_on(ask(&app, "/_fn/upd?s=7"));
         assert_eq!((status.as_u16(), body.clone()), (200, json!("done")), "{kind:?}");
         assert_eq!(note(&app, "一"), (one, Some(7.0), None), "{kind:?}: copied in at its commit");

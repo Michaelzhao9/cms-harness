@@ -1961,6 +1961,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                     // What its `sql` wrote there since, before anything else: its `db` calls read those rows.
                     if op != "sql" && content_moved.get() == Some(&true) && !at.read_only() {
                         if let Some(app) = own.taken() {
+                            // It changed a collection's rows: a run that writes (`calls::learn`), whatever `ahead`
+                            // says at its end, which this clears.
+                            wrote = true;
                             if let Err(e) = crate::owncoll::moved::take_in(at, app, clock.deadline()) {
                                 if e.settle {
                                     sys.catch_up_soon();

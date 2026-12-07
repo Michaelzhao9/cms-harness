@@ -585,6 +585,21 @@ fn with_fn(app: &Shared, name: &str, content: &str) {
     app.site().fn_quick.lock().unwrap().insert(format!("/_fn/{name}"));
 }
 
+/// A run at the harness's writer whose `sql` changes a collection's row, and whose `db` call then takes that row in
+/// (`appdata::Own::taken`), is learnt as a run that writes (`calls::learn`): the change is asked after once at the
+/// end at the writer, and the `db` call has cleared it by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_at_the_writer_whose_db_call_takes_in_its_sql_rows_is_learnt_as_one_that_writes() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "upd", "export default function () { sql.run('UPDATE notes SET stars = 9 WHERE title = ?', ['后台一']); return db.query('notes', {}).items.length }");
+    app.site().fn_quick.lock().unwrap().remove("/_fn/upd");
+    let (status, body) = ask(&app, "/_fn/upd").await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert!(app.site().fn_writes.lock().unwrap().contains("/_fn/upd"), "not learnt as a run that writes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A record one run of a batch makes and a later run of it deletes, on a moved system, is gone there too: the later
 /// run's pass, quick (`moved::quick`: the batch looked there already), still asks the log where the id has a row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
