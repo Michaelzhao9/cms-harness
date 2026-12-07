@@ -784,11 +784,17 @@ fn once_both(app: &Shared, dir: &Path, titles: &[String]) {
 
 /// `child_runs_rounds` in a process of its own, with `HC_TEST_OWNCOLL_CRASH` set to `crash`.
 fn rounds_in_a_child(dir: &Path, crash: &str, id: i64) -> (bool, String, String) {
+    rounds_at_in_a_child(dir, crash, id, "")
+}
+
+/// `rounds_in_a_child` on the functions under `at` (`/b` for 端 b's).
+fn rounds_at_in_a_child(dir: &Path, crash: &str, id: i64, at: &str) -> (bool, String, String) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_runs_rounds", "--ignored", "--nocapture", "--test-threads=1"])
         .env("HC_TEST_OWNCOLL_DIR", dir)
         .env("HC_TEST_OWNCOLL_CRASH", crash)
         .env("HC_TEST_OWNCOLL_ID", id.to_string())
+        .env("HC_TEST_OWNCOLL_AT", at)
         .output()
         .unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
@@ -804,13 +810,15 @@ async fn child_runs_rounds() {
     let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
     let (dir, crash) = (PathBuf::from(dir), std::env::var("HC_TEST_OWNCOLL_CRASH").unwrap_or_default());
     let id: i64 = std::env::var("HC_TEST_OWNCOLL_ID").unwrap().parse().unwrap();
+    // Where its functions are: `/b` for 端 b's (`HC_TEST_OWNCOLL_AT`), the site's own by default.
+    let at = std::env::var("HC_TEST_OWNCOLL_AT").unwrap_or_default();
     let app = open(&dir);
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
-    app.site().fn_writes.lock().unwrap().insert("/_fn/two".to_string());
-    app.site().fn_quick.lock().unwrap().insert("/_fn/two".to_string());
+    app.site().fn_writes.lock().unwrap().insert(format!("{at}/_fn/two"));
+    app.site().fn_quick.lock().unwrap().insert(format!("{at}/_fn/two"));
     let mut kept = vec![];
     for round in 0..4 {
-        let paths = (0..16).map(|i| format!("/_fn/two?id={id}&s={}&n=k{round}-{i}", round * 100 + i)).collect();
+        let paths = (0..16).map(|i| format!("{at}/_fn/two?id={id}&s={}&n=k{round}-{i}", round * 100 + i)).collect();
         for (p, status, _) in at_once(&app, paths).await {
             let n = p.rsplit("n=").next().unwrap().to_string();
             println!("answered {} {n}", status.as_u16());
@@ -902,6 +910,73 @@ async fn a_batch_lost_there_is_written_there_before_the_system_is_taken_out() {
     cms_harness::export::take_out(&app, &app.site(), &out).await.unwrap();
     assert_eq!(read(&Connection::open(out.join("data/app.db")).unwrap(), there), here);
     assert_eq!(read(&app_db(&dir), there), here);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `two_site` with its functions and a page showing `notes` under 端 b, the site's own files none of them: `notes`
+/// is 端 b's alone, and goes with it.
+async fn end_two_site(dir: &Path) -> i64 {
+    let (app, _) = site(dir);
+    // The environment's first administrator: the one who may move a 端 out of a system.
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "set_end", json!({"name": "b", "title": "乙端", "note": "x"}));
+    for (path, content) in [
+        ("b/index.html", "<h1>乙</h1>{% for n in collection('notes') %}<p>{{ n.title }}</p>{% endfor %}"),
+        ("b/_fn/one.js", "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }) }"),
+        ("b/_fn/two.js", "export default function (req) { db.update('notes', Number(req.query.id), { stars: Number(req.query.s) }); return db.create('notes', { title: req.query.n, stars: 1 }) }"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({"path": path, "content": content, "note": "t"}));
+    }
+    publish_all(&app);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    app.site().fn_writes.lock().unwrap().insert("/b/_fn/one".to_string());
+    app.site().fn_quick.lock().unwrap().insert("/b/_fn/one".to_string());
+    for (p, status, body) in at_once(&app, (0..8).map(|i| format!("/b/_fn/one?n=w{i}")).collect()).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    }
+    let id = count(&app.conn(), "SELECT id FROM records WHERE slug = '后台一'");
+    id
+}
+
+/// A batch kept in data.db and lost in the system's database (a stop between the two commits), then another program
+/// adding a row there and changing the record the batch changed, and the 端 whose collection it all is moved into a
+/// new system before any start caught up: the move catches up first (`catch_up_on`), so the target has every record
+/// once, the other program's row and its change live, the batch's change the record's draft, as a start would have
+/// left them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batch_lost_there_is_written_there_before_its_end_is_moved() {
+    let dir = dir();
+    let id = end_two_site(&dir).await;
+    let (ended, _, err) = rounds_at_in_a_child(&dir, "here-only", id, "/b");
+    assert!(!ended && !err.contains("never stopped"), "the child was to stop between the two commits: {err}");
+    let read = |c: &Connection, sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    let live = "SELECT id || ' ' || json_extract(published, '$.title') || ' ' || (json_extract(published, '$.stars') + 0.0) FROM records WHERE collection = 'notes' AND published IS NOT NULL ORDER BY id";
+    let data = Connection::open(dir.join("systems/site/data.db")).unwrap();
+    let here = read(&data, live);
+    let ours: i64 = data.query_row("SELECT json_extract(published, '$.stars') FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    drop(data);
+    let there = "SELECT id || ' ' || title || ' ' || (stars + 0.0) FROM notes ORDER BY id";
+    let before = read(&app_db(&dir), there);
+    assert!(before.len() < here.len() && before.iter().any(|r| !here.contains(r)), "nothing lost there: {before:?} / {here:?}");
+    assert!(!before.contains(&format!("{id} 后台一 {ours}.0")), "the lost batch changed the record");
+    let other = app_db(&dir);
+    other.execute("INSERT INTO notes(title, stars) VALUES ('别的程序加的', 5)", []).unwrap();
+    let theirs = other.last_insert_rowid();
+    other.execute("UPDATE notes SET stars = 77 WHERE id = ?1", [id]).unwrap();
+    drop(other);
+    // Opened, not started: the lost batch and the other program's lines still wait when the move begins.
+    let app = open(&dir);
+    let out = ok(&app, &builder(), "move_end", json!({"name": "b", "to": "lab", "new_title": "实验", "confirm": "b", "note": "x"}));
+    assert_eq!(out["collections"], json!(["notes"]), "{out}");
+    let mut want: Vec<String> = here.iter().map(|l| if l.starts_with(&format!("{id} ")) { format!("{id} 后台一 77.0") } else { l.clone() }).collect();
+    want.push(format!("{theirs} 别的程序加的 5.0"));
+    want.sort_by_key(|l| l.split(' ').next().unwrap().parse::<i64>().unwrap());
+    let lab = dir.join("systems/lab");
+    let lab_data = Connection::open(lab.join("data.db")).unwrap();
+    assert_eq!(read(&Connection::open(lab.join("app.db")).unwrap(), there), want);
+    assert_eq!(read(&lab_data, live), want);
+    assert_eq!(count(&lab_data, &format!("SELECT json_extract(draft, '$.stars') FROM records WHERE id = {id}")), ours);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
