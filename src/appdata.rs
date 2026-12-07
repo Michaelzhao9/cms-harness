@@ -1714,6 +1714,9 @@ pub struct Own<'a> {
     ahead: bool,
     watch: bool,
     top: Option<i64>,
+    /// On a server, whether a statement there that reads may write (`owncoll::moved::logged_reads`), asked with the
+    /// log after its first statement that reads.
+    reads_write: Option<bool>,
     /// Up to which number its statements were handed the record numbers set aside (`owncoll::moved::give_back`):
     /// set aside again before it commits.
     given: Option<i64>,
@@ -1760,7 +1763,7 @@ impl<'a> Own<'a> {
     /// again if what it read is changed under it.
     pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, lock_first: bool) -> Own<'a> {
         let id = commit_name(sys.harness.get().map_or("", String::as_str));
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id, locked: false }
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id, locked: false, reads_write: None }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1928,10 +1931,10 @@ impl<'a> Own<'a> {
         }
         let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;
         let (text, want) = (a[0].as_str().unwrap_or_default(), a[2].as_str().unwrap_or("all"));
-        let (watch, top) = (self.watch, self.top);
-        // The log's top before its first statement, and after each that wrote, or on a server after each (one that
-        // reads may call a function there that writes); one that cannot be read counts as grown, the top kept as it
-        // was, so data.db looks there itself (`taken`), and again after the next.
+        let (watch, top, mut reads_write) = (self.watch, self.top, self.reads_write);
+        // The log's top before its first statement, and after each that wrote, or on a server after each that reads
+        // too while the database has a function that may write (one that reads may call it); one that cannot be read
+        // counts as grown, the top kept as it was, so data.db looks there itself (`taken`), and again after the next.
         let (out, open, top, grew, given) = match self.conn(data, deadline) {
             Err(e) => (Err(e), true, top, false, None),
             Ok(app) => {
@@ -1953,7 +1956,14 @@ impl<'a> Own<'a> {
                 };
                 let now = match (&out, top) {
                     (Ok(_), Some(_)) if failed_for_test(data) => Some(Err("for a test".to_string())),
-                    (Ok((_, wrote)), Some(_)) if *wrote || app.kind() != "SQLite" => Some(crate::owncoll::moved::logged(app)),
+                    (Ok((_, true)), Some(_)) => Some(crate::owncoll::moved::logged(app)),
+                    (Ok((_, false)), Some(_)) if app.kind() != "SQLite" && reads_write != Some(false) => Some(match reads_write {
+                        Some(_) => crate::owncoll::moved::logged(app),
+                        None => crate::owncoll::moved::logged_reads(app).map(|(n, reads)| {
+                            reads_write = Some(reads);
+                            n
+                        }),
+                    }),
                     _ => None,
                 };
                 app.stop_at(None);
@@ -1968,7 +1978,7 @@ impl<'a> Own<'a> {
         // A statement after which the log grew wrote, whatever the driver said of it (`SELECT bump()` on a server):
         // the run's commit takes it in too (`writing`). On a server the run's transaction sees no other program's
         // lines meanwhile (Postgres's snapshot; MySQL's locking reads).
-        (self.top, self.ahead, self.given, self.wrote) = (top, self.ahead || grew, self.given.max(given), self.wrote || grew);
+        (self.top, self.ahead, self.given, self.wrote, self.reads_write) = (top, self.ahead || grew, self.given.max(given), self.wrote || grew, reads_write);
         let out = match out {
             Ok((v, wrote)) => {
                 self.wrote |= wrote;

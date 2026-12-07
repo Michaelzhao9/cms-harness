@@ -2039,7 +2039,8 @@ fn a_write_waits_two_seconds_for_a_row_another_program_holds_there_and_says_so()
 /// After review: a collection's row a function run changes on a server through a function of the database's own,
 /// called in a statement that reads (`SELECT bump(…)`), is copied in by the run as one it changes by `sql`: data.db
 /// has it once the run is done, before any look there, with no `db` call after it or with one, whose `db.get` reads
-/// the change.
+/// the change; and so after a statement that only reads before it (the log is read after a read while the database
+/// has a function that may write, `moved::logged_reads`).
 #[test]
 fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its_db_get_and_copied_in_at_its_commit() {
     let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2055,6 +2056,8 @@ fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its
         ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-bump.sql", "content": migration, "note": "t"}));
         let bump = "export default function (req) { sql('SELECT bump(?) AS b', [Number(req.query.s)]); return req.query.id ? db.get('notes', Number(req.query.id)).stars : 'done' }";
         ok(&app, &builder(), "write_site_file", json!({"path": "_fn/bump.js", "content": bump, "note": "t"}));
+        let after_read = "export default function (req) { sql('SELECT count(*) AS n FROM notes'); sql('SELECT bump(?) AS b', [Number(req.query.s)]); return 'done' }";
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/bump2.js", "content": after_read, "note": "t"}));
         publish_all(&app);
         let one = note(&app, "一").0;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
@@ -2064,6 +2067,9 @@ fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its
         let (status, body) = runtime.block_on(ask(&app, &format!("/_fn/bump?s=9&id={one}")));
         assert_eq!((status.as_u16(), body.as_f64()), (200, Some(9.0)), "{kind:?}: {body}");
         assert_eq!(note(&app, "一"), (one, Some(9.0), None), "{kind:?}");
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/bump2?s=10"));
+        assert_eq!((status.as_u16(), body.clone()), (200, json!("done")), "{kind:?}");
+        assert_eq!(note(&app, "一"), (one, Some(10.0), None), "{kind:?}: after a statement that only reads");
         let (here, there) = alike(&app, &mut m);
         assert_eq!(here, there, "{kind:?}");
         drop((app, on));
@@ -2227,4 +2233,77 @@ fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept_on_a_serve
         m.gone();
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// What reading the log there after each `sql` statement of a function run costs on a server (run by hand in release
+/// mode: `--ignored`): runs a second of a function that runs 100 statements, one run after another and eight at a
+/// time: UPDATEs of a table of its own, SELECTs of it, and (one after another only: one row) UPDATEs of a
+/// collection's table, whose every statement adds a line to the log there.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn bench_a_function_run_of_many_statements_on_a_server() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "many");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let rows: Vec<String> = (1..=800).map(|i| format!("({i}, 0)")).collect();
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-counters.sql", "content": "CREATE TABLE counters(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", "note": "t"}));
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/002-counters.sql", "content": format!("INSERT INTO counters(id, n) VALUES {}", rows.join(", ")), "note": "t"}));
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 30000}}"#, "note": "t"}));
+        let fns = [
+            ("own_updates", "export default function (req) { const w = Number(req.query.w) * 100; for (let i = 1; i <= 100; i++) sql.run('UPDATE counters SET n = n + 1 WHERE id = ?', [w + i]); return 1 }", true),
+            ("own_selects", "export default function (req) { const w = Number(req.query.w) * 100; let s = 0; for (let i = 1; i <= 100; i++) s += sql.one('SELECT n FROM counters WHERE id = ?', [w + i]).n; return s }", true),
+            ("note_updates", "export default function (req) { for (let i = 1; i <= 100; i++) sql.run('UPDATE notes SET stars = ? WHERE title = ?', [i, '一']); return 1 }", false),
+        ];
+        for (name, code, _) in &fns {
+            ok(&app, &builder(), "write_site_file", json!({"path": format!("_fn/{name}.js"), "content": code, "note": "t"}));
+        }
+        publish_all(&app);
+        let version = server_version(&mut m, kind);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let run = |path: String| {
+            let app = app.clone();
+            async move {
+                let (status, body) = ask(&app, &path).await;
+                assert_eq!(status.as_u16(), 200, "{path}: {body}");
+            }
+        };
+        for (name, _, apart) in &fns {
+            runtime.block_on(async {
+                for _ in 0..5 {
+                    run(format!("/_fn/{name}?w=0")).await;
+                }
+            });
+            let at = std::time::Instant::now();
+            runtime.block_on(async {
+                for _ in 0..100 {
+                    run(format!("/_fn/{name}?w=0")).await;
+                }
+            });
+            let one = 100.0 / at.elapsed().as_secs_f64();
+            let eight = apart.then(|| {
+                let at = std::time::Instant::now();
+                runtime.block_on(futures_util::future::join_all((0..8).map(|w| {
+                    let run = &run;
+                    async move {
+                        for _ in 0..25 {
+                            run(format!("/_fn/{name}?w={w}")).await;
+                        }
+                    }
+                })));
+                200.0 / at.elapsed().as_secs_f64()
+            });
+            eprintln!("MANY {kind:?} {version} {name}: one at a time {one:.1} runs/s; eight at a time {}", eight.map_or("-".to_string(), |e| format!("{e:.1} runs/s")));
+        }
+        drop(runtime);
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn server_version(m: &mut Moved, kind: Kind) -> String {
+    rows(&mut *m.h, if kind == Kind::Postgres { "SELECT current_setting('server_version') AS v" } else { "SELECT VERSION() AS v" })[0]["v"].as_str().unwrap_or_default().to_string()
 }

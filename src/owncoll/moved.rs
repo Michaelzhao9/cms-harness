@@ -2228,6 +2228,22 @@ pub fn logged(app: &mut dyn Driver) -> Result<i64, String> {
     Ok(few(app, "SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[])?.first().and_then(|r| r["n"].as_i64()).unwrap_or(0))
 }
 
+/// `logged`, in the same query, with whether a statement that reads there may write: through a function of the
+/// database's own that may change data (Postgres: a volatile one that is no trigger's, in any schema but the
+/// system's; MySQL: a stored function the connection's user can see, and so call). With none, a read changes no row,
+/// and a run there reads the log after its statements that write only (`appdata::Own::sql`), asked with the log
+/// after its first that reads. Any other kind of server: always.
+pub fn logged_reads(app: &mut dyn Driver) -> Result<(i64, bool), String> {
+    let fns = match app.kind() {
+        "Postgres" => "EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname NOT IN ('pg_catalog', 'information_schema') AND p.provolatile = 'v' AND p.prorettype NOT IN ('trigger'::regtype, 'event_trigger'::regtype))",
+        "MySQL" => "EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND ROUTINE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))",
+        _ => return logged(app).map(|n| (n, true)),
+    };
+    let row = few(app, &format!("SELECT coalesce((SELECT max(n) FROM _hc_changes), 0) AS n, {fns} AS fns"), &[])?;
+    let row = row.first().cloned().unwrap_or_default();
+    Ok((row["n"].as_i64().unwrap_or(0), row["fns"].as_bool().or_else(|| row["fns"].as_i64().map(|n| n != 0)).unwrap_or(true)))
+}
+
 /// Row `id` of `def`'s table there, in `columns` order; `None` when there is none.
 fn row_of(app: &mut dyn Driver, def: &CollectionDef, id: i64) -> Result<Option<Vec<Value>>, NotPushed> {
     let sql = format!("SELECT * FROM {} WHERE id = ?", app.quote(&def.name));
