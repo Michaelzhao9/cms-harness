@@ -63,8 +63,10 @@ struct Kept {
     image: Vec<Box<[u8]>>,
 }
 
-/// How many chunks a run took over the kept ones stay with the heap for the next run (`restore`), 32 MB: asked of
-/// the system again each time, a run that makes much begins by waiting for pages the last one had.
+/// At most how many of the chunks a run took over the kept ones stay with the heap for the next run (`restore`),
+/// 32 MB: asked of the system again each time, a run that makes much begins by waiting for pages the last one had.
+/// Only what the last run took stays: every thread with an engine has a heap, and one whose runs make little is not
+/// to hold what one big run once took.
 const SPARE: usize = 32;
 
 /// See the module.
@@ -318,8 +320,8 @@ impl Heap {
     }
 
     /// Puts the engine's memory back as `keep` saw it, byte for byte, and gives the system back what it took
-    /// since, but for `SPARE` chunks the next run cuts from first. Whoever calls it holds nothing of the engine's
-    /// that was made since: no value, no context in use.
+    /// since, but for the chunks this run cut from (`SPARE` at most), which the next run cuts from first. Whoever
+    /// calls it holds nothing of the engine's that was made since: no value, no context in use.
     pub fn restore(&mut self) {
         let Some(kept) = &self.kept else { return };
         unsafe {
@@ -328,6 +330,10 @@ impl Heap {
                 self.large = (*link).next;
                 let room = (*(link.add(1) as *mut Head)).room;
                 alloc::dealloc(link as *mut u8, large_layout(room).unwrap());
+            }
+            // What the run before left and this one did not need.
+            for base in self.spare.drain(..) {
+                alloc::dealloc(base, chunk_layout());
             }
             for c in self.chunks.drain(kept.image.len()..) {
                 if self.spare.len() < SPARE {
@@ -510,6 +516,16 @@ mod tests {
         assert!(many.iter().all(|p| !p.is_null()));
         h().restore();
         assert_eq!((h().held(), h().spare.len()), (held, SPARE));
+        // A run that takes less leaves that much and no more: a thread whose runs make little holds little.
+        let two: Vec<*mut u8> = (0..2 * CHUNK / 4096 + 9).map(|_| arena.alloc(4000)).collect();
+        assert!(two.iter().all(|p| !p.is_null()));
+        let took = h().chunks.len() - 1;
+        assert!((2..=3).contains(&took), "{took}");
+        h().restore();
+        assert_eq!((h().held(), h().spare.len()), (held, took));
+        arena.alloc(64);
+        h().restore();
+        assert_eq!((h().held(), h().spare.len()), (held, 0), "a run that took no chunk leaves none waiting");
     }
 
     #[test]
