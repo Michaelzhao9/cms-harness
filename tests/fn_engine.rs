@@ -161,6 +161,8 @@ fn a_run_is_not_stopped_to_look_for_circles_until_half_its_room_is_in_use() {
 fn a_run_that_leaves_circles_behind_gets_their_room_back_before_its_own_runs_out() {
     // Three times the room in circles, each let go: found when half the room is in use, and never out of memory.
     let app = app();
+    // What it is about is room, not time: 96 MB made takes more than a run's half second on a busy machine.
+    file(&app, "_server/server.json", r#"{"run": {"time_ms": 20000}}"#);
     file(
         &app,
         "_fn/circles.js",
