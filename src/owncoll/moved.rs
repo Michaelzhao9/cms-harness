@@ -634,7 +634,7 @@ impl There {
         }
         let committing = Instant::now();
         timing::spent(timing::MARK, marking, committing);
-        let There { app, pool, .. } = self;
+        let There { app, pool, reserved, .. } = self;
         // Back from its thread by now (`join`), or the batch is run again (`again`, above).
         let Some(mut app) = app else {
             undo_here(data);
@@ -717,6 +717,11 @@ impl There {
                             Ok(()) => Kept::AtOnce,
                             Err(r) => {
                                 eprintln!("{} 这一批运行的改动这里存下了，系统自己的数据库没有存下（{}），再写过去也没有成功（{r}）：下次看那边时再写过去。", crate::appdata::utc_now(), e.trim_end_matches('。'));
+                                // What the batch set aside there was undone there: no more is set aside than the
+                                // numbers committed there when it began, past which its records here all are.
+                                if let Err(e) = set(data, RESERVED, &reserved.to_string()) {
+                                    eprintln!("{} 这一批运行留下的编号记录没能改回（{e}）。", crate::appdata::utc_now());
+                                }
                                 Kept::Behind
                             }
                         })
@@ -1506,12 +1511,32 @@ pub fn new_ids(data: &Connection, n: usize) -> Result<Option<Vec<i64>>, String> 
     }
 }
 
+/// For a test: what another program writes there right after the next commit of a run's own transaction there
+/// (`appdata::Own::finish`) of system `name` in `home`, on a connection of its own. Debug builds only; once.
+static AFTER_OWN: std::sync::Mutex<BTreeMap<PathBuf, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+#[doc(hidden)]
+pub fn after_own_commit_for_test(home: &std::path::Path, name: &str, sql: &str) {
+    if cfg!(debug_assertions) {
+        AFTER_OWN.lock().unwrap_or_else(|e| e.into_inner()).insert(home.join(name), sql.to_string());
+    }
+}
+
+/// `after_own_commit_for_test`'s write, at that commit.
+pub(crate) fn own_committed(home: &std::path::Path, name: &str) {
+    let Some(sql) = AFTER_OWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&home.join(name)).filter(|_| cfg!(debug_assertions)) else { return };
+    if let Err(e) = crate::appdata::connect_until(home, name, Some(Instant::now() + WAIT)).and_then(|mut c| c.batch(&sql).map_err(said)) {
+        eprintln!("（测试）提交以后别的程序的写没有写成：{e}");
+    }
+}
+
 /// `new_ids` on SQLite: none while data.db's next `n` numbers are all among those set aside there (`RESERVED`), which
 /// no other program's row takes. Past them (a run that makes more records than are left), another program's row may
 /// already have one, or take one before the run commits, so:
 /// - this process holds the write lock there (a batch's transaction there, a run's own: `Driver::held_here`): no
-///   other program writes there until that transaction commits, these records with it. They are numbered past every
-///   number committed there, and data.db's next with them; nothing is waited for.
+///   other program writes there until that transaction commits, these records with it: a batch's writes them there,
+///   a run's own takes them before it commits (`take_in`, which sets more aside past them). They are numbered past
+///   every number committed there, and data.db's next with them; nothing is waited for.
 /// - else, as `new_id` does, under the write lock there, waited for `WAIT` at most (another program writing), then
 ///   refused: data.db's next raised past every number there, and the tables' next numbers to `RESERVE` past the last
 ///   of them.

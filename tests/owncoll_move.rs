@@ -780,6 +780,33 @@ fn with_lots(app: &Shared) {
     with_fn(app, "lots", "export default function (req) { const end = Date.now() + Number(req.query.w || 0); while (Date.now() < end) {} return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'm' + (req.query.i || '') + '.' + i, stars: 1 }))) }");
 }
 
+/// A run whose `sql` statement takes the write lock there and changes no row, then makes more records than were set
+/// aside: its own transaction there holds the lock as data.db numbers them, and takes them in before it commits
+/// (`take_in`). Another program's row added right after that commit takes none of their numbers: the run is kept
+/// whole, and the row too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_sql_took_the_lock_there_and_makes_more_records_than_set_aside_keeps_them_from_a_row_added_after_its_commit() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 5000}}"#, "note": "t"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/sqlmany.js", "content": "export default function (req) { sql.run('UPDATE notes SET stars = 1 WHERE id = -1'); return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'h' + i, stars: 1 }))).length }", "note": "t"}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    moved::after_own_commit_for_test(&dir, "site", "INSERT INTO notes(title, stars) VALUES ('提交以后别的程序的', 1)");
+    let (status, body) = ask(&app, "/_fn/sqlmany?n=1100").await;
+    assert_eq!((status.as_u16(), &body), (200, &json!(1100)), "{}", cms_harness::func::log(&app.conn(), Some("/_fn/sqlmany"), 3).unwrap());
+    moved::catch_up(&sys).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let there = app_db(&dir);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title LIKE 'h%'"), 1100);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title = '提交以后别的程序的'"), 1);
+    drop(there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// data.db's next record number.
 fn next_here(app: &Shared) -> i64 {
     count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1")

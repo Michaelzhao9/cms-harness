@@ -2024,6 +2024,9 @@ impl<'a> Own<'a> {
                 },
             }
         };
+        if keep && done.is_ok() {
+            crate::owncoll::moved::own_committed(&self.sys.home, &self.sys.name);
+        }
         self.sys.own_learn(self.func, self.wrote || self.stale);
         pool.give(app);
         (done, None)
