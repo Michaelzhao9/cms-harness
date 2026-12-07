@@ -763,11 +763,13 @@ fn fill(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &[(String, Col
     for (cname, def) in defs {
         let cols = columns(def);
         let insert = format!("INSERT INTO {}({}) VALUES ({})", kind.quote(cname), cols.iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", "), vec!["?"; cols.len()].join(", "));
-        let records = super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?;
-        for (_, rec) in &records {
-            db.run(&insert, &cells(def, rec), Want::Run).map_err(|e| format!("集合 {cname} 的记录 {} 搬不进去：{}", rec["id"], e.said))?;
-        }
-        moved += records.len();
+        super::live_pieces(data, cname, &mut |piece| {
+            for (_, rec) in &piece {
+                db.run(&insert, &cells(def, rec), Want::Run).map_err(|e| format!("集合 {cname} 的记录 {} 搬不进去：{}", rec["id"], e.said))?;
+            }
+            moved += piece.len();
+            Ok(())
+        })?;
     }
     if top > 0 {
         let raise = match kind {
@@ -792,17 +794,46 @@ fn fill(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &[(String, Col
     }
     // Every row back as it went in.
     for (cname, def) in defs {
-        let mut there = vec![];
-        pages(db, kind, def, &mut |page| {
-            there.extend(page.iter().map(|r| record(def, &row(def, r))));
-            Ok(())
-        })?;
-        let here: Vec<Value> = super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
-        if there != here {
-            return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样（{}）：没有搬。", super::differs(def, &here, &there)));
+        if let Some(d) = unlike(data, db, kind, def, &|_| false)? {
+            return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样（{d}）：没有搬。"));
         }
     }
     Ok((defs.len(), moved))
+}
+
+/// What differs first between collection `def`'s live records in data.db and its rows there, leaving out the records
+/// `ours` names; nothing when they read alike. A piece of data.db's at a time (`live_pieces`), against the rows there
+/// between its ids; then whether a row is there past the last of them.
+fn unlike(data: &Connection, db: &mut dyn Driver, kind: Kind, def: &CollectionDef, ours: &dyn Fn(i64) -> bool) -> Result<Option<String>, String> {
+    let mine = |r: &Value| int(&r["id"]).is_some_and(|id| !ours(id));
+    let (mut after, mut differ) = (None, None);
+    super::live_pieces(data, &def.name, &mut |piece| {
+        let last = piece.last().and_then(|(_, r)| r["id"].as_i64());
+        if differ.is_none() {
+            let here: Vec<Value> = piece.iter().filter(|(_, r)| mine(r)).map(|(_, r)| record(def, &cells(def, r))).collect();
+            let mut there = vec![];
+            pages_in(db, kind, def, after, last, &mut |page| {
+                there.extend(page.iter().filter(|r| mine(r)).map(|r| record(def, &row(def, r))));
+                Ok(())
+            })?;
+            if there != here {
+                differ = Some(super::differs(def, &here, &there));
+            }
+        }
+        after = last;
+        Ok(())
+    })?;
+    while differ.is_none() {
+        let rows = page(db, kind, def, after, None)?;
+        if let Some(r) = rows.iter().find(|r| mine(r)) {
+            differ = Some(super::differs(def, &[], &[record(def, &row(def, r))]));
+        }
+        if rows.len() < PAGE {
+            break;
+        }
+        after = rows.last().and_then(|r| int(&r["id"]));
+    }
+    Ok(differ)
 }
 
 /// Row `r` (as the driver gives it) in `columns` order.
@@ -813,21 +844,34 @@ fn row(def: &CollectionDef, r: &Value) -> Vec<Value> {
 /// Every row of `def`'s table there, by id, a page at a time handed to `take` (each read on its own: on Postgres in
 /// the transaction open, on MySQL under its locks).
 fn pages(db: &mut dyn Driver, kind: Kind, def: &CollectionDef, take: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(), String> {
-    let names = columns(def).iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", ");
-    let t = kind.quote(&def.name);
-    let mut after: Option<i64> = None;
+    pages_in(db, kind, def, None, None, take)
+}
+
+/// `pages`, of the rows whose id is past `after` and up to `upto` (when given).
+fn pages_in(db: &mut dyn Driver, kind: Kind, def: &CollectionDef, mut after: Option<i64>, upto: Option<i64>, take: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(), String> {
     loop {
-        let page = match after {
-            None => super::few(db, &format!("SELECT {names} FROM {t} ORDER BY id LIMIT {PAGE}"), &[])?,
-            Some(a) => super::few(db, &format!("SELECT {names} FROM {t} WHERE id > ? ORDER BY id LIMIT {PAGE}"), &[json!(a)])?,
-        };
-        let full = page.len() == PAGE;
-        after = page.last().and_then(|r| int(&r["id"]));
-        take(page)?;
+        let rows = page(db, kind, def, after, upto)?;
+        let full = rows.len() == PAGE;
+        after = rows.last().and_then(|r| int(&r["id"]));
+        take(rows)?;
         if !full {
             return Ok(());
         }
     }
+}
+
+/// The first `PAGE` rows of `def`'s table there whose id is past `after` and up to `upto`, by id.
+fn page(db: &mut dyn Driver, kind: Kind, def: &CollectionDef, after: Option<i64>, upto: Option<i64>) -> Result<Vec<Value>, String> {
+    let names = columns(def).iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", ");
+    let (mut which, mut args) = (vec![], vec![]);
+    for (bound, op) in [(after, ">"), (upto, "<=")] {
+        if let Some(b) = bound {
+            which.push(format!("id {op} ?"));
+            args.push(json!(b));
+        }
+    }
+    let which = if which.is_empty() { String::new() } else { format!(" WHERE {}", which.join(" AND ")) };
+    super::few(db, &format!("SELECT {names} FROM {}{which} ORDER BY id LIMIT {PAGE}", kind.quote(&def.name)), &args)
 }
 
 /// `move-content --back` from a server: what the tables there have is copied into data.db, and data.db is what is
@@ -930,8 +974,9 @@ fn take_back(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &BTreeMap
     // copy cleaned (`copy_in`) is data.db's from here.
     let (mut cleaned, mut top) = (HashSet::new(), 0);
     for (cname, def) in defs {
-        let mut seen = HashSet::new();
+        let mut after = 0;
         pages(db, kind, def, &mut |page| {
+            let mut seen = HashSet::new();
             for r in &page {
                 let Some(id) = int(&r["id"]) else { continue };
                 seen.insert(id);
@@ -940,14 +985,17 @@ fn take_back(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &BTreeMap
                     cleaned.insert(id);
                 }
             }
+            // The live records here between this page's ids and the last page's (past it, after the last page) with
+            // no row there.
+            let last = page.last().and_then(|r| int(&r["id"]));
+            for id in super::live_ids(data, cname, after, last.filter(|_| page.len() == PAGE))? {
+                if !seen.contains(&id) && !kept.contains(&id) {
+                    super::copy_in(data, def, id, None)?;
+                }
+            }
+            after = last.unwrap_or(after);
             Ok(())
         })?;
-        for (_, rec) in super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))? {
-            let id = rec["id"].as_i64().unwrap_or_default();
-            if !seen.contains(&id) && !kept.contains(&id) {
-                super::copy_in(data, def, id, None)?;
-            }
-        }
     }
     // A row held for a record another collection's row named before it was copied: looked at again until no more
     // go live.
@@ -984,14 +1032,8 @@ fn take_back(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &BTreeMap
     // Every live row read back equal, but those data.db keeps as its own.
     let ours = |id: i64| kept.contains(&id) || cleaned.contains(&id);
     for (cname, def) in defs {
-        let mut there = vec![];
-        pages(db, kind, def, &mut |page| {
-            there.extend(page.iter().filter(|r| int(&r["id"]).is_some_and(|id| !ours(id))).map(|r| record(def, &row(def, r))));
-            Ok(())
-        })?;
-        let here: Vec<Value> = super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?.iter().filter(|(_, r)| !ours(r["id"].as_i64().unwrap_or_default())).map(|(_, r)| record(def, &cells(def, r))).collect();
-        if there != here {
-            return Err(format!("集合 {cname} 在这里和在系统自己的数据库里读出来不一样（{}）：没有搬回。", super::differs(def, &here, &there)));
+        if let Some(d) = unlike(data, db, kind, def, &ours)? {
+            return Err(format!("集合 {cname} 在这里和在系统自己的数据库里读出来不一样（{d}）：没有搬回。"));
         }
     }
     Ok(())
@@ -1186,8 +1228,7 @@ fn exchange_with(data: &Connection, db: &mut dyn Driver, both: Both, sql: bool, 
             Ok(())
         })
         .map_err(fail)?;
-        for (_, rec) in super::live(data, "collection = ?1", crate::db::Value::Text(def.name.clone())).map_err(fail)? {
-            let id = rec["id"].as_i64().unwrap_or_default();
+        for id in super::live_ids(data, &def.name, 0, None).map_err(fail)? {
             if !seen.contains(&id) && !out.contains(&id) {
                 super::copy_in(data, def, id, None).map_err(fail)?;
             }
@@ -1350,19 +1391,33 @@ pub(super) fn follow(data: &Connection, db: &mut dyn Driver, release: Option<&Re
         let mut left: HashSet<i64> = held(data)?.into_iter().map(|(id, _)| id).collect();
         left.extend(due.iter().filter(|l| l.tbl == *name).map(|l| l.id));
         if !left.contains(&0) {
-            for (_, rec) in super::live(data, "collection = ?1", crate::db::Value::Text(name.clone())).map_err(fail)? {
-                let id = rec["id"].as_i64().unwrap_or_default();
-                if left.contains(&id) {
-                    continue;
+            // A piece at a time (`live_pieces`); a write refused there ends the walk, said as it was.
+            let mut refused_there: Option<NotPushed> = None;
+            let walked = super::live_pieces(data, name, &mut |piece| {
+                for (_, rec) in &piece {
+                    let id = rec["id"].as_i64().unwrap_or_default();
+                    if left.contains(&id) {
+                        continue;
+                    }
+                    let refused = || super::changed_there(id, name, false);
+                    let written = lock_row(db, name, id, &copied, &refused).and_then(|row_there| {
+                        write_row(db, def, &cells(def, rec), row_there, &refused).map_err(|mut e| {
+                            e.said = format!("集合 {name} 的记录 {id} 写不进系统自己的数据库：{}", e.said);
+                            e
+                        })
+                    });
+                    if let Err(e) = written {
+                        refused_there = Some(e);
+                        return Err(String::new());
+                    }
+                    wrote.push(id);
                 }
-                let refused = || super::changed_there(id, name, false);
-                let row_there = lock_row(db, name, id, &copied, &refused)?;
-                write_row(db, def, &cells(def, &rec), row_there, &refused).map_err(|mut e| {
-                    e.said = format!("集合 {name} 的记录 {id} 写不进系统自己的数据库：{}", e.said);
-                    e
-                })?;
-                wrote.push(id);
+                Ok(())
+            });
+            if let Some(e) = refused_there {
+                return Err(e);
             }
+            walked.map_err(fail)?;
         }
         if kind == Kind::Postgres {
             for sql in &create(kind, def)[1..] {

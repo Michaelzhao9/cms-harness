@@ -288,7 +288,7 @@ fn located(data: &Connection) -> Result<Option<(PathBuf, String)>, String> {
     match place(data)? {
         None => Ok(None),
         Some((home, name, Kind::Sqlite)) => Ok(Some((home, name))),
-        Some((_, name, _)) => sqlite_only(&name).map(|()| None),
+        Some((_, name, _)) => Err(back_first(&name)),
     }
 }
 
@@ -320,11 +320,17 @@ fn busy(e: String, words: String) -> String {
     }
 }
 
-fn sqlite_only(name: &str) -> Result<(), String> {
-    match crate::appdata::kind(name) {
-        "SQLite" => Ok(()),
-        kind => Err(format!("系统“{name}”自己的数据库现在是 {kind}：内容搬进它自己的数据库，目前只做 SQLite。")),
+/// An 端 moved into or out of the system of data.db `data` (`systems::moving`): refused while its content is in its
+/// own database on a server, which a move of an 端 does not carry; it goes once the content is moved back.
+pub fn ends_move(data: &Connection) -> Result<(), String> {
+    match place(data)? {
+        Some((_, name, kind)) if kind != Kind::Sqlite => Err(back_first(&name)),
+        _ => Ok(()),
     }
+}
+
+fn back_first(name: &str) -> String {
+    format!("系统“{name}”的内容在服务器上它自己的 {} 数据库里，挪端还带不了那里的内容，没有挪：先运行 cms-harness move-content {name} --back 把内容搬回 harness，再挪。", crate::appdata::kind(name))
 }
 
 fn open(home: &std::path::Path, name: &str, wait: Duration) -> Result<Box<dyn Driver>, String> {
@@ -2007,6 +2013,34 @@ fn live(data: &Connection, which: &str, value: crate::db::Value) -> Result<Vec<(
     rows.collect::<Result<_, _>>().map_err(db)
 }
 
+/// Most live records, and about the most bytes of them, a move to a server and back holds at once (`live_pieces`):
+/// a piece ends at the record that passes the bytes.
+const PIECE: usize = 4_096;
+const PIECE_BYTES: usize = 4 << 20;
+
+/// Collection `collection`'s live records, as `live` reads them, handed to `take` a piece at a time (`PIECE`,
+/// `PIECE_BYTES`), by id: never the collection whole.
+fn live_pieces(data: &Connection, collection: &str, take: &mut dyn FnMut(Vec<(String, Value)>) -> Result<(), String>) -> Result<(), String> {
+    let mut after = 0i64;
+    loop {
+        // The next `PIECE` ids, cut where the bytes before a record reach `PIECE_BYTES`.
+        let which = format!(
+            "id IN (SELECT id FROM (SELECT id, sum(n) OVER (ORDER BY id) - n AS before FROM (SELECT id, length(CAST(published AS BLOB)) AS n FROM records WHERE published IS NOT NULL AND collection = ?1 AND id > {after} ORDER BY id LIMIT {PIECE})) WHERE before < {PIECE_BYTES})"
+        );
+        let piece = live(data, &which, crate::db::Value::Text(collection.to_string()))?;
+        let Some(last) = piece.last().and_then(|(_, r)| r["id"].as_i64()) else { return Ok(()) };
+        after = last;
+        take(piece)?;
+    }
+}
+
+/// The ids of collection `collection`'s live records past `after`, up to `upto` when given.
+fn live_ids(data: &Connection, collection: &str, after: i64, upto: Option<i64>) -> Result<Vec<i64>, String> {
+    let mut st = data.prepare("SELECT id FROM records WHERE published IS NOT NULL AND collection = ?1 AND id > ?2 AND id <= ?3 ORDER BY id").map_err(db)?;
+    let rows = st.query_map(params![collection, after, upto.unwrap_or(i64::MAX)], |r| r.get(0)).map_err(db)?;
+    rows.collect::<Result<_, _>>().map_err(db)
+}
+
 /// Writes record `id` as data.db has it to the system's database: its row, or none when it is no longer live.
 fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, CollectionDef>, id: i64) -> Result<(), NotPushed> {
     let out = out_of(data, defs, id, None)?;
@@ -2295,8 +2329,21 @@ pub fn start(data: &Connection, home: &std::path::Path, name: &str) -> Result<bo
     if held {
         return Ok(false);
     }
-    // A server's: the move there (`server::move_in`) on a connection of its own, its limits gone with it.
-    let mut app = open(home, name, LONG)?;
+    // A server's: the move there (`server::move_in`) on a connection of its own, its limits gone with it. One that does
+    // not answer now, or refuses the harness's triggers: the content stays in data.db, as a system made before keeps
+    // it, until `move-content` moves it; why, in the server's log.
+    let opened = open(home, name, LONG).and_then(|mut app| match kind {
+        Kind::Sqlite => Ok(app),
+        _ => server::triggers_allowed(&mut *app).map(|()| app),
+    });
+    let mut app = match opened {
+        Ok(app) => app,
+        Err(e) if kind != Kind::Sqlite => {
+            eprintln!("{} 系统“{name}”的内容先放在 harness 这里，没有放进它自己的数据库（{e}）：好了以后用 cms-harness move-content {name} 搬过去。", crate::appdata::utc_now());
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
     match kind {
         Kind::Sqlite => fill(data, &mut *app, name)?,
         _ => server::move_in(data, &mut *app, name)?,

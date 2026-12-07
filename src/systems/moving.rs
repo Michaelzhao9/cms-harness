@@ -426,6 +426,9 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
     // Content kept there (`owncoll::moved`) is not the system's own: its collections go where they go.
     let (s_moved, t_moved) = (crate::owncoll::moved::is_moved(s)?, crate::owncoll::moved::is_moved(t)?);
     let app = crate::appdata::has_own_tables(&from.home, &from.name, s_moved)?;
+    // Content in its own database on a server: moved back first (`move-content <system> --back`).
+    crate::owncoll::moved::ends_move(s)?;
+    crate::owncoll::moved::ends_move(t)?;
     if app {
         let only = from.name != SITE && entries.iter().all(|e| e.name == end);
         if !only {

@@ -617,6 +617,10 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         live.conn().execute("DELETE FROM site_files WHERE path = ?1", [&path]).map_err(|e| format!("准备数据库的副本失败：{e}"))?;
     }
     let templates = templates(&live.conn(), &live.site_files(), &dir.join("templates"))?;
+    // Content in its own database on a server: that database stays its place of record, and what goes out is read
+    // from data.db's copy of it, caught up just before (`live_copy`), as a system's not moved is: a snapshot.
+    let snapshot = moved && crate::appdata::file(&sys.home, &sys.name).is_none();
+    let moved = moved && !snapshot;
     let conn = sys.conn();
     // A system whose content is in its own database (`owncoll::moved`) has its collections there, in the copy taken
     // with data.db's: read from it, and made again in it as the others' are in `data/collections.db`. Content goes
@@ -781,7 +785,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         .collect();
     let said = Said {
         name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), templates, back_end: &back_end,
-        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, apart: &apart, wrapped: &wrapped, pending, site: &site, moved,
+        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, apart: &apart, wrapped: &wrapped, pending, site: &site, moved, snapshot,
     };
     write(&dir.join("README.md"), readme(&said).as_bytes())?;
     for part in ["data", "held-back", "back-end"] {
@@ -854,6 +858,9 @@ struct Said<'a> {
     /// Its content was in its own database (`owncoll::moved`): the collections are tables of `data/app.db`, and there
     /// is no `data/collections.db`.
     moved: bool,
+    /// Its content was in its own database on a server, which stays the place of record: `data/collections/` and
+    /// `data/collections.db` are a snapshot of it.
+    snapshot: bool,
 }
 
 /// `README.md`: every file the take-out wrote, and what stayed behind.
@@ -868,9 +875,13 @@ fn readme(s: &Said) -> String {
         ),
         Some(n) => format!("- `data/app.db`：这个系统自己的数据表（{n} 张），一个 SQLite 文件。\n"),
         None => format!(
-            "- 这个系统自己的数据表不在这里：它们在服务器环境变量 `{}` 指定的 {} 数据库里，留在那个服务器上，没有拿出来。要连数据一起搬走，用那个数据库自己的工具。\n",
+            "- 这个系统自己的数据表不在这里：它们在服务器环境变量 `{}` 指定的 {} 数据库里，留在那个服务器上，没有拿出来。要连数据一起搬走，用那个数据库自己的工具。\n{}",
             crate::appdata::env_key(name),
-            crate::appdata::kind(name)
+            crate::appdata::kind(name),
+            match s.snapshot {
+                true => "- 这个系统的集合原来也在那个数据库里，一个集合一张表：那里才是它们的正本。下面的 `data/collections/` 和 `data/collections.db` 是拿出来那一刻的快照，之后那边的改动不在里面；要最新的，从那个数据库里取。\n",
+                false => "",
+            }
         ),
     };
     let repeats = match s.repeats.is_empty() {

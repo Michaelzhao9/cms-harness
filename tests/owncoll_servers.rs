@@ -8,7 +8,7 @@ mod common;
 use cms_harness::owncoll::{self, Kind};
 use cms_harness::owndb::{self, Driver, Want};
 use cms_harness::schema::CollectionDef;
-use common::{builder, ok, publish_all, scratch};
+use common::{builder, err, ok, publish_all, scratch};
 use serde_json::{json, Value};
 
 fn kinds(dir: &std::path::Path) -> Vec<(Kind, String)> {
@@ -1470,4 +1470,222 @@ fn a_field_taken_away_and_brought_back_with_another_type_on_a_server_takes_its_n
         m.gone();
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// 5d: a take-out of a system whose content is in its own database on a server: that database stays the place of
+/// record, and the take-out's collections (`data/collections/`, `data/collections.db`) are named a snapshot of it in
+/// its README; data.db's name for itself there (`own_place`) is in none of its files.
+#[test]
+fn a_take_out_of_a_system_whose_content_is_on_a_server_names_its_copy_a_snapshot() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "takeout");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        m.grant("notes");
+        let mut o = m.outside();
+        exec(&mut *o, kind, "INSERT INTO notes(title, stars) VALUES ('外面', 3)");
+        let out = dir.join("out");
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(cms_harness::export::take_out(&app, &app.site(), &out)).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let listed: Value = serde_json::from_str(&std::fs::read_to_string(out.join("data/collections/notes.json")).unwrap()).unwrap();
+        let mut titles: Vec<String> = listed["records"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap().to_string()).collect();
+        titles.sort();
+        assert_eq!(titles, ["一", "二", "外面"], "{kind:?}");
+        let c = cms_harness::db::Connection::open(out.join("data/collections.db")).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM notes", [], |r| r.get::<_, i64>(0)).unwrap(), 3, "{kind:?}");
+        assert!(!out.join("data/app.db").exists(), "{kind:?}");
+        let readme = std::fs::read_to_string(out.join("README.md")).unwrap();
+        assert!(readme.contains("快照"), "{kind:?}: {readme}");
+        let token = setting(&app.conn(), "own_place").unwrap();
+        for f in walk(&out) {
+            let bytes = std::fs::read(&f).unwrap();
+            assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()), "{kind:?}: {} holds own_place", f.display());
+        }
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        match p.is_dir() {
+            true => out.extend(walk(&p)),
+            false => out.push(p),
+        }
+    }
+    out
+}
+
+/// 5d: an 端 moved into a system whose content is in its own database on a server is refused, in words that say to move
+/// the content back first (`move-content <system> --back`), and nothing changes; moved back, it goes. (Out of a system
+/// on a server an 端 never moves: its own data there is not the harness's, `appdata::has_own_tables`.)
+#[test]
+fn an_end_move_into_a_system_whose_content_is_on_a_server_is_refused_until_it_is_moved_back() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let m = Moved::empty(kind, &url, "endmove");
+        std::env::set_var("HC_SYSTEM_DB_STAFF", url_as(&m.url, &format!("hc_h_{}", m.tag), &format!("hc_{}", m.tag)));
+        let dir = scratch::dir();
+        let app = open_site(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        ok(&app, &builder(), "create_system", json!({"name": "staff", "title": "员工", "note": "x"}));
+        let staff = app.system("staff").unwrap();
+        assert!(moved::is_moved(&staff.read()).unwrap(), "{kind:?}");
+        ok(&app, &builder(), "set_end", json!({"name": "b", "title": "b 端", "note": "x"}));
+        publish_all(&app);
+        let move_b = json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"});
+        let said = err(&app, &builder(), "move_end", move_b.clone());
+        assert!(said.contains("move-content staff --back"), "{kind:?}: {said}");
+        assert_eq!(ok(&app, &builder(), "list_ends", json!({"system": "staff"})).as_array().map(Vec::len), Some(0), "{kind:?}");
+        moved::move_out(&staff).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        ok(&app, &builder(), "move_end", move_b);
+        assert_eq!(ok(&app, &builder(), "list_ends", json!({"system": "staff"})).as_array().map(Vec::len), Some(1), "{kind:?}");
+        drop((staff, app));
+        std::env::remove_var("HC_SYSTEM_DB_STAFF");
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 5d: the move to a server and back read and write data.db's records a piece at a time (4,096, or fewer past 4 MB)
+/// and the rows there a page at a time: 5,000 records of about 2 KB move there and back whole, and the rows another
+/// program deleted there meanwhile, on either side of a page's or a piece's edge and the last, leave the site.
+#[test]
+fn many_records_move_to_a_server_and_back_a_piece_at_a_time() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "pieces");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = open_site(&dir);
+        ok(&app, &builder(), "create_collection", json!({"name": "items", "title": "Items", "read": "public", "note": "x", "fields": [{"name": "title", "title": "Title", "type": "text"}]}));
+        publish_all(&app);
+        let sys = app.site();
+        moved::move_out(&sys).unwrap();
+        sys.conn().execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', printf('%.2000c', 'x') || i), 'r' || i FROM n;").unwrap();
+        let ids: Vec<i64> = {
+            let c = sys.conn();
+            let mut st = c.prepare("SELECT id FROM records WHERE collection = 'items' ORDER BY id").unwrap();
+            let rows = st.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        moved::move_in(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(int(&rows(&mut *m.h, "SELECT count(*) AS n FROM items")[0]["n"]), 5000, "{kind:?}");
+        let gone: Vec<i64> = [499, 500, 2047, 2048, 4095, 4096, 4999].iter().map(|i| ids[*i]).collect();
+        m.grant("items");
+        let mut o = m.outside();
+        exec(&mut *o, kind, &format!("DELETE FROM items WHERE id IN ({})", gone.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")));
+        moved::move_out(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let live: Vec<i64> = {
+            let c = sys.conn();
+            let mut st = c.prepare("SELECT id FROM records WHERE collection = 'items' AND published IS NOT NULL ORDER BY id").unwrap();
+            let rows = st.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(live, ids.iter().copied().filter(|id| !gone.contains(id)).collect::<Vec<_>>(), "{kind:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 5d: a site made new whose server refuses the harness's triggers (MySQL with the binary log on, ERROR 1419) is made
+/// all the same, its content kept in data.db, why said in the server's log; `move-content` moves it once the server's
+/// owner allows them. (One whose server does not answer: tests/owncoll_new.rs.)
+#[test]
+fn a_site_made_new_on_a_mysql_that_refuses_triggers_keeps_its_content_in_data_db_until_moved() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "refused");
+        if kind != Kind::Mysql || int(&rows(&mut *m.admin, "SELECT @@log_bin AS b")[0]["b"]) != 1 {
+            m.gone();
+            continue;
+        }
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        m.admin.batch("SET GLOBAL log_bin_trust_function_creators = 0").unwrap();
+        let opened = std::panic::catch_unwind(|| open_site(&dir));
+        m.admin.batch("SET GLOBAL log_bin_trust_function_creators = 1").unwrap();
+        let app = opened.unwrap_or_else(|_| panic!("{kind:?}: the site was not made"));
+        assert!(!moved::is_moved(&app.site().read()).unwrap(), "{kind:?}");
+        moved::move_in(&app.site()).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert!(moved::is_moved(&app.site().read()).unwrap(), "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+        eprintln!("{kind:?}: checked with the binary log on");
+    }
+}
+
+/// 5d, a measurement: `move-content` to a server and back (`--back`) with `HC_BENCH_RECORDS` live records of about 1 KB
+/// each (100,000 by default), each in a process of its own (`child_moves_content`) under `/usr/bin/time -l` (macOS):
+/// how long it takes and the process's peak memory. Run alone, release build:
+/// `cargo test --release --test owncoll_servers bench_the_move_to_a_server -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn bench_the_move_to_a_server_and_back_with_many_records() {
+    use cms_harness::owncoll::moved;
+    let records: usize = std::env::var("HC_BENCH_RECORDS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    println!();
+    for (kind, url) in servers() {
+        let m = Moved::empty(kind, &url, "bench_move");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        {
+            let app = open_site(&dir);
+            ok(&app, &builder(), "create_collection", json!({"name": "items", "title": "Items", "read": "public", "note": "bench", "fields": [{"name": "title", "title": "Title", "type": "text"}]}));
+            publish_all(&app);
+            moved::move_out(&app.site()).unwrap();
+            let fill = format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {records}) INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', printf('%.1000c', 'x') || i), 'r' || i FROM n;"
+            );
+            app.site().conn().execute_batch(&fill).unwrap();
+        }
+        let size = std::fs::metadata(dir.join("systems/site/data.db")).map(|m| m.len()).unwrap_or_default();
+        for what in ["in", "back"] {
+            let load = std::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+            let out = std::process::Command::new("/usr/bin/time")
+                .arg("-l")
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "child_moves_content", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("HC_BENCH_MOVE_DIR", &dir)
+                .env("HC_BENCH_DO", what)
+                .output()
+                .unwrap();
+            let (said, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("took "), "{kind:?} {what}: {said}{err}");
+            let took = said.lines().find_map(|l| l.split("took ").nth(1)).unwrap_or("?").to_string();
+            let peak: Vec<&str> = err.lines().map(str::trim).filter(|l| l.ends_with("maximum resident set size") || l.ends_with("peak memory footprint")).collect();
+            println!("  {kind:?}: {records} records, data.db {} MB, move {what}: {took}; {}; load average {load}", size / 1_000_000, peak.join("; "));
+        }
+        drop(on);
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The measurement's child: `HC_BENCH_DO` (`in`, `back`) on the site of the folder `HC_BENCH_MOVE_DIR`.
+#[test]
+#[ignore = "run by bench_the_move_to_a_server_and_back_with_many_records"]
+fn child_moves_content() {
+    use cms_harness::owncoll::moved;
+    let Ok(dir) = std::env::var("HC_BENCH_MOVE_DIR") else { return };
+    let app = open_site(std::path::Path::new(&dir));
+    let sys = app.site();
+    let started = std::time::Instant::now();
+    match std::env::var("HC_BENCH_DO").as_deref() {
+        Ok("in") => moved::move_in(&sys).map(drop),
+        _ => moved::move_out(&sys).map(drop),
+    }
+    .unwrap();
+    println!("took {:.2} s", started.elapsed().as_secs_f64());
 }
