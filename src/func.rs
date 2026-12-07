@@ -31,8 +31,11 @@
 use crate::schema::{fill_defaults, normalize, project, CollectionDef};
 use crate::site::Mode;
 use crate::{access, changes, query};
-use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime, WriteOptions};
 use crate::db::{params, Connection, OptionalExtension};
+use crate::heap::{Arena, Heap};
+use rquickjs::{Context, Ctx, Function, Module, Persistent, Promise, Runtime, WriteOptions};
+use std::cell::UnsafeCell;
+use std::rc::Rc;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -828,36 +831,104 @@ thread_local! {
     static HOST: std::cell::Cell<Option<std::ptr::NonNull<Host<'static>>>> = const { std::cell::Cell::new(None) };
     /// The engine this thread keeps between its runs (`engine`).
     static ENGINE: std::cell::RefCell<Option<Engine>> = const { std::cell::RefCell::new(None) };
+    /// Engines made on this thread get a new context for every run, never memory put back (`engine_plain`).
+    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// What a thread keeps of the engine between runs: QuickJS's runtime, with a context made ready for the next run
-/// and the one the last run used, still to be let go of (`tidy`).
-// ponytail: one engine for each thread that has run a function, kept while the thread lives (the blocking pool lets
-// an idle thread go after ten seconds): a few hundred KB each. Cap them if a server keeps hundreds of threads.
+/// Where a context keeps the seed of its `Math.random`, counted from the context: looked for once in the program
+/// (`Seed::find`). `None` when it was not found.
+static SEED_AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+/// What a thread keeps of the engine between runs: QuickJS's runtime, with a context ready for the next run and the
+/// one the last run used, still to be cleared (`tidy`).
+///
+/// An engine is made on memory of its own (`heap`), with one context for all its runs: once the context has the
+/// language and the prelude, every byte the engine holds is kept, and after each run every byte is put back
+/// (`Image`). A run then starts in the same box as the first did, whatever the one before it changed or left, at
+/// the cost of a copy; letting a context go, collecting it and making another costs twenty times that. Where the
+/// memory cannot be kept (`Engine::kept` says when), the engine is QuickJS's on the program's memory and each run
+/// has a context of its own in it, made new.
+// One kept engine a thread that ran a function, for as long as the thread lives (the runtime's blocking threads let
+// an idle thread go after ten seconds): about 1.3 MB each. Cap them if a server keeps hundreds of threads.
 struct Engine {
+    /// `__host` and `__log`, held here as well as by the context's globals. Each has a Rust closure the engine
+    /// drops when nothing holds the function; a script may take them off its globals, and memory put back would
+    /// then point at a closure that is gone. Before the runtime in this struct: they go before it does.
+    _pins: Vec<Persistent<Function<'static>>>,
     rt: Runtime,
     ready: Option<Context>,
     spent: Option<Context>,
     /// What it holds, with a ready context and no other, when last measured; and the runs since.
     held: usize,
     runs: u32,
+    kept: Option<Image>,
+}
+
+/// An engine's memory as it was kept, and where its context has the seed of `Math.random`: a context takes the
+/// seed from the clock when it is made, so one put back would give every run the same numbers.
+struct Image {
+    heap: Rc<UnsafeCell<Heap>>,
+    seed: *mut u64,
 }
 
 /// The most a kept engine may hold between runs, a ready context and nothing else in it: one that holds more is
-/// let go, and a new one made.
+/// let go, and a new one made. (An engine whose memory is put back holds what it held when it was made.)
 const KEPT_ENGINE: usize = 4 * 1024 * 1024;
 
 impl Engine {
     fn new() -> Result<Engine, String> {
+        if !PLAIN.get() {
+            if let Some(engine) = Engine::kept() {
+                return Ok(engine);
+            }
+        }
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         rt.set_max_stack_size(STACK);
-        Ok(Engine { rt, ready: None, spent: None, held: 0, runs: 0 })
+        Ok(Engine { _pins: Vec::new(), rt, ready: None, spent: None, held: 0, runs: 0, kept: None })
     }
 
-    /// The last run's context let go of, and the next run's made ready. What it holds then is measured now and
-    /// again every so many runs (measuring walks all of it); `false` when that is more than it may keep, or no
-    /// context could be made.
+    /// An engine on memory of its own, its context made and all of it kept. `None` when it cannot be: no memory
+    /// for it, the seed not found where it is looked for (`Seed`), or something the engine holds at that moment
+    /// that is not kept (a large block).
+    fn kept() -> Option<Engine> {
+        let heap = Heap::shared();
+        let rt = Runtime::new_with_alloc(Arena(heap.clone())).ok()?;
+        rt.set_max_stack_size(STACK);
+        let ctx = Context::full(&rt).ok()?;
+        let pins = ctx
+            .with(|ctx| -> rquickjs::Result<Vec<_>> {
+                prelude(&ctx)?;
+                ["__host", "__log"].into_iter().map(|name| Ok(Persistent::save(&ctx, ctx.globals().get::<_, Function>(name)?))).collect()
+            })
+            .ok()?;
+        // What making it left behind is no part of what every run starts with.
+        rt.run_gc();
+        if rt.is_job_pending() {
+            return None;
+        }
+        let seed = Seed::of(&ctx, &heap)?;
+        let held = rt.memory_usage().malloc_size.max(0) as usize;
+        // SAFETY: the heap is this engine's alone and the engine is not at work: nothing else reads or writes it.
+        unsafe { (*heap.get()).keep() }.then_some(Engine { _pins: pins, rt, ready: Some(ctx), spent: None, held, runs: 0, kept: Some(Image { heap, seed }) })
+    }
+
+    /// The last run's context cleared, and the next run's made ready. For an engine on the program's memory, what
+    /// it holds then is measured now and again every so many runs (measuring walks all of it); `false` when that
+    /// is more than it may keep, or no context could be made.
     fn tidy(&mut self) -> bool {
+        if let Some(kept) = &self.kept {
+            if let Some(ctx) = self.spent.take() {
+                // SAFETY: the run is over and nothing of it is held anywhere: every value of it went when `engine`
+                // came back from the context, and `ctx` and the pins are the ones the kept memory was kept with.
+                // The seed is a word of that memory (`Seed::of`), written after it is put back.
+                unsafe {
+                    (*kept.heap.get()).restore();
+                    *kept.seed = rand::random::<u64>() | 1;
+                }
+                self.ready = Some(ctx);
+            }
+            return self.ready.is_some();
+        }
         if self.spent.take().is_some() {
             // A context's own objects point at each other: only a collection frees them. What is let go may have
             // asked to be told (`FinalizationRegistry`): a job that would run in the next run, so the engine with
@@ -878,6 +949,56 @@ impl Engine {
     }
 }
 
+/// Finding the seed of a context's `Math.random` in the engine's memory. The engine has no call that sets it, and
+/// what a context is made of is the engine's own business; but a call of `Math.random` changes that word, and it
+/// is where every context has it.
+struct Seed;
+
+impl Seed {
+    /// Where `ctx` has its seed: `None` when it is not where `find` found it for the program, or setting it does
+    /// not set what `Math.random` gives next.
+    fn of(ctx: &Context, heap: &Rc<UnsafeCell<Heap>>) -> Option<*mut u64> {
+        let base = ctx.as_raw().as_ptr() as usize;
+        ctx.with(|ctx| {
+            let random: Function = ctx.globals().get::<_, rquickjs::Object>("Math").ok()?.get("random").ok()?;
+            let now: Function = ctx.globals().get::<_, rquickjs::Object>("Date").ok()?.get("now").ok()?;
+            let at = (*SEED_AT.get_or_init(|| Seed::find(&random, &now, heap).and_then(|word| word.checked_sub(base))))?;
+            // SAFETY: nothing else uses the heap while this runs.
+            if !unsafe { &*heap.get() }.holds(base + at) {
+                return None;
+            }
+            let word = (base + at) as *mut u64;
+            // SAFETY: eight bytes in use in the engine's memory (`holds`), which is a word of the context's that
+            // `find` saw `Math.random` alone change; put back as it was before this ends.
+            let was = unsafe { *word };
+            let next = |seed: u64| {
+                unsafe { *word = seed };
+                random.call::<(), f64>(()).ok()
+            };
+            let follows = next(11)? == next(11)? && next(11)? != next(12)?;
+            unsafe { *word = was };
+            follows.then_some(word)
+        })
+    }
+
+    /// The one word in the engine's memory that a call of `Math.random` changes and a call of something else does
+    /// not (any call counts down to the next look at the clock, in a word of its own).
+    fn find(random: &Function, now: &Function, heap: &Rc<UnsafeCell<Heap>>) -> Option<usize> {
+        // SAFETY: nothing else uses the heap while this runs; the calls below take and give no memory.
+        let heap = unsafe { &*heap.get() };
+        random.call::<(), f64>(()).ok()?;
+        now.call::<(), f64>(()).ok()?;
+        let before = heap.bytes();
+        now.call::<(), f64>(()).ok()?;
+        let any = heap.words_changed(&before)?;
+        let before = heap.bytes();
+        random.call::<(), f64>(()).ok()?;
+        let mut words = heap.words_changed(&before)?;
+        words.retain(|word| !any.contains(word));
+        (words.len() == 1).then(|| words[0])
+    }
+}
+
 /// What every run's context has before its script: `__host` and `__log`, which ask the run's host (`ask`), and the
 /// prelude on them.
 fn prelude(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -895,6 +1016,20 @@ fn prelude(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 #[doc(hidden)]
 pub fn engine_runs() -> u32 {
     ENGINE.with(|e| e.borrow().as_ref().map_or(0, |engine| engine.runs))
+}
+
+/// From now on this thread's engines get a new context for every run (`on`), or memory put back where they can;
+/// the engine it keeps is let go. For a test of both.
+#[doc(hidden)]
+pub fn engine_plain(on: bool) {
+    PLAIN.set(on);
+    ENGINE.with(|e| *e.borrow_mut() = None);
+}
+
+/// Whether the engine this thread keeps is one whose memory is put back after each run.
+#[doc(hidden)]
+pub fn engine_kept() -> bool {
+    ENGINE.with(|e| e.borrow().as_ref().is_some_and(|engine| engine.kept.is_some()))
 }
 
 /// Lets go of what this thread's last run left in its engine and makes the next run's context ready, in an engine
@@ -1124,10 +1259,11 @@ static PRELUDE_MADE: std::sync::LazyLock<Prepared> = std::sync::LazyLock::new(||
 
 /// Builds the box, runs the function in it on this thread and gives back its answer as JSON; `host` answers what
 /// the script asks meanwhile. The engine (QuickJS's runtime, with its limits) is this thread's own, kept from the
-/// run before (`Engine`); the box is a context of the run's own in it, with globals and modules of its own, never
-/// used again once the run ends. The engine is kept for the next run only when this one ended well and left
-/// nothing behind: no job still waiting (a promise it did not wait for would go on in the next run), and its
-/// memory back near where it began (`Engine::tidy`).
+/// run before (`Engine`); the box is a context in it with globals and modules of the run's own: the engine's one
+/// context with all its memory put back as it was before any run, or a context made new and never used again once
+/// the run ends. The engine is kept for the next run only when this one ended well and left nothing behind: no
+/// job still waiting (a promise it did not wait for would go on in the next run), and its memory back near where
+/// it began (`Engine::tidy`).
 fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str, clock: &Clock, memory: usize, host: &mut Host<'_>) -> Result<String, String> {
     let kept = ENGINE.with(|e| e.borrow_mut().take()).and_then(|mut kept| kept.tidy().then_some(kept));
     let mut engine = match kept {
@@ -1143,6 +1279,13 @@ fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str
     let rt = &engine.rt;
     // The run's room, over what the engine holds already.
     rt.set_memory_limit(engine.held + memory);
+    if let Some(kept) = &engine.kept {
+        // The limit above counts what is in use. What was in use and is not any more stays with the engine until
+        // the memory is put back, for blocks of the same size only: a script that goes from size to size would
+        // hold many times its limit. No more than four times, then it is told its memory ran out.
+        // SAFETY: the engine is not at work.
+        unsafe { (*kept.heap.get()).bound(4 * (engine.held + memory)) };
+    }
     let ticking = clock.clone();
     rt.set_interrupt_handler(Some(Box::new(move || ticking.stops())));
     let hosting = Hosting::new(host);
