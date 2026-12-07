@@ -287,17 +287,40 @@ pub fn rename(conn: &Connection, collection: &str, id: i64, slug: &str) -> Resul
     Ok(())
 }
 
-/// Fills in slugs for records made before slugs existed.
+/// The next records of one collection that have no slug, by number. It reads `records_slug` only: a start does not
+/// read every record a system has to learn that none is without one.
+pub const UNSLUGGED: &str = "SELECT id FROM records WHERE collection = ?1 AND slug IS NULL AND id > ?2 ORDER BY id LIMIT ?3";
+
+/// Fills in slugs for records that have none: made before slugs existed, or put in by sql. A collection at a time
+/// (one this version cannot read is left as it is), their numbers a piece at a time and their content one at a
+/// time: a system with very many records is not read whole at its start.
 pub fn backfill(conn: &Connection) -> Result<(), String> {
-    let rows: Vec<(i64, String, Option<String>, Option<String>)> = {
-        let mut stmt = conn.prepare("SELECT id, collection, published, draft FROM records WHERE slug IS NULL").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    const PIECE: i64 = 1000;
+    let failed = |e: crate::db::Error| e.to_string();
+    let mut names: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT name FROM collections").map_err(failed)?;
+        let names = stmt.query_map([], |r| r.get(0)).map_err(failed)?;
+        names.collect::<Result<_, _>>().map_err(failed)?
     };
-    for (id, collection, published, draft) in rows {
-        let Ok(def) = crate::changes::effective_def(conn, &collection) else { continue };
-        let doc = published.or(draft).and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
-        assign(conn, &def, id, &doc)?;
+    names.push(crate::members::MEMBERS.to_string());
+    for name in names {
+        let Ok(def) = crate::changes::effective_def(conn, &name) else { continue };
+        let mut after = 0i64;
+        loop {
+            let ids: Vec<i64> = {
+                let mut stmt = conn.prepare(UNSLUGGED).map_err(failed)?;
+                let ids = stmt.query_map(params![name, after, PIECE], |r| r.get(0)).map_err(failed)?;
+                ids.collect::<Result<_, _>>().map_err(failed)?
+            };
+            let Some(last) = ids.last().copied() else { break };
+            for id in ids {
+                let (published, draft): (Option<String>, Option<String>) =
+                    conn.query_row("SELECT published, draft FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(failed)?;
+                let doc = published.or(draft).and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
+                assign(conn, &def, id, &doc)?;
+            }
+            after = last;
+        }
     }
     Ok(())
 }

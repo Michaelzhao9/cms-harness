@@ -127,6 +127,32 @@ fn an_older_database_is_indexed_when_opened() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A start does not look through the whole index for what is missing. The records a database had before it had an
+/// index are indexed once, and the file's header then says so; what is published after that the triggers index. So
+/// a row taken out of the index by hand is still out after a start, and a database whose header does not say so
+/// (every one an older version made) is looked through once more.
+#[test]
+fn the_index_is_filled_once_for_a_database() {
+    let path = common::scratch::root().join(format!("hc-search-once-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let indexed = |conn: &cms_harness::db::Connection| conn.query_row("SELECT count(*) FROM search", [], |r| r.get::<_, i64>(0)).unwrap();
+    {
+        let conn = cms_harness::store::open(path.to_str().unwrap()).unwrap();
+        conn.execute_batch("INSERT INTO records(collection, published) VALUES ('x', '{\"title\":\"第一条\"}'), ('x', '{\"title\":\"第二条\"}');
+            DELETE FROM search WHERE rowid = (SELECT min(id) FROM records);").unwrap();
+        assert_eq!(indexed(&conn), 1);
+    }
+    {
+        let conn = cms_harness::store::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(indexed(&conn), 1, "a start that has filled the index before does not look through it");
+        conn.execute_batch("PRAGMA user_version = 0").unwrap();
+    }
+    let conn = cms_harness::store::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(indexed(&conn), 2, "one that has not, does");
+    drop(conn);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn text_of_a_removed_field_is_not_found() {
     let app = app();

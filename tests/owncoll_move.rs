@@ -1008,8 +1008,10 @@ async fn end_two_site(dir: &Path) -> i64 {
     moved::move_in(&app.system("site").unwrap()).unwrap();
     app.site().fn_writes.lock().unwrap().insert("/b/_fn/one".to_string());
     app.site().fn_quick.lock().unwrap().insert("/b/_fn/one".to_string());
-    for (p, status, body) in at_once(&app, (0..8).map(|i| format!("/b/_fn/one?n=w{i}")).collect()).await {
-        assert_eq!(status.as_u16(), 200, "{p}: {body}");
+    // One after another: nothing held, nothing timed.
+    for i in 0..8 {
+        let (status, body) = ask(&app, &format!("/b/_fn/one?n=w{i}")).await;
+        assert_eq!(status.as_u16(), 200, "{i}: {body}");
     }
     let id = count(&app.conn(), "SELECT id FROM records WHERE slug = '后台一'");
     id

@@ -76,6 +76,11 @@ pub struct System {
     settle_at: Mutex<Option<std::time::Instant>>,
     /// The second look `settle_soon` asks for, once the rows of that moment are old enough to be looked at.
     settle_again: Mutex<Option<std::time::Instant>>,
+    /// Since when those looks have had no answer from its own database to what became of a lost commit: no
+    /// connection, an ask that got none. Empty once a look got every answer it asked for. A run is said not to be
+    /// known only after an hour of this (`appdata::settle`), not after one look that failed. By the wall's clock: a
+    /// machine may be up for less than the hour.
+    pub unanswered: Mutex<Option<std::time::SystemTime>>,
     /// The environment it is in, as its ledger names it (`App::harness_id`): what the commits it notes in its own
     /// database begin with, so that another environment on the same database leaves them alone (`appdata::settle`).
     pub harness: std::sync::OnceLock<String>,
@@ -243,6 +248,7 @@ impl System {
             asked: Mutex::default(),
             settle_at: Mutex::new(None),
             settle_again: Mutex::new(None),
+            unanswered: Mutex::new(None),
             harness: Default::default(),
             own_behind: Default::default(),
             own_catching: Default::default(),

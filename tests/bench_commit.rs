@@ -750,7 +750,8 @@ fn a_whole_back_end_moved_peak_memory() {
 
 /// The peak memory of a 端 moved with a collection of `HC_BENCH_RECORDS` live records of about 1 KB each (100,000 and
 /// 1,000,000 by default) into a new system, which keeps its content in its own database: the records are written
-/// into its table there. The source as an older version made it (`as_before`), its records in data.db.
+/// into its table there, each with a version of its own in the last release (its text) and a file it uses. The source
+/// as an older version made it (`as_before`), its records in data.db.
 #[test]
 #[ignore]
 fn an_end_moved_with_many_records_peak_memory() {
@@ -778,7 +779,11 @@ fn an_end_moved_with_many_records_peak_memory() {
             ok(&app, &who, "publish", json!({ "system": "shop", "note": "bench" }));
             // With their slugs, as the harness writes them: without, the first start reads them all to give them one
             // (`routes::backfill`), before the move.
-            let fill = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {records}) INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', printf('%.1000c', 'x') || i), 'r' || i FROM n;");
+            let fill = format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {records}) INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', printf('%.1000c', 'x') || i), 'r' || i FROM n;
+                 INSERT INTO versions(release_id, target, doc, actor, note) SELECT (SELECT max(id) FROM releases), 'record:' || id, published, 'bench', 'bench' FROM records WHERE collection = 'items';
+                 INSERT INTO file_uses(name, record) SELECT printf('%032x.png', id), id FROM records WHERE collection = 'items';"
+            );
             app.system("shop").unwrap().conn().execute_batch(&fill).unwrap();
         }
         let size = std::fs::metadata(dir.join("systems/shop/data.db")).unwrap().len();
@@ -794,9 +799,12 @@ fn an_end_moved_with_many_records_peak_memory() {
         let lab = cms_harness::db::Connection::open(dir.join("systems/lab/app.db")).unwrap();
         let there: i64 = lab.query_row("SELECT count(*) FROM items", [], |r| r.get(0)).unwrap();
         assert_eq!(there, records as i64);
+        let data = cms_harness::db::Connection::open(dir.join("systems/lab/data.db")).unwrap();
+        let (versions, uses): (i64, i64) = data.query_row("SELECT (SELECT count(*) FROM versions WHERE target LIKE 'record:%'), (SELECT count(*) FROM file_uses)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((versions, uses), (records as i64, records as i64));
         let took = said.lines().find_map(|l| l.split("moved in ").nth(1)).unwrap_or("?").to_string();
         let peak: Vec<&str> = err.lines().map(str::trim).filter(|l| l.ends_with("maximum resident set size") || l.ends_with("peak memory footprint")).collect();
-        println!("  {records} records, data.db {} MB: moved in {took}; {}", size / 1_000_000, peak.join("; "));
+        println!("  {records} records, each with a version and a file it uses, data.db {} MB: moved in {took}; {}", size / 1_000_000, peak.join("; "));
     }
 }
 

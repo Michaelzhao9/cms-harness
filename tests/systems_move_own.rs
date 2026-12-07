@@ -14,6 +14,68 @@ use std::path::{Path, PathBuf};
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
+/// The bytes a thread has allocated and not freed while it counts (`counting`), and the most there were at once.
+/// Each thread its own: another test, or a thread the harness runs in the background, is not counted. SQLite's own
+/// memory is not either: it asks the system, not Rust.
+struct Counting;
+
+thread_local! {
+    static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static TOP: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn counted(bytes: isize) {
+    if ON.try_with(std::cell::Cell::get).unwrap_or(false) {
+        let now = NOW.with(|n| {
+            n.set(n.get() + bytes);
+            n.get()
+        });
+        TOP.with(|t| t.set(t.get().max(now)));
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            counted(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            counted(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, layout) };
+        counted(-(layout.size() as isize));
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, layout, size) };
+        if !q.is_null() {
+            counted(size as isize - layout.size() as isize);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// The most bytes `f` held at once on this thread, past what it held when it began.
+fn counting<T>(f: impl FnOnce() -> T) -> (T, isize) {
+    NOW.with(|n| n.set(0));
+    TOP.with(|t| t.set(0));
+    ON.with(|o| o.set(true));
+    let out = f();
+    ON.with(|o| o.set(false));
+    (out, TOP.with(std::cell::Cell::get))
+}
+
 /// What a system's own back end puts on a collection's table that stays: an index, a trigger and a view.
 fn own_on(table: &str) -> String {
     format!("CREATE INDEX own_by_{table} ON {table}(title);\nCREATE TRIGGER own_touch_{table} AFTER UPDATE ON {table} BEGIN SELECT 1; END;\nCREATE VIEW own_{table} AS SELECT id, title FROM {table};")
@@ -1034,14 +1096,31 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
             let app = open(&dir);
             cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
             shop(&app, made);
+            // A collection never published, its name first: it goes, and has no table in either database.
+            ok(&app, &builder(), "create_collection", json!({"system": "shop", "name": "aaa", "title": "aaa", "read": "public", "note": "x",
+                "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+            ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "x/aaa.html", "content": "{% for a in collection('aaa') %}{{ a.title }}{% endfor %}", "note": "x"}));
         }
         let before = state(&open(&dir), &dir);
         let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
         stopped_moving(&dir, at, json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+        // Stopped with the files changed places: another program writes to the source's file where it is now, and
+        // keeps its connection, the write in the file's log only.
+        let other = (at == "end_target" && made.is_some()).then(|| {
+            let c = app_db(&dir, "lab");
+            c.execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO stock(item, n) VALUES (202, 7);").unwrap();
+            c
+        });
         let app = open(&dir);
         assert!(app.system("lab").is_some(), "{at} {made:?}");
         systems::starting(&app);
         assert!(marks(&app).is_empty(), "{at}");
+        if let Some(other) = other {
+            let shop = app_db(&dir, "shop");
+            assert_eq!(count(&shop, "SELECT count(*) FROM stock WHERE item = 202"), 1, "{at} {made:?}: the other program's write is kept");
+            shop.execute("DELETE FROM stock WHERE item = 202", []).unwrap();
+            drop((shop, other));
+        }
         if !done {
             assert!(app.system("lab").is_none(), "{at}");
             assert!(!dir.join("systems/lab").exists(), "{at}");
@@ -1142,7 +1221,8 @@ fn a_back_end_that_cannot_be_copied(made: Made) {
 }
 
 /// A row held back of a collection that goes, the move stopped between the two data.db commits: the next start
-/// finishes it, the row held back in the target and no line of it left in the source.
+/// finishes it, the row held back in the target and no line of it left in the source; the file of an account that
+/// went is in the target alone, and the list of the files the move copied is gone.
 #[tokio::test]
 async fn a_held_row_of_a_move_stopped_between_the_two_data_commits_is_in_the_target_alone_after_start() {
     for made in BOTH {
@@ -1154,16 +1234,26 @@ async fn a_held_row_of_a_move_stopped_between_the_two_data_commits_is_in_the_tar
     let dir = dir();
     both_moved(&dir, made);
     let one = moved::TOP_ID + 1;
+    let pic = format!("{:032x}.png", 7);
     {
         let app = open(&dir);
         app_db(&dir, "site").execute("INSERT INTO tasks(id, title) VALUES (?1, '太大')", [one]).unwrap();
         moved::catch_up(&app.system("site").unwrap()).unwrap();
         assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 1);
+        let member = b_with_people(&app);
+        let site = app.system("site").unwrap();
+        std::fs::create_dir_all(site.uploads().join("m")).unwrap();
+        std::fs::write(site.uploads().join("m").join(&pic), b"png").unwrap();
+        site.conn().execute("INSERT INTO member_files(name, member_id, bytes) VALUES (?1, ?2, 3)", cms_harness::db::params![pic, member]).unwrap();
     }
     stopped_at(&dir, "end_between");
     let app = open(&dir);
     systems::starting(&app);
     assert!(marks(&app).is_empty());
+    let (site, staff) = (app.system("site").unwrap(), app.system("staff").unwrap());
+    assert!(!site.uploads().join("m").join(&pic).exists() && staff.uploads().join("m").join(&pic).is_file(), "the account's file went");
+    let lists: Vec<_> = std::fs::read_dir(&staff.dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".uploads")).collect();
+    assert!(lists.is_empty(), "{lists:?}");
     assert_eq!(ends_of(&app, "staff"), ["b"]);
     assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 0);
     assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_out"), 0);
@@ -1249,8 +1339,8 @@ fn child_moves_and_says() {
     }
 }
 
-/// The files a move copied into the target are taken out at once when the ledger cannot be given their list (the
-/// write made to fail in a process of its own): refused, nothing of it on either side.
+/// A move whose mark cannot be given the place of the list of files it copies (the ledger's write made to fail in a
+/// process of its own) copies none: refused, nothing of it on either side.
 #[tokio::test]
 async fn the_files_a_move_copied_go_at_once_when_its_mark_cannot_list_them() {
     let dir = dir();
@@ -1277,7 +1367,7 @@ async fn the_files_a_move_copied_go_at_once_when_its_mark_cannot_list_them() {
 
 /// A row the harness holds back keeps its owner when the owner's account goes with it; one whose owner stays behind
 /// is nobody's there, as a record's is (the number would be somebody else's in the other system), and is counted
-/// among the owners cleared.
+/// among the owners cleared. The account's own file goes with it, out of the system it leaves.
 #[tokio::test]
 async fn a_held_row_keeps_an_owner_who_moves_and_loses_one_who_stays_and_says_so() {
     for made in BOTH {
@@ -1292,6 +1382,11 @@ async fn a_held_row_keeps_an_owner_who_moves_and_loses_one_who_stays_and_says_so
     two_ends(&app);
     let mover = b_with_people(&app);
     let stayer = ok(&app, &builder(), "create_member", json!({"email": "xiaoli", "password": "pass-123456", "name": "小李", "note": "x"}))["id"].as_i64().unwrap();
+    let pic = format!("{:032x}.png", 9);
+    let mine = app.system("site").unwrap().uploads().join("m");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join(&pic), b"png").unwrap();
+    app.system("site").unwrap().conn().execute("INSERT INTO member_files(name, member_id, bytes) VALUES (?1, ?2, 3)", cms_harness::db::params![pic, mover]).unwrap();
     let site = moved_in(&app, "site", made);
     staff_content(&app, made);
     let (one, two) = (moved::TOP_ID + 1, moved::TOP_ID + 2);
@@ -1304,6 +1399,7 @@ async fn a_held_row_keeps_an_owner_who_moves_and_loses_one_who_stays_and_says_so
 
     let out = ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
     assert_eq!(out["owners_cleared"], 1, "{out}");
+    assert!(!mine.join(&pic).exists() && app.system("staff").unwrap().uploads().join("m").join(&pic).is_file(), "the account's file went");
     let owners = strings(&app_db(&dir, "staff"), "SELECT concat_ws('|', id, coalesce(_owner, '-')) FROM tasks WHERE id > 4503599627370496 ORDER BY id");
     assert_eq!(owners, [format!("{one}|{mover}"), format!("{two}|-")]);
     // A member keeps their number in the system they go to (a number taken there refuses the move): the owner kept
@@ -1380,6 +1476,23 @@ fn inode(dir: &Path, sys: &str) -> u64 {
 /// a system made for it: the source's own database becomes the target's as it is (the same file), and the source
 /// keeps the empty one the target was made with; both take writes after, the harness's and another program's. A
 /// record showing a picture of the source's (its address is written anew) has the rows copied as before.
+/// Sixteen runs of `x/_fn/add` in system `sys`, one after another (nothing held, nothing timed): each a batch of its
+/// own, which commits there and here at once on record numbers set aside in its own database (`own_reserved`), all
+/// but one that sets them aside first.
+async fn runs_in_batches(app: &Shared, sys: &str, tag: &str) {
+    let s = app.system(sys).unwrap();
+    s.fn_writes.lock().unwrap().insert("/x/_fn/add".to_string());
+    s.fn_quick.lock().unwrap().insert("/x/_fn/add".to_string());
+    let (at_once, in_turn) = s.moved_commits();
+    for i in 0..16 {
+        let (status, _, body) = get(app, &format!("/x/_fn/add?t={tag}{i}"), None).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let (now_at_once, now_in_turn) = s.moved_commits();
+    assert_eq!(now_at_once + now_in_turn, at_once + in_turn + 16, "{sys}");
+    assert!(now_at_once >= at_once + 15, "{sys}: {:?}", s.moved_commits());
+}
+
 #[tokio::test]
 async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_made_for_it() {
     for (made, picture) in [(Made::New, false), (Made::Command, false), (Made::New, true)] {
@@ -1393,6 +1506,14 @@ async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_mad
             ok(&app, &builder(), "create_record", json!({"system": "shop", "collection": "items", "data": {"title": "钹", "cover": up}, "note": "x"}));
             ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
         }
+        // Function runs in batches first: data.db keeps the numbers they set aside there, and that account goes with
+        // the file; runs after, in the system it went to, take numbers past it.
+        app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+        ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "x/_fn/add.js", "content": "export default function (req) { return db.create('items', { title: req.query.t }) }", "note": "x"}));
+        ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+        runs_in_batches(&app, "shop", "前").await;
+        let reserved = |sys: &str| count(&app.system(sys).unwrap().read(), "SELECT count(*) FROM site_settings WHERE key = 'own_reserved'");
+        assert_eq!(reserved("shop"), 1, "{made:?} {picture}");
         let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
         let out = ok(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
         assert_eq!(out["app_data"], true, "{out}");
@@ -1401,7 +1522,10 @@ async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_mad
         assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"));
         assert!(rows(&dir, "lab", "items").iter().all(|r| !r.contains("~shop")), "{:?}", rows(&dir, "lab", "items"));
         assert!(marks(&app).is_empty());
+        runs_in_batches(&app, "lab", "后").await;
         both_write(&app, &dir, "lab", "items");
+        assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{made:?} {picture}");
+        assert_eq!(titles(&app, "lab", "items").iter().filter(|t| t.starts_with('前') || t.starts_with('后')).count(), 32);
         // The source keeps its content in its own database, now empty: a collection made there goes into it.
         let shop = app.system("shop").unwrap();
         assert!(moved::is_moved(&shop.read()).unwrap());
@@ -1444,5 +1568,88 @@ async fn a_system_whose_database_is_on_a_server_lets_no_end_out_and_no_back_end_
     ok(&app, &builder(), "move_end", json!({"name": "b", "to": "remote", "confirm": "b", "note": "x"}));
     assert_eq!(titles(&app, "remote", "tasks"), ["乙的任务"]);
     assert!(!moved::is_moved(&app.system("remote").unwrap().read()).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a move holds at once does not grow with what it moves: its site files' history (40 versions of 2 MB), the
+/// rows held back (40 of 1 MB, and one over a live record's) and an upload of 64 MB are never all in memory, the
+/// moving thread at most `MOST` bytes past what it held before.
+#[tokio::test]
+async fn a_move_holds_a_piece_of_what_it_moves_at_once_never_all_of_it() {
+    const MOST: isize = 32 << 20;
+    let dir = dir();
+    let app = open(&dir);
+    let up = two_ends(&app);
+    let site = moved_in(&app, "site", Made::New);
+    {
+        let c = site.conn();
+        let release: i64 = c.query_row("INSERT INTO releases(actor, note) VALUES ('x', 'x') RETURNING id", [], |r| r.get(0)).unwrap();
+        c.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) \
+             INSERT INTO versions(release_id, target, doc, prev, actor, note) SELECT ?1, 'file:b/index.html', printf('%.1000000c', 'd'), printf('%.1000000c', 'p'), 'x', 'x' FROM n",
+            [release],
+        )
+        .unwrap();
+    }
+    let task = count(&site.read(), "SELECT id FROM records WHERE collection = 'tasks'");
+    app_db(&dir, "site")
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) INSERT INTO tasks(id, title) SELECT {} + i, printf('%.1000000c', 'h') FROM n; \
+             UPDATE tasks SET title = NULL WHERE id = {task};",
+            moved::TOP_ID
+        ))
+        .unwrap();
+    moved::catch_up(&site).unwrap();
+    assert_eq!(count(&site.read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 41);
+    let name = up.strip_prefix(site.upload_url().as_str()).unwrap().to_string();
+    std::fs::File::create(site.uploads().join(&name)).unwrap().set_len(64 << 20).unwrap();
+
+    let (out, most) = counting(|| ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x"})));
+    assert_eq!(out["records"], 1, "{out}");
+    let staff = app.system("staff").unwrap();
+    // Everything went: the history, the rows held back (the one over the record's in its place), the picture.
+    assert_eq!(count(&staff.read(), "SELECT count(*) FROM versions WHERE target = 'file:b/index.html' AND length(doc) = 1000000"), 40);
+    assert_eq!(count(&staff.read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 41);
+    assert_eq!(count(&app_db(&dir, "staff"), "SELECT count(*) FROM tasks WHERE length(title) = 1000000"), 40);
+    assert_eq!(count(&app_db(&dir, "staff"), &format!("SELECT count(*) FROM tasks WHERE id = {task} AND title IS NULL")), 1);
+    assert_eq!(titles(&app, "staff", "tasks"), ["乙的任务"]);
+    let there = std::fs::metadata(staff.uploads().join(&name)).unwrap();
+    assert_eq!(there.len(), 64 << 20);
+    eprintln!("the move held {} KB at once", most >> 10);
+    assert!(most < MOST, "the move held {} MB at once", most >> 20);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The uploads a move copies are listed one by one in a file beside the target's own, each before it is copied: the
+/// move's mark in the ledger names that file, and stays small whatever the number of uploads. A move stopped after
+/// the target's commit is undone at the next start, every copy taken out again, and the list.
+#[tokio::test]
+async fn a_moves_mark_stays_small_whatever_it_copies_and_a_stop_takes_every_copy_out() {
+    let dir = dir();
+    both_moved(&dir, Made::New);
+    {
+        let app = open(&dir);
+        let site = app.system("site").unwrap();
+        let names: Vec<String> = (0..300).map(|i| format!("many{i:03}.png")).collect();
+        for n in &names {
+            std::fs::write(site.uploads().join(n), b"x").unwrap();
+        }
+        let title = names.iter().map(|n| format!("{}{n}", site.upload_url())).collect::<Vec<_>>().join(" ");
+        ok(&app, &builder(), "create_record", json!({"collection": "tasks", "data": {"title": title}, "note": "x"}));
+        publish_all(&app);
+    }
+    let before = state(&open(&dir), &dir);
+    stopped_at(&dir, "end_target");
+    let app = open(&dir);
+    let staff = app.system("staff").unwrap();
+    assert!(files_under(&staff.uploads()).len() > 300, "the copies are there");
+    let mark: String = app.ledger().read().query_row("SELECT value FROM site_settings WHERE key = 'end_move:b'", [], |r| r.get(0)).unwrap();
+    assert!(mark.len() < 4096, "the mark has {} bytes", mark.len());
+    eprintln!("the mark has {} bytes", mark.len());
+    systems::starting(&app);
+    assert_eq!(state(&app, &dir), before, "both as they were, no copy left");
+    assert!(marks(&app).is_empty());
+    let lists: Vec<_> = std::fs::read_dir(&staff.dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".uploads")).collect();
+    assert!(lists.is_empty(), "{lists:?}");
     let _ = std::fs::remove_dir_all(dir);
 }

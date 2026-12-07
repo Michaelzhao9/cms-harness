@@ -436,6 +436,12 @@ fn allowed(text: &str) -> Result<(), String> {
 /// same letters inside another name (`asset_config`, `tickets_status`) are not one.
 // ponytail: the functions found that do either; one an extension adds is the database user's rights to stop.
 fn refused_call(lower: &str) -> Option<&str> {
+    let text = |name: &str| ["query", "table", "schema", "database", "cursor"].iter().any(|of| name.strip_prefix(of).is_some_and(|r| r.starts_with("_to_xml")));
+    call_of(lower, |name| name == "set_config" || name == "ts_stat" || text(name))
+}
+
+/// The first function `lower` calls whose name `which` takes.
+fn call_of(lower: &str, which: impl Fn(&str) -> bool) -> Option<&str> {
     let b = lower.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
     let mut i = 0;
@@ -453,8 +459,7 @@ fn refused_call(lower: &str) -> Option<&str> {
         // (`set_config/**/(`), so a name with one after it is taken as a call too.
         let rest = lower[i..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '"' || c == '`');
         let called = rest.starts_with('(') || rest.starts_with("/*") || rest.starts_with("--");
-        let text = ["query", "table", "schema", "database", "cursor"].iter().any(|of| name.strip_prefix(of).is_some_and(|r| r.starts_with("_to_xml")));
-        if called && (name == "set_config" || name == "ts_stat" || text) {
+        if called && which(name) {
             return Some(name);
         }
     }
@@ -830,8 +835,9 @@ pub struct Change {
     pub did: Vec<String>,
     /// Those of the sentences that say data went: a table or a column that held rows, rows of a table that stays.
     pub lost: Vec<String>,
-    /// It could not be tried (MySQL undoes no change to a table; elsewhere the try did not end in its time): `did`
-    /// says only that, and what it would take cannot be seen before it is done.
+    /// It was not tried (MySQL undoes no change to a table; elsewhere the try did not end in its time, or would
+    /// have changed what no transaction undoes): `did` says only that, and what it would take cannot be seen before
+    /// it is done.
     pub untried: bool,
 }
 
@@ -1332,7 +1338,21 @@ impl Drop for Staged {
 /// With `keep` the caller means to keep them: the data as it was is copied aside (`backup`), and made when the
 /// system had none; without, a system that has no data yet is tried in memory and nothing is left behind.
 pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode, keep: bool, problems: &mut Vec<String>) -> Result<Option<Staged>, String> {
+    stage_of(drafted(conn, mode)?, home, name, mode, keep, problems)
+}
+
+/// What `stage` reads on the harness's side, and all it reads there: the migrations among the system's files, and
+/// whether its content is kept in its own database. Read apart by a caller that will not hold `conn` while the try
+/// waits on a server (the review page: `foreseen_of`).
+pub struct Drafted(Vec<(String, String)>, bool);
+
+pub fn drafted(conn: &Connection, mode: crate::site::Mode) -> Result<Drafted, String> {
     let all = migrations(conn, mode)?;
+    let moved = !all.is_empty() && crate::owncoll::moved::is_moved(conn)?;
+    Ok(Drafted(all, moved))
+}
+
+fn stage_of(Drafted(all, moved): Drafted, home: &Path, name: &str, mode: crate::site::Mode, keep: bool, problems: &mut Vec<String>) -> Result<Option<Staged>, String> {
     if all.is_empty() {
         return Ok(None);
     }
@@ -1365,7 +1385,6 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     if pending.is_empty() {
         return Ok(None);
     }
-    let moved = crate::owncoll::moved::is_moved(conn)?;
     // MySQL changes a table outside any transaction: nothing can be tried and undone, so the release applies them
     // when it is kept, and says what each did then.
     if !app.transactional_ddl() {
@@ -1403,6 +1422,13 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
         (false, _) => Some(std::time::Instant::now() + MIGRATING),
     };
     staged.app.stop_at(end);
+    // Postgres does not undo `setval` with its transaction: a try would move the live sequence at every look at the
+    // review page. Not tried then, none of them: a later one may count on it. The publish does them, as on MySQL.
+    if trying && pending.iter().any(|(_, sql)| call_of(&sql.to_ascii_lowercase(), |name| name == "setval").is_some()) {
+        let untried = "迁移里调用了 setval：它一执行就真的改掉线上的序列，撤回不了，所以没有先试：发布时才做，做之前看不出它会改掉什么".to_string();
+        staged.did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![untried.clone()], lost: vec![], untried: true }).collect();
+        return Ok(Some(staged));
+    }
     match apply(&mut *staged.app, &pending, end, staged.moved) {
         Ok(did) => staged.did = did,
         // Only tried, and not in time (a big table, or another session holding one): said so, and nothing stopped
@@ -1432,20 +1458,21 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
 }
 
 /// What the migrations still in the drafts would do to system `name`'s own data as it is now, each in plain words
-/// (`Change`): they are applied and undone again. Empty when there is none waiting, or when one of them cannot be
-/// applied (a publish says why).
-pub fn foresee(conn: &Connection, home: &Path, name: &str) -> Vec<Change> {
-    foreseen(conn, home, name).unwrap_or_default()
+/// (`Change`): they are applied and undone again. Empty when there is none waiting. An error when the system's data
+/// could not be looked at (busy, its server not answering) or a migration cannot be applied (a publish says why):
+/// "they do nothing" is not "it could not be seen what they do". What was tried is said whatever else is wrong (an
+/// applied migration whose text was edited).
+pub fn foreseen(conn: &Connection, home: &Path, name: &str) -> Result<Vec<Change>, String> {
+    foreseen_of(drafted(conn, crate::site::Mode::Preview)?, home, name)
 }
 
-/// `foresee`, for whoever must tell "they do nothing" from "it could not be seen what they do": an error when the
-/// system's data could not be looked at (busy, its server not answering) or a migration cannot be applied.
-pub fn foreseen(conn: &Connection, home: &Path, name: &str) -> Result<Vec<Change>, String> {
+/// `foreseen`, of what was read before (`drafted`, as drafted): no connection of the harness's is held while the
+/// try waits on the system's own database.
+pub fn foreseen_of(drafted: Drafted, home: &Path, name: &str) -> Result<Vec<Change>, String> {
     let mut problems = vec![];
-    let staged = stage(conn, home, name, crate::site::Mode::Preview, false, &mut problems)?;
-    match problems.into_iter().next() {
-        Some(e) => Err(e),
-        None => Ok(staged.map(|s| s.did.clone()).unwrap_or_default()),
+    match stage_of(drafted, home, name, crate::site::Mode::Preview, false, &mut problems)? {
+        Some(staged) => Ok(staged.did.clone()),
+        None => problems.into_iter().next().map_or(Ok(vec![]), Err),
     }
 }
 
@@ -2000,20 +2027,31 @@ pub(crate) fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
 /// kept by their own database alone, and whether anything was left for the next look (its time ran out, a ticket had no
 /// answer yet). The server does this (`System::settle_when_due`). Not for a SQLite file: its commit gets an answer,
 /// and the window a stop of the harness between the two commits leaves on it is not looked for (the README says so).
+/// A run is said not to be known when it has been asked after for over an hour and the looks have had no answer
+/// for an hour (`System::unanswered`): a database that never comes back, or is no longer the system's, ends there
+/// too, and one look that lost its connection ends nothing.
 pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     if kind(&sys.name) == "SQLite" {
+        // Runs still asked after from when the system's database was a server's: no ticket can be asked of a file.
+        let asking = unasked(sys);
         // Rows a server of 0.6 in development noted for SQLite too, where nothing reads them: taken away, a hundred
         // thousand at a look, the next a minute later while any are left.
         let gone = sys.conn().execute("DELETE FROM own_commits WHERE rowid IN (SELECT rowid FROM own_commits LIMIT 100000)", []).map_err(|e| e.to_string())?;
-        return Ok((0, gone == 100_000));
+        return Ok((0, gone == 100_000 || asking));
     }
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
-    let mut app = connect_until(&sys.home, &sys.name, Some(until))?;
+    let mut app = match connect_until(&sys.home, &sys.name, Some(until)) {
+        Ok(app) => app,
+        Err(e) => {
+            unasked(sys);
+            return Err(e);
+        }
+    };
     app.stop_at(Some(until));
     // First the commits that got no answer, asked after by their tickets, and before `unsettled`: on MySQL it takes
     // away the rows those tickets are, and one asked after then would be said undone. While one has no answer the
-    // rest waits for the next look; after an hour without one it is said not to be known. Read on a reader, and
-    // asked with no lock held here: the system's writes do not wait for the database.
+    // rest waits for the next look; after an hour of looks without one it is said not to be known. Read on a
+    // reader, and asked with no lock held here: the system's writes do not wait for the database.
     let asking: Vec<(String, String, bool)> = {
         let conn = sys.read();
         let fail = |e: crate::db::Error| e.to_string();
@@ -2022,18 +2060,31 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     };
     // A full thousand: more may wait unasked, whose rows the sweep below would take. Not swept by this look.
     let (mut found, mut waiting) = (0, asking.len() == 1000);
+    // Whether an ask in the look's time got no answer, and whether one came past it.
+    let (mut silent, mut late) = (false, false);
     for (id, ticket, old) in asking {
         let state = match app.committed(&ticket) {
             Some(true) => "kept",
             Some(false) => "undone",
-            // Past the look's own time every ask answers nothing at once: not a reason to give up on the run.
-            None if old && std::time::Instant::now() < until => "unknown",
-            None => {
-                waiting = true;
+            // Past the look's own time every ask answers nothing at once: not a reason to give up on the run, and
+            // no sign of the database.
+            None if std::time::Instant::now() >= until => {
+                (waiting, late) = (true, true);
                 continue;
             }
+            None => {
+                silent = true;
+                if !(an_hour_unanswered(sys) && old) {
+                    waiting = true;
+                    continue;
+                }
+                "unknown"
+            }
         };
-        found += usize::from(noted(&sys.conn(), &sys.name, &id, state, None) && state == "kept");
+        found += usize::from(noted(&sys.conn(), &sys.name, &id, state, None) == Ok(true) && state == "kept");
+    }
+    if !silent && !late {
+        *sys.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if waiting {
         return Ok((found, true));
@@ -2044,7 +2095,10 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
         if rows.is_empty() {
             return Ok((found, false));
         }
-        let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+        let mut ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+        // A run found that could not be written down here keeps its row there: it is all there is of it, and the
+        // next look finds it again.
+        let mut unsaid = vec![];
         {
             let conn = sys.conn();
             for r in rows.iter().filter(|r| r["run"].is_string()) {
@@ -2054,30 +2108,65 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
                     continue;
                 }
                 let at = r["at"].as_str().unwrap_or_default();
-                found += usize::from(noted(&conn, &sys.name, id, "kept", Some((at.trim_end_matches(" UTC"), r["run"].as_str().unwrap_or_default()))));
+                match noted(&conn, &sys.name, id, "kept", Some((at.trim_end_matches(" UTC"), r["run"].as_str().unwrap_or_default()))) {
+                    Ok(new) => found += usize::from(new),
+                    Err(()) => unsaid.push(r["id"].clone()),
+                }
             }
+        }
+        ids.retain(|id| !unsaid.contains(id));
+        if ids.is_empty() {
+            return Ok((found, true));
         }
         let marks = vec!["?"; ids.len()].join(", ");
         app.run(&format!("DELETE FROM _hc_commits WHERE id IN ({marks})"), &ids, Want::Run).map_err(|e| e.said)?;
         let ids: Vec<String> = ids.iter().filter_map(|v| v.as_str().map(String::from)).collect();
         let _ = sys.conn().execute(&format!("DELETE FROM own_commits WHERE id IN ({marks}) OR at < datetime('now', '-7 days')"), crate::db::params_from_iter(ids));
+        if !unsaid.is_empty() || (rows.len() == 1000 && std::time::Instant::now() >= until) {
+            return Ok((found, true));
+        }
         if rows.len() < 1000 {
             return Ok((found, false));
         }
-        if std::time::Instant::now() >= until {
-            return Ok((found, true));
-        }
     }
+}
+
+/// Notes that a look got no answer from the system's own database, and whether its looks have had none for an hour.
+fn an_hour_unanswered(sys: &crate::System) -> bool {
+    let mut since = sys.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+    since.get_or_insert_with(std::time::SystemTime::now).elapsed().is_ok_and(|d| d >= std::time::Duration::from_secs(3600))
+}
+
+/// A look that could ask nothing (no connection to the system's own database, or the database is a SQLite file
+/// now): the runs asked after for over an hour are said not to be known once the looks have had no answer for an
+/// hour. Whether any is still asked after.
+fn unasked(sys: &crate::System) -> bool {
+    let conn = sys.conn();
+    let asking: Vec<(String, bool)> = conn
+        .prepare("SELECT id, at < datetime('now', '-1 hour') FROM runs_to_check WHERE state = 'asking' ORDER BY at LIMIT 1000")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .unwrap_or_default();
+    if asking.is_empty() {
+        return false;
+    }
+    let given_up = an_hour_unanswered(sys);
+    let mut left = asking.len() == 1000;
+    for (id, old) in asking {
+        left |= !(given_up && old && noted(&conn, &sys.name, &id, "unknown", None).is_ok());
+    }
+    left
 }
 
 /// What became of run `id`, said once: kept in `runs_to_check` until a person has seen it on the operations page
 /// (the function log keeps only its newest rows), and written to the server's log and the function log when it is
 /// new there. `state`: `kept` (its own database kept what it wrote; what it wrote to the harness's, if anything, was
 /// not), `undone` (nothing of it was kept) or `unknown` (it could not be found out). `found`: a run found by its
-/// row in `_hc_commits` (`at`, and `run` as method and path), which may have no row here yet. Whether it was new.
-fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, found: Option<(&str, &str)>) -> bool {
+/// row in `_hc_commits` (`at`, and `run` as method and path), which may have no row here yet. Whether it was new;
+/// an error when it could not be written down.
+fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, found: Option<(&str, &str)>) -> Result<bool, ()> {
+    use crate::db::OptionalExtension;
     // One commit: the row and its line in the function log, or neither, and the next look says it.
-    let Ok(whole) = conn.savepoint("hc_noted") else { return false };
+    let whole = conn.savepoint("hc_noted").map_err(drop)?;
     let changed = match found {
         None => conn.query_row("UPDATE runs_to_check SET state = ?2, ticket = NULL WHERE id = ?1 AND state = 'asking' RETURNING at, method, path", [id, state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))),
         Some((at, run)) => {
@@ -2089,7 +2178,7 @@ fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, foun
             )
         }
     };
-    let Ok((at, method, path)) = changed else { return false };
+    let Some((at, method, path)) = changed.optional().map_err(drop)? else { return Ok(false) };
     let (log, said) = match state {
         "kept" => ("kept what it wrote to its own database, and not what it wrote to the harness's, if anything", format!("{at} 的这次运行写进系统自己数据库的改动存下了；写进 harness 的改动（记录、会员、通知等，如果有）没有存下。请对照系统自己的数据看要不要补上。")),
         "undone" => ("had its commit lost, and its own database did not keep it: nothing of it was kept", format!("{at} 的这次运行提交时没有得到回答；后来问清楚了，系统自己的数据库没有存下，这次运行什么都没有留下。")),
@@ -2097,10 +2186,10 @@ fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, foun
     };
     let logged = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path.as_str(), method.as_str(), said.as_str()]);
     if logged.is_err() || whole.release().is_err() {
-        return false;
+        return Err(());
     }
     eprintln!("system {system}: the run {method} {path} of {at} UTC {log}");
-    true
+    Ok(true)
 }
 
 impl Drop for Own<'_> {

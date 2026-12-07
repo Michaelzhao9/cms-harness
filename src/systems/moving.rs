@@ -29,7 +29,8 @@ use crate::reach;
 use crate::App;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::io::{BufRead, Write};
+use std::path::Path;
 
 fn db(e: crate::db::Error) -> String {
     format!("读写数据库失败：{e}")
@@ -89,7 +90,11 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
     }
     let moved = ready.and_then(|()| carry_over(app, &from, &target, end, made));
     if moved.is_err() && made {
-        let _ = take_out(app, to, target);
+        // The move's own mark still there: what it left in the system made for it (the source's own database, the
+        // two still changed places) is put right at the next start, which takes that system away after.
+        if !move_marked(app, end) {
+            let _ = take_out(app, to, target);
+        }
         unmark_made(app, end);
         return moved;
     }
@@ -163,25 +168,19 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
             return Err(format!("没有挪：{e}。两个系统都和之前一样。"));
         }
     };
-    // The files copied, in the mark: a move undone at the next start takes them out of the target again.
-    let copied = copy_uploads(from, target, &s, &plan, &early).and_then(|c| {
-        let names: Vec<String> = c.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        remark(app, &plan.end, "uploads", json!(names)).map(|()| c.clone()).inspect_err(|_| {
-            for f in &c {
-                let _ = std::fs::remove_file(f);
-            }
-        })
-    });
+    // The files copied, named in a list in the target's folder (the mark names the list, not the files: it stays
+    // small whatever is copied). A move undone at the next start takes them out of the target again (`unmade`).
+    let name = format!("moving-{token}.uploads");
+    let list = target.dir.join(&name);
+    let copied = remark(app, &plan.end, "uploads", json!(name)).and_then(|()| copy_uploads(from, target, &s, &plan, &early, &list));
     // Whether a commit was made: refused before, nothing is left to put right.
     let begun = std::cell::Cell::new(false);
     let done = copied.as_ref().map_err(String::clone).and_then(|_| carry(app, &s, &t, from, target, &plan, &token, &begun));
     let Ok(counts) = done else {
-        for f in copied.iter().flatten() {
-            let _ = std::fs::remove_file(f);
-        }
+        unmade(target, &list);
         let back = match (closed.is_some(), plan.swapped) {
             (true, false) => crate::appdata::relocate(&theirs, &own),
-            (true, true) => exchange(&theirs, &own),
+            (true, true) => flushed(&theirs).and_then(|()| flushed(&own)).and_then(|()| exchange(&theirs, &own)),
             (false, _) => Ok(()),
         };
         if let Err(e) = &back {
@@ -196,6 +195,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
         return Err(format!("没有挪：{}。两个系统都和之前一样。", done.err().unwrap_or_default()));
     };
     let copied = copied.unwrap_or_default();
+    let _ = std::fs::remove_file(&list);
     drop(closed);
     drop((s, t));
     match counts.left {
@@ -206,9 +206,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     // too, and stays where it was as well.)
     // ponytail: the back office's uploads the moved records show are copied, not moved; sweep the old system's
     // uploads no record or page names any more if the space matters.
-    for name in &plan.member_files {
-        let _ = std::fs::remove_file(from.uploads().join(crate::media::MEMBER_DIR).join(name));
-    }
+    members_gone(from, target, end);
     from.cache.clear();
     target.cache.clear();
     from.fns.clear();
@@ -217,7 +215,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     crate::site::forget_checks(&target.conn());
     Ok(json!({
         "end": end, "from": from.name, "to": target.name, "files": plan.files, "collections": plan.collections,
-        "records": counts.records, "members": counts.members, "uploads": copied.len(), "owners_cleared": counts.owners_cleared, "app_data": plan.app,
+        "records": counts.records, "members": counts.members, "uploads": copied, "owners_cleared": counts.owners_cleared, "app_data": plan.app,
         "backups": backups.iter().filter_map(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
     }))
 }
@@ -288,14 +286,14 @@ fn put_settings(c: &Connection, settings: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the database at `file` has a table `name`.
-fn has_table(file: &std::path::Path, name: &str) -> bool {
-    Connection::open(file).and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |r| r.get::<_, i64>(0))).is_ok_and(|n| n > 0)
-}
-
 /// The two closed databases `a` and `b` (`flushed`: their logs empty) change places, in one step of the file system:
 /// either both have, or neither.
 fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
+    for p in [a, b] {
+        if std::fs::metadata(format!("{}-wal", p.display())).is_ok_and(|m| m.len() > 0) {
+            return Err(format!("{} 还有改动没写进文件（还有连接开着它）", p.display()));
+        }
+    }
     for p in [a, b] {
         for side in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{side}", p.display()));
@@ -339,8 +337,6 @@ struct Plan {
     files: usize,
     collections: Vec<String>,
     views: Vec<String>,
-    /// Members' files (names) of its accounts.
-    member_files: Vec<String>,
     /// Whether each system keeps its content in its own database (`owncoll::moved`): the one it leaves, the one it
     /// goes to.
     s_moved: bool,
@@ -381,7 +377,6 @@ impl Plan {
             files: 0,
             collections: names("collections"),
             views: names("views"),
-            member_files: vec![],
             s_moved: false,
             t_moved: false,
             swapped: mark["swapped"].as_bool().unwrap_or(false),
@@ -505,17 +500,16 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
         return Err(format!("要去的系统里已经有同名的集合或界面：{}。先改掉一边的名字再挪。", there.iter().chain(&views_there).cloned().collect::<Vec<_>>().join("、")));
     }
     let mut args = vec![];
-    let records: Vec<i64> = column(s, &format!("SELECT id FROM records WHERE collection IN ({})", within(&collections, &mut args)), args)?;
-    let members: Vec<i64> = column(s, "SELECT id FROM members WHERE surface = ?1", vec![Cell::Text(end.into())])?;
-    for (table, ids) in [("records", &records), ("members", &members)] {
-        for some in ids.chunks(500) {
-            let marks = (1..=some.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-            let taken = count(t, &format!("SELECT count(*) FROM {table} WHERE id IN ({marks})"), some.iter().map(|i| Cell::Integer(*i)).collect())?;
+    let records = format!("collection IN ({})", within(&collections, &mut args));
+    for (table, cond, args) in [("records", records, args), ("members", "surface = ?1".into(), vec![Cell::Text(end.into())])] {
+        each_piece(s, table, &cond, &args, &mut |ids| {
+            let taken = count(t, &format!("SELECT count(*) FROM {table} WHERE id IN (SELECT value FROM json_each(?1))"), vec![Cell::Text(json!(ids).to_string())])?;
             if taken > 0 {
                 let what = if table == "records" { "记录" } else { "账号" };
                 return Err(format!("要去的系统里已经有和要挪的{what}编号相同的{what}（编号跟着走，不会改）：挪进一个新系统（new_title 写它的标题），或者挪进还没有{what}的系统。"));
             }
-        }
+            Ok(())
+        })?;
     }
     // Its timers, by name.
     let timers = |c: &Connection| crate::timers::load(c, true).into_iter().chain(crate::timers::load(c, false)).map(|t| (t.name, t.path)).collect::<Vec<_>>();
@@ -523,8 +517,7 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
     if let Some((n, _)) = timers(t).into_iter().find(|(n, _)| mine.contains(n)) {
         return Err(format!("要去的系统里已经有叫“{n}”的定时任务了：先改掉一边的名字再挪。"));
     }
-    let member_files = column(s, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(end.into())])?;
-    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, member_files, s_moved, t_moved, swapped: false, fresh: Value::Null })
+    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, s_moved, t_moved, swapped: false, fresh: Value::Null })
 }
 
 /// Whether a function's address goes with 端 `end`: in its folder, or in `_server/` when the back end goes too.
@@ -565,17 +558,34 @@ fn column<T: crate::db::FromSql>(conn: &Connection, sql: &str, args: Vec<Cell>) 
     rows(conn, sql, args, |r| r.get(0))
 }
 
-/// `act` (`DELETE FROM t`, `UPDATE t SET …`) done to the rows of `table` meeting `cond`, 4,096 at a time, by their
-/// rowids found first; how many rows it changed. One statement over them all would keep every page it changes in
-/// memory until it ends (SQLite's statement journal, with `temp_store = MEMORY`): an 端's million records, the whole
-/// table.
-fn in_pieces(c: &Connection, act: &str, table: &str, cond: &str, args: Vec<Cell>) -> Result<usize, String> {
-    let ids: Vec<i64> = column(c, &format!("SELECT rowid FROM {table} WHERE {cond} ORDER BY rowid"), args)?;
+/// `act` (`DELETE FROM t`, `UPDATE t SET …`) done to the rows of `table` meeting `cond`, a piece at a time
+/// (`each_piece`), and `then` with the same piece's rowids (`?1`, a JSON list) after each; how many rows it changed.
+/// One statement over them all would keep every page it changes in memory until it ends (SQLite's statement journal,
+/// with `temp_store = MEMORY`): an 端's million records, the whole table.
+fn in_pieces(c: &Connection, act: &str, table: &str, cond: &str, args: Vec<Cell>, then: Option<&str>) -> Result<usize, String> {
     let mut changed = 0;
-    for piece in ids.chunks(4096) {
-        changed += c.execute(&format!("{act} WHERE rowid IN (SELECT value FROM json_each(?1))"), vec![Cell::Text(json!(piece).to_string())]).map_err(db)?;
-    }
+    each_piece(c, table, cond, &args, &mut |ids| {
+        let piece = vec![Cell::Text(json!(ids).to_string())];
+        changed += c.execute(&format!("{act} WHERE rowid IN (SELECT value FROM json_each(?1))"), piece.clone()).map_err(db)?;
+        then.map_or(Ok(0), |then| c.execute(then, piece)).map_err(db)?;
+        Ok(())
+    })?;
     Ok(changed)
+}
+
+/// The rowids of the rows of `table` meeting `cond` (its arguments `args`, `?1` on) to `each`, 4,096 at a time in
+/// their order, each piece found after the last by key: never all of them in memory at once, as an 端's million
+/// records' would be. A subquery `cond` has over many rows is made again for each piece: it asks row by row instead
+/// (`EXISTS`, `versions_of`).
+fn each_piece(c: &Connection, table: &str, cond: &str, args: &[Cell], each: &mut dyn FnMut(&[i64]) -> Result<(), String>) -> Result<(), String> {
+    let next = format!("SELECT rowid FROM {table} WHERE rowid > ?{} AND ({cond}) ORDER BY rowid LIMIT 4096", args.len() + 1);
+    let mut last = i64::MIN;
+    loop {
+        let ids: Vec<i64> = column(c, &next, args.iter().cloned().chain([Cell::Integer(last)]).collect())?;
+        let Some(&end) = ids.last() else { return Ok(()) };
+        each(&ids)?;
+        last = end;
+    }
 }
 
 /// `items` as the inside of `IN (…)`, numbered on from the `args` there are (and `NULL` for none: nothing is in it).
@@ -646,18 +656,27 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     };
     let going = match s_app.as_mut().filter(|_| plan.s_moved) {
         Some(app) => own::going(app, &ss, &plan.collections, plan.copies())?,
-        None => own::Going { held: vec![], defs: BTreeMap::new() },
+        None => own::Going { defs: BTreeMap::new() },
     };
-    let mut held = going.held;
-    if !held.is_empty() && t_app.is_none() {
-        let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h.tbl, h.id, h.why)).collect();
-        return Err(format!(
-            "系统“{}”自己的数据库里有 {} 条跟着走的记录没有放到网站上（{}）：要去的系统“{}”的内容在 harness 这里，那几行到那边没有地方放。先在那边改好或者删掉，再挪",
-            from.name,
-            held.len(),
-            some.join("；"),
-            target.name
-        ));
+    if let (Some(app), None) = (s_app.as_mut().filter(|_| plan.s_moved), t_app.as_ref()) {
+        let (mut held, mut some) = (0, vec![]);
+        for name in &plan.collections {
+            own::each_held(app, &ss, name, &mut |h| {
+                held += 1;
+                if some.len() < 3 {
+                    some.push(format!("集合 {} 的记录 {}：{}", h.tbl, h.id, h.why));
+                }
+                Ok(())
+            })?;
+        }
+        if held > 0 {
+            return Err(format!(
+                "系统“{}”自己的数据库里有 {held} 条跟着走的记录没有放到网站上（{}）：要去的系统“{}”的内容在 harness 这里，那几行到那边没有地方放。先在那边改好或者删掉，再挪",
+                from.name,
+                some.join("；"),
+                target.name
+            ));
+        }
     }
     // What the back end made in the source's own database, its content's tables apart.
     let back_end = match (plan.copies(), s_app.as_mut()) {
@@ -723,7 +742,7 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     let coll2 = within(&plan.collections, &mut args);
     for column in ["owner", "draft_owner"] {
         let cond = format!("collection IN ({coll2}) AND {column} IS NOT NULL AND {column} NOT IN ({mine})");
-        counts.owners_cleared += in_pieces(&ts, &format!("UPDATE records SET {column} = NULL"), "records", &cond, args.clone())?;
+        counts.owners_cleared += in_pieces(&ts, &format!("UPDATE records SET {column} = NULL"), "records", &cond, args.clone(), None)?;
     }
     for table in ["records", "members"] {
         let highest: Option<i64> = ts.query_row(&format!("SELECT max(id) FROM {table}"), [], |r| r.get(0)).map_err(db)?;
@@ -736,36 +755,45 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     if plan.swapped {
         put_settings(&ts, &own_settings(&ss)?)?;
         put_settings(&ss, &plan.fresh)?;
-        for id in column::<String>(&ss, "SELECT id FROM own_commits", vec![])? {
-            ts.execute("INSERT OR IGNORE INTO own_commits(id) VALUES (?1)", [id]).map_err(db)?;
-        }
         ts.execute("DELETE FROM own_out", []).map_err(db)?;
     }
-    // The drafted options split, and the rows that went taken out of the old one.
-    leave(&ss, Some(&ts), plan)?;
-    crate::changes::sync_all_indexes(&ts)?;
     if let Some(app) = t_app.as_mut() {
-        // The rows held back come as the records do: at the new system's upload address, nobody's when their owner
-        // is not one of the moved accounts (counted with the records').
+        // The rows held back come as the records do, one at a time (their lines leave the source's data.db with
+        // `leave`, after): at the new system's upload address, nobody's when their owner is not one of the moved
+        // accounts (counted with the records').
         let movers: BTreeSet<i64> = column(&ts, mine, vec![end.clone()])?.into_iter().collect();
-        for h in &mut held {
-            for v in h.row.values_mut() {
-                if let Value::String(text) = v {
-                    *text = rebase(text, &old, &new);
-                }
-            }
-            if h.row.get("_owner").and_then(Value::as_i64).is_some_and(|o| !movers.contains(&o)) {
-                h.row.insert("_owner".into(), Value::Null);
-                counts.owners_cleared += 1;
-            }
-        }
-        own::take_in(app, &ts, &plan.collections, &held, &going.defs)?;
+        let mut src = s_app.as_mut().filter(|_| plan.s_moved);
+        let cleared = &mut counts.owners_cleared;
+        own::take_in(
+            app,
+            &ts,
+            &plan.collections,
+            &mut |name: &str, each: &mut dyn FnMut(own::Held) -> Result<(), String>| {
+                let Some(src) = src.as_mut() else { return Ok(()) };
+                own::each_held(&mut **src, &ss, name, &mut |mut h| {
+                    for v in h.row.values_mut() {
+                        if let Value::String(text) = v {
+                            *text = rebase(text, &old, &new);
+                        }
+                    }
+                    if h.row.get("_owner").and_then(Value::as_i64).is_some_and(|o| !movers.contains(&o)) {
+                        h.row.insert("_owner".into(), Value::Null);
+                        *cleared += 1;
+                    }
+                    each(h)
+                })
+            },
+            &going.defs,
+        )?;
         if let Some(src) = s_app.as_ref().filter(|_| plan.copies()) {
             // The lines of its history it added there, in the mark: a start after a stop takes them out of one side.
             let copied = backend::copy(app.conn(), src.conn(), &back_end)?;
             remark(env, &plan.end, "history", json!({ "past": copied.past, "last": copied.last }))?;
         }
     }
+    // The drafted options split, and the rows that went taken out of the old one.
+    leave(&ss, Some(&ts), plan)?;
+    crate::changes::sync_all_indexes(&ts)?;
     if let Some(app) = s_app.as_mut() {
         if plan.s_moved {
             own::drop_tables(app, &plan.collections)?;
@@ -819,9 +847,19 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
 /// lines a system that keeps its content in its own database has of them (its outbox, the rows it holds back).
 fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), String> {
     let end_name = plan.end.clone();
-    let mut a = vec![];
-    let by_coll = within(&plan.collections, &mut a);
-    let records: BTreeSet<i64> = column(ss, &format!("SELECT id FROM records WHERE collection IN ({by_coll})"), a)?.into_iter().collect();
+    // A hand edit of a record goes with it: asked record by record, as the edits are few and the records may be a
+    // million. What fails is said after (`part_els` asks yes or no).
+    let mut a = vec![Cell::Null];
+    let one = format!("SELECT EXISTS (SELECT 1 FROM records WHERE id = ?1 AND collection IN ({}))", within(&plan.collections, &mut a));
+    let failed = std::cell::Cell::new(None);
+    let gone_with = |id: i64| {
+        let mut a = a.clone();
+        a[0] = Cell::Integer(id);
+        ss.query_row(&one, a, |r| r.get(0)).unwrap_or_else(|e| {
+            failed.set(Some(db(e)));
+            false
+        })
+    };
     let moving = |key: &str, part: Part<'_>, put: fn(Value, &Value) -> Value| move_option(ss, ts, key, part, put);
     // The drafted options: the 端 itself, its timers and its hand edits go; what makes its accounts and pages work
     // (member login, the scripts it may load) is brought where the other system has none of it.
@@ -829,9 +867,12 @@ fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), St
     moving(crate::timers::KEY, &|doc| part_list(doc, &|t| t["path"].as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
     let edited = |key: &str| {
         let path = key.rsplit_once('#').map_or(key, |(p, _)| p);
-        crate::canvas::record_of(path).map_or_else(|| path.strip_prefix(end_name.as_str()).is_some_and(|r| r.starts_with('/')), |(id, _)| records.contains(&id))
+        crate::canvas::record_of(path).map_or_else(|| path.strip_prefix(end_name.as_str()).is_some_and(|r| r.starts_with('/')), |(id, _)| gone_with(id))
     };
     moving(crate::canvas::KEY, &|doc| part_els(doc, &edited), put_els)?;
+    if let Some(e) = failed.take() {
+        return Err(e);
+    }
     // What a wrap said of the 端's files goes with them: which it holds back from visitors, and that its pages are
     // sent as they came. Left behind, the other system would serve the one and draw the other as templates.
     moving(crate::site::HELD_BACK, &|doc| part_list(doc, &|p| p.as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
@@ -861,14 +902,14 @@ fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), St
     let (versions, vargs) = versions_of(plan);
     let mut gone = vec![("versions", versions, vargs)];
     gone.extend(picks(plan).into_iter().rev().map(|(t, c, a, _)| (t, c, a)));
+    // Its outbox's lines of the records that went, each piece's after it (its deletes put them there), and the rows
+    // held back.
+    let moved = crate::owncoll::moved::is_moved(ss)?;
     for (table, cond, args) in gone {
-        in_pieces(ss, &format!("DELETE FROM {table}"), table, &cond, args)?;
+        let then = (moved && table == "records").then_some("DELETE FROM own_out WHERE id IN (SELECT value FROM json_each(?1))");
+        in_pieces(ss, &format!("DELETE FROM {table}"), table, &cond, args, then)?;
     }
-    // Its outbox's lines of the records that went (the deletes just put them there), and the rows held back.
-    if crate::owncoll::moved::is_moved(ss)? {
-        for id in &records {
-            ss.execute("DELETE FROM own_out WHERE id = ?1", [id]).map_err(db)?;
-        }
+    if moved {
         let mut a = vec![];
         let names = within(&plan.collections, &mut a);
         ss.execute(&format!("DELETE FROM own_held WHERE tbl IN ({names})"), a).map_err(db)?;
@@ -898,7 +939,7 @@ fn picks(plan: &Plan) -> Vec<(&'static str, String, Vec<Cell>, bool)> {
         ("collections", format!("name IN ({})", by_coll.0), by_coll.1.clone(), true),
         ("views", format!("name IN ({views})"), vw, true),
         ("records", format!("collection IN ({})", by_coll.0), by_coll.1.clone(), true),
-        ("file_uses", format!("record IN (SELECT id FROM records WHERE collection IN ({}))", by_coll.0), by_coll.1.clone(), true),
+        ("file_uses", format!("EXISTS (SELECT 1 FROM records r WHERE r.id = file_uses.record AND r.collection IN ({}))", by_coll.0), by_coll.1.clone(), true),
         ("url_history", format!("collection IN ({})", by_coll.0), by_coll.1, true),
         ("site_files", files, fargs, true),
     ]
@@ -912,7 +953,10 @@ fn versions_of(plan: &Plan) -> (String, Vec<Cell>) {
     let in_files = in_folders(&plan.folders, &mut vargs);
     let vlist = within(&plan.collections, &mut vargs);
     let nlist = within(&named, &mut vargs);
-    (format!("target IN (SELECT 'record:' || id FROM records WHERE collection IN ({vlist})) OR target IN (SELECT 'file:' || path FROM site_files WHERE {in_files}) OR target IN ({nlist})"), vargs)
+    // A record's asked row by row (`each_piece`): `IN (SELECT …)` would make the list of an 端's million records again
+    // for each piece of them.
+    let record = format!("EXISTS (SELECT 1 FROM records r WHERE r.id = CAST(substr(versions.target, 8) AS INTEGER) AND 'record:' || r.id = versions.target AND r.collection IN ({vlist}))");
+    (format!("{record} OR target IN (SELECT 'file:' || path FROM site_files WHERE {in_files}) OR target IN ({nlist})"), vargs)
 }
 
 /// The ledger's mark of a move, one an 端: what the next start puts right should it stop between its commits
@@ -972,6 +1016,14 @@ fn mark_made(app: &App, end: &str, from: &str, to: &str) -> Result<(), String> {
         .map_err(|e| format!("没有挪：挪之前要在总账里记一笔，没有记成（{e}）。两个系统都和之前一样。"))
 }
 
+/// Whether the move of `end`'s own mark (with its token) is in the ledger.
+fn move_marked(app: &App, end: &str) -> bool {
+    app.ledger()
+        .read()
+        .query_row("SELECT count(*) FROM site_settings WHERE key = ?1 AND json_extract(value, '$.token') <> ''", [mark_key(end)], |r| r.get::<_, i64>(0))
+        .is_ok_and(|n| n > 0)
+}
+
 /// `mark_made`'s mark taken away, the move's own (with its token) left for `settle_one`.
 fn unmark_made(app: &App, end: &str) {
     let _ = app.ledger().conn().execute("DELETE FROM site_settings WHERE key = ?1 AND json_extract(value, '$.token') = ''", [mark_key(end)]);
@@ -1026,8 +1078,11 @@ fn settle_one(app: &App, end: &str, start: bool) {
         return;
     };
     if made_it {
+        if let Some(list) = listed(&to, &mark) {
+            let _ = std::fs::remove_file(list);
+        }
         if !witnessed(&from.conn(), end, &token) {
-            match finish(&from, &plan, &token) {
+            match finish(&from, &to, &plan, &token) {
                 Ok(()) => eprintln!("{} 挪端“{end}”停在了两个系统的提交之间：系统“{}”那边已经有了，这边（系统“{}”）现在也拿掉了。", crate::appdata::utc_now(), to.name, from.name),
                 Err(e) => failed(&from.name, e),
             }
@@ -1046,17 +1101,28 @@ fn settle_one(app: &App, end: &str, start: bool) {
                 failed(&to.name, e);
             }
         }
-        for file in mark["uploads"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let _ = std::fs::remove_file(file);
+        // The files it copied, named in a list (`copy_uploads`); a mark of an earlier version names each one.
+        match listed(&to, &mark) {
+            Some(list) => unmade(&to, &list),
+            None => mark["uploads"].as_array().into_iter().flatten().filter_map(Value::as_str).for_each(|f| drop(std::fs::remove_file(f))),
         }
-        // Their own databases changed places: back, unless they are where they were (the source's holds its
-        // collections' tables).
-        if start && plan.swapped {
+        // Their own databases changed places: back, unless they are where they were. The source's holds its back
+        // end (`swaps` asks for one), the one made new nothing. Their logs written into them first: another program
+        // may have written to either since the stop. At a start only (the move's own way back is `carry_over`'s);
+        // until they are back, nothing more is done to either.
+        if plan.swapped {
             let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&to.home, &to.name));
-            let holds = |file: &std::path::Path| plan.collections.first().is_some_and(|n| has_table(file, n));
+            let holds = |file: &std::path::Path| {
+                file.exists() && Connection::open(file).ok().and_then(|c| backend::objects(&c, &["_collections".to_string()]).ok()).is_some_and(|o| !o.is_empty())
+            };
             if !holds(&own) && holds(&theirs) {
-                if let Err(e) = exchange(&theirs, &own) {
+                let back = match start {
+                    true => flushed(&theirs).and_then(|()| flushed(&own)).and_then(|()| exchange(&theirs, &own)),
+                    false => Err("两个系统自己的数据库还换着位置，下次启动换回来".to_string()),
+                };
+                if let Err(e) = back {
                     failed(&from.name, e);
+                    return;
                 }
             }
         }
@@ -1097,21 +1163,21 @@ fn settle_one(app: &App, end: &str, start: bool) {
 }
 
 /// The source's half of a move the target's data.db committed, on system `from`'s data.db: what `leave` takes out,
-/// witnessed; its accounts' files after.
-fn finish(from: &System, plan: &Plan, token: &str) -> Result<(), String> {
-    let conn = from.conn();
-    let tx = conn.unchecked_transaction().map_err(db)?;
-    let files: Vec<String> = column(&tx, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(plan.end.clone())])?;
-    leave(&tx, None, plan)?;
-    if plan.swapped {
-        put_settings(&tx, &plan.fresh)?;
+/// witnessed; its accounts' files after, as `to` lists them (`members_gone`).
+fn finish(from: &System, to: &System, plan: &Plan, token: &str) -> Result<(), String> {
+    {
+        let conn = from.conn();
+        let tx = conn.unchecked_transaction().map_err(db)?;
+        leave(&tx, None, plan)?;
+        if plan.swapped {
+            put_settings(&tx, &plan.fresh)?;
+        }
+        witness(&tx, &plan.end, token)?;
+        tx.commit().map_err(db)?;
+        crate::site::forget_checks(&conn);
     }
-    witness(&tx, &plan.end, token)?;
-    tx.commit().map_err(db)?;
-    for name in files {
-        let _ = std::fs::remove_file(from.uploads().join(crate::media::MEMBER_DIR).join(name));
-    }
-    crate::site::forget_checks(&conn);
+    // Its writer let go first: reading `to` may take `to`'s (`System::read`), and writers are taken in one order.
+    members_gone(from, to, &plan.end);
     Ok(())
 }
 
@@ -1219,19 +1285,33 @@ fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobH
 
 /// The uploads the moved records and pages show and the moved accounts' own files, copied into the new system's
 /// folder, and the bytes moved site files are stored by (`site-files`, `put_blobs`) that were not put in before.
-/// Returns the uploads made (removed again if the move fails).
-fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put: &BTreeMap<crate::site::BlobHash, u64>) -> Result<Vec<PathBuf>, String> {
+/// Returns how many uploads it copied, each named in `list` first (taken out again by `unmade` if the move fails).
+fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put: &BTreeMap<crate::site::BlobHash, u64>, list: &Path) -> Result<usize, String> {
     let old = from.upload_url();
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    let mut named = |text: &str| {
+    let mut out = std::fs::File::create(list).map_err(|e| format!("复制的文件的清单写不了：{e}"))?;
+    let mut copied = 0;
+    // Each file copied when it is found, not gathered first: one found again is there already and is left. Named in
+    // the list before it is there, so a stop in the middle of a copy leaves nothing the list does not name.
+    let mut copy = |name: &str| -> Result<(), String> {
+        let (src, dst) = (from.uploads().join(name), target.uploads().join(name));
+        if !src.is_file() || dst.exists() {
+            return Ok(());
+        }
+        writeln!(out, "{name}").map_err(|e| format!("复制的文件的清单写不了：{e}"))?;
+        dst.parent().map_or(Ok(()), crate::store::private_dir).and_then(|_| std::fs::copy(&src, &dst).map(drop)).map_err(|e| format!("复制上传的文件 {name} 失败：{e}"))?;
+        copied += 1;
+        Ok(())
+    };
+    let mut named = |text: &str| -> Result<(), String> {
         for (at, _) in text.match_indices(old.as_str()) {
             let rest = &text[at + old.len()..];
             let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '/')).unwrap_or(rest.len());
             let name = &rest[..end];
             if !name.starts_with('~') && !name.contains("..") && !name.is_empty() {
-                names.insert(name.to_string());
+                copy(name)?;
             }
         }
+        Ok(())
     };
     // The records a piece at a time (`backend::each_row`): never all their text at once.
     let mut args = vec![];
@@ -1239,53 +1319,71 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
     backend::each_row(s, "records", "published, draft", &format!("collection IN ({coll})"), &args, &mut |_, texts| {
         for t in &texts {
             if let Cell::Text(t) = t {
-                named(t);
+                named(t)?;
             }
         }
         Ok(())
     })?;
-    let mut texts: Vec<Option<String>> = vec![];
+    // The site files' texts and their history's the same way. A binary file's bytes are not text (`blobs_of`).
+    let mut text_of = |_: &[Cell], row: Vec<Cell>| {
+        if let [Cell::Text(path), texts @ ..] = row.as_slice() {
+            for t in texts.iter().filter(|_| !crate::site::is_binary(path)) {
+                if let Cell::Text(t) = t {
+                    named(t)?;
+                }
+            }
+        }
+        Ok(())
+    };
     let mut fargs = vec![];
-    let files = rows(s, &format!("SELECT path, published, draft FROM site_files WHERE {}", in_folders(&plan.folders, &mut fargs)), fargs, |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+    let files = in_folders(&plan.folders, &mut fargs);
+    backend::each_row(s, "site_files", "path, published, draft", &files, &fargs, &mut text_of)?;
+    backend::each_row(s, "versions", "substr(target, 6), doc, prev", &format!("target IN (SELECT 'file:' || path FROM site_files WHERE {files})"), &fargs, &mut text_of)?;
+    // Its accounts' files (`media::MEMBER_DIR`) the same way.
+    backend::each_row(s, "member_files", "name", MEMBERS, &[Cell::Text(plan.end.clone())], &mut |_, row| match row.as_slice() {
+        [Cell::Text(n)] => copy(&format!("{}/{n}", crate::media::MEMBER_DIR)),
+        _ => Ok(()),
     })?;
     // Named since they were put in before the writers (`carry_over`).
     let blobs: BTreeMap<crate::site::BlobHash, u64> = blobs_of(s, plan)?.into_iter().filter(|(h, size)| put.get(h) != Some(size)).collect();
-    let mut vargs = vec![];
-    let versions = rows(s, &format!("SELECT substr(target, 6), doc, prev FROM versions WHERE target IN (SELECT 'file:' || path FROM site_files WHERE {})", in_folders(&plan.folders, &mut vargs)), vargs, |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
-    })?;
-    for (path, p, d) in files.iter().cloned().chain(versions) {
-        if !crate::site::is_binary(&path) {
-            texts.extend([p, d]);
-        }
-    }
-    for text in texts.iter().flatten() {
-        named(text);
-    }
-    names.extend(plan.member_files.iter().map(|n| format!("{}/{n}", crate::media::MEMBER_DIR)));
-    let mut made = vec![];
-    for name in names {
-        let (src, dst) = (from.uploads().join(&name), target.uploads().join(&name));
-        if !src.is_file() || dst.exists() {
-            continue;
-        }
-        let copied = dst.parent().map_or(Ok(()), crate::store::private_dir).and_then(|_| std::fs::copy(&src, &dst).map(drop));
-        if let Err(e) = copied {
-            for f in &made {
-                let _ = std::fs::remove_file(f);
+    put_blobs(from, target, &blobs)?;
+    Ok(copied)
+}
+
+/// The files a move copied into system `to`, named in `list` (`copy_uploads`), taken out of it again; the list too.
+fn unmade(to: &System, list: &Path) {
+    if let Ok(f) = std::fs::File::open(list) {
+        for name in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            if !name.is_empty() && !name.contains("..") {
+                let _ = std::fs::remove_file(to.uploads().join(name));
             }
-            return Err(format!("复制上传的文件 {name} 失败：{e}"));
         }
-        made.push(dst);
     }
-    if let Err(e) = put_blobs(from, target, &blobs) {
-        for f in &made {
-            let _ = std::fs::remove_file(f);
+    let _ = std::fs::remove_file(list);
+}
+
+/// The files of `member_files` that are 端 `?1`'s accounts'.
+const MEMBERS: &str = "member_id IN (SELECT id FROM members WHERE surface = ?1)";
+
+/// The files of 端 `end`'s accounts (`media::MEMBER_DIR`) system `to` has, taken out of system `from`'s: they went
+/// with them. A piece at a time, as they are listed there; with no writer held. Not done: said in the server's log,
+/// the files left in `from`.
+fn members_gone(from: &System, to: &System, end: &str) {
+    let gone = backend::each_row(&to.read(), "member_files", "name", MEMBERS, &[Cell::Text(end.into())], &mut |_, row| {
+        if let [Cell::Text(n)] = row.as_slice() {
+            let _ = std::fs::remove_file(from.uploads().join(crate::media::MEMBER_DIR).join(n));
         }
-        return Err(e);
+        Ok(())
+    });
+    if let Err(e) = gone {
+        eprintln!("{} 端“{end}”挪进了系统“{}”，它的会员的文件在系统“{}”那边还留着一份：{e}", crate::appdata::utc_now(), to.name, from.name);
     }
-    Ok(made)
+}
+
+/// The list of files a move copied into system `to` (`copy_uploads`), as its mark names it: a file of `to`'s folder.
+/// None for a mark of an earlier version, which names each file.
+fn listed(to: &System, mark: &Value) -> Option<std::path::PathBuf> {
+    Path::new(mark["uploads"].as_str()?).file_name().map(|n| to.dir.join(n))
 }
 
 /// What an option's document splits into: (what stays, what goes).

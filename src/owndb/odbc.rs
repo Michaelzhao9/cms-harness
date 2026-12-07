@@ -1870,8 +1870,8 @@ impl Driver for Odbc {
 
     fn unsettled(&mut self, harness: &str) -> Result<Vec<Value>, Fail> {
         let Some((old, older, at)) = self.dbms.commit_times() else { return Ok(vec![]) };
-        // This environment's, and those from before environments had names (another's are its own to look at).
-        let (mine, of) = ([super::mine(harness)], "(id LIKE ? OR id NOT LIKE '%.%')");
+        // This environment's: another's are its own to look at.
+        let (of, mine) = super::mine(harness);
         // The row of a run without the harness's data is its ticket alone: kept an hour, as long as such a run is
         // asked after (`appdata::settle`), so that a run written down late (its record waits for the system's
         // writer) still finds it, as natively. Only the runs with the harness's data are looked at.

@@ -40,14 +40,24 @@ pub fn register(conn: &Connection) -> crate::db::Result<()> {
     conn.create_fts_table("search", "terms")
 }
 
-/// Indexes the published records an older database already has.
+/// The bit of a database's `user_version` that says its index has been filled (`backfill`). In the file's header,
+/// not in a table: a copy made table by table does not carry it, and is filled once itself.
+const FILLED: i64 = 1;
+
+/// Indexes the published records a database had before it had an index. Once for a database (`FILLED`): what is
+/// published after that the triggers index, so a start does not read the whole index to learn that nothing is
+/// missing. Again should the index be found empty.
 pub fn backfill(conn: &Connection) -> crate::db::Result<()> {
+    let marks: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if marks & FILLED != 0 && conn.query_row("SELECT EXISTS (SELECT 1 FROM search)", [], |r| r.get(0))? {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO search(rowid, terms) SELECT id, hc_terms(hc_text(published)) FROM records
          WHERE published IS NOT NULL AND id NOT IN (SELECT rowid FROM search) AND collection NOT IN (SELECT collection FROM search_skip)",
         [],
     )?;
-    Ok(())
+    conn.execute_batch(&format!("PRAGMA user_version = {}", marks | FILLED))
 }
 
 /// Everything search needs in a database being opened: the index, what keeps it up to date, and the records

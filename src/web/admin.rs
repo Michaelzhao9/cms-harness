@@ -799,7 +799,11 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
     // What each migration that waits would do to the system's own data as it is now, in words: a reviewer reads
     // that, not SQL.
     // ponytail: the migrations are tried here and again by the dry run below; try them once if they get slow.
-    let foreseen = crate::appdata::foresee(&app.sys.read(), &app.sys.home, &app.sys.name);
+    // The reader goes back before the try: a server that holds the table keeps the try waiting ten seconds and
+    // more, and where there is one reader (one core) every page and read of the system would wait behind it; where
+    // there is none it is the writer.
+    let drafted = crate::appdata::drafted(&app.sys.read(), crate::site::Mode::Preview);
+    let foreseen = drafted.and_then(|d| crate::appdata::foreseen_of(d, &app.sys.home, &app.sys.name)).unwrap_or_default();
     let mut items = vec![];
     let mut publishable = vec![];
     for p in pending["items"].as_array().into_iter().flatten() {

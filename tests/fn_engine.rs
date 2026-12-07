@@ -261,3 +261,24 @@ async fn a_system_stuck_on_its_readers_holds_up_no_other_system() {
     let answered = stuck_system("look", 12, "list").await;
     assert!(answered.keys().all(|s| [200, 503].contains(s)) && answered.get(&503) > Some(&0), "{answered:?}");
 }
+
+/// A run that has been answered has given back its place among its system's runs (`calls::SHARE`), though its
+/// thread is still making its engine ready for the next one: a client that asks again at once is not counted
+/// twice, and a run sent on from a reader to the writer holds one place, not two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_run_holds_none_of_its_system_s_places() {
+    let app = app_at("https://example.com");
+    ok(&app, &builder(), "create_collection", json!({"name": "notes", "title": "留言", "read": "public", "note": "x",
+        "fields": [{"name": "text", "title": "内容", "type": "text"}]}));
+    file(&app, "_fn/add.js", "export default () => db.create('notes', { text: 'y' })");
+    file(&app, "_fn/list.js", "export default () => db.query('notes', {}).total");
+    ok(&app, &builder(), "publish", json!({"note": "发布"}));
+    let held = || app.site().fns.running.load(std::sync::atomic::Ordering::SeqCst);
+    for i in 0..30 {
+        // The first `add` is run on a reader, stopped there and sent on to the writer.
+        for path in ["/_fn/add", "/_fn/list"] {
+            assert_eq!(timed_get(&app, path, i).await.0, 200);
+            assert_eq!(held(), 0, "after {path}, time {i}");
+        }
+    }
+}

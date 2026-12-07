@@ -1038,9 +1038,9 @@ async fn a_commit_that_cannot_be_asked_after_in_time_is_said_unsure_and_found_la
         assert_eq!(posts(&app), 1, "{}: the harness's half is not kept meanwhile", kind.name);
         proxy.set(Cut::Nothing);
         std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
-        // A run of another server's whose harness stopped between the two commits leaves the same.
+        // A run of this environment's whose harness stopped between the two commits leaves the same.
         let mut db = owndb::connect(&kind.url, "site").unwrap();
-        db.batch("INSERT INTO _hc_commits(id, run) VALUES ('stopped-between', 'POST /api/other')").unwrap();
+        db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES ('{}.stopped-between', 'POST /api/other')", app.harness_id)).unwrap();
         // A minute later (time moved on here), the server's look finds both, says them, and forgets them.
         db.batch(match kind.name {
             "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
@@ -1133,7 +1133,9 @@ async fn another_environment_s_commits_on_the_same_database_are_left_alone() {
         let (ours, _) = db.run("SELECT id FROM _hc_commits", &[], Want::All).unwrap();
         assert!(ours[0]["id"].as_str().unwrap().starts_with(&format!("{me}.")), "{}: {ours}", kind.name);
         // Another's: a run whose harness half is not here (it is there), and one without the harness's data.
-        db.batch("INSERT INTO _hc_commits(id, run) VALUES ('01234567.lost', 'POST /api/theirs'), ('01234567.none', NULL)").unwrap();
+        // And those of one that has no name (E13: its ledger could not keep one): a named one cannot tell them
+        // from its own lost halves, and leaves them to the one that wrote them.
+        db.batch("INSERT INTO _hc_commits(id, run) VALUES ('01234567.lost', 'POST /api/theirs'), ('01234567.none', NULL), ('nameless-lost', 'POST /api/nameless'), ('nameless-none', NULL)").unwrap();
         db.batch(match kind.name {
             "Postgres" => "UPDATE _hc_commits SET at = at - interval '2 minutes'",
             _ => "UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE",
@@ -1141,7 +1143,11 @@ async fn another_environment_s_commits_on_the_same_database_are_left_alone() {
         .unwrap();
         assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), (0, false), "{}", kind.name);
         let (left, _) = db.run("SELECT id FROM _hc_commits ORDER BY id", &[], Want::All).unwrap();
-        assert_eq!(left, json!([{ "id": "01234567.lost" }, { "id": "01234567.none" }]), "{}", kind.name);
+        assert_eq!(left, json!([{ "id": "01234567.lost" }, { "id": "01234567.none" }, { "id": "nameless-lost" }, { "id": "nameless-none" }]), "{}", kind.name);
+        // The one without a name finds its own, and no named one's.
+        let nameless: Vec<Value> = db.unsettled("").unwrap().iter().map(|r| r["id"].clone()).collect();
+        assert_eq!(nameless.iter().filter(|id| id.as_str().is_some_and(|id| id.contains('.'))).count(), 0, "{}: {nameless:?}", kind.name);
+        assert!(nameless.contains(&json!("nameless-lost")), "{}: {nameless:?}", kind.name);
         let site = app.site();
         assert_eq!(site.read().query_row("SELECT count(*) FROM runs_to_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{}", kind.name);
     }
@@ -1157,8 +1163,9 @@ async fn the_rows_of_commits_are_taken_away_as_fast_as_they_come() {
         let mut db = owndb::connect(&kind.url, "site").unwrap();
         // 1,500 of runs without the harness's data (MySQL writes those), 1,200 with it, all but one of those kept
         // on the harness's side too.
-        let none: Vec<String> = (0..1500).map(|i| format!("('n{i}', NULL)")).collect();
-        let both: Vec<String> = (0..1200).map(|i| format!("('b{i}', 'GET /api/both')")).collect();
+        let me = app.harness_id.clone();
+        let none: Vec<String> = (0..1500).map(|i| format!("('{me}.n{i}', NULL)")).collect();
+        let both: Vec<String> = (0..1200).map(|i| format!("('{me}.b{i}', 'GET /api/both')")).collect();
         db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES {}, {}", none.join(", "), both.join(", "))).unwrap();
         // Through ODBC a run without the harness's data has a row on Postgres too, kept an hour as on MySQL.
         db.batch(match (kind.name, kind.url.starts_with("odbc:")) {
@@ -1171,7 +1178,7 @@ async fn the_rows_of_commits_are_taken_away_as_fast_as_they_come() {
             let site = app.site();
             let conn = site.conn();
             for i in 1..1200 {
-                conn.execute("INSERT INTO own_commits(id) VALUES (?1)", [format!("b{i}")]).unwrap();
+                conn.execute("INSERT INTO own_commits(id) VALUES (?1)", [format!("{me}.b{i}")]).unwrap();
             }
         }
         assert_eq!(cms_harness::appdata::settle(&app.site()).unwrap(), (1, false), "{}", kind.name);

@@ -107,6 +107,10 @@ if [ "$odbc" = 1 ]; then
 	compiling=$!
 fi
 
+# Compiled while the servers start: the tests begin as soon as the servers answer, not minutes after (an emulated
+# MySQL that answered then may not answer by then).
+cargo test --no-run --test owndb_servers --test appforms_kinds --test owncoll_servers --test owndb_review 2>&1 | grep -E "^(error|warning)" -A5
+
 # Each image first starts a server of its own to set the database up, reachable only inside: ready is when the
 # real one answers over TCP. Oracle's makes its user after its server answers: ready is when its log says so.
 ready() {
@@ -133,8 +137,8 @@ export HC_TEST_MYSQL_URL="mysql://root:$pw@127.0.0.1:$my_port/hc_test"
 export HC_TEST_PG_OLDEST_URL="postgres://postgres:$pw@127.0.0.1:$pg10_port/hc_test"
 export HC_TEST_PG_TOO_OLD_URL="postgres://postgres:$pw@127.0.0.1:$pg96_port/hc_test"
 {
-	# owndb_review: all but five of its tests need these servers (the five read no server: E10, E17's address, E17's
-	# SQLite file, E20, F4's names).
+	# owndb_review: all but six of its tests need these servers (the six read no server: E10, E17's address, E17's
+	# SQLite file, E20, F4's names, F11's run that can never be asked after).
 	cargo test --no-fail-fast --test owndb_servers --test appforms_kinds --test owncoll_servers --test owndb_review -- "$@" 2>&1
 	echo $? >"$out.status"
 } | tee "$out"

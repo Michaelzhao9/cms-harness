@@ -94,6 +94,30 @@ async fn the_review_page_tries_a_migration_on_a_held_table_no_longer_than_its_li
     }
 }
 
+/// F9. While the review page's try waits on the server (another session holds the table), no reader of the
+/// system is out: where there is one reader, every page and read of the system would wait behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_review_page_s_try_holds_no_reader_while_it_waits_on_the_server() {
+    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        draft_change(&app);
+        let mut holder = hold(&kind);
+        let s = admin_session(&app, "builder").await;
+        let page = {
+            let app = app.clone();
+            tokio::spawn(async move { get_with(&app, "/admin/publish", Some(&s.0)).await })
+        };
+        // Well inside the first try's ten seconds.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (made, idle, _) = app.site().readers();
+        holder.rollback();
+        let (status, _, _) = page.await.unwrap();
+        assert_eq!(status.as_u16(), 200, "{}", kind.name);
+        assert_eq!(made - idle, 0, "{}: a reader was held by the try ({made} made, {idle} idle)", kind.name);
+    }
+}
+
 /// F6. A migration that could not be tried is not one that takes nothing. MySQL tries none; on Postgres one whose
 /// table another session holds is not tried in the try's time. What a publish agreed to beforehand asks after
 /// (`changes::would_lose`) says so, and that a server's data is not copied aside: a person is asked each time.
@@ -351,6 +375,57 @@ fn what_cannot_be_read_of_an_address_is_said_without_it() {
     assert!(e.contains("sslrootcert") && !e.contains("zzroot") && !e.contains("nowhere"), "{e}");
 }
 
+/// F13. A run found by its row there (its own database kept it, the harness's half was lost) that cannot be written
+/// down here keeps that row: it is all there is of the run, and the next look finds it and says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_found_by_its_row_that_cannot_be_written_down_keeps_its_row() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let id = format!("{}.f13", app.harness_id);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let ago = if kind.name == "MySQL" { "CURRENT_TIMESTAMP - INTERVAL 2 MINUTE" } else { "now() - interval '2 minutes'" };
+        db.batch(&format!("INSERT INTO _hc_commits(id, run, at) VALUES ('{id}', 'POST /api/n', {ago})")).unwrap();
+        let there = |db: &mut Box<dyn Driver>| db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap().0[0]["n"].as_i64();
+        let look = |app: &cms_harness::Shared| {
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || cms_harness::appdata::settle(&a.site()))
+        };
+        // The function log cannot be written to.
+        app.site().conn().execute_batch("ALTER TABLE fn_log RENAME TO fn_log_away").unwrap();
+        assert_eq!(look(&app).await.unwrap(), Ok((0, true)), "{}: not said, and looked for again", kind.name);
+        assert_eq!(there(&mut db), Some(1), "{}: the row is all there is of the run", kind.name);
+        app.site().conn().execute_batch("ALTER TABLE fn_log_away RENAME TO fn_log").unwrap();
+        assert_eq!(look(&app).await.unwrap(), Ok((1, false)), "{}", kind.name);
+        assert_eq!(there(&mut db), Some(0), "{}", kind.name);
+        let kept: i64 = app.site().conn().query_row("SELECT count(*) FROM runs_to_check WHERE id = ?1 AND state = 'kept'", [id.as_str()], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "{}", kind.name);
+    }
+}
+
+/// F8. MySQL: the rows that are tickets alone are taken away once an hour old, however many an hour there were:
+/// more than one statement takes at a time are not left to pile up until the look an hour later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tickets_older_than_an_hour_are_all_taken_away_by_one_look_on_mysql() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let ten = "(SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+        db.batch(&format!(
+            "INSERT INTO _hc_commits(id, run, at) SELECT CONCAT('{}.z', a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000), NULL, CURRENT_TIMESTAMP - INTERVAL 2 HOUR \
+             FROM {ten} a, {ten} b, {ten} c, {ten} d, {ten} e, {ten} f WHERE a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000 < 100500",
+            app.harness_id
+        ))
+        .unwrap();
+        let left = |db: &mut Box<dyn Driver>| db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap().0[0]["n"].as_i64();
+        assert_eq!(left(&mut db), Some(100_500));
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || cms_harness::appdata::settle(&a.site())).await.unwrap().unwrap();
+        assert_eq!(left(&mut db), Some(0), "{}", kind.name);
+    }
+}
+
 /// E14. MySQL: a lost commit asked after with its row held ends the connection its ticket names only on the server
 /// run the ticket was given in. After a restart that number is another session's (and nothing of the transaction
 /// is open): it is left alone, and the answer is "not known" until the row is free.
@@ -437,7 +512,7 @@ async fn a_look_out_of_time_does_not_give_up_on_the_runs_it_did_not_ask() {
     for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
         let _one = ONE.lock().await;
         let app = on(&kind);
-        let ids: Vec<String> = (0..4).map(|i| format!("{}.e9-{i}", app.harness_id)).collect();
+        let ids: Vec<String> = (0..7).map(|i| format!("{}.e9-{i}", app.harness_id)).collect();
         let mut db = owndb::connect(&kind.url, "site").unwrap();
         let rows: Vec<String> = ids.iter().map(|id| format!("('{id}', NULL)")).collect();
         db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES {}", rows.join(", "))).unwrap();
@@ -451,17 +526,96 @@ async fn a_look_out_of_time_does_not_give_up_on_the_runs_it_did_not_ask() {
                 )
                 .unwrap();
         }
-        // Another session holds the first three rows: each ask waits for them, past the look's time.
+        // Another session holds the first six rows: each ask waits a second for them, six in all, past the look's
+        // five.
         let mut holder = owndb::connect(&kind.url, "site").unwrap();
         holder.begin(Begin::Write).unwrap();
-        holder.run(&format!("SELECT id FROM _hc_commits WHERE id IN ('{}', '{}', '{}') FOR UPDATE", ids[0], ids[1], ids[2]), &[], Want::All).unwrap();
+        let held: Vec<String> = ids[..6].iter().map(|id| format!("'{id}'")).collect();
+        holder.run(&format!("SELECT id FROM _hc_commits WHERE id IN ({}) FOR UPDATE", held.join(", ")), &[], Want::All).unwrap();
         // Its connection given up once its time is past, the look itself may fail: what it said stands.
         let _ = cms_harness::appdata::settle(&site);
         holder.rollback();
         let state = |id: &str| site.read().query_row("SELECT state FROM runs_to_check WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
-        assert_eq!(state(&ids[3]), "asking", "{}: not asked, and not given up on", kind.name);
+        assert_eq!(state(&ids[6]), "asking", "{}: not asked, and not given up on", kind.name);
+        // F12. Nor on the ones it asked and got no answer for: one look without an answer is not an hour of them.
+        for id in &ids[..6] {
+            assert_eq!(state(id), "asking", "{}: asked once without an answer, {id}", kind.name);
+        }
         cms_harness::appdata::settle(&site).unwrap();
-        assert_eq!(state(&ids[3]), "kept", "{}", kind.name);
+        for id in &ids {
+            assert_eq!(state(id), "kept", "{}: {id}", kind.name);
+        }
+    }
+}
+
+/// F11. A run that can no longer be asked after does not stay "asking" for good: its database never comes back, or
+/// the system's database is a SQLite file now. Asked after for over an hour, with an hour of looks that got no
+/// answer, it is said not to be known, and a person can take it off the list. One look that could not connect ends
+/// nothing (F12): the run may have aged while the harness was stopped. No server is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_can_never_be_asked_after_is_said_unknown_after_an_hour_of_looks() {
+    let _one = ONE.lock().await;
+    std::env::remove_var("HC_SYSTEM_DB_SITE");
+    let app = app();
+    let builder = admin_session(&app, "builder").await;
+    let site = app.site();
+    let state = |id: &str| site.read().query_row("SELECT state FROM runs_to_check WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+    let an_hour_of_looks = || *site.unanswered.lock().unwrap() = Some(std::time::SystemTime::now() - Duration::from_secs(2 * 3600));
+    for (id, address) in [("gone", Some("postgres://u:p@127.0.0.1:1/x")), ("file", None)] {
+        site.conn()
+            .execute("INSERT INTO runs_to_check(id, at, method, path, ticket, state) VALUES (?1, datetime('now', '-2 hours'), 'POST', '/api/order', '1:1', 'asking')", [id])
+            .unwrap();
+        // A fresh one beside it: not an hour old, it is asked after still.
+        let fresh = format!("{id}-fresh");
+        site.conn().execute("INSERT INTO runs_to_check(id, method, path, ticket, state) VALUES (?1, 'POST', '/api/order', '1:2', 'asking')", [&fresh]).unwrap();
+        *site.unanswered.lock().unwrap() = None;
+        match address {
+            // Nothing listens there: refused at once.
+            Some(url) => std::env::set_var("HC_SYSTEM_DB_SITE", url),
+            None => std::env::remove_var("HC_SYSTEM_DB_SITE"),
+        }
+        let looked = cms_harness::appdata::settle(&site);
+        assert_eq!(looked.is_err(), address.is_some(), "{id}: {looked:?}");
+        assert_eq!(state(id), "asking", "{id}: one look without an answer");
+        assert!(site.unanswered.lock().unwrap().is_some(), "{id}: the look is noted as one without an answer");
+        an_hour_of_looks();
+        let looked = cms_harness::appdata::settle(&site);
+        match address {
+            Some(_) => assert!(looked.is_err(), "{id}: the look still says it did not get through: {looked:?}"),
+            None => assert_eq!(looked, Ok((0, true)), "{id}: the fresh one is asked after still"),
+        }
+        assert_eq!(state(id), "unknown", "{id}");
+        assert_eq!(state(&fresh), "asking", "{id}");
+        std::env::remove_var("HC_SYSTEM_DB_SITE");
+        let (_, _, page) = get_with(&app, "/admin/ops", Some(&builder.0)).await;
+        assert!(page.contains("/admin/ops/checked"), "{id}: a person can say it is seen: {page}");
+        site.conn().execute("DELETE FROM runs_to_check", []).unwrap();
+    }
+}
+
+/// F10. Postgres: `setval` is not undone with the transaction it is in. A drafted migration that calls it is not
+/// tried on the live database: a try would move the live sequence at every look at the review page. It is done when
+/// the release is kept, and asks a person like every migration that was not tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_sets_a_sequence_is_not_tried_on_the_live_database() {
+    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        db.batch("CREATE SEQUENCE orders_id_seq START 100").unwrap();
+        db.run("SELECT nextval('orders_id_seq') AS n", &[], Want::One).unwrap();
+        let mut at = || db.run("SELECT last_value AS n FROM orders_id_seq", &[], Want::One).unwrap().0[0]["n"].as_i64();
+        assert_eq!(at(), Some(100));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-s.sql", "content": "SELECT SetVal ('orders_id_seq', 1)", "note": "t" }));
+        let s = admin_session(&app, "builder").await;
+        let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+        assert_eq!(at(), Some(100), "{}: a look at the review page moved the live sequence", kind.name);
+        assert!(page.contains("setval") && page.contains("没有先试"), "{}: {page}", kind.name);
+        let site = app.site();
+        let seen = cms_harness::appdata::foreseen(&site.read(), &site.home, "site").unwrap();
+        assert!(seen.len() == 1 && seen[0].untried, "{}: not tried, so a person agrees to it: {seen:?}", kind.name);
+        publish_all(&app);
+        assert_eq!(at(), Some(1), "{}: the release does it", kind.name);
     }
 }
 
