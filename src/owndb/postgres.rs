@@ -30,6 +30,9 @@ pub struct Postgres {
     jobs: Option<mpsc::Sender<Job>>,
     cancel: postgres::CancelToken,
     tls: Option<Tls>,
+    /// How to reach the server on a connection of its own, and this connection's process there and when it began:
+    /// to end it when it goes silent (`call`).
+    me: (postgres::Config, i32, String),
     /// The system's, for counting its threads (`Live`).
     name: String,
     deadline: Option<Instant>,
@@ -81,6 +84,7 @@ impl Postgres {
             }
         })?;
         settings(&mut config);
+        let config_kept = config.clone();
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
         let tls_kept = tls.clone();
@@ -99,19 +103,28 @@ impl Postgres {
                 };
                 // The oldest server taken is the first with `txid_current_if_assigned` and `txid_status` (`xid`,
                 // `committed`), asked as the connection is made, within its time.
-                let version = pg.simple_query("SELECT current_setting('server_version_num'), current_setting('server_version')").map(|said| {
-                    said.into_iter().find_map(|m| match m {
-                        postgres::SimpleQueryMessage::Row(r) => Some((r.get(0).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0), r.get(1).unwrap_or_default().to_string())),
-                        _ => None,
-                    })
-                });
+                // With the server process the connection is, and when it began: one process number is another's later.
+                let version = pg
+                    .simple_query("SELECT current_setting('server_version_num'), current_setting('server_version'), pg_backend_pid()::text, (SELECT backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid())")
+                    .map(|said| {
+                        said.into_iter().find_map(|m| match m {
+                            postgres::SimpleQueryMessage::Row(r) => Some((
+                                (r.get(0).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0), r.get(1).unwrap_or_default().to_string()),
+                                (r.get(2).and_then(|n| n.parse::<i32>().ok()).unwrap_or(0), r.get(3).unwrap_or_default().to_string()),
+                            )),
+                            _ => None,
+                        })
+                    });
                 let line = pg.simple_query("SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)").ok().and_then(|said| {
                     said.into_iter().find_map(|m| match m {
                         postgres::SimpleQueryMessage::Row(r) => r.get(0).map(String::from),
                         _ => None,
                     })
                 });
-                let _ = said.send(version.map(|v| (pg.cancel_token(), v.unwrap_or_default(), line)));
+                let _ = said.send(version.map(|v| {
+                    let (v, me) = v.unwrap_or_default();
+                    (pg.cancel_token(), v, line, me)
+                }));
                 for job in inbox {
                     job(&mut pg);
                 }
@@ -119,9 +132,9 @@ impl Postgres {
             .map_err(|e| failed(&e.to_string()))?;
         // The driver's own limit is on reaching the server; one that takes the connection and says nothing is not
         // waited for either, and the thread left with it ends when the server or the network lets it.
-        let (cancel, line) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Ok((_, (number, version), _))) if number < 100_000 => return Err(failed(&format!("服务器是 Postgres {version}，harness 要 Postgres 10 或更新的版本"))),
-            Ok(Ok((cancel, _, line))) => (cancel, line),
+        let (cancel, line, (pid, began)) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Ok((_, (number, version), _, _))) if number < 100_000 => return Err(failed(&format!("服务器是 Postgres {version}，harness 要 Postgres 10 或更新的版本"))),
+            Ok(Ok((cancel, _, line, me))) => (cancel, line, me),
             Ok(Err(e)) => {
                 eprintln!("system {name}: connecting to its Postgres database: {e}{}", e.source().map(|s| format!(": {s}")).unwrap_or_default());
                 let why = tls::said(&e).unwrap_or_else(|| match e.code().map(|c| c.code()) {
@@ -136,7 +149,7 @@ impl Postgres {
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(failed("服务器没有回应")),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failed("连接的线程意外结束了")),
         };
-        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, name: name.to_string(), deadline: None, shaping: false, open: false, broken: false, named: None, dead: None, line })
+        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, me: (config_kept, pid, began), name: name.to_string(), deadline: None, shaping: false, open: false, broken: false, named: None, dead: None, line })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is cancelled.
@@ -167,13 +180,25 @@ impl Postgres {
         // The server is asked to stop the statement, on a thread of its own: the driver's cancel blocks on a
         // runtime too. The statement's answer is then its failure (`57014`).
         // Counted with the connections (`Live`); past the most, not asked: the connection is given up all the same.
-        let (cancel, tls) = (self.cancel.clone(), self.tls.clone());
+        // Given up for its silence, it is ended there too, even when its statement is over and only the answer was
+        // lost: its transaction, open still, would hold what it holds until the server's own timeout. Only the
+        // process that began when this connection did: its number may be another's since.
+        let (cancel, tls, me) = (self.cancel.clone(), self.tls.clone(), quiet.then(|| self.me.clone()));
         if let Ok(live) = super::Live::new(&self.name) {
             std::thread::spawn(move || {
                 let _live = live;
-                match tls {
+                match tls.clone() {
                     Some(tls) => drop(cancel.cancel_query(tls)),
                     None => drop(cancel.cancel_query(postgres::NoTls)),
+                }
+                if let Some((config, pid, began)) = me.filter(|m| m.1 != 0 && !m.2.is_empty()) {
+                    let other = match tls {
+                        Some(tls) => config.connect(tls),
+                        None => config.connect(postgres::NoTls),
+                    };
+                    if let Ok(mut other) = other {
+                        let _ = other.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND backend_start::text = $2", &[&pid, &began]);
+                    }
                 }
             });
         }

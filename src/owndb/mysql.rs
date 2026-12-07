@@ -180,13 +180,22 @@ impl Mysql {
                 // Counted with the connections (`Live`); past the most, not asked: the connection is given up
                 // all the same. One silent that long is ended there with its transaction, which frees what it holds.
                 let kill = if quiet { "KILL" } else { "KILL QUERY" };
-                let (opts, id, mark) = (self.opts.clone(), self.id, format!("%{}%", self.mark.trim()));
+                let (opts, id, mark, since) = (self.opts.clone(), self.id, format!("%{}%", self.mark.trim()), self.since);
                 if let Ok(live) = super::Live::new(&self.name) {
                     std::thread::spawn(move || {
                         let _live = live;
                         let short = Some(Duration::from_secs(5));
                         if let Ok(mut c) = mysql::Conn::new(mysql::OptsBuilder::from_opts(opts).read_timeout(short).write_timeout(short)) {
-                            if let Ok(Some(1u8)) = c.exec_first("SELECT 1 FROM information_schema.processlist WHERE id = ? AND info LIKE ?", (id, mark)) {
+                            let running = matches!(c.exec_first("SELECT 1 FROM information_schema.processlist WHERE id = ? AND info LIKE ?", (id, mark)), Ok(Some(1u8)));
+                            // Given up for its silence, it is ended there even when its statement is over and only
+                            // the answer was lost: its transaction, open still, would hold what it holds until the
+                            // server's own timeout. Only where the number is surely this connection's: on the server
+                            // run it was opened in (`since`), and its user's.
+                            let ours = quiet
+                                && !running
+                                && since.zip(started(&mut c)).is_some_and(|(then, now)| (then - now).abs() <= 2)
+                                && matches!(c.exec_first("SELECT 1 FROM information_schema.processlist WHERE id = ? AND user = SUBSTRING_INDEX(CURRENT_USER(), '@', 1)", (id,)), Ok(Some(1u8)));
+                            if running || ours {
                                 let _ = c.query_drop(format!("{kill} {id}"));
                             }
                         }

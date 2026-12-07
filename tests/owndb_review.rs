@@ -792,3 +792,80 @@ async fn migrations_found_undone_whose_commit_got_no_answer_are_asked_after() {
         assert_eq!(count(&mut db, "SELECT id FROM t WHERE id = 8"), 1, "{}", kind.name);
     }
 }
+
+/// Passes a connection's bytes both ways until `mute`: from then on, the connections made before it get nothing
+/// back from the server (both their sockets kept open), as behind a proxy that hangs; those made after pass.
+struct Mute {
+    port: u16,
+    made: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    upto: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Mute {
+    fn to(target: String) -> Mute {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering::SeqCst;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (made, upto) = (std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (m, u) = (made.clone(), upto.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let n = m.fetch_add(1, SeqCst) + 1;
+                let Ok(server) = std::net::TcpStream::connect(&target) else { continue };
+                let (mut c_in, mut s_out) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                std::thread::spawn(move || drop(std::io::copy(&mut c_in, &mut s_out)));
+                let (mut s_in, mut c_out, u) = (server, client, u.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 16384];
+                    while let Ok(got @ 1..) = s_in.read(&mut buf) {
+                        if n > u.load(SeqCst) && c_out.write_all(&buf[..got]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Mute { port, made, upto }
+    }
+
+    fn mute(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.upto.store(self.made.load(SeqCst), SeqCst);
+    }
+}
+
+/// After review: a connection given up for its silence is ended on the server even when its statement there ended
+/// and only the answer was lost (a proxy that hangs, the connection up): its transaction, open still, let go of
+/// what it held. Before, MySQL ended it only while its statement showed running, and Postgres only cancelled the
+/// statement: the row it wrote stayed locked until the server's own timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_given_up_for_its_silence_is_ended_there_when_its_statement_is_over() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let mut other = owndb::connect(&kind.url, "site").unwrap();
+        other.batch(kind.reset).unwrap();
+        other.batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+        let (at, rest) = kind.url.split_once('@').unwrap();
+        let (host, path) = rest.split_once('/').unwrap();
+        let proxy = Mute::to(host.to_string());
+        let mut db = owndb::connect(&format!("{at}@127.0.0.1:{}/{path}", proxy.port), "site").unwrap();
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO t VALUES (1)", &[], Want::All).unwrap();
+        cms_harness::owndb::silent_for_test(Duration::from_secs(1));
+        proxy.mute();
+        let said = db.run("SELECT 1 AS one", &[], Want::All);
+        cms_harness::owndb::silent_for_test(Duration::from_secs(300));
+        assert!(said.is_err(), "{}: {said:?}", kind.name);
+        // Its row is let go of: another session writes it within a few seconds.
+        let wait = if kind.name == "MySQL" { "SET SESSION innodb_lock_wait_timeout = 1" } else { "SET lock_timeout = '1s'" };
+        other.batch(wait).unwrap();
+        let began = Instant::now();
+        let mut done = other.run("INSERT INTO t VALUES (1)", &[], Want::All);
+        while done.is_err() && began.elapsed() < Duration::from_secs(10) {
+            done = other.run("INSERT INTO t VALUES (1)", &[], Want::All);
+        }
+        assert!(done.is_ok(), "{}: the row is held still: {done:?}", kind.name);
+        drop(db);
+    }
+}
