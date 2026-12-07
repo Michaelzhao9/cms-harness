@@ -2033,7 +2033,7 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
                 continue;
             }
         };
-        found += usize::from(noted(&sys.conn(), &sys.name, &id, state, None) && state == "kept");
+        found += usize::from(noted(&sys.conn(), &sys.name, &id, state, None) == Ok(true) && state == "kept");
     }
     if waiting {
         return Ok((found, true));
@@ -2044,7 +2044,10 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
         if rows.is_empty() {
             return Ok((found, false));
         }
-        let ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+        let mut ids: Vec<Value> = rows.iter().map(|r| r["id"].clone()).collect();
+        // A run found that could not be written down here keeps its row there: it is all there is of it, and the
+        // next look finds it again.
+        let mut unsaid = vec![];
         {
             let conn = sys.conn();
             for r in rows.iter().filter(|r| r["run"].is_string()) {
@@ -2054,18 +2057,25 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
                     continue;
                 }
                 let at = r["at"].as_str().unwrap_or_default();
-                found += usize::from(noted(&conn, &sys.name, id, "kept", Some((at.trim_end_matches(" UTC"), r["run"].as_str().unwrap_or_default()))));
+                match noted(&conn, &sys.name, id, "kept", Some((at.trim_end_matches(" UTC"), r["run"].as_str().unwrap_or_default()))) {
+                    Ok(new) => found += usize::from(new),
+                    Err(()) => unsaid.push(r["id"].clone()),
+                }
             }
+        }
+        ids.retain(|id| !unsaid.contains(id));
+        if ids.is_empty() {
+            return Ok((found, true));
         }
         let marks = vec!["?"; ids.len()].join(", ");
         app.run(&format!("DELETE FROM _hc_commits WHERE id IN ({marks})"), &ids, Want::Run).map_err(|e| e.said)?;
         let ids: Vec<String> = ids.iter().filter_map(|v| v.as_str().map(String::from)).collect();
         let _ = sys.conn().execute(&format!("DELETE FROM own_commits WHERE id IN ({marks}) OR at < datetime('now', '-7 days')"), crate::db::params_from_iter(ids));
+        if !unsaid.is_empty() || (rows.len() == 1000 && std::time::Instant::now() >= until) {
+            return Ok((found, true));
+        }
         if rows.len() < 1000 {
             return Ok((found, false));
-        }
-        if std::time::Instant::now() >= until {
-            return Ok((found, true));
         }
     }
 }
@@ -2074,10 +2084,12 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
 /// (the function log keeps only its newest rows), and written to the server's log and the function log when it is
 /// new there. `state`: `kept` (its own database kept what it wrote; what it wrote to the harness's, if anything, was
 /// not), `undone` (nothing of it was kept) or `unknown` (it could not be found out). `found`: a run found by its
-/// row in `_hc_commits` (`at`, and `run` as method and path), which may have no row here yet. Whether it was new.
-fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, found: Option<(&str, &str)>) -> bool {
+/// row in `_hc_commits` (`at`, and `run` as method and path), which may have no row here yet. Whether it was new;
+/// an error when it could not be written down.
+fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, found: Option<(&str, &str)>) -> Result<bool, ()> {
+    use crate::db::OptionalExtension;
     // One commit: the row and its line in the function log, or neither, and the next look says it.
-    let Ok(whole) = conn.savepoint("hc_noted") else { return false };
+    let whole = conn.savepoint("hc_noted").map_err(drop)?;
     let changed = match found {
         None => conn.query_row("UPDATE runs_to_check SET state = ?2, ticket = NULL WHERE id = ?1 AND state = 'asking' RETURNING at, method, path", [id, state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))),
         Some((at, run)) => {
@@ -2089,7 +2101,7 @@ fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, foun
             )
         }
     };
-    let Ok((at, method, path)) = changed else { return false };
+    let Some((at, method, path)) = changed.optional().map_err(drop)? else { return Ok(false) };
     let (log, said) = match state {
         "kept" => ("kept what it wrote to its own database, and not what it wrote to the harness's, if anything", format!("{at} 的这次运行写进系统自己数据库的改动存下了；写进 harness 的改动（记录、会员、通知等，如果有）没有存下。请对照系统自己的数据看要不要补上。")),
         "undone" => ("had its commit lost, and its own database did not keep it: nothing of it was kept", format!("{at} 的这次运行提交时没有得到回答；后来问清楚了，系统自己的数据库没有存下，这次运行什么都没有留下。")),
@@ -2097,10 +2109,10 @@ fn noted(conn: &crate::db::Connection, system: &str, id: &str, state: &str, foun
     };
     let logged = conn.execute("INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, 500, 0, ?3, '[]')", [path.as_str(), method.as_str(), said.as_str()]);
     if logged.is_err() || whole.release().is_err() {
-        return false;
+        return Err(());
     }
     eprintln!("system {system}: the run {method} {path} of {at} UTC {log}");
-    true
+    Ok(true)
 }
 
 impl Drop for Own<'_> {

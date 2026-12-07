@@ -351,6 +351,34 @@ fn what_cannot_be_read_of_an_address_is_said_without_it() {
     assert!(e.contains("sslrootcert") && !e.contains("zzroot") && !e.contains("nowhere"), "{e}");
 }
 
+/// F13. A run found by its row there (its own database kept it, the harness's half was lost) that cannot be written
+/// down here keeps that row: it is all there is of the run, and the next look finds it and says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_found_by_its_row_that_cannot_be_written_down_keeps_its_row() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let id = format!("{}.f13", app.harness_id);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let ago = if kind.name == "MySQL" { "CURRENT_TIMESTAMP - INTERVAL 2 MINUTE" } else { "now() - interval '2 minutes'" };
+        db.batch(&format!("INSERT INTO _hc_commits(id, run, at) VALUES ('{id}', 'POST /api/n', {ago})")).unwrap();
+        let there = |db: &mut Box<dyn Driver>| db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap().0[0]["n"].as_i64();
+        let look = |app: &cms_harness::Shared| {
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || cms_harness::appdata::settle(&a.site()))
+        };
+        // The function log cannot be written to.
+        app.site().conn().execute_batch("ALTER TABLE fn_log RENAME TO fn_log_away").unwrap();
+        assert_eq!(look(&app).await.unwrap(), Ok((0, true)), "{}: not said, and looked for again", kind.name);
+        assert_eq!(there(&mut db), Some(1), "{}: the row is all there is of the run", kind.name);
+        app.site().conn().execute_batch("ALTER TABLE fn_log_away RENAME TO fn_log").unwrap();
+        assert_eq!(look(&app).await.unwrap(), Ok((1, false)), "{}", kind.name);
+        assert_eq!(there(&mut db), Some(0), "{}", kind.name);
+        let kept: i64 = app.site().conn().query_row("SELECT count(*) FROM runs_to_check WHERE id = ?1 AND state = 'kept'", [id.as_str()], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "{}", kind.name);
+    }
+}
+
 /// F8. MySQL: the rows that are tickets alone are taken away once an hour old, however many an hour there were:
 /// more than one statement takes at a time are not left to pile up until the look an hour later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
