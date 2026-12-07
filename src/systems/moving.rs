@@ -554,6 +554,19 @@ fn column<T: crate::db::FromSql>(conn: &Connection, sql: &str, args: Vec<Cell>) 
     rows(conn, sql, args, |r| r.get(0))
 }
 
+/// `act` (`DELETE FROM t`, `UPDATE t SET …`) done to the rows of `table` meeting `cond`, 4,096 at a time, by their
+/// rowids found first; how many rows it changed. One statement over them all would keep every page it changes in
+/// memory until it ends (SQLite's statement journal, with `temp_store = MEMORY`): an 端's million records, the whole
+/// table.
+fn in_pieces(c: &Connection, act: &str, table: &str, cond: &str, args: Vec<Cell>) -> Result<usize, String> {
+    let ids: Vec<i64> = column(c, &format!("SELECT rowid FROM {table} WHERE {cond} ORDER BY rowid"), args)?;
+    let mut changed = 0;
+    for piece in ids.chunks(4096) {
+        changed += c.execute(&format!("{act} WHERE rowid IN (SELECT value FROM json_each(?1))"), vec![Cell::Text(json!(piece).to_string())]).map_err(db)?;
+    }
+    Ok(changed)
+}
+
 /// `items` as the inside of `IN (…)`, numbered on from the `args` there are (and `NULL` for none: nothing is in it).
 fn within(items: &[String], args: &mut Vec<Cell>) -> String {
     if items.is_empty() {
@@ -698,9 +711,8 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     let mut args = vec![end.clone()];
     let coll2 = within(&plan.collections, &mut args);
     for column in ["owner", "draft_owner"] {
-        counts.owners_cleared += ts
-            .execute(&format!("UPDATE records SET {column} = NULL WHERE collection IN ({coll2}) AND {column} IS NOT NULL AND {column} NOT IN ({mine})"), args.clone())
-            .map_err(db)?;
+        let cond = format!("collection IN ({coll2}) AND {column} IS NOT NULL AND {column} NOT IN ({mine})");
+        counts.owners_cleared += in_pieces(&ts, &format!("UPDATE records SET {column} = NULL"), "records", &cond, args.clone())?;
     }
     for table in ["records", "members"] {
         let highest: Option<i64> = ts.query_row(&format!("SELECT max(id) FROM {table}"), [], |r| r.get(0)).map_err(db)?;
@@ -839,7 +851,7 @@ fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), St
     let mut gone = vec![("versions", versions, vargs)];
     gone.extend(picks(plan).into_iter().rev().map(|(t, c, a, _)| (t, c, a)));
     for (table, cond, args) in gone {
-        ss.execute(&format!("DELETE FROM {table} WHERE {cond}"), args).map_err(db)?;
+        in_pieces(&ss, &format!("DELETE FROM {table}"), table, &cond, args)?;
     }
     // Its outbox's lines of the records that went (the deletes just put them there), and the rows held back.
     if crate::owncoll::moved::is_moved(ss)? {
