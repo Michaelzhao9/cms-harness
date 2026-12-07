@@ -58,6 +58,8 @@ pub(super) struct Batches {
     moved: [AtomicUsize; 2],
     /// Runs whose records went there in a quick pass (`owncoll::moved::push_run`).
     quick: AtomicUsize,
+    /// Its own database has shown a log line a pass of its did not write (`owncoll::moved::There::foreign`).
+    foreign: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -224,6 +226,15 @@ impl System {
     /// having looked there already (`owncoll::moved::push_run`).
     pub fn quick_passes(&self) -> usize {
         self.batches.quick.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn foreign_lines(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.batches.foreign.clone()
+    }
+
+    /// A run is waiting for the writer to join the open batch (`join`).
+    pub(crate) fn joining(&self) -> bool {
+        self.batches.waiting.load(Ordering::SeqCst) > 0
     }
 
     pub(crate) fn passed_quick(&self) {

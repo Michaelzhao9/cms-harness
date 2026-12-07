@@ -653,7 +653,13 @@ async fn a_row_a_trigger_there_changes_on_each_write_of_a_batch_on_a_moved_syste
         }
     }
     let quick = app.system("site").unwrap().quick_passes();
+    let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 500).unwrap();
+    let alone = log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("单独重跑")).count();
+    println!("{quick} quick passes, {alone} runs run again alone");
     assert!(quick > 0, "no quick pass");
+    // A quick pass handed on that finds such a line undoes its batch's later runs (they took no look there): once
+    // seen, the system's passes are written at once, so one batch at most is run again.
+    assert!(alone <= 16, "{alone} runs run again alone");
     let (here, there) = alike_soon(&app, &dir).await;
     assert_eq!(here, there);
     assert_eq!(count(&app_db(&dir), &format!("SELECT stars FROM notes WHERE id = {mine}")), 5 + 48);
