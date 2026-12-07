@@ -1928,14 +1928,17 @@ pub fn expand(conn: &Connection, actor: &Actor, list: &[String]) -> Result<Vec<S
 /// What the migrations among `targets` would take away from the system's own data as it is now, a sentence each
 /// (`appdata::Change::lost`): what a person is told before saying yes to them, and why a publish agreed to
 /// beforehand asks all the same. One that could not be tried is among them, in the words that say so: what it
-/// takes cannot be seen, which is not "nothing". Last, when there is any, whether the data is copied aside first
-/// (`appdata::aside`). Empty when they take nothing, and when they cannot be applied at all (the publish says
-/// that itself).
+/// takes cannot be seen, which is not "nothing"; and so is a look that could not be made at all (the data busy, its
+/// server not answering, a migration that cannot be applied: the request then made says a problem that stays,
+/// `requests::create`). Last, when there is any, whether the data is copied aside first (`appdata::aside`). Empty
+/// when they take nothing.
 pub fn would_lose(conn: &Connection, targets: &[String]) -> Vec<String> {
     let prefix = format!("file:{}", crate::appdata::MIGRATIONS);
     let Some((home, name)) = conn.system().filter(|_| targets.iter().any(|t| t.starts_with(&prefix))) else { return vec![] };
-    let mine = crate::appdata::foresee(conn, &home, &name).into_iter().filter(|c| targets.contains(&format!("{prefix}{}", c.name)));
-    let mut out: Vec<String> = mine.flat_map(|c| if c.untried { c.did } else { c.lost }).collect();
+    let mut out: Vec<String> = match crate::appdata::foreseen(conn, &home, &name) {
+        Ok(all) => all.into_iter().filter(|c| targets.contains(&format!("{prefix}{}", c.name))).flat_map(|c| if c.untried { c.did } else { c.lost }).collect(),
+        Err(e) => vec![format!("这会儿没能先看迁移会改掉什么（{}）", e.trim_end_matches('。'))],
+    };
     if !out.is_empty() {
         out.push(crate::appdata::aside(&home, &name).to_string());
     }

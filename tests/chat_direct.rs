@@ -563,6 +563,23 @@ async fn what_was_changed_again_since_is_left_when_a_publish_is_taken_back() {
 
 // ---- data a migration would delete ----
 
+/// A look that could not be made is not a look that found nothing: with the system's data busy when the migration
+/// is to be tried, what a publish agreed to beforehand asks after says so, and a person is asked.
+#[test]
+fn a_migration_that_could_not_be_looked_at_is_not_one_that_takes_nothing() {
+    let app = site();
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-notes.sql", "content": "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES ('留着我');", "note": "t"}));
+    publish_all(&app);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/002-drop.sql", "content": "DROP TABLE notes;", "note": "t"}));
+    let would_lose = || cms_harness::changes::would_lose(&app.site().conn(), &["file:_server/migrations/002-drop.sql".to_string()]);
+    let busy = cms_harness::db::Connection::open(app.data_dir.join("systems/site/app.db")).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let lost = would_lose();
+    assert!(lost.len() == 2 && lost[0].contains("没能先看迁移会改掉什么"), "{lost:?}");
+    busy.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(would_lose()[0], "删掉表 notes，里面的 1 行数据一起没了");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_migration_that_deletes_data_waits_for_a_person_whatever_was_agreed() {
     let app = site();

@@ -689,6 +689,7 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 正在做…	Doing it…
 这次发布里的迁移会删掉数据，或者没能先试、看不出会删什么。同意之前请看清楚。	A migration in this release deletes data, or could not be tried, so what it deletes cannot be seen. Read this before you agree.
 这一步会删掉数据。	This step deletes data. 
+这会儿没能先看迁移会改掉什么（{}）	What the migrations would change could not be looked at just now ({})
 {} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么	{} cannot try a change to a table and undo it: it is done at publish, and what it changes cannot be seen before
 {} 秒里没有试完（表很大，或者有别的会话正占着要改的表），没有再等：发布时才做，最多等 {} 秒，做之前看不出它会改掉什么	Not tried within {} seconds (a big table, or another session holds the table to change), and not waited for: it is done at publish, waiting {} seconds at most, and what it changes cannot be seen before
 发布时先把现在的数据备份一份，放在数据文件夹的 backups 里	Publishing first copies the data as it is now into backups in the data folder

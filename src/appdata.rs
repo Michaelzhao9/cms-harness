@@ -1435,7 +1435,18 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
 /// (`Change`): they are applied and undone again. Empty when there is none waiting, or when one of them cannot be
 /// applied (a publish says why).
 pub fn foresee(conn: &Connection, home: &Path, name: &str) -> Vec<Change> {
-    stage(conn, home, name, crate::site::Mode::Preview, false, &mut vec![]).ok().flatten().map(|s| s.did.clone()).unwrap_or_default()
+    foreseen(conn, home, name).unwrap_or_default()
+}
+
+/// `foresee`, for whoever must tell "they do nothing" from "it could not be seen what they do": an error when the
+/// system's data could not be looked at (busy, its server not answering) or a migration cannot be applied.
+pub fn foreseen(conn: &Connection, home: &Path, name: &str) -> Result<Vec<Change>, String> {
+    let mut problems = vec![];
+    let staged = stage(conn, home, name, crate::site::Mode::Preview, false, &mut problems)?;
+    match problems.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(staged.map(|s| s.did.clone()).unwrap_or_default()),
+    }
 }
 
 /// The back end as a release would leave it live (`conn`: inside the release): every route reaches a function that
