@@ -31,7 +31,7 @@
 use super::super::{columns, Kind};
 use super::TOP_ID;
 use crate::db::Connection;
-use crate::owndb::{Begin, Driver, Fail, Want};
+use crate::owndb::{Begin, Driver, Ends, Fail, Want};
 use crate::schema::CollectionDef;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -394,6 +394,11 @@ fn skips_locked(version: &str) -> bool {
 /// sweep. Postgres and MySQL 8 skip a held line (`SKIP LOCKED`); MySQL 5.7 waits for it at most a second
 /// (`innodb_lock_wait_timeout`, this connection's own) and leaves it. On MySQL, the stamps' and record numbers'
 /// counter rows below the top go too. Run on a connection of its own, after data.db's commit; how many lines went.
+///
+/// MySQL's statements lock no gap a writer would wait on: one at a time by primary key outside a transaction, or
+/// MySQL 8's two in READ COMMITTED, except with a binary log written as statements, which refuses InnoDB's writes
+/// in READ COMMITTED: REPEATABLE READ there, where a line that changed since it was read stays locked until the
+/// sweep's two statements end.
 pub fn sweep(db: &mut dyn Driver, kind: Kind, data: &Connection) -> Result<usize, Fail> {
     let copied = copied(data).map_err(Fail::statement)?;
     let there = lines(db)?;
@@ -404,9 +409,14 @@ pub fn sweep(db: &mut dyn Driver, kind: Kind, data: &Connection) -> Result<usize
     if kind == Kind::Mysql {
         db.batch("SET SESSION innodb_lock_wait_timeout = 1")?;
     }
+    // MySQL: the level of its transaction where it skips held lines; none where it does not (one line at a time).
     let skip = match kind {
-        Kind::Mysql => db.run("SELECT VERSION() AS v", &[], Want::One)?.0[0]["v"].as_str().is_some_and(skips_locked),
-        _ => true,
+        Kind::Mysql => {
+            let (said, _) = db.run("SELECT VERSION() AS v, @@log_bin AS b, @@binlog_format AS f", &[], Want::One)?;
+            let statements = int(&said[0]["b"]) == Some(1) && said[0]["f"].as_str().is_some_and(|f| f.eq_ignore_ascii_case("STATEMENT"));
+            said[0]["v"].as_str().is_some_and(skips_locked).then_some(if statements { "REPEATABLE READ" } else { "READ COMMITTED" })
+        }
+        _ => None,
     };
     for some in due.chunks(PAGE / 2) {
         let (cond, params) = matching(some, true);
@@ -439,33 +449,35 @@ fn matching(lines: &[&Line], stamped: bool) -> (String, Vec<Value>) {
     (vec![one; lines.len()].join(" OR "), params)
 }
 
-/// MySQL's sweep of `lines`, in a READ COMMITTED transaction of its own (no gap locked, a line that does not match
-/// let go at once): the held ones skipped (`skip`), or each waited for a second and left. The lines that went.
-fn mysql_sweep(db: &mut dyn Driver, lines: &[&Line], skip: bool) -> Result<Vec<(String, i64)>, Fail> {
-    db.batch("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; START TRANSACTION")?;
-    let done = (|| -> Result<Vec<(String, i64)>, Fail> {
-        if skip {
-            let (cond, params) = matching(lines, true);
-            let (rows, _) = db.run(&format!("SELECT tbl, id FROM _hc_changes WHERE {cond} FOR UPDATE SKIP LOCKED"), &params, Want::All)?;
-            let held: Vec<(String, i64)> = rows.as_array().into_iter().flatten().filter_map(|r| Some((r["tbl"].as_str()?.to_string(), int(&r["id"])?))).collect();
-            let mine: Vec<&Line> = lines.iter().copied().filter(|l| held.contains(&(l.tbl.clone(), l.id))).collect();
-            if !mine.is_empty() {
-                let (cond, params) = matching(&mine, false);
-                db.run(&format!("DELETE FROM _hc_changes WHERE {cond}"), &params, Want::Run)?;
-            }
-            return Ok(held);
-        }
+/// MySQL's sweep of `lines`: where it skips held lines, in a transaction of level `skip` (the held ones skipped, then
+/// the others deleted); else one line at a time outside a transaction, a held one waited for a second and left.
+/// The lines that went.
+fn mysql_sweep(db: &mut dyn Driver, lines: &[&Line], skip: Option<&str>) -> Result<Vec<(String, i64)>, Fail> {
+    let Some(level) = skip else {
         let mut went = vec![];
         for l in lines {
             let (cond, params) = matching(&[l], true);
-            // A held line: a lock wait of a second, this statement undone, the line left.
-            if let Ok((changed, _)) = db.run(&format!("DELETE FROM _hc_changes WHERE {cond}"), &params, Want::Run) {
-                if changed["changes"].as_u64() == Some(1) {
-                    went.push((l.tbl.clone(), l.id));
-                }
+            match db.run(&format!("DELETE FROM _hc_changes WHERE {cond}"), &params, Want::Run) {
+                Ok((changed, _)) if changed["changes"].as_u64() == Some(1) => went.push((l.tbl.clone(), l.id)),
+                Ok(_) => {}
+                // A held line: a lock wait of a second, this statement undone, the line left.
+                Err(e) if e.ends == Ends::Run => {}
+                Err(e) => return Err(e),
             }
         }
-        Ok(went)
+        return Ok(went);
+    };
+    db.batch(&format!("SET TRANSACTION ISOLATION LEVEL {level}; START TRANSACTION"))?;
+    let done = (|| -> Result<Vec<(String, i64)>, Fail> {
+        let (cond, params) = matching(lines, true);
+        let (rows, _) = db.run(&format!("SELECT tbl, id FROM _hc_changes WHERE {cond} FOR UPDATE SKIP LOCKED"), &params, Want::All)?;
+        let free: Vec<(String, i64)> = rows.as_array().into_iter().flatten().filter_map(|r| Some((r["tbl"].as_str()?.to_string(), int(&r["id"])?))).collect();
+        let mine: Vec<&Line> = lines.iter().copied().filter(|l| free.contains(&(l.tbl.clone(), l.id))).collect();
+        if !mine.is_empty() {
+            let (cond, params) = matching(&mine, false);
+            db.run(&format!("DELETE FROM _hc_changes WHERE {cond}"), &params, Want::Run)?;
+        }
+        Ok(free)
     })();
     match done {
         Ok(went) => db.batch("COMMIT").map(|()| went),
@@ -476,14 +488,12 @@ fn mysql_sweep(db: &mut dyn Driver, lines: &[&Line], skip: bool) -> Result<Vec<(
     }
 }
 
-/// MySQL's counter table `t` down to its top row (READ COMMITTED: a row an open transaction holds is waited for a
-/// second, and the trim left for the next sweep).
+/// MySQL's counter table `t` down to its top row, outside a transaction: the range ends at the top row, so a row
+/// added after it waits for nothing; a row below it an open transaction holds is waited for a second, and the trim
+/// left for the next sweep.
 fn trim(db: &mut dyn Driver, t: &str) {
     let Ok((top, _)) = db.run(&format!("SELECT max(n) AS n FROM {t}"), &[], Want::One) else { return };
-    let Some(top) = int(&top[0]["n"]) else { return };
-    if db.batch("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; START TRANSACTION").is_err() {
-        return;
+    if let Some(top) = int(&top[0]["n"]) {
+        let _ = db.run(&format!("DELETE FROM {t} WHERE n < ?"), &[json!(top)], Want::Run);
     }
-    let done = db.run(&format!("DELETE FROM {t} WHERE n < ?"), &[json!(top)], Want::Run);
-    let _ = db.batch(if done.is_ok() { "COMMIT" } else { "ROLLBACK" });
 }

@@ -67,8 +67,14 @@ pub const TOP_ID: i64 = 1 << 52;
 /// How long a write waits for the system's database (another program writing there) before it gives up: below
 /// data.db's own wait for another process (5 s), so the writes queued behind this one do not time out because of it.
 const WAIT: Duration = Duration::from_secs(2);
-/// How long a move, a move back or a start waits for it; a move and a move back have it for the whole of their work.
+/// How long a move, a move back or a start waits for it (the write lock there). Once they hold it their work has no
+/// time limit, as a migration of a SQLite file has none: another program's writes there wait for it, or end at their
+/// own wait.
 const LONG: Duration = Duration::from_secs(60);
+/// `LONG`, or in a debug build what `HC_TEST_OWNCOLL_LONG_MS` says: the test of a move held past it.
+fn long() -> Duration {
+    std::env::var("HC_TEST_OWNCOLL_LONG_MS").ok().filter(|_| cfg!(debug_assertions)).and_then(|ms| ms.parse().ok()).map_or(LONG, Duration::from_millis)
+}
 /// The most changes another program made in the system's database (lines of its log past `own_seen`) that a write
 /// here copies in itself (`exchange`): about 77 µs each, so under half a second. With more it is refused at once in
 /// words of its own (`CATCHING_UP`), and the catch-up in the background (`System::catch_up_soon`, asked by the next
@@ -2199,7 +2205,7 @@ pub fn move_in(sys: &crate::System) -> Result<String, String> {
         let (data_copy, app_copy) = (dir.join("data.db"), dir.join("app.db"));
         crate::backup::save_db(&data, &data_copy)?;
         crate::appdata::copy(&sys.home, &sys.name, &app_copy)?;
-        let copy = crate::store::connect(&data_copy.to_string_lossy()).map_err(db)?;
+        let copy = rehearsed(&data_copy)?;
         let mut app = crate::owndb::Sqlite::new(crate::appdata::open_file(&app_copy, &sys.name)?);
         fill(&copy, &mut app, &sys.name)
     })();
@@ -2213,13 +2219,21 @@ pub fn move_in(sys: &crate::System) -> Result<String, String> {
     Ok(format!("系统“{}”的 {} 个集合、{} 条线上记录搬进了它自己的数据库（先在副本上试过）：从现在起那里的表是线上的内容。", sys.name, done.0, done.1))
 }
 
-/// The move's and the move back's own words for a statement stopped at `LONG`, instead of a function run's.
+/// The rehearsal's copy of data.db, with the functions the search index's triggers call (`search::register`), as
+/// every connection that writes there has: a record copied in from the system's database runs them.
+fn rehearsed(data_copy: &std::path::Path) -> Result<Connection, String> {
+    let copy = crate::store::connect(&data_copy.to_string_lossy()).map_err(db)?;
+    crate::search::register(&copy).map_err(db)?;
+    Ok(copy)
+}
+
+/// The move's and the move back's own words for the write lock of the system's database not had in `LONG` (another
+/// program writing there), instead of a function run's.
 fn in_time(e: String, what: &str) -> String {
-    let why = match what {
-        "搬" => "集合的行太多，这个命令一次搬不完。",
-        _ => "别的程序在系统自己数据库里的改动还有很多没抄过来时，先让运行着的网站追上它们，再搬回。",
-    };
-    e.replace("这次运行的时间用完了，正在做的那条 sql 被停下了。", &format!("{what}内容最多用 {} 秒，到时间了，正在做的那一步被停下了：{why}", LONG.as_secs()))
+    e.replace(
+        "一直被别的运行占着写，等到这次运行的时间用完也没轮到，这次运行的改动全部撤回了：请再试一次。",
+        &format!("一直被别的程序占着写，{what}内容等它的写锁等了 {} 秒也没等到：什么都没有动，稍后再{what}。", long().as_secs_f64()),
+    )
 }
 
 /// The move itself, on `data` and `app`: one transaction in the system's database (tables, rows, indexes, triggers,
@@ -2236,8 +2250,10 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
     if is_moved(data)? {
         return Err(format!("系统“{name}”的内容已经在它自己的数据库里了。"));
     }
-    app.stop_at(Some(Instant::now() + LONG));
+    app.stop_at(Some(Instant::now() + long()));
     app.begin(Begin::Write).map_err(said)?;
+    // No time limit once it has the lock: a big collection takes what it takes.
+    app.stop_at(None);
     let done = (|| {
         leftovers(data, app)?;
         let defs = crate::changes::live_defs(data)?;
@@ -2288,7 +2304,7 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
             return Err(e);
         }
     };
-    held_for_test(data, name);
+    held_for_test(data);
     app.commit().map_err(said)?;
     // data.db second: a stop before it leaves data.db as it was, and what the system's database has then is taken
     // away by the next move (`leftovers`).
@@ -2300,11 +2316,11 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
     Ok(done)
 }
 
-/// The test of a write made while a move runs (`HC_TEST_OWNCOLL_HOLD`, a debug build): the move of the real files
-/// (not the rehearsal's copies) waits here, its reads done and nothing committed, until that file is gone.
-fn held_for_test(data: &Connection, name: &str) {
+/// The test of a write made while a move or a move back runs (`HC_TEST_OWNCOLL_HOLD`, a debug build): the move of the
+/// real files (not the rehearsal's copies) waits here, its reads done and nothing committed, until that file is gone.
+fn held_for_test(data: &Connection) {
     let Some(hold) = std::env::var_os("HC_TEST_OWNCOLL_HOLD").filter(|_| cfg!(debug_assertions)).map(PathBuf::from) else { return };
-    if !data.path().is_some_and(|p| std::path::Path::new(p).ends_with(std::path::Path::new("systems").join(name).join("data.db"))) {
+    if !data.path().is_some_and(|p| !p.contains(".move-content-")) {
         return;
     }
     let _ = std::fs::write(hold.with_extension("reached"), b"");
@@ -2365,9 +2381,8 @@ pub fn move_out(sys: &crate::System) -> Result<String, String> {
         let (data_copy, app_copy) = (dir.join("data.db"), dir.join("app.db"));
         crate::backup::save_db(&data, &data_copy)?;
         crate::appdata::copy(&sys.home, &sys.name, &app_copy)?;
-        let copy = crate::store::connect(&data_copy.to_string_lossy()).map_err(db)?;
+        let copy = rehearsed(&data_copy)?;
         let mut app = crate::owndb::Sqlite::new(crate::appdata::open_file(&app_copy, &sys.name)?);
-        app.stop_at(Some(Instant::now() + LONG));
         back(&copy, &mut app)
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -2381,7 +2396,10 @@ pub fn move_out(sys: &crate::System) -> Result<String, String> {
 fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
     // data.db's write lock first, as everywhere (`fill`).
     let tx = data.savepoint("hc_own_back").map_err(db)?;
+    app.stop_at(Some(Instant::now() + long()));
     app.begin(Begin::Write).map_err(said)?;
+    // No time limit once it has the lock, as the move (`fill`).
+    app.stop_at(None);
     let done = (|| {
         // The log as it is before this writes there, which the write lock keeps: what it is again should the
         // commit there fail, and the next move then finds nothing changed since (`leftovers`).
@@ -2411,6 +2429,7 @@ fn back(data: &Connection, app: &mut dyn Driver) -> Result<i64, String> {
         unset(data, RESERVED)?;
         set(data, LEFT, &left)?;
         let count: i64 = data.query_row("SELECT count(*) FROM records WHERE published IS NOT NULL", [], |r| r.get(0)).map_err(db)?;
+        held_for_test(data);
         // data.db first: from here it is what is live.
         tx.release().map_err(db)?;
         Ok(count)

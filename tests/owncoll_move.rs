@@ -1740,9 +1740,14 @@ fn move_command(dir: &Path) -> std::process::Command {
 /// The command started on `site` and held, in a debug build, with every row read and written in the system's
 /// database and nothing committed (`HC_TEST_OWNCOLL_HOLD`); `let_go` lets it finish.
 fn held_move(dir: &Path) -> (std::process::Child, PathBuf) {
+    held(&mut move_command(dir), dir)
+}
+
+/// `command` (a move or a move back) started and held as `held_move` holds the move.
+fn held(command: &mut std::process::Command, dir: &Path) -> (std::process::Child, PathBuf) {
     let hold = dir.join("hold");
     std::fs::write(&hold, b"").unwrap();
-    let mut child = move_command(dir).env("HC_TEST_OWNCOLL_HOLD", &hold).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut child = command.env("HC_TEST_OWNCOLL_HOLD", &hold).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !hold.with_extension("reached").exists() {
         assert!(std::time::Instant::now() < until && child.try_wait().unwrap().is_none(), "the move did not reach the hold");
@@ -1755,6 +1760,53 @@ fn let_go((child, hold): (std::process::Child, PathBuf)) {
     std::fs::remove_file(&hold).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+/// The move and the move back wait a limited time for the write lock of the system's database (`LONG`, here 0.3 s by
+/// `HC_TEST_OWNCOLL_LONG_MS`), and once they hold it their work has no time limit: refused the lock, the move says so
+/// and moves nothing; held past that time with the lock, each still finishes.
+#[test]
+fn the_move_and_the_move_back_wait_a_limited_time_for_the_lock_and_none_once_they_hold_it() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let other = app_db(&dir);
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let out = move_command(&dir).env("HC_TEST_OWNCOLL_LONG_MS", "300").output().unwrap();
+    other.execute_batch("ROLLBACK").unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("一直被别的程序占着写，搬内容等它的写锁等了 0.3 秒也没等到：什么都没有动，稍后再搬。"), "{said}");
+    assert!(!moved::is_moved(&app.conn()).unwrap());
+    for back in [false, true] {
+        let mut command = move_command(&dir);
+        if back {
+            command.arg("--back");
+        }
+        let held = held(command.env("HC_TEST_OWNCOLL_LONG_MS", "300"), &dir);
+        // Its deadline for the lock was set before it took it, so it is past by now.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let_go(held);
+        assert_eq!(moved::is_moved(&app.conn()).unwrap(), !back);
+    }
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM sqlite_master WHERE name IN ('notes', '_collections', '_hc_changes')"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What another program wrote there and data.db has not copied yet: the move back's rehearsal copies it in, on its
+/// copy of data.db, as the move back does (the search index's triggers run there too), and goes through.
+#[test]
+fn a_move_back_copies_in_what_another_program_wrote_there_in_its_rehearsal_too() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let one = id_of(&app, "后台一");
+    app_db(&dir).execute("UPDATE notes SET title = '外面改的' WHERE id = ?1", [one]).unwrap();
+    app_db(&dir).execute_batch("INSERT INTO notes(title, stars) VALUES ('外面加的', 2)").unwrap();
+    moved::move_out(&sys).unwrap();
+    let titles: Vec<String> = app.conn().prepare("SELECT json_extract(published, '$.title') FROM records WHERE collection = 'notes' ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(titles.contains(&"外面改的".to_string()) && titles.contains(&"外面加的".to_string()), "{titles:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A move back stopped between its two commits (`HC_TEST_OWNCOLL_CRASH=back`) after it wrote a record there: data.db
@@ -2644,13 +2696,19 @@ async fn a_catch_up_that_fails_every_time_says_why_on_the_publish_page() {
     let s = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
     assert!(page.contains("上一次没能抄到这里") && page.contains(&e), "{page}");
+    // Whatever the machine's speed: the catch-up that look asked for ends first (it fails as the last did), so the
+    // table comes back with none at work; the next look, past `FRESH`, asks for one, which begins after it.
+    let idle = || async {
+        while sys.catching_up() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    idle().await;
     app_db(&dir).execute_batch("ALTER TABLE notes_away RENAME TO notes").unwrap();
+    tokio::time::sleep(cms_harness::cache::FRESH).await;
+    let _ = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    idle().await;
     let outside = "SELECT count(*) FROM records WHERE collection = 'notes' AND json_extract(published, '$.title') LIKE '外面 %'";
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while count(&app.conn(), outside) < many && std::time::Instant::now() < until {
-        let _ = get_with(&app, "/admin/publish", Some(&s.0)).await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
     assert_eq!(count(&app.conn(), outside), many);
     assert_eq!(setting(&app, "own_failed"), None);
     let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;

@@ -269,7 +269,7 @@ async fn a_moved_system_against_one_not_moved() {
 
 /// The command moving a system of many live rows (`HC_BENCH_ROWS`, 100,000 by default) into its own database, run
 /// beside the server as another process: how long the move takes, and what a visitor's write sent every 200 ms
-/// meanwhile gets (each write's wait; kept, or refused and in which words); then the move back (`--back`), alone.
+/// meanwhile gets (each write's wait; kept, or refused and in which words); then the move back (`--back`), the same.
 /// `HC_BENCH_RSS=1` (macOS) runs each command under `/usr/bin/time -l`, which says its peak memory. Run alone:
 /// `cargo test --release --test bench_commit a_move_of_many_rows -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -285,6 +285,8 @@ async fn a_move_of_many_rows_and_the_writes_meanwhile() {
     let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
     cms_harness::systems::open_all(&app).unwrap();
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    // As an older version made it: its content in data.db, for the command to move.
+    as_before(&app, "site");
     let who = builder();
     ok(&app, &who, "create_collection", json!({ "name": "posts", "title": "Posts", "read": "public", "create": "public",
         "fields": [{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }], "note": "bench" }));
@@ -313,33 +315,38 @@ async fn a_move_of_many_rows_and_the_writes_meanwhile() {
         }
         c
     };
-    let mut c = command(&["move-content", "site"]);
-    let started = Instant::now();
-    let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
-    let mut n = 0;
-    while child.try_wait().unwrap().is_none() {
-        n += 1;
-        let at = started.elapsed();
-        let t = Instant::now();
-        let app = app.clone();
-        let got = tokio::task::spawn_blocking(move || cms_harness::access::submit(&app.conn(), "posts", &json!({ "title": format!("meanwhile {n}") }), &cms_harness::access::Submitter::Public(format!("bench {n}"))))
-            .await
-            .unwrap();
-        let waited = t.elapsed();
-        match got {
-            Ok(_) if waited > Duration::from_millis(50) => println!("  write at {:>6.2} s: kept after {:>6.2} s", at.as_secs_f64(), waited.as_secs_f64()),
-            Ok(_) => {}
-            Err(e) => println!("  write at {:>6.2} s: refused after {:>6.2} s: {e}", at.as_secs_f64(), waited.as_secs_f64()),
+    for args in [&["move-content", "site"][..], &["move-content", "site", "--back"]] {
+        let started = Instant::now();
+        let mut child = command(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let (mut n, mut longest) = (0, Duration::ZERO);
+        while child.try_wait().unwrap().is_none() {
+            n += 1;
+            let at = started.elapsed();
+            let t = Instant::now();
+            let app = app.clone();
+            let got = tokio::task::spawn_blocking(move || cms_harness::access::submit(&app.conn(), "posts", &json!({ "title": format!("meanwhile {n}") }), &cms_harness::access::Submitter::Public(format!("bench {n}"))))
+                .await
+                .unwrap();
+            let waited = t.elapsed();
+            longest = longest.max(waited);
+            match got {
+                Ok(_) if waited > Duration::from_millis(50) => println!("  write at {:>6.2} s: kept after {:>6.2} s", at.as_secs_f64(), waited.as_secs_f64()),
+                Ok(_) => {}
+                Err(e) => println!("  write at {:>6.2} s: refused after {:>6.2} s: {e}", at.as_secs_f64(), waited.as_secs_f64()),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let out = child.wait_with_output().unwrap();
+        println!(
+            "  {}: {:.2} s, {n} writes sent meanwhile, the longest wait {:.2} s; {}{}",
+            args.join(" "),
+            started.elapsed().as_secs_f64(),
+            longest.as_secs_f64(),
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        assert!(out.status.success());
     }
-    let out = child.wait_with_output().unwrap();
-    println!("  the move: {:.2} s, {} writes sent meanwhile; {}{}", started.elapsed().as_secs_f64(), n, String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim());
-    assert!(out.status.success());
-    let started = Instant::now();
-    let out = command(&["move-content", "site", "--back"]).output().unwrap();
-    println!("  the move back: {:.2} s; {}{}", started.elapsed().as_secs_f64(), String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim());
-    assert!(out.status.success());
 }
 
 /// `HC_BENCH_CHANGES`, 10,000 by default.
