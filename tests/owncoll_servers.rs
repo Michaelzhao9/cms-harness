@@ -183,3 +183,192 @@ fn each_kind_makes_the_tables_and_keeps_records_and_unique_values_alike() {
         assert_eq!(apart, kind == Kind::Sqlite, "{kind:?}: 2^53 + 1 and 2^53 apart");
     }
 }
+
+/// `url` with another user and database (`scheme://user:password@host/database`).
+fn url_as(url: &str, user: &str, database: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h).split('/').next().unwrap();
+    format!("{scheme}://{user}:hc-test-only@{host}/{database}")
+}
+
+fn rows(db: &mut dyn Driver, sql: &str) -> Vec<Value> {
+    match db.run(sql, &[], Want::All).unwrap_or_else(|e| panic!("{sql}: {}", e.said)).0 {
+        Value::Array(rows) => rows,
+        other => panic!("{sql}: {other}"),
+    }
+}
+
+fn int(v: &Value) -> i64 {
+    v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or_else(|| panic!("not a number: {v}"))
+}
+
+/// A server's bookkeeping for a system whose content is there (`owncoll::moved::server`), made by the harness's role
+/// (not a superuser) in a database of its own (`hc_moved`, dropped first, with the roles `hc_harness` and
+/// `hc_outside`), and written by another program's role that is granted the collection tables and nothing of the
+/// bookkeeping: rows numbered as one across the tables, the time filled, `_version` raised as data.db's is, the
+/// definitions the harness's alone, and no writer waiting for another's commit. Taken away, nothing of it is left.
+#[test]
+fn the_bookkeeping_on_a_server_numbers_rows_as_one_and_keeps_no_writer_waiting() {
+    use cms_harness::owncoll::moved::server;
+    use cms_harness::owndb::Begin;
+    let def = |name: &str, unique: bool| -> CollectionDef {
+        serde_json::from_value(json!({"name": name, "title": name, "fields": [{"name": "title", "title": "名称", "type": "text", "unique": unique}, {"name": "size", "title": "尺寸", "type": "number"}]})).unwrap()
+    };
+    let (snares, toms) = (def("snares", true), def("toms", false));
+    let servers: Vec<(Kind, String)> = [(Kind::Postgres, "HC_TEST_PG_URL"), (Kind::Mysql, "HC_TEST_MYSQL_URL")].into_iter().filter_map(|(k, v)| std::env::var(v).ok().map(|u| (k, u))).collect();
+    if servers.is_empty() {
+        eprintln!("HC_TEST_PG_URL and HC_TEST_MYSQL_URL not set: not run");
+    }
+    for (kind, url) in servers {
+        let mut admin = owndb::connect(&url, "own").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let fresh: &[&str] = match kind {
+            Kind::Postgres => &[
+                "DROP DATABASE IF EXISTS hc_moved",
+                "DROP ROLE IF EXISTS hc_outside",
+                "DROP ROLE IF EXISTS hc_harness",
+                "CREATE ROLE hc_harness LOGIN PASSWORD 'hc-test-only'",
+                "CREATE ROLE hc_outside LOGIN PASSWORD 'hc-test-only'",
+                "CREATE DATABASE hc_moved OWNER hc_harness",
+            ],
+            // With the binary log on (MySQL 8's default) a user without SUPER makes no trigger without this
+            // (ERROR 1419): the owner's to set on a real server.
+            _ => &[
+                "SET GLOBAL log_bin_trust_function_creators = 1",
+                "DROP DATABASE IF EXISTS hc_moved",
+                "DROP USER IF EXISTS 'hc_harness'@'%'",
+                "DROP USER IF EXISTS 'hc_outside'@'%'",
+                "CREATE DATABASE hc_moved DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_bin",
+                "CREATE USER 'hc_harness'@'%' IDENTIFIED BY 'hc-test-only'",
+                "CREATE USER 'hc_outside'@'%' IDENTIFIED BY 'hc-test-only'",
+                "GRANT ALL ON hc_moved.* TO 'hc_harness'@'%'",
+            ],
+        };
+        for sql in fresh {
+            admin.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        let mut h = owndb::connect(&url_as(&url, "hc_harness", "hc_moved"), "own").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let schema = match kind {
+            Kind::Postgres => rows(&mut *h, "SELECT current_schema() AS s")[0]["s"].as_str().unwrap().to_string(),
+            _ => String::new(),
+        };
+        let made: Vec<String> = [&snares, &toms]
+            .into_iter()
+            .flat_map(|d| owncoll::create(kind, d))
+            .chain([owncoll::definitions_table(kind)])
+            .chain(server::bookkeeping(kind, &schema))
+            .chain(server::table(kind, &snares))
+            .chain(server::table(kind, &toms))
+            .chain(server::fixed(kind))
+            .collect();
+        for sql in &made {
+            h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        // The definitions, by the harness alone.
+        let define = |h: &mut dyn Driver, open: bool| -> Result<(), String> {
+            h.begin(Begin::Write).map_err(|e| e.said)?;
+            if open {
+                h.batch(server::open_defs(kind, true).unwrap()).map_err(|e| e.said)?;
+            }
+            let wrote = h.run("INSERT INTO _collections(name, definition) VALUES (?, ?)", &[json!("snares"), json!(json!(snares).to_string())], Want::Run).map(drop).map_err(|e| e.said);
+            if open {
+                h.batch(server::open_defs(kind, false).unwrap()).unwrap();
+            }
+            match wrote {
+                Ok(()) => h.commit().map_err(|e| e.said),
+                Err(e) => {
+                    h.rollback();
+                    Err(e)
+                }
+            }
+        };
+        let refused = define(&mut *h, false).expect_err("written without open_defs");
+        assert!(refused.contains("不能改"), "{kind:?}: {refused}");
+        define(&mut *h, true).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let grant = match kind {
+            Kind::Postgres => "GRANT SELECT, INSERT, UPDATE, DELETE ON snares, toms, _collections TO hc_outside",
+            _ => "GRANT SELECT, INSERT, UPDATE, DELETE ON hc_moved.snares TO 'hc_outside'@'%'; GRANT SELECT, INSERT, UPDATE, DELETE ON hc_moved.toms TO 'hc_outside'@'%'; GRANT SELECT, INSERT, UPDATE, DELETE ON hc_moved._collections TO 'hc_outside'@'%'",
+        };
+        match kind {
+            Kind::Postgres => h.batch(grant),
+            _ => admin.batch(grant),
+        }
+        .unwrap_or_else(|e| panic!("{kind:?}: {grant}: {}", e.said));
+        let mut o = owndb::connect(&url_as(&url, "hc_outside", "hc_moved"), "own").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let run = |db: &mut dyn Driver, sql: &str| {
+            db.run(sql, &[], Want::Run).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        };
+
+        // Another program's rows, with no id: numbered as one across the tables; one with an id of its own raises
+        // the counter past it. Each gets the time it was added, as data.db writes it.
+        run(&mut *o, "INSERT INTO snares(title) VALUES ('a')");
+        run(&mut *o, "INSERT INTO toms(title) VALUES ('b')");
+        run(&mut *o, "INSERT INTO snares(title) VALUES ('c')");
+        run(&mut *o, "INSERT INTO toms(id, title) VALUES (500, 'd')");
+        run(&mut *o, "INSERT INTO snares(title) VALUES ('e')");
+        // Below the counter: taken as it is, the counter left where it was.
+        run(&mut *o, "INSERT INTO toms(id, title) VALUES (400, 'f')");
+        run(&mut *o, "INSERT INTO toms(title) VALUES ('g')");
+        let ids = |db: &mut dyn Driver, t: &str| -> Vec<(i64, String)> { rows(db, &format!("SELECT id, title FROM {t} ORDER BY id")).iter().map(|r| (int(&r["id"]), r["title"].as_str().unwrap().to_string())).collect() };
+        let pairs = |v: &[(i64, &str)]| v.iter().map(|(i, t)| (*i, t.to_string())).collect::<Vec<_>>();
+        assert_eq!(ids(&mut *o, "snares"), pairs(&[(1, "a"), (3, "c"), (501, "e")]), "{kind:?}");
+        assert_eq!(ids(&mut *o, "toms"), pairs(&[(2, "b"), (400, "f"), (500, "d"), (502, "g")]), "{kind:?}");
+        let at = rows(&mut *o, "SELECT _updated_at AS u FROM snares WHERE id = 1")[0]["u"].as_str().unwrap().to_string();
+        assert!(at.len() == 19 && at.as_bytes()[10] == b' ' && at.starts_with("20"), "{kind:?}: {at}");
+
+        // Content changed with `_version` as it was: raised. A slug alone, or `_version` given: not.
+        run(&mut *o, "UPDATE snares SET title = 'a2' WHERE id = 1");
+        run(&mut *o, "UPDATE snares SET _slug = 'a-two' WHERE id = 1");
+        let version = |db: &mut dyn Driver| int(&rows(db, "SELECT _version AS v FROM snares WHERE id = 1")[0]["v"]);
+        assert_eq!(version(&mut *o), 1, "{kind:?}");
+        run(&mut *o, "UPDATE snares SET title = 'a3', _version = 7 WHERE id = 1");
+        assert_eq!(version(&mut *o), 7, "{kind:?}");
+
+        // The program sees nothing of the bookkeeping, and cannot write the definitions.
+        for t in ["_hc_releases", "_hc_batch", "_hc_place"] {
+            assert!(o.run(&format!("SELECT count(*) AS n FROM {t}"), &[], Want::All).is_err(), "{kind:?}: {t} is the harness's");
+        }
+        let e = o.run("DELETE FROM _collections", &[], Want::Run).expect_err("the definitions written by another program");
+        assert!(e.said.contains("不能改"), "{kind:?}: {}", e.said);
+
+        // No writer waits for another's commit: while the program's transaction holds a row it added (a number
+        // taken) and one with an id of its own, the harness adds rows both ways and commits. Were there a lock,
+        // the harness would wait until that transaction ends, which is after: its deadline would end it instead.
+        o.begin(Begin::Write).unwrap();
+        run(&mut *o, "INSERT INTO toms(title) VALUES ('held')");
+        run(&mut *o, "INSERT INTO snares(id, title) VALUES (600, 'held too')");
+        h.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(20)));
+        h.begin(Begin::Write).unwrap_or_else(|e| panic!("{kind:?}: {}", e.said));
+        for sql in ["INSERT INTO snares(title) VALUES ('h1')", "INSERT INTO toms(id, title) VALUES (700, 'h2')", "INSERT INTO toms(title) VALUES ('h3')"] {
+            h.run(sql, &[], Want::Run).unwrap_or_else(|e| panic!("{kind:?}: {sql} waited for the other writer: {}", e.said));
+        }
+        h.commit().unwrap_or_else(|e| panic!("{kind:?}: {}", e.said));
+        h.stop_at(None);
+        o.commit().unwrap();
+        let all: Vec<i64> = ids(&mut *h, "snares").into_iter().chain(ids(&mut *h, "toms")).map(|(i, _)| i).collect();
+        let mut seen = all.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), all.len(), "{kind:?}: an id given twice: {all:?}");
+        let h3 = ids(&mut *h, "toms").into_iter().find(|(_, t)| t == "h3").unwrap().0;
+        assert!(h3 > 700, "{kind:?}: h3 numbered {h3}, below the 700 written before it");
+
+        // Taken away: nothing of the bookkeeping is left, the tables and their rows are.
+        for sql in server::removal(kind, &["snares".into(), "toms".into()]) {
+            h.batch(&sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        let left = match kind {
+            Kind::Postgres => "SELECT (SELECT count(*) FROM pg_class WHERE relname LIKE '\\_hc\\_%') + (SELECT count(*) FROM pg_proc WHERE proname LIKE '\\_hc\\_%') + (SELECT count(*) FROM pg_trigger WHERE tgname LIKE '\\_hc\\_%') AS n",
+            _ => "SELECT (SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'hc_moved' AND TABLE_NAME LIKE '\\_hc\\_%') + (SELECT count(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'hc_moved') AS n",
+        };
+        assert_eq!(int(&rows(&mut *h, left)[0]["n"]), 0, "{kind:?}");
+        assert_eq!(ids(&mut *o, "snares").len(), 5, "{kind:?}");
+        run(&mut *o, "INSERT INTO toms(id, title) VALUES (900, 'g')");
+        drop((h, o));
+        for sql in match kind {
+            Kind::Postgres => ["DROP DATABASE hc_moved", "DROP ROLE hc_outside", "DROP ROLE hc_harness"],
+            _ => ["DROP DATABASE hc_moved", "DROP USER 'hc_outside'@'%'", "DROP USER 'hc_harness'@'%'"],
+        } {
+            admin.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+    }
+}

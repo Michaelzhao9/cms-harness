@@ -32,6 +32,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub mod ends;
+pub mod server;
 
 /// data.db's `site_settings`: the system whose content lives in its own database, while it does.
 const HOME: &str = "content_home";
