@@ -123,9 +123,10 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     // The bytes its files are stored by go into the target before either writer is taken: linking or copying and
     // flushing them holds no write of either system. What is named after this goes under the writers (`copy_uploads`).
     // Read on a connection of its own, as the pieces come: no reader of the system's (nor its writer, where it has
-    // none) is held while they are flushed. A database in memory has no other connection: its writer it is.
+    // none) is held while they are flushed. Found through a reader, not the writer, which another may hold. A
+    // database in memory has no other connection: its writer it is.
     let put_early = |s: &Connection| each_blob(from, target, s, &early).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"));
-    let opener = from.conn().readers();
+    let opener = from.read().readers();
     match opener {
         Some(open) => put_early(&open().map_err(|e| format!("没有挪：读不了系统“{}”（{e}）。两个系统都和之前一样。", from.name))?)?,
         None => put_early(&from.read())?,
