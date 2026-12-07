@@ -1195,6 +1195,49 @@ async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_o
     let _ = std::fs::remove_dir_all(env);
 }
 
+/// A collection deleted in a system whose content is in its own database keeps its table and its line in
+/// `_collections` there (docs/own-content.md): it does not go out, as a deleted collection of data.db's does not.
+#[tokio::test]
+async fn a_deleted_collection_does_not_go_out_of_a_system_whose_content_is_in_its_own_database() {
+    let mut all = vec![];
+    for by_command in [false, true] {
+        let (env, app) = on_disk();
+        if by_command {
+            as_before(&app, "site");
+        }
+        let b = builder();
+        for name in ["tasks", "zzgone"] {
+            ok(&app, &b, "create_collection", json!({ "name": name, "title": name, "public_read": true, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
+            ok(&app, &b, "create_record", json!({ "collection": name, "data": { "title": "一" }, "note": "t" }));
+        }
+        publish_all(&app);
+        let sys = site_in_its_own_database(&app, by_command);
+        ok(&app, &b, "delete_collection", json!({ "name": "zzgone", "confirm": 1, "note": "t" }));
+        publish_all(&app);
+        let own = cms_harness::db::Connection::open(env.join("systems/site/app.db")).unwrap();
+        let line: i64 = own.query_row("SELECT count(*) FROM _collections WHERE name = 'zzgone'", [], |r| r.get(0)).unwrap();
+        assert_eq!(line, 1, "its line stays there");
+        drop(own);
+
+        let dir = out("deleted");
+        let t = cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
+        let db = cms_harness::db::Connection::open(dir.join("data/app.db")).unwrap();
+        let defined: Vec<String> = db.prepare("SELECT name FROM _collections ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        let wrong = [
+            (t.collections != 1).then(|| format!("{} collections", t.collections)),
+            dir.join("data/collections/zzgone.json").exists().then(|| "its records' file".to_string()),
+            (defined != ["tasks"]).then(|| format!("_collections: {defined:?}")),
+            db.tables().unwrap().contains(&"zzgone".to_string()).then(|| "its table".to_string()),
+            read(&dir, "README.md").contains("zzgone").then(|| "the README names it".to_string()),
+        ];
+        all.extend(wrong.into_iter().flatten().map(|w| format!("by_command {by_command}: {w}")));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(env);
+    }
+    assert!(all.is_empty(), "the deleted collection went out: {all:?}");
+}
+
 /// Another program writing the system's database all through a take-out: what goes out is that database at one
 /// moment, each of its commits whole or not at all, and the JSON lists what the tables have.
 #[tokio::test]
