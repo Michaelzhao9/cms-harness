@@ -988,6 +988,49 @@ async fn after_a_run_that_wrote_by_sql_another_programs_row_is_numbered_past_wha
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// So too after a run whose `sql` statements were handed the numbers and wrote no collection's row (an UPDATE that
+/// matches none, a statement that fails, one refused), which the function goes on past: no line in the log, so no
+/// pass, and still they are set aside again before it commits; another program's next row is numbered past what
+/// data.db gives next, and the next runs that make records are not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn after_a_run_whose_sql_wrote_no_collection_row_another_programs_row_is_numbered_past_what_data_db_gives_next() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "none", "export default function () { return sql.run('UPDATE notes SET stars = stars WHERE id = -1').changes }");
+    with_fn(&app, "bad", "export default function () { try { sql.run('INSERT INTO notes(nosuch) VALUES (1)') } catch (e) { return 'caught' } return 'not' }");
+    with_fn(&app, "refused", "export default function () { try { sql.run('CREATE TABLE zz(a)') } catch (e) { return 'caught' } return 'not' }");
+    for f in ["none", "bad", "refused"] {
+        let (status, body) = ask(&app, &format!("/_fn/{f}")).await;
+        assert_eq!(status.as_u16(), 200, "{f}: {body}");
+        assert_ne!(body, json!("not"), "{f}");
+        let next = next_here(&app);
+        let theirs = count(&app_db(&dir), &format!("INSERT INTO notes(title, stars) VALUES ('别的程序 {f}', 2) RETURNING id"));
+        assert!(theirs > next, "{f}: another program's row took {theirs}, and data.db gives {next} next");
+        for (p, status, body) in at_once(&app, (0..4).map(|i| format!("/_fn/one?n={f}{i}")).collect()).await {
+            assert_eq!(status.as_u16(), 200, "{p}: {body}");
+        }
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After review: a run whose read of the log after a statement failed counts that statement as grown, and goes on
+/// from the top it had: what its next `sql` statement writes is copied in before its next `db` call too, so
+/// `db.get` reads it. Before, the failed read left the top at its highest, and nothing after it counted as grown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_whose_read_of_the_log_failed_once_still_copies_in_what_its_next_statement_writes() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "twice", "export default function () { const a = sql.run('INSERT INTO notes(title, stars) VALUES (?, 1)', ['甲']).last_id; const first = db.get('notes', a); const b = sql.run('INSERT INTO notes(title, stars) VALUES (?, 1)', ['乙']).last_id; return [first && first.title, (db.get('notes', b) || {}).title || null] }");
+    cms_harness::appdata::fail_next_log_read_for_test(&app.conn());
+    let (status, body) = ask(&app, "/_fn/twice").await;
+    assert_eq!((status.as_u16(), body.clone()), (200, json!(["甲", "乙"])), "{body}");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// So in a site made new, whose content is in its own database from its first moment: a collection published
 /// after the move, empty or with records, has its numbers set aside there with it, and another program's first row
 /// in it is numbered past what data.db gives next.

@@ -1490,12 +1490,15 @@ fn past_set_aside(data: &Connection, home: &std::path::Path, name: &str, n: usiz
 
 /// Before a function run's `sql` statement writes there, at the harness's writer (`data`, its transaction; `app`,
 /// the run's there): the record numbers set aside (`RESERVED`) given back while no other program has taken one since,
-/// so that the rows it adds are numbered past data.db's last, as with none set aside. The run's next pass sets them
-/// aside again (`reserve`). Nothing for a system whose content is in data.db.
-pub fn give_back(data: &Connection, app: &mut dyn Driver) -> Result<(), crate::owndb::Fail> {
-    let Some(mark) = setting(data, RESERVED).map_err(crate::owndb::Fail::statement)?.and_then(|s| s.parse::<i64>().ok()) else { return Ok(()) };
+/// so that the rows it adds are numbered past data.db's last, as with none set aside. Up to which number, when it gave
+/// any back: the run sets them aside again before it commits (`level`), pass (`reserve`) or no pass, for a statement
+/// may write and add no line to the log (an UPDATE that matches no row, one that fails). Nothing for a system whose
+/// content is in data.db.
+pub fn give_back(data: &Connection, app: &mut dyn Driver) -> Result<Option<i64>, crate::owndb::Fail> {
+    let Some(mark) = setting(data, RESERVED).map_err(crate::owndb::Fail::statement)?.and_then(|s| s.parse::<i64>().ok()) else { return Ok(None) };
     let top = top(data).map_err(crate::owndb::Fail::statement)?;
-    app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq = ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(mark)], Want::Run).map(drop)
+    let (out, _) = app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq = ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(mark)], Want::Run)?;
+    Ok(out["changes"].as_i64().is_none_or(|n| n > 0).then_some(mark))
 }
 
 /// data.db's next record id past `top`: no record made here (`insert_record`, `access::insert_live`) takes one up to it.
@@ -1957,8 +1960,8 @@ fn reserve(data: &Connection, sql: bool, known: Option<&mut Known>) -> Result<(i
     }
 }
 
-/// Every collection table's next id there raised to `next` (`reserve`).
-fn level(app: &mut dyn Driver, next: i64) -> Result<(), String> {
+/// Every collection table's next id there raised to `next` (`reserve`; `give_back`'s, by the run).
+pub fn level(app: &mut dyn Driver, next: i64) -> Result<(), String> {
     app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(next), json!(next)], Want::Run).map(drop).map_err(said)
 }
 

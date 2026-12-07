@@ -1714,6 +1714,9 @@ pub struct Own<'a> {
     ahead: bool,
     watch: bool,
     top: Option<i64>,
+    /// Up to which number its statements were handed the record numbers set aside (`owncoll::moved::give_back`):
+    /// set aside again before it commits.
+    given: Option<i64>,
     /// Why what it wrote cannot be kept: the run ends as failed.
     ended: Option<String>,
     /// It read without the write lock and another run wrote before it came to write (`Ends::Stale`).
@@ -1724,6 +1727,21 @@ pub struct Own<'a> {
     lock_first: bool,
     /// Its commit's own name, in the database and in the harness's data (`Driver::ticket`, `settle`).
     id: String,
+}
+
+static FAIL_LOG_READ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// For a test: the next read of the log there after a statement (`Own::sql`) of a run at `data` fails. Debug
+/// builds only.
+#[doc(hidden)]
+pub fn fail_next_log_read_for_test(data: &Connection) {
+    if cfg!(debug_assertions) {
+        *FAIL_LOG_READ.lock().unwrap_or_else(|e| e.into_inner()) = data.path().map(str::to_string);
+    }
+}
+
+fn failed_for_test(data: &Connection) -> bool {
+    cfg!(debug_assertions) && FAIL_LOG_READ.lock().unwrap_or_else(|e| e.into_inner()).take_if(|at| Some(at.as_str()) == data.path()).is_some()
 }
 
 /// Why what a run wrote to its own database was not kept, when it was to be.
@@ -1745,7 +1763,7 @@ impl<'a> Own<'a> {
             Some(named) => format!("{named}.{:023x}", rand::random::<u128>() >> 36),
             None => format!("{:032x}", rand::random::<u128>()),
         };
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, ended: None, stale: false, lock_first, id }
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1776,7 +1794,7 @@ impl<'a> Own<'a> {
             Some(false) => {
                 let (pool, app) = self.lent.take().expect("lent");
                 pool.give(app);
-                self.top = None;
+                (self.top, self.given) = (None, None);
                 false
             }
             Some(true) => {
@@ -1902,10 +1920,11 @@ impl<'a> Own<'a> {
         let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;
         let (text, want) = (a[0].as_str().unwrap_or_default(), a[2].as_str().unwrap_or("all"));
         let (watch, top) = (self.watch, self.top);
-        // The log's top before its first statement, and after each that wrote; one that cannot be read counts as
-        // grown, so data.db looks there itself (`taken`).
-        let (out, open, top, grew) = match self.conn(data, deadline) {
-            Err(e) => (Err(e), true, top, false),
+        // The log's top before its first statement, and after each that wrote, or on a server after each (one that
+        // reads may call a function there that writes); one that cannot be read counts as grown, the top kept as it
+        // was, so data.db looks there itself (`taken`), and again after the next.
+        let (out, open, top, grew, given) = match self.conn(data, deadline) {
+            Err(e) => (Err(e), true, top, false, None),
             Ok(app) => {
                 app.stop_at(Some(deadline));
                 let top = match (watch, top) {
@@ -1916,23 +1935,28 @@ impl<'a> Own<'a> {
                 // back first (`owncoll::moved::give_back`): what it adds is numbered as with none set aside.
                 let given = match watch && !data.read_only() && app.writes(text) {
                     true => crate::owncoll::moved::give_back(data, app),
-                    false => Ok(()),
+                    false => Ok(None),
                 };
-                let out = match given {
-                    Err(e) => Err(e),
-                    Ok(()) if want == "many" => many(app, text, &a[1]),
-                    Ok(()) => sql(app, text, &a[1], Want::parse(want)),
+                let (out, given) = match given {
+                    Err(e) => (Err(e), None),
+                    Ok(given) if want == "many" => (many(app, text, &a[1]), given),
+                    Ok(given) => (sql(app, text, &a[1], Want::parse(want)), given),
                 };
                 let now = match (&out, top) {
-                    (Ok((_, true)), Some(_)) => Some(crate::owncoll::moved::logged(app).unwrap_or(i64::MAX)),
+                    (Ok(_), Some(_)) if failed_for_test(data) => Some(Err("for a test".to_string())),
+                    (Ok((_, wrote)), Some(_)) if *wrote || app.kind() != "SQLite" => Some(crate::owncoll::moved::logged(app)),
                     _ => None,
                 };
                 app.stop_at(None);
-                let grew = matches!((now, top), (Some(now), Some(was)) if now > was);
-                (out, app.in_transaction(), now.max(top), grew)
+                let (top, grew) = match (now, top) {
+                    (Some(Ok(now)), Some(was)) => (Some(now.max(was)), now > was),
+                    (Some(Err(_)), was) => (was, true),
+                    (_, was) => (was, false),
+                };
+                (out, app.in_transaction(), top, grew, given)
             }
         };
-        (self.top, self.ahead) = (top, self.ahead || grew);
+        (self.top, self.ahead, self.given) = (top, self.ahead || grew, self.given.max(given));
         let out = match out {
             Ok((v, wrote)) => {
                 self.wrote |= wrote;
@@ -1978,6 +2002,10 @@ impl<'a> Own<'a> {
         app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
         let done = if !keep {
             Ok(false)
+        } else if let Err(e) = self.given.map_or(Ok(()), |mark| crate::owncoll::moved::level(&mut *app, mark)) {
+            // The record numbers its statements were handed set aside again, pass or no pass: else another
+            // program's next row there takes the number data.db gives next.
+            Err(NotKept::Refused(e))
         } else {
             // Whether it wrote, as the database says: a statement may write where it seems only to read (a function
             // called in a query). One that wrote has a ticket, to ask after its commit by should it get no answer.
