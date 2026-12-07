@@ -94,6 +94,21 @@ async fn an_end_moves_into_a_new_system_and_both_go_on_working() {
     let app = app_at(&format!("https://{HOST}"));
     let (upload, worker) = two_ends(&app).await;
     let (_, cookie) = login(&app, "b", &worker).await;
+    // A hand edit of each record, as the canvas keeps them: the moved record's goes with it, the other's stays.
+    let n = |sys: &str, sql: &str| -> i64 { app.system(sys).unwrap().read().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let (post, task) = (n("site", "SELECT id FROM records WHERE collection = 'posts'"), n("site", "SELECT id FROM records WHERE collection = 'tasks'"));
+    let edit = |id: i64| format!("_hc/r/{id}/title.html#1");
+    let els = json!({"els": {edit(post): {"fp": "x", "style": {"base": {"color": "#123456"}}}, edit(task): {"fp": "y", "style": {"base": {"color": "#654321"}}}}});
+    app.system("site").unwrap().conn().execute("INSERT OR REPLACE INTO options(key, published, draft) VALUES ('canvas', ?1, NULL)", [els.to_string()]).unwrap();
+    // And a member's file the task shows (`media::note_uses`).
+    app.system("site").unwrap().conn().execute("INSERT INTO file_uses(name, record) VALUES ('m1.png', ?1)", [task]).unwrap();
+    let edited = |sys: &str| -> Vec<String> {
+        let doc: Option<String> = app.system(sys).unwrap().read().query_row("SELECT published FROM options WHERE key = 'canvas'", [], |r| r.get(0)).ok();
+        doc.map(|d| serde_json::from_str::<Value>(&d).unwrap()["els"].as_object().unwrap().keys().cloned().collect()).unwrap_or_default()
+    };
+    let used = |sys: &str| (n(sys, &format!("SELECT count(*) FROM versions WHERE target = 'record:{task}'")), n(sys, &format!("SELECT count(*) FROM file_uses WHERE record = {task}")));
+    let (versions, uses) = used("site");
+    assert!(versions > 0 && uses > 0, "the task has history and a member's file it shows: {versions}, {uses}");
     let e = err(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "new_title": "员工系统", "confirm": "a", "note": "拆出去"}));
     assert!(e.contains("confirm"), "{e}");
     let out = ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "new_title": "员工系统", "confirm": "b", "note": "拆出去"}));
@@ -110,6 +125,8 @@ async fn an_end_moves_into_a_new_system_and_both_go_on_working() {
     assert_eq!(names(&ok(&app, &reader(), "list_timers", json!({"system": "staff"}))), ["tick"]);
     assert!(ok(&app, &reader(), "list_timers", json!({})).as_array().unwrap().is_empty());
     assert_eq!(ok(&app, &reader(), "list_versions", json!({"system": "staff", "target": "collection:tasks"})).as_array().map(Vec::len), Some(1), "its history came along");
+    assert_eq!((used("site"), used("staff")), ((0, 0), (versions, uses)), "its record's history and the member's file it shows came along");
+    assert_eq!((edited("site"), edited("staff")), (vec![edit(post)], vec![edit(task)]), "a record's hand edit goes with it");
     assert_eq!(ok(&app, &builder(), "list_members", json!({"system": "staff"}))["total"], 1);
     assert_eq!(ok(&app, &builder(), "list_members", json!({}))["total"], 1, "a's reader stays");
 

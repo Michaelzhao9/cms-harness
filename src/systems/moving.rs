@@ -509,17 +509,16 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
         return Err(format!("要去的系统里已经有同名的集合或界面：{}。先改掉一边的名字再挪。", there.iter().chain(&views_there).cloned().collect::<Vec<_>>().join("、")));
     }
     let mut args = vec![];
-    let records: Vec<i64> = column(s, &format!("SELECT id FROM records WHERE collection IN ({})", within(&collections, &mut args)), args)?;
-    let members: Vec<i64> = column(s, "SELECT id FROM members WHERE surface = ?1", vec![Cell::Text(end.into())])?;
-    for (table, ids) in [("records", &records), ("members", &members)] {
-        for some in ids.chunks(500) {
-            let marks = (1..=some.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-            let taken = count(t, &format!("SELECT count(*) FROM {table} WHERE id IN ({marks})"), some.iter().map(|i| Cell::Integer(*i)).collect())?;
+    let records = format!("collection IN ({})", within(&collections, &mut args));
+    for (table, cond, args) in [("records", records, args), ("members", "surface = ?1".into(), vec![Cell::Text(end.into())])] {
+        each_piece(s, table, &cond, &args, &mut |ids| {
+            let taken = count(t, &format!("SELECT count(*) FROM {table} WHERE id IN (SELECT value FROM json_each(?1))"), vec![Cell::Text(json!(ids).to_string())])?;
             if taken > 0 {
                 let what = if table == "records" { "记录" } else { "账号" };
                 return Err(format!("要去的系统里已经有和要挪的{what}编号相同的{what}（编号跟着走，不会改）：挪进一个新系统（new_title 写它的标题），或者挪进还没有{what}的系统。"));
             }
-        }
+            Ok(())
+        })?;
     }
     // Its timers, by name.
     let timers = |c: &Connection| crate::timers::load(c, true).into_iter().chain(crate::timers::load(c, false)).map(|t| (t.name, t.path)).collect::<Vec<_>>();
@@ -569,17 +568,34 @@ fn column<T: crate::db::FromSql>(conn: &Connection, sql: &str, args: Vec<Cell>) 
     rows(conn, sql, args, |r| r.get(0))
 }
 
-/// `act` (`DELETE FROM t`, `UPDATE t SET …`) done to the rows of `table` meeting `cond`, 4,096 at a time, by their
-/// rowids found first; how many rows it changed. One statement over them all would keep every page it changes in
-/// memory until it ends (SQLite's statement journal, with `temp_store = MEMORY`): an 端's million records, the whole
-/// table.
-fn in_pieces(c: &Connection, act: &str, table: &str, cond: &str, args: Vec<Cell>) -> Result<usize, String> {
-    let ids: Vec<i64> = column(c, &format!("SELECT rowid FROM {table} WHERE {cond} ORDER BY rowid"), args)?;
+/// `act` (`DELETE FROM t`, `UPDATE t SET …`) done to the rows of `table` meeting `cond`, a piece at a time
+/// (`each_piece`), and `then` with the same piece's rowids (`?1`, a JSON list) after each; how many rows it changed.
+/// One statement over them all would keep every page it changes in memory until it ends (SQLite's statement journal,
+/// with `temp_store = MEMORY`): an 端's million records, the whole table.
+fn in_pieces(c: &Connection, act: &str, table: &str, cond: &str, args: Vec<Cell>, then: Option<&str>) -> Result<usize, String> {
     let mut changed = 0;
-    for piece in ids.chunks(4096) {
-        changed += c.execute(&format!("{act} WHERE rowid IN (SELECT value FROM json_each(?1))"), vec![Cell::Text(json!(piece).to_string())]).map_err(db)?;
-    }
+    each_piece(c, table, cond, &args, &mut |ids| {
+        let piece = vec![Cell::Text(json!(ids).to_string())];
+        changed += c.execute(&format!("{act} WHERE rowid IN (SELECT value FROM json_each(?1))"), piece.clone()).map_err(db)?;
+        then.map_or(Ok(0), |then| c.execute(then, piece)).map_err(db)?;
+        Ok(())
+    })?;
     Ok(changed)
+}
+
+/// The rowids of the rows of `table` meeting `cond` (its arguments `args`, `?1` on) to `each`, 4,096 at a time in
+/// their order, each piece found after the last by key: never all of them in memory at once, as an 端's million
+/// records' would be. A subquery `cond` has over many rows is made again for each piece: it asks row by row instead
+/// (`EXISTS`, `versions_of`).
+fn each_piece(c: &Connection, table: &str, cond: &str, args: &[Cell], each: &mut dyn FnMut(&[i64]) -> Result<(), String>) -> Result<(), String> {
+    let next = format!("SELECT rowid FROM {table} WHERE rowid > ?{} AND ({cond}) ORDER BY rowid LIMIT 4096", args.len() + 1);
+    let mut last = i64::MIN;
+    loop {
+        let ids: Vec<i64> = column(c, &next, args.iter().cloned().chain([Cell::Integer(last)]).collect())?;
+        let Some(&end) = ids.last() else { return Ok(()) };
+        each(&ids)?;
+        last = end;
+    }
 }
 
 /// `items` as the inside of `IN (…)`, numbered on from the `args` there are (and `NULL` for none: nothing is in it).
@@ -727,7 +743,7 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     let coll2 = within(&plan.collections, &mut args);
     for column in ["owner", "draft_owner"] {
         let cond = format!("collection IN ({coll2}) AND {column} IS NOT NULL AND {column} NOT IN ({mine})");
-        counts.owners_cleared += in_pieces(&ts, &format!("UPDATE records SET {column} = NULL"), "records", &cond, args.clone())?;
+        counts.owners_cleared += in_pieces(&ts, &format!("UPDATE records SET {column} = NULL"), "records", &cond, args.clone(), None)?;
     }
     for table in ["records", "members"] {
         let highest: Option<i64> = ts.query_row(&format!("SELECT max(id) FROM {table}"), [], |r| r.get(0)).map_err(db)?;
@@ -820,9 +836,19 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
 /// lines a system that keeps its content in its own database has of them (its outbox, the rows it holds back).
 fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), String> {
     let end_name = plan.end.clone();
-    let mut a = vec![];
-    let by_coll = within(&plan.collections, &mut a);
-    let records: BTreeSet<i64> = column(ss, &format!("SELECT id FROM records WHERE collection IN ({by_coll})"), a)?.into_iter().collect();
+    // A hand edit of a record goes with it: asked record by record, as the edits are few and the records may be a
+    // million. What fails is said after (`part_els` asks yes or no).
+    let mut a = vec![Cell::Null];
+    let one = format!("SELECT EXISTS (SELECT 1 FROM records WHERE id = ?1 AND collection IN ({}))", within(&plan.collections, &mut a));
+    let failed = std::cell::Cell::new(None);
+    let gone_with = |id: i64| {
+        let mut a = a.clone();
+        a[0] = Cell::Integer(id);
+        ss.query_row(&one, a, |r| r.get(0)).unwrap_or_else(|e| {
+            failed.set(Some(db(e)));
+            false
+        })
+    };
     let moving = |key: &str, part: Part<'_>, put: fn(Value, &Value) -> Value| move_option(ss, ts, key, part, put);
     // The drafted options: the 端 itself, its timers and its hand edits go; what makes its accounts and pages work
     // (member login, the scripts it may load) is brought where the other system has none of it.
@@ -830,9 +856,12 @@ fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), St
     moving(crate::timers::KEY, &|doc| part_list(doc, &|t| t["path"].as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
     let edited = |key: &str| {
         let path = key.rsplit_once('#').map_or(key, |(p, _)| p);
-        crate::canvas::record_of(path).map_or_else(|| path.strip_prefix(end_name.as_str()).is_some_and(|r| r.starts_with('/')), |(id, _)| records.contains(&id))
+        crate::canvas::record_of(path).map_or_else(|| path.strip_prefix(end_name.as_str()).is_some_and(|r| r.starts_with('/')), |(id, _)| gone_with(id))
     };
     moving(crate::canvas::KEY, &|doc| part_els(doc, &edited), put_els)?;
+    if let Some(e) = failed.take() {
+        return Err(e);
+    }
     // What a wrap said of the 端's files goes with them: which it holds back from visitors, and that its pages are
     // sent as they came. Left behind, the other system would serve the one and draw the other as templates.
     moving(crate::site::HELD_BACK, &|doc| part_list(doc, &|p| p.as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
@@ -862,14 +891,14 @@ fn leave(ss: &Connection, ts: Option<&Connection>, plan: &Plan) -> Result<(), St
     let (versions, vargs) = versions_of(plan);
     let mut gone = vec![("versions", versions, vargs)];
     gone.extend(picks(plan).into_iter().rev().map(|(t, c, a, _)| (t, c, a)));
+    // Its outbox's lines of the records that went, each piece's after it (its deletes put them there), and the rows
+    // held back.
+    let moved = crate::owncoll::moved::is_moved(ss)?;
     for (table, cond, args) in gone {
-        in_pieces(ss, &format!("DELETE FROM {table}"), table, &cond, args)?;
+        let then = (moved && table == "records").then_some("DELETE FROM own_out WHERE id IN (SELECT value FROM json_each(?1))");
+        in_pieces(ss, &format!("DELETE FROM {table}"), table, &cond, args, then)?;
     }
-    // Its outbox's lines of the records that went (the deletes just put them there), and the rows held back.
-    if crate::owncoll::moved::is_moved(ss)? {
-        for id in &records {
-            ss.execute("DELETE FROM own_out WHERE id = ?1", [id]).map_err(db)?;
-        }
+    if moved {
         let mut a = vec![];
         let names = within(&plan.collections, &mut a);
         ss.execute(&format!("DELETE FROM own_held WHERE tbl IN ({names})"), a).map_err(db)?;
@@ -899,7 +928,7 @@ fn picks(plan: &Plan) -> Vec<(&'static str, String, Vec<Cell>, bool)> {
         ("collections", format!("name IN ({})", by_coll.0), by_coll.1.clone(), true),
         ("views", format!("name IN ({views})"), vw, true),
         ("records", format!("collection IN ({})", by_coll.0), by_coll.1.clone(), true),
-        ("file_uses", format!("record IN (SELECT id FROM records WHERE collection IN ({}))", by_coll.0), by_coll.1.clone(), true),
+        ("file_uses", format!("EXISTS (SELECT 1 FROM records r WHERE r.id = file_uses.record AND r.collection IN ({}))", by_coll.0), by_coll.1.clone(), true),
         ("url_history", format!("collection IN ({})", by_coll.0), by_coll.1, true),
         ("site_files", files, fargs, true),
     ]
@@ -913,7 +942,10 @@ fn versions_of(plan: &Plan) -> (String, Vec<Cell>) {
     let in_files = in_folders(&plan.folders, &mut vargs);
     let vlist = within(&plan.collections, &mut vargs);
     let nlist = within(&named, &mut vargs);
-    (format!("target IN (SELECT 'record:' || id FROM records WHERE collection IN ({vlist})) OR target IN (SELECT 'file:' || path FROM site_files WHERE {in_files}) OR target IN ({nlist})"), vargs)
+    // A record's asked row by row (`each_piece`): `IN (SELECT …)` would make the list of an 端's million records again
+    // for each piece of them.
+    let record = format!("EXISTS (SELECT 1 FROM records r WHERE r.id = CAST(substr(versions.target, 8) AS INTEGER) AND 'record:' || r.id = versions.target AND r.collection IN ({vlist}))");
+    (format!("{record} OR target IN (SELECT 'file:' || path FROM site_files WHERE {in_files}) OR target IN ({nlist})"), vargs)
 }
 
 /// The ledger's mark of a move, one an 端: what the next start puts right should it stop between its commits
