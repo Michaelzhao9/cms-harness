@@ -1338,7 +1338,21 @@ impl Drop for Staged {
 /// With `keep` the caller means to keep them: the data as it was is copied aside (`backup`), and made when the
 /// system had none; without, a system that has no data yet is tried in memory and nothing is left behind.
 pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode, keep: bool, problems: &mut Vec<String>) -> Result<Option<Staged>, String> {
+    stage_of(drafted(conn, mode)?, home, name, mode, keep, problems)
+}
+
+/// What `stage` reads on the harness's side, and all it reads there: the migrations among the system's files, and
+/// whether its content is kept in its own database. Read apart by a caller that will not hold `conn` while the try
+/// waits on a server (the review page: `foreseen_of`).
+pub struct Drafted(Vec<(String, String)>, bool);
+
+pub fn drafted(conn: &Connection, mode: crate::site::Mode) -> Result<Drafted, String> {
     let all = migrations(conn, mode)?;
+    let moved = !all.is_empty() && crate::owncoll::moved::is_moved(conn)?;
+    Ok(Drafted(all, moved))
+}
+
+fn stage_of(Drafted(all, moved): Drafted, home: &Path, name: &str, mode: crate::site::Mode, keep: bool, problems: &mut Vec<String>) -> Result<Option<Staged>, String> {
     if all.is_empty() {
         return Ok(None);
     }
@@ -1371,7 +1385,6 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     if pending.is_empty() {
         return Ok(None);
     }
-    let moved = crate::owncoll::moved::is_moved(conn)?;
     // MySQL changes a table outside any transaction: nothing can be tried and undone, so the release applies them
     // when it is kept, and says what each did then.
     if !app.transactional_ddl() {
@@ -1445,18 +1458,19 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
 }
 
 /// What the migrations still in the drafts would do to system `name`'s own data as it is now, each in plain words
-/// (`Change`): they are applied and undone again. Empty when there is none waiting, or when one of them cannot be
-/// applied (a publish says why).
-pub fn foresee(conn: &Connection, home: &Path, name: &str) -> Vec<Change> {
-    foreseen(conn, home, name).unwrap_or_default()
+/// (`Change`): they are applied and undone again. Empty when there is none waiting. An error when the system's data
+/// could not be looked at (busy, its server not answering) or a migration cannot be applied (a publish says why):
+/// "they do nothing" is not "it could not be seen what they do". What was tried is said whatever else is wrong (an
+/// applied migration whose text was edited).
+pub fn foreseen(conn: &Connection, home: &Path, name: &str) -> Result<Vec<Change>, String> {
+    foreseen_of(drafted(conn, crate::site::Mode::Preview)?, home, name)
 }
 
-/// `foresee`, for whoever must tell "they do nothing" from "it could not be seen what they do": an error when the
-/// system's data could not be looked at (busy, its server not answering) or a migration cannot be applied. What
-/// was tried is said whatever else is wrong (an applied migration whose text was edited).
-pub fn foreseen(conn: &Connection, home: &Path, name: &str) -> Result<Vec<Change>, String> {
+/// `foreseen`, of what was read before (`drafted`, as drafted): no connection of the harness's is held while the
+/// try waits on the system's own database.
+pub fn foreseen_of(drafted: Drafted, home: &Path, name: &str) -> Result<Vec<Change>, String> {
     let mut problems = vec![];
-    match stage(conn, home, name, crate::site::Mode::Preview, false, &mut problems)? {
+    match stage_of(drafted, home, name, crate::site::Mode::Preview, false, &mut problems)? {
         Some(staged) => Ok(staged.did.clone()),
         None => problems.into_iter().next().map_or(Ok(vec![]), Err),
     }

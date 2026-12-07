@@ -94,6 +94,30 @@ async fn the_review_page_tries_a_migration_on_a_held_table_no_longer_than_its_li
     }
 }
 
+/// F9. While the review page's try waits on the server (another session holds the table), no reader of the
+/// system is out: where there is one reader, every page and read of the system would wait behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_review_page_s_try_holds_no_reader_while_it_waits_on_the_server() {
+    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        draft_change(&app);
+        let mut holder = hold(&kind);
+        let s = admin_session(&app, "builder").await;
+        let page = {
+            let app = app.clone();
+            tokio::spawn(async move { get_with(&app, "/admin/publish", Some(&s.0)).await })
+        };
+        // Well inside the first try's ten seconds.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (made, idle, _) = app.site().readers();
+        holder.rollback();
+        let (status, _, _) = page.await.unwrap();
+        assert_eq!(status.as_u16(), 200, "{}", kind.name);
+        assert_eq!(made - idle, 0, "{}: a reader was held by the try ({made} made, {idle} idle)", kind.name);
+    }
+}
+
 /// F6. A migration that could not be tried is not one that takes nothing. MySQL tries none; on Postgres one whose
 /// table another session holds is not tried in the try's time. What a publish agreed to beforehand asks after
 /// (`changes::would_lose`) says so, and that a server's data is not copied aside: a person is asked each time.
@@ -588,7 +612,7 @@ async fn a_migration_that_sets_a_sequence_is_not_tried_on_the_live_database() {
         assert_eq!(at(), Some(100), "{}: a look at the review page moved the live sequence", kind.name);
         assert!(page.contains("setval") && page.contains("没有先试"), "{}: {page}", kind.name);
         let site = app.site();
-        let seen = cms_harness::appdata::foresee(&site.read(), &site.home, "site");
+        let seen = cms_harness::appdata::foreseen(&site.read(), &site.home, "site").unwrap();
         assert!(seen.len() == 1 && seen[0].untried, "{}: not tried, so a person agrees to it: {seen:?}", kind.name);
         publish_all(&app);
         assert_eq!(at(), Some(1), "{}: the release does it", kind.name);
