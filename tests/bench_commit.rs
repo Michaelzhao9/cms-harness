@@ -776,7 +776,9 @@ fn an_end_moved_with_many_records_peak_memory() {
             ok(&app, &who, "create_collection", json!({ "system": "shop", "name": "items", "title": "Items", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
             ok(&app, &who, "write_site_file", json!({ "system": "shop", "path": "x/index.html", "content": "{% for p in collection('items') %}{{ p.title }}{% endfor %}", "note": "bench" }));
             ok(&app, &who, "publish", json!({ "system": "shop", "note": "bench" }));
-            let fill = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {records}) INSERT INTO records(collection, published) SELECT 'items', json_object('title', printf('%.1000c', 'x') || i) FROM n;");
+            // With their slugs, as the harness writes them: without, the first start reads them all to give them one
+            // (`routes::backfill`), before the move.
+            let fill = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {records}) INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', printf('%.1000c', 'x') || i), 'r' || i FROM n;");
             app.system("shop").unwrap().conn().execute_batch(&fill).unwrap();
         }
         let size = std::fs::metadata(dir.join("systems/shop/data.db")).unwrap().len();

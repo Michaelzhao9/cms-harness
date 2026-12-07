@@ -296,13 +296,20 @@ fn has_table(file: &std::path::Path, name: &str) -> bool {
 /// The two closed databases `a` and `b` (`flushed`: their logs empty) change places, in one step of the file system:
 /// either both have, or neither.
 fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
     for p in [a, b] {
         for side in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{side}", p.display()));
         }
     }
-    let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
+    swap_files(a, b).map_err(|e| format!("{} 和 {} 换不了位置：{e}", a.display(), b.display()))
+}
+
+/// Files `a` and `b` change places in one step of the file system: `renamex_np` with `RENAME_SWAP` on macOS,
+/// `renameat2` with `RENAME_EXCHANGE` on Linux.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn swap_files(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
     let (ca, cb) = (c(a)?, c(b)?);
     // SAFETY: both are C strings that live past the call.
     #[cfg(target_os = "macos")]
@@ -310,12 +317,16 @@ fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
     // SAFETY: as above; 2 is RENAME_EXCHANGE.
     #[cfg(target_os = "linux")]
     let done = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, ca.as_ptr(), libc::AT_FDCWD, cb.as_ptr(), 2) } as i32;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let done = -1;
     match done {
         0 => Ok(()),
-        _ => Err(format!("{} 和 {} 换不了位置：{}", a.display(), b.display(), std::io::Error::last_os_error())),
+        _ => Err(std::io::Error::last_os_error()),
     }
+}
+
+/// Elsewhere (Windows) never: `swaps` asks for macOS or Linux first, so a move there copies the tables.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn swap_files(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// What a move takes, or why it cannot be made.
