@@ -16,8 +16,11 @@
 //! transaction on a connection of the system's pool (`There`, `push_run`), committed when the batch is: one commit on
 //! each side for the batch, both at once when every record number it gave was set aside there (`RESERVE`), else
 //! there first. A crash between two commits at once may leave data.db ahead instead: it lists the batch's records
-//! (`own_sent`), and the next look there writes them (`resolve`). ponytail: any other push (a release, the admin, a visitor's
-//! submit) opens a connection of its own there; one that writes often would take one from `System::own_conns` too.
+//! (`own_sent`), and the next look there writes them (`resolve`). A run's quick pass, which reads nothing there, is
+//! written there once the run is kept, on a thread of the batch's own while the runs after it go on
+//! (`There::hand_on`); one that fails there has the batch undone and its runs run again alone.
+//! ponytail: any other push (a release, the admin, a visitor's submit) opens a connection of its own there; one that
+//! writes often would take one from `System::own_conns` too.
 
 use super::{cells, columns, create, definitions_table, field_type, record, Kind};
 use crate::db::{params, Connection, OptionalExtension};
@@ -357,7 +360,23 @@ pub fn outbox(data: &Connection) -> Result<bool, String> {
 /// one the system's database had already set aside (`RESERVE`), else there first. One commit on each side for the
 /// whole batch.
 pub struct There {
-    app: Box<dyn Driver>,
+    /// The connection there, on this thread; or lent, while a thread of its own writes what the kept runs' quick
+    /// passes handed on (`away`), and back with it there once a pass or the commit needs it (`join`).
+    app: Option<Box<dyn Driver>>,
+    away: Option<(std::sync::mpsc::Sender<Pass>, std::thread::JoinHandle<Back>)>,
+    /// The run under way's quick pass (`quick`): its records, handed on once the run is kept here (`Pushed::keep`),
+    /// dropped if it is not; nothing of it is there before.
+    pending: Option<Pass>,
+    /// The run under way has a savepoint there (`push_run`'s whole look there): let go or undone with the run.
+    savepoint: bool,
+    /// Why the batch is to be run again, a run at a time (`Kept::Again`): a write there that a quick pass handed on
+    /// failed, or found a line in the log there that the batch did not write; runs after it took no look there.
+    again: Option<String>,
+    /// The system's database has shown a log line one of its passes did not write (a trigger there that changes
+    /// another row): its quick passes are written at once from then on, never handed on, so that the run after one
+    /// knows (`System::foreign_lines`).
+    // ponytail: set for the process's life; reset it when such a system's batches should overlap again.
+    foreign: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pool: std::sync::Arc<crate::owndb::Pool>,
     /// Why the batch can keep nothing there any more: a run's savepoint there could not be undone, or the
     /// transaction there ended under it. Its commit is refused, and data.db's undone with it.
@@ -395,6 +414,10 @@ struct Known {
     /// holds no row back (`own_held`): the next pass can be quick (`quick`). A run undone there ends it.
     clean: bool,
     last: i64,
+    /// The log's last line the kept runs' quick passes made there (`There::join`): every line from `own_seen` to it
+    /// is the batch's own. data.db's `own_seen` is set to it at the batch's commit, outside any run's savepoint, so
+    /// that a run undone here cannot take it back while those lines stay there; a whole pass starts past it.
+    floor: i64,
     /// data.db's highest record id when the batch looked: a record past it has no row there but what the batch wrote.
     fresh: i64,
     /// Quick passes, for whoever counts them (`System::quick_passes`).
@@ -429,6 +452,16 @@ pub enum Kept {
     Behind,
 }
 
+/// Why a batch was not kept (`There::commit`), nothing of it on either side.
+#[derive(Debug)]
+pub enum Unkept {
+    /// It failed: its runs are told so.
+    Lost(String),
+    /// A write there that a quick pass handed on failed, or the log there had a line the batch did not write
+    /// (`There::again`): its runs are run again, a run at a time, each with its own look there.
+    Again(String),
+}
+
 impl There {
     /// Commits the batch there and in data.db (`data`, the writer, its transaction open), or undoes it on both
     /// sides, with why; how it was kept. `opened`: when the batch began (`timing`).
@@ -438,13 +471,32 @@ impl There {
     /// sides take its token: a commit there that fails while data.db's holds is made good at once (`redo`) or, that
     /// failing, at the next look there (`resolve`), as one lost to a stop is. One that holds while data.db's fails,
     /// as in turn, is caught up (`settle`, the start).
-    pub fn commit(mut self, data: &Connection, opened: Instant) -> Result<Kept, String> {
+    pub fn commit(mut self, data: &Connection, opened: Instant) -> Result<Kept, Unkept> {
+        let joining = Instant::now();
+        self.join();
+        timing::spent(timing::WAITED, joining, Instant::now());
+        // A run's deadline, or a pass's there, is not the commit's.
+        if let Some(app) = self.app.as_mut() {
+            app.stop_at(None);
+        }
+        if let Some(why) = self.again.take() {
+            self.undo();
+            undo_here(data);
+            return Err(Unkept::Again(why));
+        }
         if let Some(why) = self.broken.take() {
             self.undo();
             undo_here(data);
-            return Err(why);
+            return Err(Unkept::Lost(why));
         }
-        self.app.stop_at(None);
+        if let Err(e) = seen(data).and_then(|seen| match self.known.floor > seen {
+            true => set(data, SEEN, &self.known.floor.to_string()),
+            false => Ok(()),
+        }) {
+            self.undo();
+            undo_here(data);
+            return Err(Unkept::Lost(e));
+        }
         let marking = Instant::now();
         timing::spent(timing::OPEN, opened, marking);
         let together = !self.sent.is_empty() && top(data).is_ok_and(|t| t <= self.reserved);
@@ -452,12 +504,17 @@ impl There {
             if let Err(e) = self.mark(data) {
                 self.undo();
                 undo_here(data);
-                return Err(e);
+                return Err(Unkept::Lost(e));
             }
         }
         let committing = Instant::now();
         timing::spent(timing::MARK, marking, committing);
-        let There { mut app, pool, .. } = self;
+        let There { app, pool, .. } = self;
+        // Back from its thread by now (`join`), or the batch is run again (`again`, above).
+        let Some(mut app) = app else {
+            undo_here(data);
+            return Err(Unkept::Again("系统自己数据库的连接没有回来".into()));
+        };
         // The tests of a stop between two commits (a debug build): there kept and data.db not ("between", in turn or
         // at once; "there-only", at once), or the other way ("here-only", at once); and of a commit there failing at
         // once ("there-fails"), its redo too ("redo-fails").
@@ -542,7 +599,7 @@ impl There {
         };
         timing::spent(timing::COMMIT, committing, Instant::now());
         timing::batch(together);
-        done
+        done.map_err(Unkept::Lost)
     }
 
     /// The batch's records listed here and its token on both sides (`resolve`), in their transactions.
@@ -553,25 +610,161 @@ impl There {
         }
         set(data, BATCH, &self.token.to_string())?;
         set(data, BASE, &self.base.to_string())?;
-        self.app.run("INSERT OR REPLACE INTO _hc_batch(k, token) VALUES (1, ?)", &[json!(self.token)], Want::Run).map(drop).map_err(said)
+        let app = self.app.as_mut().ok_or("系统自己数据库的连接没有回来")?;
+        app.run("INSERT OR REPLACE INTO _hc_batch(k, token) VALUES (1, ?)", &[json!(self.token)], Want::Run).map(drop).map_err(said)
     }
 
     /// Undone there (the pool ends what a connection comes back with).
-    pub fn undo(self) {
-        self.pool.give(self.app);
+    pub fn undo(mut self) {
+        self.take_back();
+        if let Some(app) = self.app.take() {
+            self.pool.give(app);
+        }
     }
 
-    /// The run's savepoint there undone; failing that, the batch can keep nothing there.
+    /// The run's look there undone: a quick pass's records dropped, never handed on; else its savepoint there
+    /// undone, and failing that, the batch can keep nothing there.
     fn undo_run(&mut self) {
         self.run.clear();
         self.known.next = 0;
+        if self.pending.take().is_some() || !std::mem::take(&mut self.savepoint) {
+            return;
+        }
         self.known.clean = false;
-        let undone = self.app.batch("ROLLBACK TO hc_run; RELEASE hc_run").map_err(said);
-        if self.broken.is_none() && (undone.is_err() || !self.app.in_transaction()) {
+        let Some(app) = self.app.as_mut() else { return };
+        let undone = app.batch("ROLLBACK TO hc_run; RELEASE hc_run").map_err(said);
+        if self.broken.is_none() && (undone.is_err() || !app.in_transaction()) {
             let why = undone.err().unwrap_or_else(|| "那边的事务中途结束了".into());
             self.broken = Some(format!("系统自己的数据库里没能只撤回一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", why.trim_end_matches('。')));
         }
     }
+
+    /// The kept runs' quick passes handed on (`hand_on`) written, the connection back: what the thread found
+    /// (`Away`) is what the batch knows, the log's last line they made its `floor`. Nothing when the connection is
+    /// here.
+    fn join(&mut self) {
+        if let Some(away) = self.take_back() {
+            self.found(away);
+        }
+    }
+
+    /// What the kept runs' quick passes found as they were written there (`write_pass`) is what the batch knows.
+    fn found(&mut self, away: Away) {
+        timing::add(timing::AWAY, away.spent);
+        if !away.clean {
+            self.foreign.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(why) = away.failed {
+            self.again.get_or_insert(why);
+            self.known.clean = false;
+            return;
+        }
+        (self.known.last, self.known.floor) = (away.last, away.last);
+        self.known.clean &= away.clean;
+    }
+
+    /// The thread ended and its connection back, with what it found; `None` when there was none.
+    fn take_back(&mut self) -> Option<Away> {
+        let (hand, thread) = self.away.take()?;
+        drop(hand);
+        let (app, away) = thread.join().unwrap_or_else(|_| (None, Away { failed: Some("写系统自己数据库的线程出错了".into()), ..Away::default() }));
+        self.app = app;
+        Some(away)
+    }
+
+    /// A kept run's quick pass (`pending`) handed to the thread that writes there, which is started with the
+    /// connection when there is none: the runs after it go on here meanwhile. With no run waiting to join the batch
+    /// (`joining`), its commit is next, and on a system that has shown another row's line (`foreign`) the next run
+    /// is to know of it: the pass is written here, now, as the thread would.
+    fn hand_on(&mut self, pass: Pass, joining: bool) {
+        if self.away.is_none() && (!joining || self.foreign.load(std::sync::atomic::Ordering::Relaxed)) {
+            let There { app, known, .. } = &mut *self;
+            let Some(app) = app.as_deref_mut() else { return };
+            let defs = known.defs.as_ref();
+            let mut found = Away { last: known.last, clean: true, ..Away::default() };
+            write_pass(app, &|t| defs.is_some_and(|d| d.contains_key(t)), &mut found, pass);
+            self.found(found);
+            return;
+        }
+        if self.away.is_none() {
+            let Some(app) = self.app.take() else { return };
+            let names: HashSet<String> = self.known.defs.as_ref().map(|d| d.keys().cloned().collect()).unwrap_or_default();
+            let (hand, jobs) = std::sync::mpsc::channel();
+            let last = self.known.last;
+            match std::thread::Builder::new().name("hc-own-away".into()).spawn(move || away(app, names, last, jobs)) {
+                Ok(thread) => self.away = Some((hand, thread)),
+                Err(e) => {
+                    self.again.get_or_insert(format!("没能开一个线程去写系统自己的数据库（{e}）"));
+                    return;
+                }
+            }
+        }
+        if let Some((hand, _)) = &self.away {
+            if hand.send(pass).is_err() {
+                self.again.get_or_insert("写系统自己数据库的线程已经停了".into());
+            }
+        }
+    }
+}
+
+/// What a quick pass hands on to be written there (`There::hand_on`): the records it wrote, and each one's write.
+type Pass = (Vec<i64>, Job);
+
+/// What the thread that writes there gives back (`away`): the connection, and what it found.
+type Back = (Option<Box<dyn Driver>>, Away);
+
+/// The writes there of a quick pass: each record's (`out_of`), then the record numbers set aside (`reserve`).
+struct Job {
+    outs: Vec<Out>,
+    level: Option<i64>,
+}
+
+/// What the thread that writes a batch's quick passes there found (`away`): the log's last line they made, whether
+/// that is the log's end (no line the batch did not write), why one failed, and the time it spent writing.
+#[derive(Default)]
+struct Away {
+    last: i64,
+    clean: bool,
+    failed: Option<String>,
+    spent: Duration,
+}
+
+/// The thread that writes a batch's quick passes there, in the order the runs were kept, on the batch's connection
+/// (`app`), until the batch takes it back: each pass as a quick pass on this thread would, `own_seen` moved on past
+/// its lines (`past_own`). After one that fails, or that found a line the batch did not write (the runs after it took
+/// no look there), it writes nothing more, and the batch is run again (`There::again`).
+fn away(mut app: Box<dyn Driver>, names: HashSet<String>, last: i64, jobs: std::sync::mpsc::Receiver<Pass>) -> Back {
+    let mut found = Away { last, clean: true, ..Away::default() };
+    for pass in jobs {
+        write_pass(&mut *app, &|t| names.contains(t), &mut found, pass);
+    }
+    (Some(app), found)
+}
+
+/// A kept run's quick pass written there (`away`, or `There::hand_on` at once): its records (`write_away`; a quick
+/// pass holds no row back), the numbers set aside, and the log's last line past its own (`past_own`). Nothing after
+/// one that failed, or that found a line the batch did not write: the runs after it took no look there.
+fn write_pass(app: &mut dyn Driver, names: &dyn Fn(&str) -> bool, found: &mut Away, (ids, job): Pass) {
+    if found.failed.is_some() {
+        return;
+    }
+    if !found.clean {
+        found.failed = Some("系统自己数据库的日志里有一行不是这一批写的（那边的触发器改了别的行），这之后的运行没有先看过那边".into());
+        return;
+    }
+    let at = Instant::now();
+    app.stop_at(Some(at + WAIT));
+    let wrote = job
+        .outs
+        .iter()
+        .try_for_each(|o| write_away(&mut *app, o, names, &mut |_, _| Ok(false)).map_err(String::from))
+        .and_then(|()| job.level.map_or(Ok(()), |next| level(&mut *app, next)))
+        .and_then(|()| past_own(&mut *app, found.last, &ids));
+    match wrote {
+        Ok((last, all)) => (found.last, found.clean) = (last, all),
+        Err(e) => found.failed = Some(e),
+    }
+    found.spent += at.elapsed();
 }
 
 /// data.db's transaction committed; failing that, undone.
@@ -625,8 +818,10 @@ pub(crate) mod timing {
     pub const THERE: usize = 5;
     pub const HERE: usize = 6;
     pub const REDO: usize = 7;
-    const NAMES: [&str; 8] = ["open (its runs, from the batch's start)", "begin there", "exchange", "mark", "commit", "of which there", "of which here", "redo"];
-    static SUMS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub const AWAY: usize = 8;
+    pub const WAITED: usize = 9;
+    const NAMES: [&str; 10] = ["open (its runs, from the batch's start)", "begin there", "exchange", "mark", "commit", "of which there", "of which here", "redo", "written there once kept", "waited for its thread"];
+    static SUMS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     /// Batches, of them committed at once, runs exchanged.
     static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -650,6 +845,12 @@ pub(crate) mod timing {
             if phase == EXCHANGE {
                 COUNTS[2].fetch_add(1, Relaxed);
             }
+        }
+    }
+
+    pub fn add(phase: usize, spent: std::time::Duration) {
+        if on() {
+            SUMS[phase].fetch_add(spent.as_micros() as u64, Relaxed);
         }
     }
 
@@ -693,8 +894,10 @@ pub(crate) mod timing {
 /// `push` for a function run in a batch (`systems::batch`): the records data.db's transaction changed go to the
 /// system's database in the batch's transaction there (`There`, begun by the first run of the batch that has any),
 /// in a savepoint of the run's own, and are committed with the batch. Refused as `push` is, the savepoint undone.
-/// Kept, the savepoint is let go once the run is kept here (`Pushed::keep`), and undone if it is not.
-pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Instant>) -> Result<Option<Pushed<'a>>, NotPushed> {
+/// Kept, the savepoint is let go once the run is kept here (`Pushed::keep`), and undone if it is not. `alone`: a run
+/// again on its own after its batch was undone (`calls::run_live`), whose pass is a whole one made here, so that a
+/// write there that fails refuses it, with why.
+pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Instant>, alone: bool) -> Result<Option<Pushed<'a>>, NotPushed> {
     // data.db's transaction ended by a statement of the run: what it wrote is gone, and the batch with it.
     if !data.in_transaction() || located(data).map_err(failed)?.is_none() {
         return Ok(None);
@@ -735,18 +938,54 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
             }
         };
         timing::spent(timing::BEGIN, beginning, Instant::now());
-        *there = Some(There { app, pool, broken: None, token, base, reserved, known: Known { token: theirs, next: reserved, base, ..Known::default() }, sent: vec![], run: vec![] });
+        let known = Known { token: theirs, next: reserved, base, ..Known::default() };
+        *there = Some(There { app: Some(app), away: None, pending: None, savepoint: false, again: None, foreign: sys.foreign_lines(), pool, broken: None, token, base, reserved, known, sent: vec![], run: vec![] });
     }
     let t = there.as_mut().expect("begun above");
     if let Some(why) = &t.broken {
         return Err(failed(why.clone()));
     }
-    t.app.stop_at(Some(sql.map_or(Instant::now() + WAIT, |until| until.max(Instant::now() + WAIT))));
-    t.app.batch("SAVEPOINT hc_run").map_err(|e| failed(said(e)))?;
-    let (exchanging, quick) = (Instant::now(), t.known.quick);
-    let done = exchange(data, &mut *t.app, Both::Refuse, sql.is_some(), Some(&mut t.known));
+    // The batch is to be run again, a run at a time (`There::again`): nothing more there, and the run not refused.
+    if t.again.is_some() {
+        return Ok(Some(Pushed { sys, kept: false }));
+    }
+    let (exchanging, quicks) = (Instant::now(), t.known.quick);
+    // A quick pass reads nothing there: its records go there once the run is kept here, on the batch's own thread
+    // (`There::hand_on`), while the runs after it go on here. Any other look there is made here, the connection
+    // back first (`There::join`), in a savepoint of the run's own.
+    let fast = sql.is_none()
+        && !alone
+        && match t.known.looked {
+            true => t.known.clean && t.known.defs.is_some(),
+            false => {
+                t.join();
+                let There { app, known, .. } = &mut *t;
+                match app.as_deref_mut() {
+                    Some(app) => {
+                        app.stop_at(Some(Instant::now() + WAIT));
+                        known.ready(data, app).map_err(failed)?
+                    }
+                    None => false,
+                }
+            }
+        };
+    let done = match fast {
+        true => quick(data, &mut t.known).map(|(wrote, pass)| {
+            t.pending = Some(pass);
+            wrote
+        }),
+        false => {
+            t.join();
+            let There { app, known, again, savepoint, .. } = &mut *t;
+            let Some(app) = app.as_deref_mut().filter(|_| again.is_none()) else { return Ok(Some(Pushed { sys, kept: false })) };
+            app.stop_at(Some(sql.map_or(Instant::now() + WAIT, |until| until.max(Instant::now() + WAIT))));
+            app.batch("SAVEPOINT hc_run").map_err(|e| failed(said(e)))?;
+            *savepoint = true;
+            exchange(data, app, Both::Refuse, sql.is_some(), Some(known))
+        }
+    };
     timing::spent(timing::EXCHANGE, exchanging, Instant::now());
-    if t.known.quick > quick {
+    if t.known.quick > quicks {
         sys.passed_quick();
     }
     match done {
@@ -772,11 +1011,18 @@ impl Pushed<'_> {
     pub fn keep(mut self) {
         self.kept = true;
         if let Some(t) = self.sys.there().as_mut() {
-            match t.app.batch("RELEASE hc_run") {
-                Ok(()) => {
-                    let mut run = std::mem::take(&mut t.run);
-                    t.sent.append(&mut run);
-                }
+            let mut run = std::mem::take(&mut t.run);
+            if let Some(pass) = t.pending.take() {
+                t.hand_on(pass, self.sys.joining());
+                t.sent.append(&mut run);
+                return;
+            }
+            if !std::mem::take(&mut t.savepoint) {
+                return;
+            }
+            let Some(app) = t.app.as_mut() else { return };
+            match app.batch("RELEASE hc_run") {
+                Ok(()) => t.sent.append(&mut run),
                 Err(e) => drop(t.broken.get_or_insert(format!("系统自己的数据库里没能留下一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", said(e).trim_end_matches('。')))),
             }
         }
@@ -1197,13 +1443,8 @@ enum Both {
 /// The records it wrote there. A batch committed here and maybe not there is looked at first (`resolve`).
 fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut known: Option<&mut Known>) -> Result<Vec<i64>, NotPushed> {
     let fail = |e: String| failed(e);
-    if let Some(k) = known.as_deref_mut().filter(|_| both == Both::Refuse && !sql) {
-        if k.ready(data, app).map_err(fail)? {
-            return quick(data, app, k);
-        }
-    }
     resolve(data, app, known.as_ref().map(|k| k.token)).map_err(fail)?;
-    let seen = seen(data).map_err(fail)?;
+    let seen = seen(data).map_err(fail)?.max(known.as_ref().map_or(0, |k| k.floor));
     let past = format!("SELECT n FROM _hc_changes WHERE n > ? ORDER BY n LIMIT 1 OFFSET {CARRY}");
     if both == Both::Refuse && !sql && !few(app, &past, &[json!(seen)]).map_err(fail)?.is_empty() {
         return Err(failed(format!("{CATCHING_UP}。")));
@@ -1330,9 +1571,12 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut 
     }
     out.retain(|id| !taken.contains(id));
     for id in &out {
-        write_out(data, app, &defs, *id, None)?;
+        write_out(data, app, &defs, *id)?;
     }
-    let top = reserve(data, app, sql, known.as_deref_mut()).map_err(fail)?;
+    let (top, due) = reserve(data, sql, known.as_deref_mut()).map_err(fail)?;
+    if let Some(next) = due {
+        level(app, next).map_err(fail)?;
+    }
     // What was written there, and what was copied here (its outbox rows are not to go back there).
     exec(data, "DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
     // own_seen: the last change copied above, then on past this pass's own writes there (`write_out`, the log's
@@ -1349,52 +1593,51 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut 
 }
 
 /// A run's pass in its batch while the log there has nothing past `own_seen` the batch has not accounted for
-/// (`Known::ready`): nothing there to copy in or to conflict with, and no row held here. Its records are written
-/// there, the numbers set aside again when fewer than half are left, and `own_seen` goes on past its own lines. A
-/// line it did not write (another row's, by a trigger there) ends that: the next pass is a whole one.
-fn quick(data: &Connection, app: &mut dyn Driver, k: &mut Known) -> Result<Vec<i64>, NotPushed> {
-    let fail = |e: String| failed(e);
+/// (`Known::ready`): nothing there to copy in or to conflict with, and no row held here. Nothing is read there: its
+/// records' writes, and the numbers set aside again when fewer than half are left, are what it hands on to be
+/// written there once the run is kept (`There::hand_on`, `away`), and `own_seen` goes on past their lines there. A
+/// line it did not write (another row's, by a trigger there) ends that: the batch is run again.
+fn quick(data: &Connection, k: &mut Known) -> Result<(Vec<i64>, Pass), NotPushed> {
     let mut out: Vec<i64> = {
         let mut st = data.prepare("DELETE FROM own_out RETURNING id").map_err(|e| failed(db(e)))?;
         st.query_map([], |r| r.get(0)).map_err(|e| failed(db(e)))?.collect::<Result<_, _>>().map_err(|e| failed(db(e)))?
     };
     out.sort_unstable();
-    let Some(defs) = k.defs.as_ref() else { return Err(failed("系统自己数据库里集合的定义还没读到。".to_string())) };
-    for id in &out {
-        write_out(data, app, defs, *id, Some((k.fresh, &mut k.upserts)))?;
-    }
-    reserve(data, app, false, Some(k)).map_err(fail)?;
-    let (last, all) = past_own(app, k.last, &out).map_err(fail)?;
-    if last != k.last {
-        set(data, SEEN, &last.to_string()).map_err(fail)?;
-    }
-    (k.last, k.clean) = (last, all);
+    let Known { defs, upserts, fresh, .. } = &mut *k;
+    let Some(defs) = defs.as_ref() else { return Err(failed("系统自己数据库里集合的定义还没读到。".to_string())) };
+    let outs = out.iter().map(|id| out_of(data, defs, *id, Some((*fresh, &mut *upserts)))).collect::<Result<Vec<_>, _>>()?;
+    let (_, level) = reserve(data, false, Some(k)).map_err(failed)?;
     k.quick += 1;
-    Ok(out)
+    Ok((out.clone(), (out, Job { outs, level })))
 }
 
 /// Every collection table's next id there past every id data.db has given, and `RESERVE` more, set aside; not for
 /// a run that writes by `sql` (`sql`), whose next statements would number past them (`give_back`). In a batch, only
-/// once fewer than half of them are left (`Known::next`). data.db's highest id.
-fn reserve(data: &Connection, app: &mut dyn Driver, sql: bool, known: Option<&mut Known>) -> Result<i64, String> {
+/// once fewer than half of them are left (`Known::next`). data.db's highest id, and the next id to set there
+/// (`level`), when one is due: data.db says it is set aside in the same transaction.
+fn reserve(data: &Connection, sql: bool, known: Option<&mut Known>) -> Result<(i64, Option<i64>), String> {
     let top = top(data)?;
     let next = match sql {
         true => top,
         false => top.saturating_add(RESERVE).min(TOP_ID),
     };
     match known {
-        Some(k) if !sql && top.saturating_add(RESERVE / 2) <= k.next => {}
+        Some(k) if !sql && top.saturating_add(RESERVE / 2) <= k.next => Ok((top, None)),
         known => {
-            app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(next), json!(next)], Want::Run).map_err(said)?;
             if !sql {
                 set(data, RESERVED, &next.to_string())?;
             }
             if let Some(k) = known {
                 k.next = k.next.max(next);
             }
+            Ok((top, Some(next)))
         }
     }
-    Ok(top)
+}
+
+/// Every collection table's next id there raised to `next` (`reserve`).
+fn level(app: &mut dyn Driver, next: i64) -> Result<(), String> {
+    app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(next), json!(next)], Want::Run).map(drop).map_err(said)
 }
 
 /// The log's last line there from `last` on that a pass's own writes (`wrote`) made, read a page at a time, and
@@ -1572,51 +1815,81 @@ fn live(data: &Connection, which: &str, value: crate::db::Value) -> Result<Vec<(
 }
 
 /// Writes record `id` as data.db has it to the system's database: its row, or none when it is no longer live.
-/// `quick`, in a quick pass: data.db's highest id when the batch looked (`Known::fresh`), past which a record has no
-/// row there but in its own collection's table, which its row here names, deleted or not (only a release that deletes
-/// a collection deletes rows of `records`), so the log is not asked; and the batch's statements that write a record.
-fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, CollectionDef>, id: i64, mut quick: Option<(i64, &mut HashMap<String, String>)>) -> Result<(), NotPushed> {
-    let q = |n: &str| Kind::Sqlite.quote(n);
+fn write_out(data: &Connection, app: &mut dyn Driver, defs: &BTreeMap<String, CollectionDef>, id: i64) -> Result<(), NotPushed> {
+    let out = out_of(data, defs, id, None)?;
+    // Another collection's row there that is held under this id (`copy_in`: another program's, never live) is not
+    // this record's.
+    let mut held = |tbl: &str, id: i64| data.query_row("SELECT EXISTS (SELECT 1 FROM own_held WHERE tbl = ?1 AND id = ?2)", params![tbl, id], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)));
+    write_away(app, &out, &|t| defs.contains_key(t), &mut held)
+}
+
+/// A record's write there, as data.db has it (`out_of`), made by `write_away`.
+struct Out {
+    id: i64,
+    /// Past data.db's highest id when the batch looked (`Known::fresh`): no row there but in its own collection's
+    /// table, so the log is not asked.
+    fresh: bool,
+    /// Live: its collection, the statement that writes its row (`upsert`), and the row.
+    now: Option<(String, String, Vec<Value>)>,
+    /// Not live: its collection here, if it is still a record.
+    here: Option<String>,
+}
+
+/// Record `id`'s write there, read from data.db. `quick`, in a quick pass: data.db's highest id when the batch
+/// looked (`Known::fresh`), past which a record has no row there but in its own collection's table, which its row
+/// here names, deleted or not (only a release that deletes a collection deletes rows of `records`); and the batch's
+/// statements that write a record.
+fn out_of(data: &Connection, defs: &BTreeMap<String, CollectionDef>, id: i64, quick: Option<(i64, &mut HashMap<String, String>)>) -> Result<Out, NotPushed> {
     let now = live(data, "id = ?1", crate::db::Value::Integer(id)).map_err(failed)?.pop();
+    let here: Option<String> = match &now {
+        Some(_) => None,
+        None => data.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| failed(db(e)))?,
+    };
+    let fresh = quick.as_ref().is_some_and(|(fresh, _)| id > *fresh);
+    let now = match now {
+        None => None,
+        Some((collection, rec)) => {
+            let Some(def) = defs.get(&collection) else {
+                return Err(failed(format!("集合 {collection} 还不在系统自己的数据库里：这次的改动没有存下。")));
+            };
+            let text = match quick {
+                Some((_, upserts)) => upserts.entry(collection.clone()).or_insert_with(|| upsert(def)).clone(),
+                None => upsert(def),
+            };
+            Some((collection, text, cells(def, &rec)))
+        }
+    };
+    Ok(Out { id, fresh, now, here })
+}
+
+/// Record `out.id` written there (`out_of`): its row over the one with its id, or none, and the row with its id in
+/// any other collection's table (one of `names`) taken away, unless `held` says that row is held back here.
+fn write_away(app: &mut dyn Driver, out: &Out, names: &dyn Fn(&str) -> bool, held: &mut dyn FnMut(&str, i64) -> Result<bool, NotPushed>) -> Result<(), NotPushed> {
+    let (q, id) = (|n: &str| Kind::Sqlite.quote(n), out.id);
     // Where the id may be there: wherever the log has seen it, and its collection here (a row that came over at the
     // move and was never changed since is not in the log).
     // One row a table at most (`_hc_changes_row`): `few`.
-    let mut there: Vec<String> = match &quick {
-        Some((fresh, _)) if id > *fresh => vec![],
-        _ => few(app, "SELECT DISTINCT tbl FROM _hc_changes WHERE id = ?", &[json!(id)]).map_err(failed)?.iter().filter_map(|r| r["tbl"].as_str().map(String::from)).collect(),
+    let mut there: Vec<String> = match out.fresh {
+        true => vec![],
+        false => few(app, "SELECT DISTINCT tbl FROM _hc_changes WHERE id = ?", &[json!(id)]).map_err(failed)?.iter().filter_map(|r| r["tbl"].as_str().map(String::from)).collect(),
     };
-    let here: Option<String> = match &now {
-        Some((c, _)) => Some(c.clone()),
-        None => data.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| failed(db(e)))?,
-    };
-    there.extend(here.filter(|c| !there.contains(c)));
-    for tbl in there.iter().filter(|t| defs.contains_key(*t) && now.as_ref().is_none_or(|(c, _)| c != *t)) {
-        // Another collection's row there that is held under this id (`copy_in`: another program's, never live) is
-        // not this record's.
-        if data.query_row("SELECT EXISTS (SELECT 1 FROM own_held WHERE tbl = ?1 AND id = ?2)", params![tbl, id], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+    let here = out.now.as_ref().map(|(c, _, _)| c).or(out.here.as_ref());
+    if let Some(c) = here.filter(|c| !there.contains(c)) {
+        there.push(c.clone());
+    }
+    for tbl in there.iter().filter(|t| names(t) && out.now.as_ref().is_none_or(|(c, _, _)| c != *t)) {
+        if held(tbl, id)? {
             continue;
         }
         if !few(app, &format!("SELECT id FROM {} WHERE id = ?", q(tbl)), &[json!(id)]).map_err(failed)?.is_empty() {
-            if now.is_some() {
+            if out.now.is_some() {
                 return Err(failed(format!("系统自己的数据库里，集合 {tbl} 已经有一条编号 {id} 的记录（别的程序写的）：这次的改动没有存下。")));
             }
             app.run(&format!("DELETE FROM {} WHERE id = ?", q(tbl)), &[json!(id)], Want::Run).map_err(|e| failed(said(e)))?;
         }
     }
-    let Some((collection, rec)) = now else { return Ok(()) };
-    let Some(def) = defs.get(&collection) else {
-        return Err(failed(format!("集合 {collection} 还不在系统自己的数据库里：这次的改动没有存下。")));
-    };
-    let built;
-    let text: &str = match quick.as_mut() {
-        Some((_, upserts)) => upserts.entry(collection).or_insert_with(|| upsert(def)),
-        None => {
-            built = upsert(def);
-            &built
-        }
-    };
-    let cells = cells(def, &rec);
-    app.run(text, &cells, Want::Run).map(drop).map_err(|e| failed(format!("系统自己的数据库没有收下这次的改动：{}", e.said)))
+    let Some((_, text, cells)) = &out.now else { return Ok(()) };
+    app.run(text, cells, Want::Run).map(drop).map_err(|e| failed(format!("系统自己的数据库没有收下这次的改动：{}", e.said)))
 }
 
 /// Copies record `id` of `def`'s collection as the system's database has it (`row`, in `columns` order; `None`:
