@@ -748,12 +748,50 @@ async fn a_row_another_program_adds_there_just_before_a_batch_on_a_moved_system_
             app_db(&dir).execute("INSERT INTO notes(title, stars) VALUES (?1, 2)", [format!("别的程序 {round}")]).unwrap();
         };
         for (p, status, body) in at_once_after(&app, paths, other).await {
-            assert_eq!(status.as_u16(), 200, "{p}: {body}");
+            assert_eq!(status.as_u16(), 200, "round {round}, {p}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/one"), 20).unwrap());
         }
         let (here, there) = both(&app, &dir);
         assert_eq!(here, there, "round {round}");
     }
     assert!(app.system("site").unwrap().quick_passes() > 0, "no quick pass");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Right after a move, another program's row there is numbered past every record number data.db gives next: the
+/// move sets them aside (`RESERVE`), as each pass does. A run's create, which data.db numbers alone before the run
+/// looks there, then never takes the number of a row it has not seen, and is not refused for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn right_after_a_move_another_programs_row_is_numbered_past_what_data_db_gives_next() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    let next = count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1");
+    let theirs = count(&app_db(&dir), "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id");
+    assert!(theirs > next, "another program's row took {theirs}, and data.db gives {next} next");
+    for (p, status, body) in at_once(&app, (0..16).map(|i| format!("/_fn/one?n=r{i}")).collect()).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/one"), 20).unwrap());
+    }
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// So after a run that wrote by `sql`, which hands the numbers set aside back for its statements (`give_back`): its
+/// pass sets them aside again, and another program's next row is numbered past what data.db gives next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn after_a_run_that_wrote_by_sql_another_programs_row_is_numbered_past_what_data_db_gives_next() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "raw", "export default function (req) { return sql.run('INSERT INTO notes(title, stars) VALUES (?, 1)', [req.query.t]).last_id }");
+    let (status, body) = ask(&app, "/_fn/raw?t=直接").await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    let next = count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1");
+    let theirs = count(&app_db(&dir), "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id");
+    assert!(theirs > next, "another program's row took {theirs}, and data.db gives {next} next");
+    for (p, status, body) in at_once(&app, (0..16).map(|i| format!("/_fn/one?n=s{i}")).collect()).await {
+        assert_eq!(status.as_u16(), 200, "{p}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/one"), 20).unwrap());
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

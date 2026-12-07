@@ -1391,10 +1391,45 @@ pub fn new_id(data: &Connection, insert: impl FnOnce() -> Result<i64, String>) -
     }
 }
 
+/// The numbers of `n` records made here without the admin (`access::insert_live`: a function's `db.create`, a
+/// visitor's submission) on a system whose content is on a server: taken from the counter there first, as `new_id`
+/// takes one, so that no row another program adds there takes one of them before data.db has copied it. On a
+/// connection kept for it, one a system (data.db's writer is held meanwhile: one at a time), opened again once when
+/// the one kept fails. None elsewhere: on SQLite the move and every pass set numbers aside (`fill`, `reserve`).
+pub fn new_ids(data: &Connection, n: usize) -> Result<Option<Vec<i64>>, String> {
+    static KEPT: std::sync::Mutex<BTreeMap<PathBuf, Box<dyn Driver>>> = std::sync::Mutex::new(BTreeMap::new());
+    let Some((home, name, kind)) = place(data)? else { return Ok(None) };
+    if kind == Kind::Sqlite {
+        return Ok(None);
+    }
+    let busy = |e: String| busy(e, format!("系统自己的数据库正被别的程序占着写，等了 {} 秒也没轮到，这条记录没有建：请稍后再试。", WAIT.as_secs()));
+    let key = PathBuf::from(data.path().unwrap_or_default());
+    let above = top(data)?;
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    loop {
+        let again = kept.is_some();
+        let mut app = match kept.take() {
+            Some(app) => app,
+            None => open(&home, &name, WAIT).map_err(busy)?,
+        };
+        app.stop_at(Some(Instant::now() + WAIT));
+        let taken = server::take_ids(&mut *app, n, above);
+        app.stop_at(None);
+        match taken {
+            Ok(ids) => {
+                KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app);
+                return Ok(Some(ids));
+            }
+            Err(_) if again => continue,
+            Err(e) => return Err(busy(e)),
+        }
+    }
+}
+
 /// Before a function run's `sql` statement writes there, at the harness's writer (`data`, its transaction; `app`,
 /// the run's there): the record numbers set aside (`RESERVED`) given back while no other program has taken one since,
-/// so that the rows it adds are numbered past data.db's last, as with none set aside. The next pass that is not a
-/// run's take-in sets them aside again (`exchange`). Nothing for a system whose content is in data.db.
+/// so that the rows it adds are numbered past data.db's last, as with none set aside. The run's next pass sets them
+/// aside again (`reserve`). Nothing for a system whose content is in data.db.
 pub fn give_back(data: &Connection, app: &mut dyn Driver) -> Result<(), crate::owndb::Fail> {
     let Some(mark) = setting(data, RESERVED).map_err(crate::owndb::Fail::statement)?.and_then(|s| s.parse::<i64>().ok()) else { return Ok(()) };
     let top = top(data).map_err(crate::owndb::Fail::statement)?;
@@ -1809,22 +1844,18 @@ fn quick(data: &Connection, k: &mut Known) -> Result<(Vec<i64>, Pass), NotPushed
     Ok((out.clone(), (out, Job { outs, level })))
 }
 
-/// Every collection table's next id there past every id data.db has given, and `RESERVE` more, set aside; not for
-/// a run that writes by `sql` (`sql`), whose next statements would number past them (`give_back`). In a batch, only
-/// once fewer than half of them are left (`Known::next`). data.db's highest id, and the next id to set there
-/// (`level`), when one is due: data.db says it is set aside in the same transaction.
+/// Every collection table's next id there past every id data.db has given, and `RESERVE` more, set aside. In a
+/// batch, only once fewer than half of them are left (`Known::next`); after a run that writes by `sql` (`sql`),
+/// always: its statements had them given back (`give_back`), and until they are set aside again another program's
+/// next row would take the number data.db gives next. Its next statement gives them back again. data.db's highest
+/// id, and the next id to set there (`level`), when one is due: data.db says it is set aside in the same transaction.
 fn reserve(data: &Connection, sql: bool, known: Option<&mut Known>) -> Result<(i64, Option<i64>), String> {
     let top = top(data)?;
-    let next = match sql {
-        true => top,
-        false => top.saturating_add(RESERVE).min(TOP_ID),
-    };
+    let next = top.saturating_add(RESERVE).min(TOP_ID);
     match known {
         Some(k) if !sql && top.saturating_add(RESERVE / 2) <= k.next => Ok((top, None)),
         known => {
-            if !sql {
-                set(data, RESERVED, &next.to_string())?;
-            }
+            set(data, RESERVED, &next.to_string())?;
             if let Some(k) = known {
                 k.next = k.next.max(next);
             }
@@ -2439,6 +2470,9 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
         }
         app.batch(&format!("{};\n{CHANGES}\n{BATCH_TABLE}", definitions_table(Kind::Sqlite))).map_err(said)?;
         let top = top(data)?;
+        // The numbers data.db gives next set aside there, as each pass does (`reserve`): another program's rows are
+        // numbered past them from the first moment, so a run's create, numbered here alone, never takes one of theirs.
+        let next = top.saturating_add(RESERVE).min(TOP_ID);
         let (mut repeats, mut moved) = (vec![], 0);
         for (cname, def) in &defs {
             let made = create(Kind::Sqlite, def);
@@ -2457,7 +2491,7 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
             app.batch(&log_triggers(def)).map_err(said)?;
             app.run("INSERT INTO _collections(name, definition) VALUES (?, ?)", &[json!(cname), json!(json!(def).to_string())], Want::Run).map_err(said)?;
             app.run("DELETE FROM sqlite_sequence WHERE name = ?", &[json!(cname)], Want::Run).map_err(said)?;
-            app.run("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", &[json!(cname), json!(top)], Want::Run).map_err(said)?;
+            app.run("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", &[json!(cname), json!(next)], Want::Run).map_err(said)?;
             // Every row back as it went in.
             let rows = every(app, &format!("SELECT * FROM {} WHERE id >= ? ORDER BY id", q(cname)), "id", i64::MIN)?;
             let there: Vec<Value> = rows.iter().map(|r| record(def, &cols.iter().map(|c| r[*c].clone()).collect::<Vec<_>>())).collect();
@@ -2470,9 +2504,9 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
         if !repeats.is_empty() {
             return Err(format!("唯一的字段里有重复的值，搬进去以后数据库会拒绝它们：{}。先改掉重复的再搬。", repeats.join("；")));
         }
-        Ok((defs.len(), moved))
+        Ok((defs.len(), moved, next))
     })();
-    let done = match done {
+    let (collections, records, next) = match done {
         Ok(done) => done,
         Err(e) => {
             app.rollback();
@@ -2486,9 +2520,10 @@ fn fill(data: &Connection, app: &mut dyn Driver, name: &str) -> Result<(usize, u
     data.execute_batch(OUTBOX).map_err(db)?;
     set(data, HOME, name)?;
     set(data, SEEN, "0")?;
+    set(data, RESERVED, &next.to_string())?;
     unset(data, LEFT)?;
     tx.release().map_err(db)?;
-    Ok(done)
+    Ok((collections, records))
 }
 
 /// The test of a write made while a move or a move back runs (`HC_TEST_OWNCOLL_HOLD`, a debug build): the move of the

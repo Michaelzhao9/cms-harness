@@ -1182,13 +1182,14 @@ async fn a_system_whose_content_is_in_its_own_database_goes_out_whole_and_runs_o
         }
         assert_eq!(harness[0].1["stock"].as_array().unwrap().len(), 2, "what failed was undone in both: {:?}", harness[0]);
         assert_eq!(harness[3].1.as_array().unwrap().last().unwrap()["item"], "直接", "{:?}", harness[3]);
-        // The numbers: the other program's row and the one `sql` added each kept theirs, and `db` went on past them.
+        // The numbers: the other program's row past the 1,000 the move set aside (`owncoll::moved::RESERVE`), the one
+        // `sql` added and `db`'s each past the one before.
         let all: Vec<(i64, &str)> = harness[5].1.as_array().unwrap().iter().map(|o| (o[0].as_i64().unwrap(), o[1].as_str().unwrap())).collect();
-        assert_eq!(all, [(1, "军鼓"), (2, "底鼓"), (3, "鼓"), (4, "别的程序"), (5, "鼓"), (6, "直接"), (7, "鼓")], "{:?}", harness[5]);
+        assert_eq!(all, [(1, "军鼓"), (2, "底鼓"), (3, "鼓"), (1004, "别的程序"), (1005, "鼓"), (1006, "直接"), (1007, "鼓")], "{:?}", harness[5]);
         drop(server);
         // The table's own numbering, as SQLite keeps it, where the standalone left it.
         let seq: (String, i64) = db.query_row("SELECT typeof(seq), seq FROM sqlite_sequence WHERE name = 'orders'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!(seq, ("integer".to_string(), 7));
+        assert_eq!(seq, ("integer".to_string(), 1007));
     }
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(env);

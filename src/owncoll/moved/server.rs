@@ -1472,6 +1472,34 @@ pub(super) fn new_id(data: &Connection, db: &mut dyn Driver, insert: impl FnOnce
     Ok(id)
 }
 
+/// `n` numbers taken from the counter there (`moved::new_ids`), each past `above` (data.db's highest id): the counter
+/// raised to it first when one was not. Not in a row when another program takes numbers meanwhile.
+pub(super) fn take_ids(db: &mut dyn Driver, n: usize, above: i64) -> Result<Vec<i64>, String> {
+    let kind = kind_of(db)?;
+    let take = |db: &mut dyn Driver| -> Result<Vec<i64>, String> {
+        let mut ids = Vec::with_capacity(n);
+        while ids.len() < n {
+            match kind {
+                Kind::Postgres => {
+                    let rows = super::few(db, &format!("SELECT nextval('_hc_ids') AS n FROM generate_series(1, {})", (n - ids.len()).min(PAGE)), &[])?;
+                    ids.extend(rows.iter().filter_map(|r| int(&r["n"])));
+                }
+                _ => {
+                    db.run("INSERT INTO _hc_ids() VALUES ()", &[], Want::Run).map_err(super::said)?;
+                    ids.extend(super::few(db, "SELECT LAST_INSERT_ID() AS n", &[])?.first().and_then(|r| int(&r["n"])));
+                }
+            }
+        }
+        Ok(ids)
+    };
+    let ids = take(db)?;
+    if ids.iter().all(|id| *id > above) {
+        return Ok(ids);
+    }
+    raise(db, kind, above)?;
+    take(db)
+}
+
 /// The counter there raised to `id` at least: on Postgres under the advisory lock the trigger's raise takes, let go
 /// at once; on MySQL a number written into its AUTO_INCREMENT table, which raises it past that.
 fn raise(db: &mut dyn Driver, kind: Kind, id: i64) -> Result<(), String> {

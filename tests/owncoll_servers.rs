@@ -1303,6 +1303,50 @@ fn a_look_there_holds_the_systems_writer_briefly_when_another_program_holds_the_
     }
 }
 
+/// After review: a record made here without the admin (a function's `db.create`, a visitor's submission:
+/// `access::insert_live`) takes its number from the counter there, as one made in the admin does: never the number
+/// of a row another program just added there and data.db has not copied yet. Then runs that make records while
+/// another program adds rows are all answered 200, both sides alike.
+#[test]
+fn a_record_made_here_never_takes_the_number_of_another_programs_new_row_there() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "numbered");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        with_one(&app);
+        m.grant("notes");
+        let mut o = m.outside();
+        {
+            // The writer held throughout: no catch-up copies their row first.
+            let c = app.conn();
+            exec(&mut *o, kind, "INSERT INTO notes(title, stars) VALUES ('外面', 2)");
+            let id = rows(&mut *o, "SELECT id FROM notes WHERE title = '外面'")[0]["id"].clone();
+            let theirs = id.as_i64().or_else(|| id.as_str().and_then(|s| s.parse().ok()));
+            let (def, _) = cms_harness::changes::collection_view(&c, "notes").unwrap().unwrap();
+            c.execute_batch("BEGIN").unwrap();
+            let mine = cms_harness::access::insert_live(&c, &def, &[json!({"title": "这里", "stars": 1})], None, false, "x", "x");
+            c.execute_batch("ROLLBACK").unwrap();
+            let mine = mine.unwrap_or_else(|e| panic!("{kind:?}: {e}"))[0];
+            assert!(Some(mine) != theirs, "{kind:?}: a record made here took {mine}, the number of another program's new row there");
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        for round in 0..3 {
+            exec(&mut *o, kind, &format!("INSERT INTO notes(title, stars) VALUES ('外面 {round}', 2)"));
+            for (status, body) in runtime.block_on(at_once(&app, (0..6).map(|i| format!("/_fn/one?n=r{round}-{i}")).collect())) {
+                assert_eq!(status, axum::http::StatusCode::OK, "{kind:?} round {round}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/one"), 20).unwrap());
+            }
+        }
+        cms_harness::owncoll::moved::catch_up(&app.system("site").unwrap()).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((o, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// After review: a catch-up that must happen (a start's, a take-out's, a backup's: `moved::catch_up`) waits for the
 /// log as long as a move does, not the background look's 2 s: a log another program holds for 4 s, and it goes through.
 #[test]
