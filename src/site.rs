@@ -470,8 +470,9 @@ pub struct Pages {
 
 enum At {
     Welcome,
-    /// The page files past this many.
-    Files(usize),
+    /// The page files after this path (from the first: `None`). By path, not by how many came before: a file
+    /// published or taken down between two pieces moves no other.
+    Files(Option<String>),
     /// The records of `walked[.0]` after record `.1`.
     Records(usize, i64),
 }
@@ -524,7 +525,14 @@ impl Pages {
         let mut rest = from - 1;
         let files = Self::files(conn)?;
         if rest < files {
-            self.at = At::Files(rest);
+            let after = match rest {
+                0 => None,
+                _ => Some(
+                    conn.query_row("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path LIMIT 1 OFFSET ?1", [rest as i64 - 1], |r| r.get(0))
+                        .map_err(|e| format!("读取站点文件失败：{e}"))?,
+                ),
+            };
+            self.at = At::Files(after);
             return Ok(self);
         }
         rest -= files;
@@ -557,22 +565,22 @@ impl Pages {
             let room = (self.end - self.unit).min(PIECE);
             match self.at {
                 At::Welcome => {
-                    (self.unit, self.at) = (self.unit + 1, At::Files(0));
+                    (self.unit, self.at) = (self.unit + 1, At::Files(None));
                     // A site without its own home page still has the built-in welcome.
                     let home = exists(conn, Mode::Live, "index.html") && !self.used.contains("index.html") && !crate::ends::closed(&self.ends, "");
                     return Ok(Some(if home { vec![] } else { vec![self.group("/", None)] }));
                 }
-                At::Files(passed) => {
+                At::Files(ref after) => {
                     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
                     let paths: Vec<String> = conn
-                        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path LIMIT ?1 OFFSET ?2")
-                        .and_then(|mut s| s.query_map(crate::db::params![room as i64, passed as i64], |r| r.get(0))?.collect())
+                        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' AND (?2 IS NULL OR path > ?2) ORDER BY path LIMIT ?1")
+                        .and_then(|mut s| s.query_map(crate::db::params![room as i64, after], |r| r.get(0))?.collect())
                         .map_err(fail)?;
                     if paths.is_empty() {
                         self.at = At::Records(0, i64::MIN);
                         continue;
                     }
-                    (self.unit, self.at) = (self.unit + paths.len(), At::Files(passed + paths.len()));
+                    (self.unit, self.at) = (self.unit + paths.len(), At::Files(paths.last().cloned()));
                     let mut out = vec![];
                     for path in &paths {
                         let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path == "404.html" || path.rsplit('/').next() == Some(FALLBACK) || path.starts_with("account/");

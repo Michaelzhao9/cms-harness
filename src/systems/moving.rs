@@ -165,12 +165,23 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
         false => Ok(None),
     };
     let placed = closed.and_then(|c| match (c.is_some(), plan.swapped) {
-        (true, false) => flushed(&own).and_then(|()| crate::appdata::relocate(&own, &theirs)).map(|()| c),
-        (true, true) => flushed(&own).and_then(|()| flushed(&theirs)).and_then(|()| exchange(&own, &theirs)).map(|()| c),
-        (false, _) => Ok(c),
+        (true, false) => flushed(&own).and_then(|()| crate::appdata::relocate(&own, &theirs)).map(|()| (c, true)),
+        (true, true) => flushed(&own).and_then(|()| flushed(&theirs)).and_then(|()| exchange(&own, &theirs)).map(|done| (c, done)),
+        (false, _) => Ok((c, true)),
     });
     let closed = match placed {
-        Ok(c) => c,
+        Ok((c, true)) => c,
+        // They cannot change places here (`exchange`): the back end's tables are copied, as where files never can, the
+        // mark saying so.
+        Ok((c, false)) => {
+            drop(c);
+            (plan.swapped, plan.fresh) = (false, Value::Null);
+            if let Err(e) = mark(app, &plan, from, target, &token, made) {
+                unmark(app, &plan.end);
+                return Err(format!("没有挪：挪之前要在总账里记一笔，没有记成（{e}）。两个系统都和之前一样。"));
+            }
+            None
+        }
         Err(e) => {
             unmark(app, &plan.end);
             return Err(format!("没有挪：{e}。两个系统都和之前一样。"));
@@ -188,7 +199,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
         unmade(target, &list);
         let back = match (closed.is_some(), plan.swapped) {
             (true, false) => crate::appdata::relocate(&theirs, &own),
-            (true, true) => flushed(&theirs).and_then(|()| flushed(&own)).and_then(|()| exchange(&theirs, &own)),
+            (true, true) => swapped_back(&theirs, &own),
             (false, _) => Ok(()),
         };
         if let Err(e) = &back {
@@ -295,11 +306,21 @@ fn put_settings(c: &Connection, settings: &Value) -> Result<(), String> {
 }
 
 /// The two closed databases `a` and `b` (`flushed`: their logs empty) change places, in one step of the file system:
-/// either both have, or neither.
-fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
+/// either both have, or neither. `false`, and nothing done, where they cannot here: another program has one of them
+/// open (it would go on with its own index of the file's log, `-shm`, beside the one the harness makes new: two of
+/// one database, which corrupt it once both write), or the file system cannot change two files' places in one step
+/// (`swap_files`).
+fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<bool, String> {
     for p in [a, b] {
         if std::fs::metadata(format!("{}-wal", p.display())).is_ok_and(|m| m.len() > 0) {
             return Err(format!("{} 还有改动没写进文件（还有连接开着它）", p.display()));
+        }
+    }
+    // ponytail: another program may still open one between this look and the rename (milliseconds); a lock the
+    // other program honours would close that, and SQLite offers none across processes but its own.
+    for p in [a, b] {
+        if !alone(p)? {
+            return Ok(false);
         }
     }
     for p in [a, b] {
@@ -310,11 +331,63 @@ fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
     swap_files(a, b).map_err(|e| format!("{} 和 {} 换不了位置：{e}", a.display(), b.display()))
 }
 
+/// Whether no connection but the one this opens has database `file` open: SQLite lets a database in WAL mode leave
+/// it only then (asked without waiting). Left in the mode it was in.
+fn alone(file: &std::path::Path) -> Result<bool, String> {
+    if !file.exists() {
+        return Ok(true);
+    }
+    let c = Connection::open(file).map_err(|e| format!("系统自己的数据打不开：{e}"))?;
+    c.execute_batch("PRAGMA busy_timeout = 0").map_err(db)?;
+    let mode = |set: &str| c.query_row(&format!("PRAGMA journal_mode{set}"), [], |r| r.get::<_, String>(0)).map(|m| m.to_lowercase());
+    if mode("").map_err(db)? != "wal" {
+        return Ok(true);
+    }
+    if mode(" = DELETE").ok().as_deref() != Some("delete") {
+        return Ok(false);
+    }
+    mode(" = WAL").map_err(db)?;
+    Ok(true)
+}
+
+/// The two databases a move made change places (`exchange`) back where they were.
+fn swapped_back(theirs: &std::path::Path, own: &std::path::Path) -> Result<(), String> {
+    flushed(theirs)?;
+    flushed(own)?;
+    match exchange(theirs, own)? {
+        true => Ok(()),
+        false => Err(format!("{} 和 {} 现在换不回去：另一个程序开着其中一个（或这里的文件系统换不了）", theirs.display(), own.display())),
+    }
+}
+
+/// The file system's number of the file at `p` (its inode), which it keeps whatever is written into the file and
+/// wherever a rename puts it: what tells the next start whether a move's two databases changed places (`mark`).
+#[cfg(unix)]
+fn file_id(p: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| m.ino())
+}
+
+/// Elsewhere none: files change places only on macOS and Linux (`swaps`).
+#[cfg(not(unix))]
+fn file_id(_: &std::path::Path) -> Option<u64> {
+    None
+}
+
 /// Files `a` and `b` change places in one step of the file system: `renamex_np` with `RENAME_SWAP` on macOS,
-/// `renameat2` with `RENAME_EXCHANGE` on Linux.
+/// `renameat2` with `RENAME_EXCHANGE` on Linux. `false`, nothing done, where this file system cannot (NFS and older
+/// ZFS answer EINVAL; others ENOTSUP or ENOSYS; two file systems EXDEV).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn swap_files(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
+fn swap_files(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
+    let answer = |e: std::io::Error| match e.raw_os_error().is_some_and(|n| [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS, libc::EXDEV].contains(&n)) {
+        true => Ok(false),
+        false => Err(e),
+    };
+    // The test of a file system that cannot (a debug build): `HC_TEST_SWAP=einval`.
+    if cfg!(debug_assertions) && std::env::var("HC_TEST_SWAP").is_ok_and(|v| v == "einval") {
+        return answer(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
     let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
     let (ca, cb) = (c(a)?, c(b)?);
     // SAFETY: both are C strings that live past the call.
@@ -324,15 +397,15 @@ fn swap_files(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     let done = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, ca.as_ptr(), libc::AT_FDCWD, cb.as_ptr(), 2) } as i32;
     match done {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
+        0 => Ok(true),
+        _ => answer(std::io::Error::last_os_error()),
     }
 }
 
 /// Elsewhere (Windows) never: `swaps` asks for macOS or Linux first, so a move there copies the tables.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn swap_files(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
+fn swap_files(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// What a move takes, or why it cannot be made.
@@ -1007,10 +1080,12 @@ fn witness_key(end: &str) -> String {
 }
 
 fn mark(app: &App, plan: &Plan, from: &System, target: &System, token: &str, made: bool) -> Result<(), String> {
+    // Where their own databases are to change places, which file is at each place before they do (`file_id`).
+    let files = plan.swapped.then(|| [from, target].map(|s| file_id(&crate::appdata::path(&s.home, &s.name))));
     let value = json!({
         "token": token, "from": from.name, "to": target.name, "collections": plan.collections, "views": plan.views,
         "app": plan.app, "relocated": plan.relocated(), "copies": plan.copies(), "made": made,
-        "swapped": plan.swapped, "fresh": plan.fresh,
+        "swapped": plan.swapped, "fresh": plan.fresh, "files": files,
     })
     .to_string();
     app.ledger()
@@ -1134,19 +1209,26 @@ fn settle_one(app: &App, end: &str, start: bool) {
             Some(list) => unmade(&to, &list),
             None => mark["uploads"].as_array().into_iter().flatten().filter_map(Value::as_str).for_each(|f| drop(std::fs::remove_file(f))),
         }
-        // Their own databases changed places: back, unless they are where they were. The source's holds its back
-        // end (`swaps` asks for one), the one made new nothing. Their logs written into them first: another program
-        // may have written to either since the stop. At a start only (the move's own way back is `carry_over`'s);
-        // until they are back, nothing more is done to either.
+        // Their own databases changed places: back, unless they are where they were. Which file is where is known
+        // from the file system's numbers the mark kept (`file_id`), not from what either holds: another program may
+        // have written to either since the stop, at its path, whatever is there now. Their logs written into them
+        // first. At a start only (the move's own way back is `carry_over`'s); until they are back, nothing more is
+        // done to either. Where the source's place holds neither of the two, which is which is not known: both stay
+        // as they are, the mark too, and nothing of either is taken away.
         if plan.swapped {
             let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&to.home, &to.name));
-            let holds = |file: &std::path::Path| {
-                file.exists() && Connection::open(file).ok().and_then(|c| backend::objects(&c, &["_collections".to_string()]).ok()).is_some_and(|o| !o.is_empty())
-            };
-            if !holds(&own) && holds(&theirs) {
-                let back = match start {
-                    true => flushed(&theirs).and_then(|()| flushed(&own)).and_then(|()| exchange(&theirs, &own)),
-                    false => Err("两个系统自己的数据库还换着位置，下次启动换回来".to_string()),
+            let was = |i: usize| mark["files"][i].as_u64();
+            let now = (file_id(&own), file_id(&theirs));
+            if now.0.is_none() || now.0 != was(0) {
+                let back = match (start, now.0.is_some() && now == (was(1), was(0))) {
+                    (true, true) => swapped_back(&theirs, &own),
+                    (false, true) => Err("两个系统自己的数据库还换着位置，下次启动换回来".to_string()),
+                    (_, false) => Err(format!(
+                        "说不准两个系统自己的数据库换没换位置：{} 已经不是挪的时候留在那里的文件（别的程序换过它）。两边都原样留着，什么都没有拿掉：看清系统“{}”自己的数据库是哪个文件，放回 {}，再重启",
+                        own.display(),
+                        from.name,
+                        own.display()
+                    )),
                 };
                 if let Err(e) = back {
                     failed(&from.name, e);

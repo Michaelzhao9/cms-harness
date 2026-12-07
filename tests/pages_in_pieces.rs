@@ -249,6 +249,40 @@ async fn the_pages_are_listed_a_piece_of_records_at_a_time() {
     assert!(held.iter().all(|(_, most)| *most < MOST), "{held:?} (bytes held at once)");
 }
 
+/// A page published or taken down while the pages are listed a piece at a time (a static export reads each piece on
+/// its own): every other page is listed once, none skipped or repeated, as the pieces go on from the last page's
+/// path, not from how many came before.
+#[tokio::test]
+async fn a_page_published_or_taken_down_between_two_pieces_moves_no_other_page() {
+    for added in [true, false] {
+        let app = app();
+        let site = app.site();
+        let conn = site.conn();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO site_files(path, published) SELECT printf('p%05d.html', i), '<p>x</p>' FROM n;",
+        )
+        .unwrap();
+        let mut pages = cms_harness::site::Pages::new(&conn, false).unwrap();
+        let (mut listed, mut pieces) = (vec![], 0);
+        while let Some(groups) = pages.next(&conn).unwrap() {
+            listed.extend(groups.into_iter().flatten().map(|(_, path, _)| path).filter(|p| p.starts_with("/p")));
+            pieces += 1;
+            // After the welcome and the first piece of files: one sorted before all of them comes, or the first goes.
+            if pieces == 2 {
+                conn.execute_batch(match added {
+                    true => "INSERT INTO site_files(path, published) VALUES ('a.html', '<p>a</p>')",
+                    false => "UPDATE site_files SET published = NULL WHERE path = 'p00001.html'",
+                })
+                .unwrap();
+            }
+        }
+        let want: Vec<String> = (1..=5000).map(|i| format!("/p{i:05}")).collect();
+        assert!(pieces > 2, "{pieces} pieces");
+        assert!(listed == want, "added {added}: {} listed, {} of them once", listed.len(), listed.iter().collect::<std::collections::BTreeSet<_>>().len());
+    }
+}
+
 /// Records put in without a slug are given one at a start a piece at a time: 3,000 of 16 KB each (about 48 MB of
 /// text) in far less. (Bounded since 3f50bde and 4749256; this measures it.)
 #[tokio::test]

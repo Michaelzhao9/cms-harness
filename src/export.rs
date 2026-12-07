@@ -674,7 +674,12 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         false => None,
     };
     let defs = match &own_db {
-        Some(c) => own_defs(c)?,
+        // Its `_collections` keeps a deleted collection's line too (docs/own-content.md): which are live is data.db's
+        // to say, the copy's, taken with that database.
+        Some(c) => {
+            let live: Vec<String> = crate::changes::live_defs(&live.conn())?.into_iter().map(|(name, _)| name).collect();
+            own_defs(c)?.into_iter().filter(|(name, _)| live.contains(name)).collect()
+        }
         None => crate::changes::live_defs(&conn)?,
     };
     // SQLite keeps every name that begins with `sqlite_` for itself: such a collection has no table there.

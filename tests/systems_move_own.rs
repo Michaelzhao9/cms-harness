@@ -1111,16 +1111,23 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
             c.execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO stock(item, n) VALUES (202, 7);").unwrap();
             c
         });
-        let app = open(&dir);
+        let mut app = open(&dir);
         assert!(app.system("lab").is_some(), "{at} {made:?}");
         systems::starting(&app);
-        assert!(marks(&app).is_empty(), "{at}");
         if let Some(other) = other {
+            // Not changed back while that program holds the file open: it would keep its own index of the file's log
+            // beside the harness's. Both stay as they are, the mark too, until a start after it lets go.
+            assert_eq!(marks(&app).len(), 1, "{at} {made:?}");
+            assert_eq!(inode(&dir, "lab"), file, "{at} {made:?}");
+            drop((other, app));
+            app = open(&dir);
+            systems::starting(&app);
             let shop = app_db(&dir, "shop");
             assert_eq!(count(&shop, "SELECT count(*) FROM stock WHERE item = 202"), 1, "{at} {made:?}: the other program's write is kept");
             shop.execute("DELETE FROM stock WHERE item = 202", []).unwrap();
-            drop((shop, other));
+            drop(shop);
         }
+        assert!(marks(&app).is_empty(), "{at}");
         if !done {
             assert!(app.system("lab").is_none(), "{at}");
             assert!(!dir.join("systems/lab").exists(), "{at}");
@@ -1145,6 +1152,128 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
             ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
             both_write(&app, &dir, "shop", "notes");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A move into a system made for it, stopped with the two own databases changed places; then another program makes a
+/// table at the source's path (the new system's file now), or puts a file of its own there. Whether the files changed
+/// places is known from the move's mark, not guessed from what they hold: the source's database goes back whole to its
+/// place and the new system is taken out; where the file at the source's path is neither of the two the move left,
+/// both stay as they are, the mark too, and nothing of the source's database is taken away.
+#[tokio::test]
+async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program_puts_at_the_source_s_path() {
+    for made in BOTH {
+        for replaced in [false, true] {
+            let dir = dir();
+            {
+                let app = open(&dir);
+                cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+                shop(&app, Some(made));
+            }
+            let before = state(&open(&dir), &dir);
+            let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
+            stopped_moving(&dir, "end_target", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+            assert_eq!(inode(&dir, "lab"), file, "{made:?} {replaced}: stopped with the files changed places");
+            let at = dir.join("systems/shop/app.db");
+            if replaced {
+                let new = dir.join("systems/shop/other.db");
+                Connection::open(&new).unwrap().execute_batch("CREATE TABLE theirs(x)").unwrap();
+                for side in ["-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{}{side}", at.display()));
+                }
+                std::fs::rename(&new, &at).unwrap();
+            } else {
+                app_db(&dir, "shop").execute_batch("CREATE TABLE IF NOT EXISTS theirs(x)").unwrap();
+            }
+            let app = open(&dir);
+            systems::starting(&app);
+            if replaced {
+                assert_eq!(marks(&app).len(), 1, "{made:?}: the mark stays");
+                assert!(app.system("lab").is_some(), "{made:?}");
+                assert_eq!(inode(&dir, "lab"), file, "{made:?}");
+                assert_eq!(back_end(&dir, "lab"), theirs, "{made:?}: the source's database whole where the move left it");
+                assert_eq!(count(&app_db(&dir, "lab"), "SELECT count(*) FROM items"), 1, "{made:?}");
+            } else {
+                assert!(marks(&app).is_empty(), "{made:?}");
+                assert!(app.system("lab").is_none() && !dir.join("systems/lab").exists(), "{made:?}");
+                assert_eq!(inode(&dir, "shop"), file, "{made:?}: its own database back in its place");
+                assert_eq!(back_end(&dir, "shop"), theirs, "{made:?}");
+                assert_eq!(state(&app, &dir), before, "{made:?}");
+                assert!(get_text(&app, "/x/").await.contains("鼓"), "{made:?}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Another program holds the source's own database open (idle, having read it): the two files do not change places,
+/// as that program would keep its own index of the file's log beside the harness's; the back end's tables are copied
+/// into the system made for it instead, and that program's connection reads a whole file after.
+#[tokio::test]
+async fn a_back_end_another_program_holds_open_is_copied_into_a_system_made_for_it() {
+    for made in BOTH {
+        let dir = dir();
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app, Some(made));
+        let other = app_db(&dir, "shop");
+        assert!(count(&other, "SELECT count(*) FROM sqlite_master") > 0);
+        let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
+        let out = ok(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+        assert_eq!(out["app_data"], true, "{out}");
+        assert_eq!(inode(&dir, "shop"), file, "{made:?}: copied, the file where it was");
+        assert_eq!(back_end(&dir, "lab"), theirs, "{made:?}");
+        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{made:?}");
+        assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{made:?}");
+        assert!(marks(&app).is_empty(), "{made:?}");
+        assert!(get_text(&app, "/x/").await.contains("鼓"), "{made:?}");
+        assert_eq!(count(&other, "SELECT count(*) FROM sqlite_master WHERE name IN ('items', 'stock')"), 0, "{made:?}");
+        assert_eq!(strings(&other, "PRAGMA integrity_check"), ["ok"], "{made:?}");
+        drop(other);
+        both_write(&app, &dir, "lab", "items");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The child of a test whose move runs in a process of its own, with what the test set: the move `HC_TEST_MOVE_ARGS`.
+#[test]
+#[ignore]
+fn child_moves() {
+    let Ok(dir) = std::env::var("HC_TEST_MOVE_DIR") else { return };
+    let app = open(Path::new(&dir));
+    let args: Value = serde_json::from_str(&std::env::var("HC_TEST_MOVE_ARGS").unwrap()).unwrap();
+    println!("moved: {}", ok(&app, &builder(), "move_end", args));
+}
+
+/// Where the two files cannot change places in one step of the file system (it answers EINVAL, as NFS and older ZFS
+/// do: `HC_TEST_SWAP`, a debug build), the back end's tables are copied into the system made for it, as the documents
+/// say, not refused.
+#[tokio::test]
+async fn a_back_end_goes_into_a_system_made_for_it_where_files_cannot_change_places() {
+    for made in BOTH {
+        let dir = dir();
+        {
+            let app = open(&dir);
+            cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+            shop(&app, Some(made));
+        }
+        let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_moves", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HC_TEST_MOVE_DIR", &dir)
+            .env("HC_TEST_SWAP", "einval")
+            .env("HC_TEST_MOVE_ARGS", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}).to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{made:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let app = open(&dir);
+        assert_eq!(inode(&dir, "shop"), file, "{made:?}: copied, the file where it was");
+        assert_eq!(back_end(&dir, "lab"), theirs, "{made:?}");
+        assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{made:?}");
+        assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{made:?}");
+        assert!(marks(&app).is_empty(), "{made:?}");
+        assert!(get_text(&app, "/x/").await.contains("鼓"), "{made:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
