@@ -1261,9 +1261,9 @@ static PRELUDE_MADE: std::sync::LazyLock<Prepared> = std::sync::LazyLock::new(||
 /// the script asks meanwhile. The engine (QuickJS's runtime, with its limits) is this thread's own, kept from the
 /// run before (`Engine`); the box is a context in it with globals and modules of the run's own: the engine's one
 /// context with all its memory put back as it was before any run, or a context made new and never used again once
-/// the run ends. The engine is kept for the next run only when this one ended well and left nothing behind: no
-/// job still waiting (a promise it did not wait for would go on in the next run), and its memory back near where
-/// it began (`Engine::tidy`).
+/// the run ends. An engine whose memory is put back is kept whatever the run did. One with a context made new for
+/// each run is kept only when this run ended well and left nothing behind: no job still waiting (a promise it
+/// did not wait for would go on in the next run), and its memory back near where it began (`Engine::tidy`).
 fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str, clock: &Clock, memory: usize, host: &mut Host<'_>) -> Result<String, String> {
     let kept = ENGINE.with(|e| e.borrow_mut().take()).and_then(|mut kept| kept.tidy().then_some(kept));
     let mut engine = match kept {
@@ -1316,7 +1316,10 @@ fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str
     };
     drop(hosting);
     rt.set_interrupt_handler(None);
-    if out.is_ok() && !rt.is_job_pending() {
+    // Memory put back holds nothing of the run, however it ended: a job left waiting, what it took and did not give
+    // back, a script stopped half way are all in bytes that are written over. (A panic in the host does not come
+    // by here: the engine goes with it.)
+    if engine.kept.is_some() || (out.is_ok() && !rt.is_job_pending()) {
         engine.spent = Some(ctx);
         ENGINE.with(|e| *e.borrow_mut() = Some(engine));
     }

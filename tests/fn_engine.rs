@@ -95,12 +95,18 @@ export default () => {
 
     // Nothing of a callback for later reaches the run after.
     then_fresh(&app, "/_fn/final");
-    // An engine left with a job waiting, or with a run it did not finish, is not kept.
+    // An engine with a context made new for each run is not kept once a job is left waiting in it, or a run it did
+    // not finish. One whose memory is put back is kept: nothing of such a run is in what the next one finds.
     // (Which limit `grow` meets first, time or memory, is the machine's to say.)
     for (path, fails) in [("/_fn/behind", false), ("/_fn/spin", true), ("/_fn/grow", true), ("/_fn/throws", true)] {
+        let before = engine_runs();
         let r = then_fresh(&app, path);
         assert_eq!(r["error"].is_string(), fails, "{path}: {r}");
-        assert_eq!(engine_runs(), 1, "{path}: the engine it ran in was let go, and the next run made a new one");
+        if plain {
+            assert_eq!(engine_runs(), 1, "{path}: the engine it ran in was let go, and the next run made a new one");
+        } else {
+            assert_eq!(engine_runs(), before + 2, "{path}: the engine it ran in ran the next one too");
+        }
     }
 
     // A run has all its room whatever the one before it held: the engine gives back what each run let go of.
