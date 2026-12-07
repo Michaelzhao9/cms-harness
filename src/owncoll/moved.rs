@@ -718,7 +718,9 @@ impl There {
                             Err(r) => {
                                 eprintln!("{} 这一批运行的改动这里存下了，系统自己的数据库没有存下（{}），再写过去也没有成功（{r}）：下次看那边时再写过去。", crate::appdata::utc_now(), e.trim_end_matches('。'));
                                 // What the batch set aside there was undone there: no more is set aside than the
-                                // numbers committed there when it began, past which its records here all are.
+                                // numbers committed there when it began, past which its records here all are. SQLite
+                                // alone comes here: on a server `reserved` is 0, and data.db's top (which never goes
+                                // down) is past 0 once any record was, so a batch there commits in turn.
                                 if let Err(e) = set(data, RESERVED, &reserved.to_string()) {
                                     eprintln!("{} 这一批运行留下的编号记录没能改回（{e}）。", crate::appdata::utc_now());
                                 }
@@ -1534,9 +1536,12 @@ pub(crate) fn own_committed(home: &std::path::Path, name: &str) {
 /// no other program's row takes. Past them (a run that makes more records than are left), another program's row may
 /// already have one, or take one before the run commits, so:
 /// - this process holds the write lock there (a batch's transaction there, a run's own: `Driver::held_here`): no
-///   other program writes there until that transaction commits, these records with it: a batch's writes them there,
-///   a run's own takes them before it commits (`take_in`, which sets more aside past them). They are numbered past
-///   every number committed there, and data.db's next with them; nothing is waited for.
+///   other program writes there until that transaction commits: a batch's writes these records there; a run's own
+///   takes them in before it commits when it wrote there (`take_in`, which sets more aside past them), and else sets
+///   their numbers aside (`handed`, in `Own::finish`), the records going there after its commit (`push`). They are
+///   numbered past every number committed there, and data.db's next with them; nothing is waited for. A holder that
+///   is another run's transaction, one that then ends without a commit, sets nothing aside: another program's row
+///   there may take one of the numbers before they go there, and they are refused then (`push`), not written over.
 /// - else, as `new_id` does, under the write lock there, waited for `WAIT` at most (another program writing), then
 ///   refused: data.db's next raised past every number there, and the tables' next numbers to `RESERVE` past the last
 ///   of them.
@@ -1572,12 +1577,41 @@ fn past_set_aside(data: &Connection, home: &std::path::Path, name: &str, n: usiz
     })();
     match (done, here) {
         (Ok(ids), false) => app.commit().map(|()| Some(ids)).map_err(said),
-        (Ok(ids), true) => Ok(Some(ids)),
+        (Ok(ids), true) => {
+            let last = ids.last().copied().unwrap_or(0);
+            let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+            let at = handed.entry(system_key(home, name)).or_default();
+            *at = (*at).max(last);
+            Ok(Some(ids))
+        }
         (Err(e), _) => {
             app.rollback();
             Err(e)
         }
     }
+}
+
+/// Up to which number data.db numbered records past those set aside while this process held the write lock there
+/// (`past_set_aside`), by system (its home and name): for the run whose transaction there holds it to set them aside
+/// before it commits (`handed`).
+static HANDED: std::sync::Mutex<BTreeMap<PathBuf, i64>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// What `past_set_aside` numbered on system `name` at `home` while this process held the write lock there, taken: for
+/// a run whose transaction there holds that lock to set aside before it commits (`level`). Its records go there after
+/// its commit (`push`), unless its own write took them in first (`take_in`), and another program's row there must not
+/// take one of their numbers meanwhile.
+pub(crate) fn handed(home: &std::path::Path, name: &str) -> Option<i64> {
+    let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    match handed.is_empty() {
+        true => None,
+        false => handed.remove(&system_key(home, name)),
+    }
+}
+
+/// A system, as one path whichever way its data folder `home` was named (data.db's own path is the real one, a link
+/// resolved).
+fn system_key(home: &std::path::Path, name: &str) -> PathBuf {
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()).join(name)
 }
 
 /// Before a function run's `sql` statement writes there, at the harness's writer (`data`, its transaction; `app`,

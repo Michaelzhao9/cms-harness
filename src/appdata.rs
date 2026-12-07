@@ -1727,6 +1727,8 @@ pub struct Own<'a> {
     lock_first: bool,
     /// Its commit's own name, in the database and in the harness's data (`Driver::ticket`, `settle`).
     id: String,
+    /// Its transaction there began with the write lock taken (`Begin::Write`).
+    locked: bool,
 }
 
 static FAIL_LOG_READ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1758,7 +1760,7 @@ impl<'a> Own<'a> {
     /// again if what it read is changed under it.
     pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, lock_first: bool) -> Own<'a> {
         let id = commit_name(sys.harness.get().map_or("", String::as_str));
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id }
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id, locked: false }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1789,7 +1791,7 @@ impl<'a> Own<'a> {
             Some(false) => {
                 let (pool, app) = self.lent.take().expect("lent");
                 pool.give(app);
-                (self.top, self.given) = (None, None);
+                (self.top, self.given, self.locked) = (None, None, false);
                 false
             }
             Some(true) => {
@@ -1901,6 +1903,7 @@ impl<'a> Own<'a> {
                 pool.give(app);
                 return Err(e);
             }
+            self.locked = how == Begin::Write;
             self.lent = Some((pool, app));
         }
         Ok(&mut *self.lent.as_mut().expect("just taken").1)
@@ -1998,9 +2001,12 @@ impl<'a> Own<'a> {
         let Some((pool, mut app)) = self.lent.take() else { return (Ok(false), None) };
         // Not waited for past `SETTLE`.
         app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
+        // Holding the write lock there, it is the one to set aside the numbers data.db gave meanwhile past those set
+        // aside (`owncoll::moved::handed`): their records go there after its commit.
+        let handed = (self.locked || self.wrote).then(|| crate::owncoll::moved::handed(&self.sys.home, &self.sys.name)).flatten();
         let done = if !keep {
             Ok(false)
-        } else if let Err(e) = self.given.map_or(Ok(()), |mark| crate::owncoll::moved::level(&mut *app, mark)) {
+        } else if let Err(e) = self.given.max(handed).map_or(Ok(()), |mark| crate::owncoll::moved::level(&mut *app, mark)) {
             // The record numbers its statements were handed set aside again, pass or no pass: else another
             // program's next row there takes the number data.db gives next.
             Err(NotKept::Refused(e))
