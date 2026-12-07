@@ -350,8 +350,8 @@ src/pages.rs | inject.push_str(&format!("<script type=\"importmap\">{map}</scrip
 src/export.rs | let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), &sys.site_files(), rel)? } else { None }; | README/import_map: as-is files go out as stored, not drawn
 src/pages.rs | return Ok(self.page(&own, json!({}), StatusCode::OK)); | README/as_is: 200.html answers with status 200
 src/pages.rs | if !names_file { | README/as_is: the 200.html fallback is only for addresses whose last segment has no .
-src/export.rs | write(&root.join("404.html"), page.as_bytes())?; | README: 404.html exists only when written (system site)
-src/export.rs | false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?.map(|got| got.bytes(&fallback)).transpose()?, | as_is about: a front end that routes itself without 200.html gets its home page as one
+src/export.rs | put(&root.join("404.html"), &page)?; | README: 404.html exists only when written (system site)
+src/export.rs | false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?, | as_is about: a front end that routes itself without 200.html gets its home page as one
 src/schema.rs | (Relation, Some(t)) if valid_name(t) => {} | README/people id: no field type points at people (only _owner)
 src/members.rs | pub const MEMBERS: &str = "_members"; | README views: collection _members is the people
 src/appdata.rs | v["max_body_mb"].as_f64() | README server.json: max_body_mb in MB
@@ -411,7 +411,7 @@ src/api.rs | data["id"] = json!(row.id); | 3 搜索结果的 data 只有字段�
 src/api.rs | out["id"] = json!(r.id); | 3 / 5 展开的关联记录只有字段和 id
 src/changes.rs | owner = coalesce(draft_owner, owner), draft_owner = NULL, {clear}, updated_at = datetime('now') WHERE id IN ({ids})" | 3 管理员也能改主人
 src/export.rs | doc["_slug"] = json!(r.get::<_, Option<String>>(3)?); | 3 导出文件里的 _slug
-src/export.rs | doc["_old_slugs"] = json!(old.get(&id).cloned().unwrap_or_default()); | 3 导出文件里的 _old_slugs
+src/export.rs | doc["_old_slugs"] = json!(slugs); | 3 导出文件里的 _old_slugs
 src/export.rs | doc["_submitted_at"] = json!( | 3 导出文件里的 _submitted_at
 src/access.rs | let at = if submitted { "datetime('now')" } else { "NULL" }; | 3 _submitted_at 只有从网站提交的才有
 src/langs.rs | pub const KEY: &str = "_i18n"; | 3 译文的键 _i18n
@@ -591,7 +591,7 @@ src/api.rs | h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("att
 src/media.rs | pub const DOWNLOAD: &str = "application/octet-stream"; | 13 以下载方式发送的类型
 src/api.rs | h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")); | 13 Cache-Control: private, no-store
 src/api.rs | return error_response(StatusCode::NOT_FOUND, "文件不存在：请检查 /uploads/ 后面的文件名。".into()); | 13 其他人回答 404，和文件不存在一样
-src/export.rs | write(&data.join("collections").join(format!("{name}.json")), | 3 导出的 data/collections/<集合>.json
+src/export.rs | Listed::begin(&data.join("collections").join(format!("{name}.json")), | 3 导出的 data/collections/<集合>.json
 src/schema.rs | Some(Err(_)) => drop(t.remove(&f.name)), | 9.2 _i18n 里不合格的译文去掉
 src/web/canvas.rs | let path = match crate::routes::follow_title(&conn, def, id, was, &now).map_err(internal)? { | 12.4 只有在预览上直接改标题时网址名跟着变
 src/routes.rs | if slug != old && !slug.strip_prefix(old.as_str()).is_some_and(numbered) { | 12.4 网址名还是从原来的标题来的（或加 -数字）

@@ -1303,10 +1303,15 @@ const TYPES = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8'
   avif: 'image/avif', ico: 'image/x-icon', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf', mp4: 'video/mp4', webm: 'video/webm',
   mov: 'video/quicktime', pdf: 'application/pdf', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', eot: 'application/vnd.ms-fontobject',
   wasm: 'application/wasm', csv: 'text/csv; charset=utf-8', zip: 'application/zip', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff' };
+// `file` sent as it is read, a piece at a time, with its length: never whole in memory, whatever its size. A read
+// that fails half-way ends the connection, so the answer is not taken for the whole file.
+function sendFile(res, file, status, headers) {
+  res.writeHead(status, { ...headers, 'content-length': fs.statSync(file).size });
+  fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+}
 // A file of the site as the harness sends one: to be checked again before it is used (`no-cache`).
 function serveFile(res, file, status = 200) {
-  res.writeHead(status, { 'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-cache' });
-  res.end(fs.readFileSync(file));
+  sendFile(res, file, status, { 'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-cache' });
 }
 // `site/` (or a wrapped 端's folder, at the root of its own port) as the harness serves the site (`pages::candidates`),
 // by the address as it came, not decoded (no file of a site has a `%` in its name): `/` and `/a/` are `index.html`
@@ -1348,8 +1353,7 @@ function upload(res, name) {
   if (!kind || !isFile(file)) return send(res, 404, { error: '文件不存在：请检查 /uploads/ 后面的文件名。' });
   const headers = { 'content-type': kind, 'cache-control': 'public, max-age=31536000, immutable', 'x-content-type-options': 'nosniff' };
   if (kind === 'application/pdf' || kind === 'application/octet-stream') headers['content-disposition'] = 'attachment';
-  res.writeHead(200, headers);
-  res.end(fs.readFileSync(file));
+  sendFile(res, file, 200, headers);
 }
 
 const PORTS = new Map();

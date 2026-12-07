@@ -4,6 +4,136 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 
+/// The bytes a thread has allocated and not freed while it counts (`counting`), and the most there were at once.
+/// Each thread its own: another test, or a thread the harness runs in the background, is not counted. SQLite's own
+/// memory is not either: it asks the system, not Rust.
+struct Counting;
+
+thread_local! {
+    static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static TOP: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn counted(bytes: isize) {
+    if ON.try_with(std::cell::Cell::get).unwrap_or(false) {
+        let now = NOW.with(|n| {
+            n.set(n.get() + bytes);
+            n.get()
+        });
+        TOP.with(|t| t.set(t.get().max(now)));
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            counted(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            counted(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, layout) };
+        counted(-(layout.size() as isize));
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, layout, size) };
+        if !q.is_null() {
+            counted(size as isize - layout.size() as isize);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// The most bytes `f` held at once on this thread (a test's own runtime runs it there), past what it held when it
+/// began.
+async fn counting<T>(f: impl std::future::Future<Output = T>) -> (T, isize) {
+    NOW.with(|n| n.set(0));
+    TOP.with(|t| t.set(0));
+    ON.with(|o| o.set(true));
+    let out = f.await;
+    ON.with(|o| o.set(false));
+    (out, TOP.with(std::cell::Cell::get))
+}
+
+/// A take-out holds a record at a time, never a collection's records at once nor every collection's: two collections
+/// of 1,200 records of 16 KB each (about 38 MB of text), each record with an old address, go out in far less, from
+/// data.db and from a system's own database alike. Each record is in its file and in the database beside it, with
+/// its own old address: a third collection of 5,000 small ones too, more than a piece of them (4,096).
+#[tokio::test]
+async fn a_take_out_holds_a_record_at_a_time_never_a_collection() {
+    for own in [false, true] {
+        a_take_out_holds_a_record_at_a_time_never_a_collection_made(own).await;
+    }
+}
+
+async fn a_take_out_holds_a_record_at_a_time_never_a_collection_made(own: bool) {
+    const MOST: isize = 16 << 20;
+    const EACH: i64 = 1200;
+    const TAGS: i64 = 5000;
+    let (env, app) = on_disk();
+    as_before(&app, "site");
+    let b = builder();
+    for name in ["notes", "logs", "tags"] {
+        ok(&app, &b, "create_collection", json!({ "name": name, "title": name, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
+    }
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    for (name, each, size) in [("notes", EACH, 16000), ("logs", EACH, 16000), ("tags", TAGS, 1)] {
+        sys.conn()
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {each})
+                 INSERT INTO records(collection, published, slug) SELECT '{name}', json_object('title', printf('%.{size}c', 'x') || i), '{name}-' || i FROM n;
+                 INSERT INTO url_history(collection, slug, record_id) SELECT collection, 'old-' || slug, id FROM records WHERE collection = '{name}';"
+            ))
+            .unwrap();
+    }
+    if own {
+        cms_harness::owncoll::moved::move_in(&sys).unwrap();
+    }
+    assert_eq!(cms_harness::owncoll::moved::is_moved(&sys.read()).unwrap(), own);
+    let dir = out("many-records");
+    let (taken, most) = counting(cms_harness::export::take_out(&app, &sys, &dir)).await;
+    taken.unwrap();
+    eprintln!("own {own}: the take-out held {} KB at once", most >> 10);
+    let file = if own { "data/app.db" } else { "data/collections.db" };
+    let db = cms_harness::db::Connection::open(dir.join(file)).unwrap();
+    for name in ["notes", "logs"] {
+        let listed: Value = serde_json::from_str(&read(&dir, &format!("data/collections/{name}.json"))).unwrap();
+        let records = listed["records"].as_array().unwrap();
+        assert_eq!(records.len() as i64, EACH, "{name}");
+        assert_eq!(records[0]["_old_slugs"], json!([format!("old-{name}-1")]), "{name}");
+        assert_eq!(records[0]["title"].as_str().map(str::len), Some(16001));
+        let rows: i64 = db.query_row(&format!("SELECT count(*) FROM {name}"), [], |r| r.get(0)).unwrap();
+        let old: i64 = db.query_row("SELECT count(*) FROM _old_slugs WHERE collection = ?1", [name], |r| r.get(0)).unwrap();
+        assert_eq!((rows, old), (EACH, EACH), "{name}");
+    }
+    // Past a piece: each record once, each with its own old address, in the file and in the database.
+    let listed: Value = serde_json::from_str(&read(&dir, "data/collections/tags.json")).unwrap();
+    let records = listed["records"].as_array().unwrap();
+    let ids: std::collections::BTreeSet<i64> = records.iter().filter_map(|r| r["id"].as_i64()).collect();
+    assert_eq!((records.len() as i64, ids.len() as i64), (TAGS, TAGS));
+    assert!(records.iter().all(|r| r["_old_slugs"] == json!([format!("old-{}", r["_slug"].as_str().unwrap())])));
+    let one = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(one("SELECT count(DISTINCT id) FROM tags"), TAGS);
+    assert_eq!(one("SELECT count(*) FROM _old_slugs o JOIN tags t ON t.id = o.id WHERE o.collection = 'tags' AND o.slug = 'old-' || t._slug"), TAGS);
+    assert!(!dir.join(".rows.db").exists(), "the file of rows is gone");
+    assert!(most < MOST, "the take-out held {} MB at once", most >> 20);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(env);
+}
+
 #[tokio::test]
 async fn a_system_on_the_new_path_carries_its_front_end_its_data_and_its_interface_and_nothing_else() {
     let app = app();
@@ -772,6 +902,53 @@ impl Drop for Standalone {
         }
         let _ = std::fs::remove_file(&self.err);
     }
+}
+
+/// The standalone back end sends a file of the site and an upload as it reads them, whatever their size: one past
+/// what Node reads into memory in one go (2 GiB, `fs.readFileSync`'s limit) is answered, its length said before a
+/// byte of it is sent. Sparse files: nothing of them is on the disk.
+#[tokio::test]
+async fn the_standalone_back_end_sends_a_file_of_any_size_as_it_reads_it() {
+    if !has_node("the_standalone_back_end_sends_a_file_of_any_size_as_it_reads_it") {
+        return;
+    }
+    const BIG: u64 = (2 << 30) + 1;
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("big-files");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let upload = format!("{}{:032x}.png", app.site().upload_url(), 1);
+    for rel in ["film.mp4", upload.trim_start_matches('/')] {
+        let at = dir.join("site").join(rel);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::File::create(at).unwrap().set_len(BIG).unwrap();
+    }
+    let server = Standalone::start(&dir);
+    for path in ["/film.mp4", upload.as_str()] {
+        assert_eq!(head_of(server.port, path), (200, Some(BIG)), "{path}: {}", server.said());
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The status and the length an answer says, read up to the end of its headers alone: then the connection is closed.
+fn head_of(port: u16, path: &str) -> (u16, Option<u64>) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+    write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+    let (mut got, mut piece) = (vec![], [0u8; 4096]);
+    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+        match s.read(&mut piece) {
+            Ok(n) if n > 0 => got.extend_from_slice(&piece[..n]),
+            _ => break,
+        }
+    }
+    let head = String::from_utf8_lossy(&got).to_ascii_lowercase();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok());
+    (status, length)
 }
 
 /// Whether `node` 22.13 or later is on this machine (`node:sqlite` without a flag); says which, past the capture.

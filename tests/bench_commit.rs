@@ -829,3 +829,77 @@ fn child_moves_x() {
     let out = ok(&app, &builder(), "move_end", json!({ "name": "x", "to": "lab", "new_title": "Lab", "confirm": "x", "note": "bench" }));
     println!("moved in {:.2} s; app_data {}", started.elapsed().as_secs_f64(), out["app_data"]);
 }
+
+/// A take-out of a system whose collection holds `HC_BENCH_TAKE_OUT_RECORDS` live records of about 1 KB each
+/// (1,000,000 by default, comma-separated), its content in data.db as an older version made it (`as_before`), in a
+/// process of its own (`child_takes_out`) under `/usr/bin/time -l` (macOS): how long it takes and its peak memory
+/// against the records' size, each with an old address. No page lists them, and the collection has no record pages
+/// (a public collection with record pages has every record read whole for the sitemap, `routes::public_pages`). Run
+/// alone:
+/// `cargo test --release --test bench_commit a_take_out_of_many_records_peak -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn a_take_out_of_many_records_peak_memory() {
+    let sizes: Vec<usize> = std::env::var("HC_BENCH_TAKE_OUT_RECORDS").ok().map_or_else(|| vec![1_000_000], |s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect());
+    println!();
+    println!("{} {}: a take-out of a collection of records of about 1 KB each", std::env::consts::OS, std::env::consts::ARCH);
+    for records in sizes {
+        let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = Folder(base.join(format!("hc-bench-take-out-{}-{nanos}", std::process::id())));
+        let dir = &folder.0;
+        std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+        {
+            let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
+            let site = cms_harness::store::open(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+            let app = cms_harness::App::new(ledger, site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+            cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+            let who = builder();
+            ok(&app, &who, "create_system", json!({ "name": "shop", "title": "Shop", "note": "bench" }));
+            as_before(&app, "shop");
+            app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+            ok(&app, &who, "set_end", json!({ "system": "shop", "name": "x", "title": "x", "note": "bench" }));
+            ok(&app, &who, "create_collection", json!({ "system": "shop", "name": "items", "title": "Items", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
+            ok(&app, &who, "write_site_file", json!({ "system": "shop", "path": "x/index.html", "content": "<h1>Shop</h1>", "note": "bench" }));
+            ok(&app, &who, "publish", json!({ "system": "shop", "note": "bench" }));
+            let fill = format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {records}) INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', printf('%.1000c', 'x') || i), 'r' || i FROM n;
+                 INSERT INTO url_history(collection, slug, record_id) SELECT collection, 'old-' || slug, id FROM records WHERE collection = 'items';"
+            );
+            app.system("shop").unwrap().conn().execute_batch(&fill).unwrap();
+        }
+        let size = std::fs::metadata(dir.join("systems/shop/data.db")).unwrap().len();
+        let out = std::process::Command::new("/usr/bin/time")
+            .arg("-l")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "child_takes_out", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HC_BENCH_TAKE_OUT_DIR", dir)
+            .output()
+            .unwrap();
+        let (said, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("taken out in"), "{said}{err}");
+        let taken = dir.join("taken");
+        let db = Connection::open(taken.join("data/collections.db")).unwrap();
+        let there: i64 = db.query_row("SELECT count(*) FROM items", [], |r| r.get(0)).unwrap();
+        let old: i64 = db.query_row("SELECT count(*) FROM _old_slugs o JOIN items t ON t.id = o.id WHERE o.slug = 'old-' || t._slug", [], |r| r.get(0)).unwrap();
+        assert_eq!((there, old), (records as i64, records as i64));
+        let listed = std::fs::metadata(taken.join("data/collections/items.json")).unwrap().len();
+        let took = said.lines().find_map(|l| l.split("taken out in ").nth(1)).unwrap_or("?").to_string();
+        let peak: Vec<&str> = err.lines().map(str::trim).filter(|l| l.ends_with("maximum resident set size") || l.ends_with("peak memory footprint")).collect();
+        println!("  {records} records, data.db {} MB, items.json {} MB: taken out in {took}; {}", size / 1_000_000, listed / 1_000_000, peak.join("; "));
+    }
+}
+
+/// The child of `a_take_out_of_many_records_peak_memory`: system `shop` taken out into `taken`, and how long it took.
+#[tokio::test]
+#[ignore]
+async fn child_takes_out() {
+    let Ok(dir) = std::env::var("HC_BENCH_TAKE_OUT_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+    cms_harness::systems::open_all(&app).unwrap();
+    let started = Instant::now();
+    cms_harness::export::take_out(&app, &app.system("shop").unwrap(), &dir.join("taken")).await.unwrap();
+    println!("taken out in {:.2} s", started.elapsed().as_secs_f64());
+}
