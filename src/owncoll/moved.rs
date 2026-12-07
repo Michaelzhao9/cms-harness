@@ -697,10 +697,12 @@ impl There {
     fn undo_run(&mut self) {
         self.run.clear();
         self.known.next = 0;
+        // Whatever the run did here is undone with it, the first look's `resolve` too (`Known::ready`): the next
+        // run's pass is a whole one, which resolves again (`exchange`).
+        self.known.clean = false;
         if self.pending.take().is_some() || !std::mem::take(&mut self.savepoint) {
             return;
         }
-        self.known.clean = false;
         let Some(app) = self.app.as_mut() else { return };
         let undone = app.batch("ROLLBACK TO SAVEPOINT hc_run; RELEASE SAVEPOINT hc_run").map_err(said);
         if self.broken.is_none() && (undone.is_err() || !app.in_transaction()) {
