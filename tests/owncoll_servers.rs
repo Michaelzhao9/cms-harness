@@ -2403,6 +2403,57 @@ fn bench_a_function_run_of_many_statements_on_a_server() {
     }
 }
 
+/// After review: a publish with migrations, whose records commit there with them (`appdata::Staged::keep`), and whose
+/// commit there got no answer, is asked after as one without migrations is (`moved::commit_asked`): found kept, it is
+/// live; not found out, it is said not known, the catch-up copies in its records, and publishing again goes live
+/// without doing the migration again. Before, such a commit was not asked after: a lost answer was not known even
+/// when asking would have found it kept, and a debug switch's lost answer was never seen there. Postgres only: MySQL
+/// changes its tables at the publish one at a time, each kept as it ends, with no commit of them to lose.
+#[test]
+fn a_publish_with_migrations_whose_commit_there_got_no_answer_is_asked_after_as_one_without() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers().into_iter().filter(|(k, _)| *k == Kind::Postgres) {
+        let mut m = Moved::empty(kind, &url, "lostmig");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        let applied = |m: &mut Moved, name: &str| rows(&mut *m.h, &format!("SELECT name FROM _hc_migrations WHERE name = '{name}'")).len();
+
+        // Kept there, its answer lost: asked after, found kept, and live here too.
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-a.sql", "content": "CREATE TABLE lost_a(n integer)", "note": "t"}));
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "失答", "stars": 4}, "note": "x"}));
+        moved::lose_next_answer_for_test(true);
+        let done = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"}));
+        assert!(done.is_ok(), "{kind:?}: {done:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (3, &there), "{kind:?}");
+        assert_eq!(applied(&mut m, "001-a.sql"), 1, "{kind:?}");
+
+        // Kept there, and asking after it finds nothing out: said so; the catch-up then copies in its records.
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/002-b.sql", "content": "CREATE TABLE lost_b(n integer)", "note": "t"}));
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "问不到", "stars": 5}, "note": "x"}));
+        moved::lose_next_answer_for_test(false);
+        let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+        assert!(e.contains("不知道成没成") && e.contains("迁移"), "{kind:?}: {e}");
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (4, &there), "{kind:?}");
+        assert_eq!(note(&app, "问不到").1, Some(5.0), "{kind:?}");
+        assert_eq!(applied(&mut m, "002-b.sql"), 1, "{kind:?}");
+
+        // Published again: live, the migration not done again.
+        let done = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "again"}));
+        assert!(done.is_ok(), "{kind:?}: {done:?}");
+        assert_eq!(applied(&mut m, "002-b.sql"), 1, "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 fn server_version(m: &mut Moved, kind: Kind) -> String {
     rows(&mut *m.h, if kind == Kind::Postgres { "SELECT current_setting('server_version') AS v" } else { "SELECT VERSION() AS v" })[0]["v"].as_str().unwrap_or_default().to_string()

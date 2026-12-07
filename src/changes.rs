@@ -1651,8 +1651,21 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
                 });
             }
         };
+        // Its commit there asked after as the push's (`moved::commit_asked`).
         if let Some(own) = own {
-            migrations = own.keep()?;
+            migrations = match own.keep(conn) {
+                Ok(m) => m,
+                Err(e) => {
+                    drop(tx);
+                    if e.settle {
+                        crate::owncoll::moved::settle(conn);
+                    }
+                    return Err(match e.unknown {
+                        true => format!("发布不知道成没成：{}", e.said),
+                        false => e.said,
+                    });
+                }
+            };
         }
         tx.commit().map_err(|e| match migrations.is_empty() {
             true => fail(e),

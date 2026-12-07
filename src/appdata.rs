@@ -1346,6 +1346,9 @@ pub struct Staged {
     /// Its log's top when the migrations began, under the write lock: lines after it are the migrations' own, which
     /// choose the words of a refusal (`owncoll::moved::push_into`) and switch no check off.
     mine_after: Option<i64>,
+    /// Where the system's data is, and its name: a commit whose answer is lost is asked after there (`keep`).
+    home: std::path::PathBuf,
+    name: String,
 }
 
 impl Staged {
@@ -1355,8 +1358,9 @@ impl Staged {
         crate::owncoll::moved::push_into(data, &mut *self.app, release, self.mine_after)
     }
 
-    /// Keeps what was applied: the tables are changed for good.
-    pub fn keep(mut self) -> Result<Vec<Change>, String> {
+    /// Keeps what was applied: the tables are changed for good. Its commit is asked after as a release's without
+    /// migrations when its answer is lost (`owncoll::moved::commit_asked`): `unknown` when that finds nothing out.
+    pub fn keep(mut self, data: &Connection) -> Result<Vec<Change>, crate::owncoll::moved::NotPushed> {
         if !self.later.is_empty() {
             let later = std::mem::take(&mut self.later);
             let mut did = vec![];
@@ -1368,7 +1372,7 @@ impl Staged {
                     Err(e) => {
                         let kept: Vec<&str> = did.iter().map(|c: &Change| c.name.as_str()).collect();
                         let kept = if kept.is_empty() { "前面没有做成的".to_string() } else { format!("前面的 {} 已经做了，留着", kept.join("、")) };
-                        return Err(format!("系统自己的数据没能按迁移改好，什么都没有上线：{e}。{} 改表不能撤回，{kept}。", self.app.kind()));
+                        return Err(format!("系统自己的数据没能按迁移改好，什么都没有上线：{e}。{} 改表不能撤回，{kept}。", self.app.kind()).into());
                     }
                 }
             }
@@ -1381,9 +1385,13 @@ impl Staged {
         if self.app.kind() != "SQLite" {
             self.app.stop_at(Some(std::time::Instant::now() + AROUND));
         }
-        self.app.commit().map_err(|e| match e.ends {
-            Ends::Unknown => format!("提交迁移时没有等到系统自己的数据库回答，表有没有改好现在不知道，这次发布的其余部分都没有上线：先看一下那个数据库里的表，再发布一次（已经做成的迁移不会重做）。{}", e.said),
-            _ => format!("系统自己的数据没能按迁移改好，什么都没有上线：{}", e.said),
+        let (home, name) = (self.home.clone(), self.name.clone());
+        crate::owncoll::moved::commit_asked(data, &home, &name, &mut *self.app).map_err(|e| crate::owncoll::moved::NotPushed {
+            said: match e.unknown {
+                true => "提交迁移时没有等到系统自己的数据库回答，也问不出那边存没存下，表有没有改好现在不知道，这次发布的其余部分都没有上线：先看一下那个数据库里的表，再发布一次（已经做成的迁移不会重做）。".to_string(),
+                false => format!("系统自己的数据没能按迁移改好，什么都没有上线：{}", e.said),
+            },
+            ..e
         })?;
         if let Some(before) = self.before.take() {
             std::thread::spawn(move || before.save());
@@ -1458,7 +1466,7 @@ fn stage_of(Drafted(all, moved): Drafted, home: &Path, name: &str, mode: crate::
     if !app.transactional_ddl() {
         let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![], untried: true }).collect();
         // Applied at `keep`, within `MIGRATING`.
-        return Ok(Some(Staged { app, did, later: pending, before: None, moved, mine_after: None }));
+        return Ok(Some(Staged { app, did, later: pending, before: None, moved, mine_after: None, home: home.to_path_buf(), name: name.to_string() }));
     }
     // A release to be kept copies the data as it was aside: one with no room for the copy is stopped first.
     let to = match (keep, file(home, name)) {
@@ -1481,7 +1489,7 @@ fn stage_of(Drafted(all, moved): Drafted, home: &Path, name: &str, mode: crate::
         Some((from, to)) => Before::take(home, name, moved, &from, to)?,
         None => None,
     };
-    let mut staged = Staged { app, did: vec![], later: vec![], before, moved, mine_after };
+    let mut staged = Staged { app, did: vec![], later: vec![], before, moved, mine_after, home: home.to_path_buf(), name: name.to_string() };
     // Only tried, they hold the live tables no longer than the wait around them. Kept, a server's within
     // `MIGRATING`; a SQLite file's as long as they take.
     let end = match (trying, staged.app.kind()) {

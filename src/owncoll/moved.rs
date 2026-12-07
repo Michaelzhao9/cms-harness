@@ -180,6 +180,12 @@ pub struct NotPushed {
     pub said: String,
 }
 
+impl From<String> for NotPushed {
+    fn from(said: String) -> NotPushed {
+        failed(said)
+    }
+}
+
 impl From<NotPushed> for String {
     fn from(n: NotPushed) -> String {
         n.said
@@ -247,6 +253,18 @@ fn ended(done: Result<(), crate::owndb::Fail>, ticket: Option<&str>, ask: impl F
             said: format!("这次的改动提交给了系统自己的数据库，{}，也问不出那边存没存下：存下了的话，harness 跟上那边以后这里就有，不用再做一次。", e.said.trim_end_matches('。')),
         }),
     }
+}
+
+/// The commit of `app`'s transaction there, system `name`'s at `home`, which has written all it is to write: one
+/// whose answer was lost is asked after by its ticket on a new connection (`ended`). A release's (`push`), and one
+/// with migrations (`appdata::Staged::keep`).
+pub fn commit_asked(data: &Connection, home: &std::path::Path, name: &str, app: &mut dyn Driver) -> Result<(), NotPushed> {
+    let ticket = ticket(data, home, app);
+    ended(app.commit(), ticket.as_deref(), |t| {
+        let until = Instant::now() + crate::owndb::SETTLE;
+        let mut c = crate::appdata::connect_until(home, name, Some(until)).ok()?;
+        crate::appdata::asked_on(&mut *c, t, until)
+    })
 }
 
 /// The log triggers of `def`'s table, and the one that raises `_version` when another program changes what the record
@@ -441,12 +459,7 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
         app.rollback();
         return Err(e);
     }
-    let ticket = ticket(data, &home, &mut *app);
-    ended(app.commit(), ticket.as_deref(), |t| {
-        let until = Instant::now() + crate::owndb::SETTLE;
-        let mut c = crate::appdata::connect_until(&home, &name, Some(until)).ok()?;
-        crate::appdata::asked_on(&mut *c, t, until)
-    })?;
+    commit_asked(data, &home, &name, &mut *app)?;
     // The test of a crash between the two commits: the system's database has it, data.db does not.
     if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "between") {
         std::process::abort();
