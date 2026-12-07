@@ -1327,9 +1327,15 @@ fn a_record_made_here_never_takes_the_number_of_another_programs_new_row_there()
             let (def, _) = cms_harness::changes::collection_view(&c, "notes").unwrap().unwrap();
             c.execute_batch("BEGIN").unwrap();
             let mine = cms_harness::access::insert_live(&c, &def, &[json!({"title": "这里", "stars": 1})], None, false, "x", "x");
+            // And a list of three at once, as `db.create` with a list makes them.
+            let three = ["甲", "乙", "丙"].map(|t| json!({"title": t, "stars": 1}));
+            let list = cms_harness::access::insert_live(&c, &def, &three, None, false, "x", "x");
             c.execute_batch("ROLLBACK").unwrap();
             let mine = mine.unwrap_or_else(|e| panic!("{kind:?}: {e}"))[0];
             assert!(Some(mine) != theirs, "{kind:?}: a record made here took {mine}, the number of another program's new row there");
+            let list = list.unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            assert_eq!(list.len(), 3, "{kind:?}");
+            assert!(list.iter().all(|id| Some(*id) != theirs && *id != mine), "{kind:?}: {list:?}, theirs {theirs:?}, mine {mine}");
         }
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
         for round in 0..3 {

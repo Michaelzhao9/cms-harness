@@ -795,6 +795,29 @@ async fn after_a_run_that_wrote_by_sql_another_programs_row_is_numbered_past_wha
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// So in a site made new, whose content is in its own database from its first moment: a collection published
+/// after the move, empty or with records, has its numbers set aside there with it, and another program's first row
+/// in it is numbered past what data.db gives next.
+#[test]
+fn in_a_site_made_new_another_programs_first_row_in_a_new_collection_is_numbered_past_what_data_db_gives_next() {
+    let dir = dir();
+    let app = open(&dir);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    assert!(moved::is_moved(&app.conn()).unwrap());
+    let next = || count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1");
+    for (name, records) in [("empty", 0), ("full", 2), ("later", 0)] {
+        ok(&app, &builder(), "create_collection", json!({"name": name, "title": name, "read": "public", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+        for i in 0..records {
+            ok(&app, &builder(), "create_record", json!({"collection": name, "data": {"title": format!("{name}{i}")}, "note": "x"}));
+        }
+        publish_all(&app);
+        let theirs = count(&app_db(&dir), &format!("INSERT INTO {name}(title) VALUES ('别的程序') RETURNING id"));
+        assert!(theirs > next(), "{name}: another program's row took {theirs}, and data.db gives {} next", next());
+        moved::catch_up(&app.system("site").unwrap()).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A run that writes a record, joins a batch on a moved system and goes on past the time the batch may wait is
 /// stopped at its next write, undone, and run again alone: its records once on both sides, as every other run's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1445,11 +1468,12 @@ async fn sql_then_db_site(dir: &Path) -> Shared {
         ("next", "export default function (req) { return db.create('notes', { title: req.query.t, stars: 5 }) }"),
         ("svc", "export default function (req) { services.call('out', '/fast'); sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', [req.query.t, 6]); return {} }"),
         ("biz", "export default function (req) { sql.run('INSERT INTO biz(t) VALUES (?)', [req.query.t]); return {} }"),
+        ("rev", "export default function (req) { const r = db.create('notes', { title: '先db' + req.query.i, stars: 7 }); const s = sql.run('INSERT INTO notes(title, stars) VALUES (?, ?)', ['后sql' + req.query.i, 8]); return { made: r, added: s.last_id } }"),
     ] {
         ok(&app, &builder(), "write_site_file", json!({"path": format!("_server/_fn/{name}.js"), "content": content, "note": "t"}));
     }
     ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-biz.sql", "content": "CREATE TABLE biz(id INTEGER PRIMARY KEY, t TEXT NOT NULL);", "note": "t"}));
-    let routes: Vec<serde_json::Value> = ["both", "seen", "only", "next", "svc", "biz"].iter().map(|f| json!({"method": "GET", "path": format!("/api/{f}"), "fn": f})).collect();
+    let routes: Vec<serde_json::Value> = ["both", "seen", "only", "next", "svc", "biz", "rev"].iter().map(|f| json!({"method": "GET", "path": format!("/api/{f}"), "fn": f})).collect();
     write_routes(&app, "site", &serde_json::Value::Array(routes).to_string());
     publish_all(&app);
     moved::move_in(&app.system("site").unwrap()).unwrap();
@@ -1469,6 +1493,27 @@ async fn a_run_that_adds_a_row_with_sql_and_then_a_record_with_db_on_a_moved_sys
     let (here, there) = both(&app, &dir);
     assert_eq!(here, there);
     for t in ["从sql0", "从db0", "从sql1", "从db1", "从sql2", "从db2"] {
+        assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
+        assert!(here.iter().any(|l| l.contains(&format!("|'{t}'|"))), "{t}: {here:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other order: `db.create` makes a record and `sql` then adds a row to the same collection's table, in one
+/// run, three runs in a row. The row is numbered past the record, and both are kept, alike on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_makes_a_record_with_db_and_then_adds_a_row_with_sql_on_a_moved_system_keeps_both() {
+    let dir = dir();
+    let app = sql_then_db_site(&dir).await;
+    for i in 0..3 {
+        let (status, _, body) = get(&app, &format!("/api/rev?i={i}"), None).await;
+        assert_eq!(status.as_u16(), 200, "round {i}: {body} {}", cms_harness::func::log(&app.conn(), None, 3).unwrap());
+        let (made, added) = (body["made"].as_i64().unwrap_or_default(), body["added"].as_i64().unwrap_or_default());
+        assert!(made > 0 && added > made, "round {i}: {body}");
+    }
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    for t in ["先db0", "后sql0", "先db1", "后sql1", "先db2", "后sql2"] {
         assert_eq!(count(&app_db(&dir), &format!("SELECT count(*) FROM notes WHERE title = '{t}'")), 1, "{t}");
         assert!(here.iter().any(|l| l.contains(&format!("|'{t}'|"))), "{t}: {here:?}");
     }
