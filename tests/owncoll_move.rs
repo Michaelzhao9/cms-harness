@@ -1763,26 +1763,31 @@ fn let_go((child, hold): (std::process::Child, PathBuf)) {
 }
 
 /// The move and the move back wait a limited time for the write lock of the system's database (`LONG`, here 0.3 s by
-/// `HC_TEST_OWNCOLL_LONG_MS`), and once they hold it their work has no time limit: refused the lock, the move says so
+/// `HC_TEST_OWNCOLL_LONG_MS`), and once they hold it their work has no time limit: refused the lock, each says so
 /// and moves nothing; held past that time with the lock, each still finishes.
 #[test]
 fn the_move_and_the_move_back_wait_a_limited_time_for_the_lock_and_none_once_they_hold_it() {
     let dir = dir();
     let (app, _) = site(&dir);
-    let other = app_db(&dir);
-    other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let out = move_command(&dir).env("HC_TEST_OWNCOLL_LONG_MS", "300").output().unwrap();
-    other.execute_batch("ROLLBACK").unwrap();
-    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(!out.status.success(), "{said}");
-    assert!(said.contains("一直被别的程序占着写，搬内容等它的写锁等了 0.3 秒也没等到：什么都没有动，稍后再搬。"), "{said}");
-    assert!(!moved::is_moved(&app.conn()).unwrap());
     for back in [false, true] {
-        let mut command = move_command(&dir);
-        if back {
-            command.arg("--back");
-        }
-        let held = held(command.env("HC_TEST_OWNCOLL_LONG_MS", "300"), &dir);
+        let command = || {
+            let mut command = move_command(&dir);
+            command.env("HC_TEST_OWNCOLL_LONG_MS", "300");
+            if back {
+                command.arg("--back");
+            }
+            command
+        };
+        let other = app_db(&dir);
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let out = command().output().unwrap();
+        other.execute_batch("ROLLBACK").unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let what = if back { "搬回" } else { "搬" };
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains(&format!("一直被别的程序占着写，{what}内容等它的写锁等了 0.3 秒也没等到：什么都没有动，稍后再{what}。")), "{said}");
+        assert_eq!(moved::is_moved(&app.conn()).unwrap(), back);
+        let held = held(&mut command(), &dir);
         // Its deadline for the lock was set before it took it, so it is past by now.
         std::thread::sleep(std::time::Duration::from_millis(500));
         let_go(held);
