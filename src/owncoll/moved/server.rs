@@ -571,9 +571,14 @@ pub(super) fn defs_there(db: &mut dyn Driver) -> Result<BTreeMap<String, Collect
 
 /// No time limit on a statement there (a big collection, a big release, takes what it takes), and `wait` on each
 /// wait for another's lock (the server's own lock timeout: whole seconds on MySQL, one at least). The settings stay
-/// with the session: a connection kept for the next look has them set again at each.
+/// with the session: a connection kept for the next look has its wait set again at each, before its first answer.
 pub(super) fn limits(db: &mut dyn Driver, kind: Kind, wait: std::time::Duration) -> Result<(), String> {
     db.stop_at(None);
+    lock_wait(db, kind, wait)
+}
+
+/// `wait` on each wait there for another's lock, the statement's own time left as it is.
+fn lock_wait(db: &mut dyn Driver, kind: Kind, wait: std::time::Duration) -> Result<(), String> {
     db.batch(&match kind {
         Kind::Postgres => format!("SET lock_timeout = '{}ms'", wait.as_millis().max(1)),
         _ => format!("SET SESSION lock_wait_timeout = {0}; SET SESSION innodb_lock_wait_timeout = {0}", wait.as_secs().max(1)),
@@ -1562,8 +1567,10 @@ pub(super) fn caught_up(data: &Connection, db: &mut dyn Driver, wait: std::time:
     // Its first answer within the caller's wait (`caught_up_there`: the background look's `WAIT`): a server that does
     // not answer, or a log another program holds, holds the system's writer that long at most. Once it answers, no
     // limit: a long log is read whole, and copied whole; each wait for a row's lock there has `wait`.
+    // The lock wait first: a connection kept from the last look has that look's.
+    lock_wait(db, kind, wait)?;
     super::few(db, "SELECT 1 AS one FROM _hc_changes LIMIT 1", &[])?;
-    limits(db, kind, wait)?;
+    db.stop_at(None);
     let copied = copied(data)?;
     let due = due_lines(db, &copied).map_err(super::said)?;
     if !due.is_empty() || super::outbox(data)? || super::holds(data)? {
