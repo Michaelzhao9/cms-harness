@@ -16,8 +16,11 @@
 //! transaction on a connection of the system's pool (`There`, `push_run`), committed when the batch is: one commit on
 //! each side for the batch, both at once when every record number it gave was set aside there (`RESERVE`), else
 //! there first. A crash between two commits at once may leave data.db ahead instead: it lists the batch's records
-//! (`own_sent`), and the next look there writes them (`resolve`). ponytail: any other push (a release, the admin, a visitor's
-//! submit) opens a connection of its own there; one that writes often would take one from `System::own_conns` too.
+//! (`own_sent`), and the next look there writes them (`resolve`). A run's quick pass, which reads nothing there, is
+//! written there once the run is kept, on a thread of the batch's own while the runs after it go on
+//! (`There::hand_on`); one that fails there has the batch undone and its runs run again alone.
+//! ponytail: any other push (a release, the admin, a visitor's submit) opens a connection of its own there; one that
+//! writes often would take one from `System::own_conns` too.
 
 use super::{cells, columns, create, definitions_table, field_type, record, Kind};
 use crate::db::{params, Connection, OptionalExtension};
