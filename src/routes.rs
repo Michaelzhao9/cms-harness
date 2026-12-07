@@ -287,19 +287,28 @@ pub fn rename(conn: &Connection, collection: &str, id: i64, slug: &str) -> Resul
     Ok(())
 }
 
-/// Fills in slugs for records made before slugs existed.
+/// Fills in slugs for records that have none: made before slugs existed, or put in by sql. Their numbers a piece
+/// at a time and their content one at a time: a system with very many of them is not read whole at its start.
 pub fn backfill(conn: &Connection) -> Result<(), String> {
-    let rows: Vec<(i64, String, Option<String>, Option<String>)> = {
-        let mut stmt = conn.prepare("SELECT id, collection, published, draft FROM records WHERE slug IS NULL").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
-    };
-    for (id, collection, published, draft) in rows {
-        let Ok(def) = crate::changes::effective_def(conn, &collection) else { continue };
-        let doc = published.or(draft).and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
-        assign(conn, &def, id, &doc)?;
+    const PIECE: i64 = 1000;
+    let failed = |e: crate::db::Error| e.to_string();
+    let mut after = 0i64;
+    loop {
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare("SELECT id FROM records WHERE slug IS NULL AND id > ?1 ORDER BY id LIMIT ?2").map_err(failed)?;
+            let ids = stmt.query_map([after, PIECE], |r| r.get(0)).map_err(failed)?;
+            ids.collect::<Result<_, _>>().map_err(failed)?
+        };
+        let Some(last) = ids.last().copied() else { return Ok(()) };
+        for id in ids {
+            let (collection, published, draft): (String, Option<String>, Option<String>) =
+                conn.query_row("SELECT collection, published, draft FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(failed)?;
+            let Ok(def) = crate::changes::effective_def(conn, &collection) else { continue };
+            let doc = published.or(draft).and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
+            assign(conn, &def, id, &doc)?;
+        }
+        after = last;
     }
-    Ok(())
 }
 
 /// A collection's URL pattern.

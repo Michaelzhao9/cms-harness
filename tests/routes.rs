@@ -242,3 +242,20 @@ async fn publishing_checks_a_detail_template_as_the_page_of_a_record() {
     let e = err(&app, &builder(), "publish", json!({ "note": "改坏了" }));
     assert!(e.contains("file:products/_item.html"), "{e}");
 }
+
+/// Records put in by sql have no slug: each gets one at the next start, those past the first piece too, the same
+/// title giving a numbered one.
+#[test]
+fn records_without_a_slug_all_get_one_however_many() {
+    let app = app();
+    setup(&app);
+    let conn = app.conn();
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500) \
+         INSERT INTO records(collection, published) SELECT 'news', json_object('title', CASE WHEN i % 2 = 0 THEN 'same' ELSE 'post ' || i END, 'body', 'b') FROM n;",
+    )
+    .unwrap();
+    cms_harness::routes::backfill(&conn).unwrap();
+    let (none, different): (i64, i64) = conn.query_row("SELECT sum(slug IS NULL), count(DISTINCT slug) FROM records WHERE collection = 'news'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((none, different), (0, 2500));
+}
