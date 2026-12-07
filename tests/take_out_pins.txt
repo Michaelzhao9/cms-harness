@@ -485,7 +485,9 @@ src/db.rs | USING fts5({column}, tokenize = 'unicode61'); | 8.1 / 8.2 SQLite FTS
 src/search.rs | .take(32).collect(); | 8.2 只用前 32 个词
 src/search.rs | let ends_in_word = q.trim_end().chars().last() | 8.2 最后一个字符（不算结尾空白）决定前缀匹配
 src/search.rs | None => crate::schema::project(def, &doc), | 8.2 判断“出现”看现在声明的字段
-src/search.rs | ORDER BY bm25(search) LIMIT 500 | 8.2 按 bm25 排，取前 500 条
+src/search.rs | SELECT rowid, bm25(search) FROM search WHERE search MATCH ?1 ORDER BY rowid DESC LIMIT ?2 | 8.2 候选只留编号最大的 NEWEST 条，带 bm25 分数
+src/search.rs | ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))); | 8.2 按 bm25 排
+src/search.rs | ranked.truncate(500); | 8.2 取前 500 条
 src/search.rs | .take(2).collect::<Vec<_>>()) | 8.2 snippet 取每个词的前两个字符
 src/search.rs | let start = at.saturating_sub(30); | 8.2 snippet 从前面 30 个字符开始
 src/search.rs | let end = (start + 100).min(chars.len()); | 8.2 snippet 取 100 个字符
