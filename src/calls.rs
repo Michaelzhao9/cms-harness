@@ -265,13 +265,15 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
 
 /// `work` on one of the server's threads for waiting, answered as soon as it is done. The thread then lets go of
 /// what its run left in its engine and makes the next run's context ready (`func::tidy`): about as much work as a
-/// small run itself, which the answer does not wait for. `room` is held until that is done too: a system's share
-/// of the threads counts the ones that tidy. An error when `work` panicked.
+/// small run itself, which the answer does not wait for. `room` is given back before the answer: a client that
+/// asks again at once is not counted twice in its system's share of the threads, which is there for runs that wait,
+/// and tidying never waits. An error when `work` panicked.
 async fn answered<T: Send + 'static>(room: Room, work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     let (answer, got) = tokio::sync::oneshot::channel();
     let task = tokio::task::spawn_blocking(move || {
-        let _room = room;
-        let _ = answer.send(work());
+        let out = work();
+        drop(room);
+        let _ = answer.send(out);
         func::tidy();
     });
     match got.await {
