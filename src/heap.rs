@@ -82,6 +82,21 @@ const SPARE: usize = 32;
 const SPARE_ALL: usize = 256;
 static SPARES: AtomicUsize = AtomicUsize::new(0);
 
+/// How much the heaps of all threads gave the system back since glibc was last asked to let go of what it holds
+/// free, 64 MB: blocks given back stay with glibc's arenas, and once runs keep their memory most blocks of a big one
+/// are the system's (`OWN`), so a few big runs left the program holding hundreds of MB for good.
+const TRIM: usize = 64 << 20;
+static GIVEN: AtomicUsize = AtomicUsize::new(0);
+
+fn given(n: usize) {
+    if n > 0 && GIVEN.fetch_add(n, Ordering::Relaxed) + n >= TRIM && GIVEN.swap(0, Ordering::Relaxed) >= TRIM {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 /// See the module.
 pub struct Heap {
     small: Small,
@@ -363,12 +378,14 @@ impl Heap {
     /// calls it holds nothing of the engine's that was made since: no value, no context in use.
     pub fn restore(&mut self) {
         let Some(kept) = &self.kept else { return };
+        let mut gave = 0;
         unsafe {
             while !self.large.is_null() {
                 let link = self.large;
                 self.large = (*link).next;
                 let room = (*(link.add(1) as *mut Head)).room & !MINE;
                 alloc::dealloc(link as *mut u8, large_layout(room).unwrap());
+                gave += room;
             }
             // What the run before left and this one did not need.
             free_spares(self.spares, &mut self.spare);
@@ -386,6 +403,7 @@ impl Heap {
                     self.spare.push(base);
                 } else {
                     alloc::dealloc(base, chunk_layout());
+                    gave += CHUNK;
                 }
             }
             for (c, image) in self.chunks.iter_mut().zip(&kept.image) {
@@ -398,6 +416,7 @@ impl Heap {
         }
         self.small = kept.small;
         self.held = self.chunks.len() * CHUNK;
+        given(gave);
     }
 }
 
