@@ -4,16 +4,20 @@
 //!
 //! Small blocks are cut from chunks and go back to a list for their size; nothing is joined again, since a
 //! `restore` makes the whole of it new after every run. A large block is an allocation of its own, given back to
-//! the system as soon as the engine lets go of it.
+//! the system as soon as the engine lets go of it. Once the heap is kept, so is every block of more than `OWN`:
+//! what a run gives back of those is the system's to use again for any size, not only for its own, so that a run
+//! whose blocks change size as it goes does not run out of room with little in use.
 
 use rquickjs::allocator::Allocator;
 use std::alloc::{self, Layout};
 use std::cell::UnsafeCell;
 use std::ptr::{self, null_mut};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ALIGN: usize = 16;
-/// Before every block: the room it has, and how much of it was asked for (to the next 16).
+/// Before every block: the room it has, and how much of it was asked for (to the next 16). An allocation of its
+/// own has `MINE` set in `room`.
 #[repr(C)]
 struct Head {
     room: usize,
@@ -32,6 +36,10 @@ const CHUNK: usize = 1 << 20;
 const FINE: usize = 1024;
 /// A block of more than this is an allocation of its own.
 const LARGE: usize = 256 * 1024;
+/// Once the heap is kept, a block of more than this is an allocation of its own too.
+const OWN: usize = 256;
+/// The bit of a block's room that says it is an allocation of its own (rooms are multiples of 16).
+const MINE: usize = 1;
 const CLASSES: usize = FINE / 16 + 4 * 8;
 
 /// The list a block of `n` bytes (a multiple of 16, at most `LARGE`) is of, and the room such a block has.
@@ -69,6 +77,11 @@ struct Kept {
 /// to hold what one big run once took.
 const SPARE: usize = 32;
 
+/// The most chunks the heaps of all threads keep for their next runs together (`SPARE`), 256 MB: a thread that ran
+/// a big function and then does other work for long keeps what it took, and many such threads would add up.
+const SPARE_ALL: usize = 256;
+static SPARES: AtomicUsize = AtomicUsize::new(0);
+
 /// See the module.
 pub struct Heap {
     small: Small,
@@ -80,9 +93,19 @@ pub struct Heap {
     kept: Option<Kept>,
     /// Chunks no run holds anything in, the next to cut from (`SPARE`). Not counted in `held` until one is.
     spare: Vec<*mut u8>,
+    /// How many spare chunks all heaps keep (`SPARE_ALL`): `SPARES`, but for a test's heaps.
+    spares: &'static AtomicUsize,
     /// How many chunks were asked of the system.
     #[cfg(test)]
     asked: usize,
+}
+
+/// Spare chunks let go: the system's again.
+fn free_spares(spares: &AtomicUsize, spare: &mut Vec<*mut u8>) {
+    spares.fetch_sub(spare.len(), Ordering::Relaxed);
+    for base in spare.drain(..) {
+        unsafe { alloc::dealloc(base, chunk_layout()) };
+    }
 }
 
 fn chunk_layout() -> Layout {
@@ -103,9 +126,21 @@ impl Heap {
             bound: usize::MAX,
             kept: None,
             spare: Vec::new(),
+            spares: &SPARES,
             #[cfg(test)]
             asked: 0,
         }))
+    }
+
+    /// The room of the block at `p`, and whether it is an allocation of its own.
+    unsafe fn room(p: *mut u8) -> (usize, bool) {
+        let room = unsafe { (*Self::head(p)).room };
+        (room & !MINE, room & MINE != 0)
+    }
+
+    /// Whether a block of `n` bytes (a multiple of 16) is an allocation of its own.
+    fn own(&self, n: usize) -> bool {
+        n > LARGE || (n > OWN && self.kept.is_some())
     }
 
     /// The most the engine may hold from now on, whatever it has given back for use again: asking for more is
@@ -136,7 +171,7 @@ impl Heap {
     unsafe fn take(&mut self, size: usize, zeroed: bool) -> *mut u8 {
         let Some(n) = size.max(1).checked_next_multiple_of(ALIGN) else { return null_mut() };
         unsafe {
-            if n > LARGE {
+            if self.own(n) {
                 let Some(layout) = large_layout(n) else { return null_mut() };
                 if self.held.saturating_add(layout.size()) > self.bound {
                     return null_mut();
@@ -148,7 +183,7 @@ impl Heap {
                 self.held += layout.size();
                 self.link(base as *mut Link);
                 let head = base.add(LINK) as *mut Head;
-                head.write(Head { room: n, asked: n });
+                head.write(Head { room: n | MINE, asked: n });
                 return base.add(LINK + HEAD);
             }
             let (class, room) = class_of(n);
@@ -182,7 +217,10 @@ impl Heap {
             last.used = self.small.at as usize - last.base as usize;
         }
         let base = match self.spare.pop() {
-            Some(base) => base,
+            Some(base) => {
+                self.spares.fetch_sub(1, Ordering::Relaxed);
+                base
+            }
             None => {
                 // Until it is kept, the heap is read as bytes (`bytes`): none of them may be memory nothing was
                 // written to.
@@ -226,8 +264,8 @@ impl Heap {
 
     unsafe fn give(&mut self, p: *mut u8) {
         unsafe {
-            let room = (*Self::head(p)).room;
-            if room > LARGE {
+            let (room, own) = Self::room(p);
+            if own {
                 let link = p.sub(HEAD + LINK) as *mut Link;
                 self.unlink(link);
                 let layout = large_layout(room).unwrap();
@@ -245,8 +283,9 @@ impl Heap {
         let Some(n) = size.max(1).checked_next_multiple_of(ALIGN) else { return null_mut() };
         unsafe {
             let head = Self::head(p);
-            let Head { room, asked } = head.read();
-            if room > LARGE && n > LARGE {
+            let asked = (*head).asked;
+            let (room, own) = Self::room(p);
+            if own && self.own(n) {
                 // Stays a block of its own: the system moves it, or lets it grow where it is.
                 let (Some(old), Some(new)) = (large_layout(room), large_layout(n)) else { return null_mut() };
                 if (self.held - old.size()).saturating_add(new.size()) > self.bound {
@@ -261,10 +300,10 @@ impl Heap {
                 }
                 self.held = self.held - old.size() + new.size();
                 self.link(base as *mut Link);
-                (base.add(LINK) as *mut Head).write(Head { room: n, asked: n });
+                (base.add(LINK) as *mut Head).write(Head { room: n | MINE, asked: n });
                 return base.add(LINK + HEAD);
             }
-            if room <= LARGE && n <= room {
+            if !own && n <= room {
                 (*head).asked = n;
                 return p;
             }
@@ -328,21 +367,25 @@ impl Heap {
             while !self.large.is_null() {
                 let link = self.large;
                 self.large = (*link).next;
-                let room = (*(link.add(1) as *mut Head)).room;
+                let room = (*(link.add(1) as *mut Head)).room & !MINE;
                 alloc::dealloc(link as *mut u8, large_layout(room).unwrap());
             }
             // What the run before left and this one did not need.
-            for base in self.spare.drain(..) {
-                alloc::dealloc(base, chunk_layout());
-            }
+            free_spares(self.spares, &mut self.spare);
             for c in self.chunks.drain(kept.image.len()..) {
-                if self.spare.len() < SPARE {
+                let base = c.base;
+                // One more kept by all heaps, if they may.
+                let room = self.spare.len() < SPARE && self.spares.fetch_add(1, Ordering::Relaxed) < SPARE_ALL;
+                if !room && self.spare.len() < SPARE {
+                    self.spares.fetch_sub(1, Ordering::Relaxed);
+                }
+                if room {
                     // Nothing the engine may still point at, as the kept chunks' ends below.
                     #[cfg(debug_assertions)]
-                    ptr::write_bytes(c.base, 0xA5, CHUNK);
-                    self.spare.push(c.base);
+                    ptr::write_bytes(base, 0xA5, CHUNK);
+                    self.spare.push(base);
                 } else {
-                    alloc::dealloc(c.base, chunk_layout());
+                    alloc::dealloc(base, chunk_layout());
                 }
             }
             for (c, image) in self.chunks.iter_mut().zip(&kept.image) {
@@ -364,12 +407,13 @@ impl Drop for Heap {
             while !self.large.is_null() {
                 let link = self.large;
                 self.large = (*link).next;
-                let room = (*(link.add(1) as *mut Head)).room;
+                let room = (*(link.add(1) as *mut Head)).room & !MINE;
                 alloc::dealloc(link as *mut u8, large_layout(room).unwrap());
             }
-            for base in self.chunks.drain(..).map(|c| c.base).chain(self.spare.drain(..)) {
+            for base in self.chunks.drain(..).map(|c| c.base) {
                 alloc::dealloc(base, chunk_layout());
             }
+            free_spares(self.spares, &mut self.spare);
         }
     }
 }
@@ -440,8 +484,18 @@ mod tests {
 
     #[test]
     fn blocks_keep_what_is_written_through_every_take_give_and_change_of_size() {
+        takes_gives_and_changes(false);
+        // Kept, blocks over `OWN` are allocations of their own: between the two kinds too.
+        takes_gives_and_changes(true);
+    }
+
+    fn takes_gives_and_changes(kept: bool) {
         let heap = Heap::shared();
         let mut arena = Arena(heap.clone());
+        if kept {
+            fill(arena.alloc(64), 64, 1);
+            assert!(unsafe { &mut *heap.get() }.keep());
+        }
         // What is out: where, how much, and the byte it is filled with.
         let mut out: Vec<(*mut u8, usize, u8)> = Vec::new();
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -492,6 +546,61 @@ mod tests {
     }
 
     #[test]
+    fn once_kept_blocks_that_change_size_as_a_run_goes_do_not_run_it_out_of_room() {
+        let heap = Heap::shared();
+        let mut arena = Arena(heap.clone());
+        let h = || unsafe { &mut *heap.get() };
+        fill(arena.alloc(64), 64, 1);
+        assert!(h().keep());
+        let held = h().held();
+        h().bound(held + 8 * CHUNK);
+        // As in `it_takes_no_more_than_its_bound_whatever_was_given_back`, which a heap not kept refuses: each lot
+        // given back is of use to the next, whatever its size.
+        for size in (300..LARGE).step_by(4096) {
+            let lot: Vec<*mut u8> = (0..2 * CHUNK / size).map(|_| arena.alloc(size)).collect();
+            assert!(lot.iter().all(|p| !p.is_null()), "{size} refused, with {} held", h().held());
+            lot.into_iter().for_each(|p| unsafe { arena.dealloc(p) });
+            assert_eq!(h().held(), held, "{size}: what was given back is not held");
+        }
+        // Small ones are still cut from the chunks, and all of it goes back with the run.
+        let small: Vec<*mut u8> = (0..1000).map(|_| arena.alloc(OWN)).collect();
+        assert!(h().large.is_null() && small.iter().all(|p| h().holds(*p as usize)));
+        let own = arena.alloc(OWN + 1);
+        assert!(!h().large.is_null() && !h().holds(own as usize));
+        h().restore();
+        assert!(h().large.is_null() && h().held() == held);
+    }
+
+    #[test]
+    fn the_spare_chunks_of_all_heaps_are_no_more_than_so_many() {
+        let heap = Heap::shared();
+        let mut arena = Arena(heap.clone());
+        let h = || unsafe { &mut *heap.get() };
+        // As if other threads' heaps kept all but two.
+        let spares: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(SPARE_ALL - 2)));
+        h().spares = spares;
+        fill(arena.alloc(64), 64, 1);
+        assert!(h().keep());
+        let run = |arena: &mut Arena| (0..5 * CHUNK / 256).map(|_| arena.alloc(240)).collect::<Vec<_>>();
+        run(&mut arena);
+        h().restore();
+        assert_eq!((h().spare.len(), spares.load(Ordering::Relaxed)), (2, SPARE_ALL), "two kept, the rest given back");
+        // Taken again by a run, let go by one that did not need them, and by the heap going.
+        run(&mut arena);
+        assert_eq!(spares.load(Ordering::Relaxed), SPARE_ALL - 2);
+        h().restore();
+        assert_eq!(spares.load(Ordering::Relaxed), SPARE_ALL);
+        arena.alloc(64);
+        h().restore();
+        assert_eq!((h().spare.len(), spares.load(Ordering::Relaxed)), (0, SPARE_ALL - 2));
+        run(&mut arena);
+        h().restore();
+        drop(arena);
+        drop(heap);
+        assert_eq!(spares.load(Ordering::Relaxed), SPARE_ALL - 2);
+    }
+
+    #[test]
     fn the_chunks_a_run_took_are_the_next_run_s_and_no_more_than_so_many_stay() {
         let heap = Heap::shared();
         let mut arena = Arena(heap.clone());
@@ -499,8 +608,9 @@ mod tests {
         fill(arena.alloc(64), 64, 1);
         assert!(h().keep());
         let (held, asked) = (h().held(), h().asked);
-        // Five chunks' worth and a little: the same again asks the system for nothing.
-        let run = |arena: &mut Arena| (0..5 * CHUNK / 4096 + 9).map(|_| arena.alloc(4000)).collect::<Vec<_>>();
+        // Five chunks' worth and a little, of blocks cut from chunks (not over `OWN`): the same again asks the
+        // system for nothing.
+        let run = |arena: &mut Arena| (0..5 * CHUNK / 256 + 9).map(|_| arena.alloc(240)).collect::<Vec<_>>();
         let first = run(&mut arena);
         let took = h().asked - asked;
         assert!(took >= 5, "{took}");
@@ -512,12 +622,12 @@ mod tests {
         assert_eq!(h().held(), held + took * CHUNK, "a chunk in use counts");
         h().restore();
         // A run that took more than stay: the rest goes back to the system.
-        let many: Vec<*mut u8> = (0..(SPARE + 6) * CHUNK / 4096).map(|_| arena.alloc(4000)).collect();
+        let many: Vec<*mut u8> = (0..(SPARE + 6) * CHUNK / 256).map(|_| arena.alloc(240)).collect();
         assert!(many.iter().all(|p| !p.is_null()));
         h().restore();
         assert_eq!((h().held(), h().spare.len()), (held, SPARE));
         // A run that takes less leaves that much and no more: a thread whose runs make little holds little.
-        let two: Vec<*mut u8> = (0..2 * CHUNK / 4096 + 9).map(|_| arena.alloc(4000)).collect();
+        let two: Vec<*mut u8> = (0..2 * CHUNK / 256 + 9).map(|_| arena.alloc(240)).collect();
         assert!(two.iter().all(|p| !p.is_null()));
         let took = h().chunks.len() - 1;
         assert!((2..=3).contains(&took), "{took}");
