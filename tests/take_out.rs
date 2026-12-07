@@ -69,7 +69,8 @@ async fn counting<T>(f: impl std::future::Future<Output = T>) -> (T, isize) {
 
 /// A take-out holds a record at a time, never a collection's records at once nor every collection's: two collections
 /// of 1,200 records of 16 KB each (about 38 MB of text), each record with an old address, go out in far less, from
-/// data.db and from a system's own database alike. Each record is in its file and in the database beside it.
+/// data.db and from a system's own database alike. Each record is in its file and in the database beside it, with
+/// its own old address: a third collection of 5,000 small ones too, more than a piece of them (4,096).
 #[tokio::test]
 async fn a_take_out_holds_a_record_at_a_time_never_a_collection() {
     for own in [false, true] {
@@ -80,19 +81,20 @@ async fn a_take_out_holds_a_record_at_a_time_never_a_collection() {
 async fn a_take_out_holds_a_record_at_a_time_never_a_collection_made(own: bool) {
     const MOST: isize = 16 << 20;
     const EACH: i64 = 1200;
+    const TAGS: i64 = 5000;
     let (env, app) = on_disk();
     as_before(&app, "site");
     let b = builder();
-    for name in ["notes", "logs"] {
+    for name in ["notes", "logs", "tags"] {
         ok(&app, &b, "create_collection", json!({ "name": name, "title": name, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "t" }));
     }
     publish_all(&app);
     let sys = app.system("site").unwrap();
-    for name in ["notes", "logs"] {
+    for (name, each, size) in [("notes", EACH, 16000), ("logs", EACH, 16000), ("tags", TAGS, 1)] {
         sys.conn()
             .execute_batch(&format!(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {EACH})
-                 INSERT INTO records(collection, published, slug) SELECT '{name}', json_object('title', printf('%.16000c', 'x') || i), '{name}-' || i FROM n;
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {each})
+                 INSERT INTO records(collection, published, slug) SELECT '{name}', json_object('title', printf('%.{size}c', 'x') || i), '{name}-' || i FROM n;
                  INSERT INTO url_history(collection, slug, record_id) SELECT collection, 'old-' || slug, id FROM records WHERE collection = '{name}';"
             ))
             .unwrap();
@@ -117,6 +119,15 @@ async fn a_take_out_holds_a_record_at_a_time_never_a_collection_made(own: bool) 
         let old: i64 = db.query_row("SELECT count(*) FROM _old_slugs WHERE collection = ?1", [name], |r| r.get(0)).unwrap();
         assert_eq!((rows, old), (EACH, EACH), "{name}");
     }
+    // Past a piece: each record once, each with its own old address, in the file and in the database.
+    let listed: Value = serde_json::from_str(&read(&dir, "data/collections/tags.json")).unwrap();
+    let records = listed["records"].as_array().unwrap();
+    let ids: std::collections::BTreeSet<i64> = records.iter().filter_map(|r| r["id"].as_i64()).collect();
+    assert_eq!((records.len() as i64, ids.len() as i64), (TAGS, TAGS));
+    assert!(records.iter().all(|r| r["_old_slugs"] == json!([format!("old-{}", r["_slug"].as_str().unwrap())])));
+    let one = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(one("SELECT count(DISTINCT id) FROM tags"), TAGS);
+    assert_eq!(one("SELECT count(*) FROM _old_slugs o JOIN tags t ON t.id = o.id WHERE o.collection = 'tags' AND o.slug = 'old-' || t._slug"), TAGS);
     assert!(!dir.join(".rows.db").exists(), "the file of rows is gone");
     assert!(most < MOST, "the take-out held {} MB at once", most >> 20);
     let _ = std::fs::remove_dir_all(dir);

@@ -122,7 +122,14 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     }
     // The bytes its files are stored by go into the target before either writer is taken: linking or copying and
     // flushing them holds no write of either system. What is named after this goes under the writers (`copy_uploads`).
-    each_blob(from, target, &from.read(), &early).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"))?;
+    // Read on a connection of its own, as the pieces come: no reader of the system's (nor its writer, where it has
+    // none) is held while they are flushed. A database in memory has no other connection: its writer it is.
+    let put_early = |s: &Connection| each_blob(from, target, s, &early).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"));
+    let opener = from.conn().readers();
+    match opener {
+        Some(open) => put_early(&open().map_err(|e| format!("没有挪：读不了系统“{}”（{e}）。两个系统都和之前一样。", from.name))?)?,
+        None => put_early(&from.read())?,
+    }
     // Both writers, always in the order everything takes them (`App::systems`: `site` first, then by name): two
     // moves the other way round, or a move and a whole restore, never wait for each other.
     let order = |s: &crate::System| (s.name != crate::systems::SITE, s.name.clone());
@@ -533,6 +540,12 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
 /// Whether a function's address goes with 端 `end`: in its folder, or in `_server/` when the back end goes too.
 fn goes(end: &str, app: bool, path: &str) -> bool {
     in_folder(end, path) || (app && in_folder(crate::appdata::SERVER, path))
+}
+
+/// A version's or a hand edit's: of a site file `files` (`in_folders`) picks, found by its path for each one (a
+/// lookup on the files' key, not every file read again for each piece of them).
+fn of_files(files: &str) -> String {
+    format!("target LIKE 'file:%' AND EXISTS (SELECT 1 FROM site_files f WHERE f.path = substr(target, 6) AND {files})")
 }
 
 /// `path` in one of `folders` (`LIKE` patterns), numbered on from the `args` there are.
@@ -1295,12 +1308,12 @@ fn each_blob(from: &System, target: &System, s: &Connection, plan: &Plan) -> Res
     let mut fargs = vec![];
     let files = in_folders(&plan.folders, &mut fargs);
     backend::each_row(s, "site_files", &format!("{}, {}", named("published"), named("draft")), &files, &fargs, &mut take)?;
-    backend::each_row(s, "versions", &format!("{}, {}", named("doc"), named("prev")), &format!("target IN (SELECT 'file:' || path FROM site_files WHERE {files})"), &fargs, &mut take)?;
+    backend::each_row(s, "versions", &format!("{}, {}", named("doc"), named("prev")), &of_files(&files), &fargs, &mut take)?;
     let edits = format!(
         "(SELECT json_group_array(d.value) FROM json_each(CASE WHEN json_valid(states) THEN states ELSE '[]' END) s,
            json_each(json_array(s.value ->> '$.draft', s.value ->> '$.left[0]')) d
          WHERE s.value ->> '$.target' LIKE 'file:%' AND octet_length(d.value) < 4096 AND d.value LIKE '{{%'
-           AND substr(s.value ->> '$.target', 6) IN (SELECT path FROM site_files WHERE {files}))"
+           AND EXISTS (SELECT 1 FROM site_files f WHERE f.path = substr(s.value ->> '$.target', 6) AND {files}))"
     );
     backend::each_row(s, "hand_edits", &edits, "1", &fargs, &mut take)?;
     put_blobs(from, target, &batch)
@@ -1392,7 +1405,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, lis
     let mut fargs = vec![];
     let files = in_folders(&plan.folders, &mut fargs);
     backend::each_row(s, "site_files", "path, published, draft", &files, &fargs, &mut text_of)?;
-    backend::each_row(s, "versions", "substr(target, 6), doc, prev", &format!("target IN (SELECT 'file:' || path FROM site_files WHERE {files})"), &fargs, &mut text_of)?;
+    backend::each_row(s, "versions", "substr(target, 6), doc, prev", &of_files(&files), &fargs, &mut text_of)?;
     // Its accounts' files (`media::MEMBER_DIR`) the same way.
     backend::each_row(s, "member_files", "name", MEMBERS, &[Cell::Text(plan.end.clone())], &mut |_, row| match row.as_slice() {
         [Cell::Text(n)] => copy(&format!("{}/{n}", crate::media::MEMBER_DIR)),
