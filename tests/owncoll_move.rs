@@ -775,6 +775,70 @@ async fn right_after_a_move_another_programs_row_is_numbered_past_what_data_db_g
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A run that makes more records than were set aside, while another program's row there sits just past them and is
+/// not copied in yet: its records are kept, none takes that row's number, and the row is kept too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_that_makes_more_records_than_were_set_aside_is_kept_beside_another_programs_row() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    // It waits 300 ms (its limit is 500) before it makes them: another program adds its row there meanwhile, after any look the
+    // run's start makes there.
+    with_fn(&app, "lots", "export default function (req) { const end = Date.now() + 300; while (Date.now() < end) {} return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'm' + i, stars: 1 }))) }");
+    let next = count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1");
+    let theirs = count(&app_db(&dir), "SELECT seq FROM sqlite_sequence WHERE name = 'notes'") + 1;
+    let n = theirs - next + 1;
+    let run = tokio::spawn({
+        let app = app.clone();
+        async move { ask(&app, &format!("/_fn/lots?n={n}")).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(count(&app_db(&dir), "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id"), theirs);
+    let (status, body) = run.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{n} records: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap());
+    assert!(body.as_array().is_some_and(|ids| ids.len() as i64 == n && !ids.contains(&json!(theirs))), "{body}");
+    // The write lock there was free: they are numbered right past that row, and more are set aside past them.
+    assert_eq!(body[0], json!(theirs + 1), "{body}");
+    assert!(count(&app_db(&dir), "SELECT min(seq) FROM sqlite_sequence WHERE name IN (SELECT name FROM _collections)") >= theirs + n + 1000);
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title = '别的程序'"), 1);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same while another program holds the write lock there, its row written and not yet committed: the run numbers
+/// its records `RESERVE` past what is committed there, not past that row, and both are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_that_makes_more_records_than_were_set_aside_while_another_program_writes_there_is_kept() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 3000}}"#, "note": "t"}));
+    with_fn(&app, "lots", "export default function (req) { const end = Date.now() + 300; while (Date.now() < end) {} return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'm' + i, stars: 1 }))) }");
+    let next = count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1");
+    let set_aside = count(&app_db(&dir), "SELECT seq FROM sqlite_sequence WHERE name = 'notes'");
+    let n = set_aside - next + 2;
+    let run = tokio::spawn({
+        let app = app.clone();
+        async move { ask(&app, &format!("/_fn/lots?n={n}")).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let held = app_db(&dir);
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let theirs = count(&held, "INSERT INTO notes(title, stars) VALUES ('别的程序', 2) RETURNING id");
+    assert_eq!(theirs, set_aside + 1);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    held.execute_batch("COMMIT").unwrap();
+    let (status, body) = run.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{n} records: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/lots"), 5).unwrap());
+    assert!(body.as_array().is_some_and(|ids| ids.len() as i64 == n && !ids.contains(&json!(theirs))), "{body}");
+    assert_eq!(body[0], json!(set_aside + 1000 + 1), "{body}");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title = '别的程序'"), 1);
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'm%'"), n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// So after a run that wrote by `sql`, which hands the numbers set aside back for its statements (`give_back`): its
 /// pass sets them aside again, and another program's next row is numbered past what data.db gives next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

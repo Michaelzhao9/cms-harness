@@ -1395,12 +1395,12 @@ pub fn new_id(data: &Connection, insert: impl FnOnce() -> Result<i64, String>) -
 /// visitor's submission) on a system whose content is on a server: taken from the counter there first, as `new_id`
 /// takes one, so that no row another program adds there takes one of them before data.db has copied it. On a
 /// connection kept for it, one a system (data.db's writer is held meanwhile: one at a time), opened again once when
-/// the one kept fails. None elsewhere: on SQLite the move and every pass set numbers aside (`fill`, `reserve`).
+/// the one kept fails. On SQLite, only past the numbers set aside (`past_set_aside`); none in data.db.
 pub fn new_ids(data: &Connection, n: usize) -> Result<Option<Vec<i64>>, String> {
     static KEPT: std::sync::Mutex<BTreeMap<PathBuf, Box<dyn Driver>>> = std::sync::Mutex::new(BTreeMap::new());
     let Some((home, name, kind)) = place(data)? else { return Ok(None) };
     if kind == Kind::Sqlite {
-        return Ok(None);
+        return past_set_aside(data, &home, &name, n);
     }
     let busy = |e: String| busy(e, format!("系统自己的数据库正被别的程序占着写，等了 {} 秒也没轮到，这条记录没有建：请稍后再试。", WAIT.as_secs()));
     let key = PathBuf::from(data.path().unwrap_or_default());
@@ -1422,6 +1422,52 @@ pub fn new_ids(data: &Connection, n: usize) -> Result<Option<Vec<i64>>, String> 
             }
             Err(_) if again => continue,
             Err(e) => return Err(busy(e)),
+        }
+    }
+}
+
+/// `new_ids` on SQLite: none while data.db's next `n` numbers are all among those set aside there (`RESERVED`), which
+/// no other program's row takes. Past them (a run that makes more records than are left), another program's row may
+/// already have one, or take one before the run commits: so they are set aside there first, as `new_id` does, under
+/// the write lock there if it is free at once: data.db's next raised past every number there, and the tables' next
+/// numbers to `RESERVE` past the last of them. Not free (another program writing, a catch-up, or this process: a
+/// batch's transaction there, a run's own), the numbers there are read as committed, and data.db's next raised to
+/// `RESERVE` past them: another program would have to add that many rows before the run commits to take one.
+fn past_set_aside(data: &Connection, home: &std::path::Path, name: &str, n: usize) -> Result<Option<Vec<i64>>, String> {
+    // None set aside yet (moved by an older build, no pass since): every number past data.db's is.
+    let wide = i64::try_from(n).unwrap_or(i64::MAX);
+    let mark = setting(data, RESERVED)?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    if top(data)?.saturating_add(wide) <= mark {
+        return Ok(None);
+    }
+    let mut app = open(home, name, WAIT)?;
+    // ponytail: a lock held by this process is waited for these few ms; ask the batch instead if that shows.
+    app.stop_at(Some(Instant::now() + Duration::from_millis(20)));
+    let locked = app.begin(Begin::Write).is_ok();
+    app.stop_at(Some(Instant::now() + WAIT));
+    let done = (|| {
+        let mut tops = vec!["SELECT seq AS top FROM sqlite_sequence WHERE seq <= ? AND name IN (SELECT name FROM _collections)".to_string()];
+        tops.extend(moved_defs(&mut *app)?.keys().map(|t| format!("SELECT max(id) FROM {} WHERE id <= ?", Kind::Sqlite.quote(t))));
+        let args = vec![json!(TOP_ID); tops.len()];
+        let there = few(&mut *app, &format!("SELECT coalesce(max(top), 0) AS top FROM ({})", tops.join(" UNION ALL ")), &args)?;
+        let there = there.first().and_then(|r| r["top"].as_i64()).unwrap_or(0);
+        let first = match locked {
+            true => keep_ids(data, there).and_then(|()| top(data)).map(|t| t + 1)?,
+            false => keep_ids(data, there.saturating_add(RESERVE).min(TOP_ID)).and_then(|()| top(data)).map(|t| t + 1)?,
+        };
+        if locked {
+            let next = first.saturating_add(wide - 1).saturating_add(RESERVE).min(TOP_ID);
+            app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(next), json!(next)], Want::Run).map_err(said)?;
+            set(data, RESERVED, &next.to_string())?;
+        }
+        Ok((first..).take(n).collect())
+    })();
+    match (done, locked) {
+        (Ok(ids), true) => app.commit().map(|()| Some(ids)).map_err(said),
+        (Ok(ids), false) => Ok(Some(ids)),
+        (Err(e), _) => {
+            app.rollback();
+            Err(e)
         }
     }
 }
