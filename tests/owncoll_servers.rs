@@ -2078,6 +2078,37 @@ fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its
     }
 }
 
+/// After the measure of reading the log after every statement: a run at the harness's writer reads the log there
+/// once, before its next `db` call and at its end, not after each statement; what its `sql` changed in a collection's
+/// table is read by its `db.get` after, and copied in at its commit with no `db` call after it, all the same.
+#[test]
+fn a_run_at_the_writer_that_changes_a_collections_row_by_sql_reads_it_by_db_and_has_it_copied_in() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "atwriter");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let upd = "export default function (req) { sql.run('UPDATE notes SET stars = ? WHERE title = ?', [Number(req.query.s), '一']); sql('SELECT count(*) AS n FROM notes'); return req.query.id ? db.get('notes', Number(req.query.id)).stars : 'done' }";
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/upd.js", "content": upd, "note": "t"}));
+        publish_all(&app);
+        app.site().fn_writes.lock().unwrap().insert("/_fn/upd".to_string());
+        let one = note(&app, "一").0;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let (status, body) = runtime.block_on(ask(&app, &format!("/_fn/upd?s=6&id={one}")));
+        assert_eq!((status.as_u16(), body.as_f64()), (200, Some(6.0)), "{kind:?}: {body}");
+        assert_eq!(note(&app, "一"), (one, Some(6.0), None), "{kind:?}");
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/upd?s=7"));
+        assert_eq!((status.as_u16(), body.clone()), (200, json!("done")), "{kind:?}");
+        assert_eq!(note(&app, "一"), (one, Some(7.0), None), "{kind:?}: copied in at its commit");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// After review: a batched run whose records' writes there take longer than the wait for a lock there (2 s; another
 /// program's trigger there makes each new row slow) is kept, alike on both sides: past the lock, a batch's writes
 /// there have no limit, as a release's. Before, it was stopped at 2 s, and the run again alone too. The connection
@@ -2265,8 +2296,9 @@ fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept_on_a_serve
 
 /// What reading the log there after each `sql` statement of a function run costs on a server (run by hand in release
 /// mode: `--ignored`): runs a second of a function that runs 100 statements, one run after another and eight at a
-/// time: UPDATEs of a table of its own, SELECTs of it, and (one after another only: one row) UPDATEs of a
-/// collection's table, whose every statement adds a line to the log there.
+/// time: UPDATEs of a table of its own and SELECTs of it (on a reader: a run that changes no collection's row is
+/// learnt to start on one), and (one after another only: one row) UPDATEs of a collection's table, whose every
+/// statement adds a line to the log there (the run goes to the writer).
 #[test]
 #[ignore = "a measurement, run by hand in release mode"]
 fn bench_a_function_run_of_many_statements_on_a_server() {

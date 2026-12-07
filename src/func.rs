@@ -1985,8 +1985,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                         }
                         // It changed a collection's rows there: data.db is to take them in, at the writer (above). On
                         // a reader it moves there; either way it is a run that writes, as the server learns
-                        // (`calls::learn`).
-                        if moved_here && own.ahead() {
+                        // (`calls::learn`). At the writer that is asked once, at the end (below): on a server the
+                        // log there is read then, not after every statement (`Own::ahead`).
+                        if moved_here && at.read_only() && own.ahead() {
                             wrote = true;
                             if writer.get().is_none() && asked == 0 && reading.is_some_and(|on| !on.at_once) {
                                 again = Again::AtWriter;
@@ -2225,6 +2226,10 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             }
         },
     };
+    // At the writer, whether its `sql` changed a collection's rows (asked after every statement on a reader, above).
+    if content_moved.get() == Some(&true) && own.ahead() {
+        wrote = true;
+    }
     (out.wrote, out.again, out.alone) = (wrote, again, alone);
     // Kept only when the run ended well and is not a trial.
     let keep = !trial && out.error.is_none() && out.status < 400;

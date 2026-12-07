@@ -1785,6 +1785,9 @@ pub struct Own<'a> {
     /// On a server, whether a statement there that reads may write (`owncoll::moved::logged_reads`), asked with the
     /// log after its first statement that reads.
     reads_write: Option<bool>,
+    /// On a server at the harness's writer, statements ran since the log there was last read: it is read once before
+    /// what needs it (`look`), not after each.
+    unsure: bool,
     /// Up to which number its statements were handed the record numbers set aside (`owncoll::moved::give_back`):
     /// set aside again before it commits.
     given: Option<i64>,
@@ -1831,7 +1834,7 @@ impl<'a> Own<'a> {
     /// again if what it read is changed under it.
     pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, lock_first: bool) -> Own<'a> {
         let id = commit_name(sys.harness.get().map_or("", String::as_str));
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id, locked: false, reads_write: None }
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id, locked: false, reads_write: None, unsure: false }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1851,6 +1854,7 @@ impl<'a> Own<'a> {
     /// not held any more, and another run may change it meanwhile. One that wrote, or that the database cannot say
     /// of, is held on: a pause never undoes a write. Whether the run still holds a transaction there.
     pub fn pause(&mut self) -> bool {
+        self.look();
         let Some((_, app)) = self.lent.as_mut() else { return false };
         if self.wrote || self.ended.is_some() {
             return true;
@@ -1885,7 +1889,8 @@ impl<'a> Own<'a> {
     }
 
     /// It wrote to its own database.
-    pub fn wrote(&self) -> bool {
+    pub fn wrote(&mut self) -> bool {
+        self.look();
         self.wrote
     }
 
@@ -1901,13 +1906,36 @@ impl<'a> Own<'a> {
     }
 
     /// It changed rows of a collection's table there that data.db has not taken in (`watch_log`, `taken`).
-    pub fn ahead(&self) -> bool {
+    pub fn ahead(&mut self) -> bool {
+        self.look();
         self.ahead
+    }
+
+    /// The log there read for the statements since it was last read at the harness's writer (`unsure`): what it
+    /// grew by is the run's (the run's transaction sees no other program's lines: Postgres's snapshot, MySQL's
+    /// locking reads), and it wrote. One that cannot be read counts as grown, the top kept.
+    fn look(&mut self) {
+        if !std::mem::take(&mut self.unsure) {
+            return;
+        }
+        let (Some(was), Some((_, app))) = (self.top, self.lent.as_mut()) else { return };
+        app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
+        let now = crate::owncoll::moved::logged(&mut **app);
+        app.stop_at(None);
+        let grew = match now {
+            Ok(now) => {
+                self.top = Some(now.max(was));
+                now > was
+            }
+            Err(_) => true,
+        };
+        (self.ahead, self.wrote) = (self.ahead || grew, self.wrote || grew);
     }
 
     /// The connection it changed a collection's rows on since this was last asked, its transaction open: for
     /// data.db to take them in (`owncoll::moved::take_in`).
     pub fn taken(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        self.look();
         match std::mem::take(&mut self.ahead) {
             true => self.open(),
             false => None,
@@ -1917,6 +1945,7 @@ impl<'a> Own<'a> {
     /// The connection it wrote on, its transaction open (with the write lock): for data.db's records to go there in
     /// it, and its rows to come in, before it commits (`owncoll::moved::take_in`).
     pub fn writing(&mut self) -> Option<&mut (dyn Driver + 'static)> {
+        self.look();
         self.ahead = false;
         match self.wrote {
             true => self.open(),
@@ -1999,10 +2028,12 @@ impl<'a> Own<'a> {
         }
         let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;
         let (text, want) = (a[0].as_str().unwrap_or_default(), a[2].as_str().unwrap_or("all"));
-        let (watch, top, mut reads_write) = (self.watch, self.top, self.reads_write);
+        let (watch, top, mut reads_write, mut unsure) = (self.watch, self.top, self.reads_write, self.unsure);
         // The log's top before its first statement, and after each that wrote, or on a server after each that reads
         // too while the database has a function that may write (one that reads may call it); one that cannot be read
         // counts as grown, the top kept as it was, so data.db looks there itself (`taken`), and again after the next.
+        // On a server at the harness's writer, read once before what needs it instead (`look`): the next `db` call,
+        // a pause, the end of the run.
         let (out, open, top, grew, given) = match self.conn(data, deadline) {
             Err(e) => (Err(e), true, top, false, None),
             Ok(app) => {
@@ -2024,6 +2055,10 @@ impl<'a> Own<'a> {
                 };
                 let now = match (&out, top) {
                     (Ok(_), Some(_)) if failed_for_test(data) => Some(Err("for a test".to_string())),
+                    (Ok(_), Some(_)) if app.kind() != "SQLite" && !data.read_only() => {
+                        unsure = true;
+                        None
+                    }
                     (Ok((_, true)), Some(_)) => Some(crate::owncoll::moved::logged(app)),
                     (Ok((_, false)), Some(_)) if app.kind() != "SQLite" && reads_write != Some(false) => Some(match reads_write {
                         Some(_) => crate::owncoll::moved::logged(app),
@@ -2046,7 +2081,7 @@ impl<'a> Own<'a> {
         // A statement after which the log grew wrote, whatever the driver said of it (`SELECT bump()` on a server):
         // the run's commit takes it in too (`writing`). On a server the run's transaction sees no other program's
         // lines meanwhile (Postgres's snapshot; MySQL's locking reads).
-        (self.top, self.ahead, self.given, self.wrote, self.reads_write) = (top, self.ahead || grew, self.given.max(given), self.wrote || grew, reads_write);
+        (self.top, self.ahead, self.given, self.wrote, self.reads_write, self.unsure) = (top, self.ahead || grew, self.given.max(given), self.wrote || grew, reads_write, unsure);
         let out = match out {
             Ok((v, wrote)) => {
                 self.wrote |= wrote;
@@ -2073,6 +2108,7 @@ impl<'a> Own<'a> {
     /// given back. Whether something was kept; and a trial's version of the data, for the next run of a chain.
     /// `run`: which run, when it has the harness's data to keep too (`settle`).
     pub fn finish(mut self, keep: bool, run: Option<&str>) -> (Result<bool, NotKept>, Option<Draft>) {
+        self.look();
         let keep = keep && self.ended.is_none();
         if let Some(mut d) = self.draft.take() {
             let mut done = Ok(false);
