@@ -987,18 +987,18 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
             pool.give(app);
             return Err(busy(said(e)));
         }
-        // Under the write lock there: the token past both sides' last, the log's last line, the numbers set aside; one
-        // read there, its batch table made first on a system moved before it had one.
+        // Under the write lock there: the token past both sides' last, the log's last line, the numbers set aside.
         let began = (|| {
-            app.batch(BATCH_TABLE).map_err(said)?;
-            let row = few(
-                &mut *app,
-                "SELECT (SELECT coalesce(max(token), 0) FROM _hc_batch) AS t, (SELECT coalesce(max(n), 0) FROM _hc_changes) AS n, \
-                 (SELECT coalesce(min(seq), 0) FROM sqlite_sequence WHERE name IN (SELECT name FROM _collections)) AS r",
-                &[],
-            )?;
-            let [theirs, base, reserved] = ["t", "n", "r"].map(|k| row.first().and_then(|r| r[k].as_i64()).unwrap_or(0));
+            let theirs = match batch_token(&mut *app)? {
+                0 => {
+                    app.batch(BATCH_TABLE).map_err(said)?;
+                    0
+                }
+                t => t,
+            };
             let mine = setting(data, BATCH)?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let base = logged(&mut *app)?;
+            let reserved = few(&mut *app, "SELECT coalesce(min(seq), 0) AS r FROM sqlite_sequence WHERE name IN (SELECT name FROM _collections)", &[])?.first().and_then(|r| r["r"].as_i64()).unwrap_or(0);
             Ok::<_, String>((mine.max(theirs) + 1, base, reserved, theirs))
         })();
         let (token, base, reserved, theirs) = match began {
