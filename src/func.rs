@@ -897,14 +897,18 @@ pub fn engine_runs() -> u32 {
     ENGINE.with(|e| e.borrow().as_ref().map_or(0, |engine| engine.runs))
 }
 
-/// Lets go of what this thread's last run left in its engine and makes the next run's context ready: called once
-/// the thread holds no connection, so that making and clearing a run's box is no part of the time a reader or the
-/// writer is held. A run that finds it not done does it first.
+/// Lets go of what this thread's last run left in its engine and makes the next run's context ready, in an engine
+/// made now where the thread keeps none: called while the thread holds no connection (once its run is answered,
+/// and before it takes a connection for one), so that making and clearing a run's box is no part of the time a
+/// reader or the writer is held. A run that finds it not done does it first.
 pub fn tidy() {
     ENGINE.with(|e| {
         let mut kept = e.borrow_mut();
         if kept.as_mut().is_some_and(|engine| !engine.tidy()) {
             *kept = None;
+        }
+        if kept.is_none() {
+            *kept = Engine::new().ok().and_then(|mut made| made.tidy().then_some(made));
         }
     });
 }

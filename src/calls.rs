@@ -157,7 +157,7 @@ pub async fn run_frame(sys: Arc<System>, call: Call) -> Said {
 
 /// A live call, run: on a reader when it only reads, at the writer when it writes.
 pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
-    let failed = |e: tokio::task::JoinError| said(500, &format!("服务器内部错误：{e}"));
+    let failed = |e: String| said(500, &format!("服务器内部错误：{e}"));
     // A function that only reads runs on a reader, beside the others; one that writes waits its turn at the
     // writer. Which is which is learnt from its runs (`App::fn_writes`): one that asks to write on a reader is
     // stopped there, having written nothing, and run again at the writer.
@@ -165,11 +165,7 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     if !known {
         let Some(room) = Room::take(&app) else { return said(503, BUSY) };
         let (a, c, w) = (app.clone(), call.clone(), who.clone());
-        let ran = move || {
-            let _room = room;
-            on_reader(&a, &c, &w, false)
-        };
-        match tokio::task::spawn_blocking(ran).await {
+        match answered(room, move || on_reader(&a, &c, &w, false)).await {
             Ok(Some(resp)) => return resp,
             Ok(None) => {}
             Err(e) => return failed(e),
@@ -179,11 +175,15 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     // nothing, so one client cannot fill the line at the one writer and keep everyone else's writes waiting.
     let turn = Turn::take(&app, &call.ip).await;
     let Some(room) = Room::take(&app) else { return said(503, BUSY) };
-    tokio::task::spawn_blocking(move || {
-        let (_turn, _room) = (turn, room);
+    answered(room, move || {
+        // Its address's turn ends with the run, before the answer goes.
+        let _turn = turn;
         // At the writer, in a batch with the runs that came while the writer was busy (`System::join`); `alone`:
         // in a batch of its own, committed as soon as it ends. Its answer, and how its batch ended.
         let at_writer = |call: Call, alone: bool| {
+            // The engine made ready before the writer is taken, not while it is held: a second run of the same
+            // task, a thread that has no engine yet.
+            func::tidy();
             let may_join = !alone && app.fn_quick.lock().unwrap_or_else(|e| e.into_inner()).contains(&call.path);
             let conn = app.join(may_join);
             let held = std::time::Instant::now();
@@ -201,9 +201,7 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
                 Ran::Answered(_, Some(run)) => (!alone && run.1.may_wait(), std::mem::take(&mut run.1.signals)),
                 _ => (false, vec![]),
             };
-            let end = conn.finish(may_wait, signals);
-            func::tidy();
-            (ran, end)
+            (ran, conn.finish(may_wait, signals))
         };
         let (mut ran, mut end) = at_writer(Call { rerun: true, ..call.clone() }, false);
         // What it read of its own database was changed by another run before it wrote: once more, from the start.
@@ -265,6 +263,24 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     .unwrap_or_else(failed)
 }
 
+/// `work` on one of the server's threads for waiting, answered as soon as it is done. The thread then lets go of
+/// what its run left in its engine and makes the next run's context ready (`func::tidy`): about as much work as a
+/// small run itself, which the answer does not wait for. `room` is held until that is done too: a system's share
+/// of the threads counts the ones that tidy. An error when `work` panicked.
+async fn answered<T: Send + 'static>(room: Room, work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let (answer, got) = tokio::sync::oneshot::channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let _room = room;
+        let _ = answer.send(work());
+        func::tidy();
+    });
+    match got.await {
+        Ok(out) => Ok(out),
+        // Nothing was sent: the task says why.
+        Err(_) => Err(task.await.err().map_or_else(|| "没有回答".to_string(), |e| e.to_string())),
+    }
+}
+
 /// What is learnt of the functions, by the address each was called at (`App::fn_writes`, `App::fn_quick`), for that
 /// is all a request has before it has a connection. A function file answers every address under it, so the
 /// addresses are the caller's to make up: past `LEARNT` of them, what was learnt is learnt again rather than kept
@@ -300,13 +316,14 @@ const UNDONE: &str = "这次运行所在的一批整个撤回了（后面一个�
 /// is then remembered as one that writes). With `at_once` it is not run again: it moves to the writer itself when
 /// it first writes.
 fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said> {
+    // Before a connection is taken, as at the writer.
+    func::tidy();
     let ran = {
         let reader = app.read();
         let upgrade = |until| if reader.is_writer() { Some(None) } else { app.conn_until(until).map(Some) };
         let on = app.on_reader(&upgrade, at_once);
         respond_as(app, &reader, Mode::Live, who.ready(&reader, call.clone()), &call.path, Some(&on))
     };
-    func::tidy();
     match ran {
         Ran::Answered(resp, logged) => {
             // The log is written at the writer, once the reader is given back.
