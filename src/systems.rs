@@ -830,6 +830,12 @@ fn next_look(now: std::time::Instant, next: std::time::Duration, asked: Option<s
     [Some(now + next), asked, again.filter(|again| *again > now)].into_iter().flatten().min().unwrap_or(now + next)
 }
 
+/// What a stopped move holds (`moving::hold`) looked at again: after a restore put in another ledger, with its own
+/// marks, and the archive's files.
+pub(crate) fn hold_moves(app: &App) {
+    moving::hold(app);
+}
+
 pub fn starting(app: &App) {
     // A move of an 端 that stopped between its commits, put right before any system catches up with its own
     // database: its catch-up would take a table left there for a collection of its own.

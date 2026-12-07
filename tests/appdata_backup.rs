@@ -163,6 +163,28 @@ fn a_restore_while_another_program_holds_a_system_s_own_data_open_changes_nothin
     assert_eq!(names(&app, "shop"), ["鼓"]);
 }
 
+/// A whole restore that makes a system the harness does not hold now (deleted since), whose folder has its own data
+/// left at its place that another program holds open: refused before anything changes, as for a system held.
+#[test]
+fn a_whole_restore_is_refused_before_anything_changes_when_another_program_holds_what_is_left_of_a_system_it_makes() {
+    let (app, dir) = server();
+    ok(&app, &builder(), "create_system", json!({ "name": "lab", "title": "实验", "note": "x" }));
+    on_app(&app, "lab", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('实验');");
+    on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('鼓');");
+    let mut whole = Cursor::new(Vec::new());
+    backup::export_live(&app, &mut whole).unwrap();
+    ok(&app, &builder(), "delete_system", json!({ "name": "lab", "confirm": "lab", "note": "x" }));
+    std::fs::create_dir_all(dir.join("systems/lab")).unwrap();
+    let other = cms_harness::db::Connection::open(dir.join("systems/lab/app.db")).unwrap();
+    other.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE left_here(x); INSERT INTO left_here VALUES (1);").unwrap();
+    let done = backup::restore_live(&app, Cursor::new(whole.get_ref()));
+    assert!(done.as_ref().err().is_some_and(|e| e.contains("什么都没有改")), "{done:?}");
+    assert!(app.system("lab").is_none());
+    assert!(!dir.join("systems/lab/data.db").exists());
+    assert_eq!(names(&app, "shop"), ["鼓"]);
+    drop(other);
+}
+
 #[test]
 fn the_only_end_of_a_system_takes_its_own_data_and_back_end_along() {
     let (app, dir) = server();

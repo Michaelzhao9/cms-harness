@@ -893,8 +893,9 @@ pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<Path
             return Err(e);
         }
     };
-    // Another program on a restored system's own data: nothing changes (`own_unheld`).
-    if let Err(e) = systems.iter().filter(|s| restored(s)).try_for_each(|s| own_unheld(&s.home, &s.name)) {
+    // Another program on the own data of a system restored (held now, or made: what is left at its place is set
+    // aside too): nothing changes (`own_unheld`).
+    if let Err(e) = unpacked.systems.iter().try_for_each(|(name, _, _)| own_unheld(&app.data_dir, name)) {
         unpacked.remove();
         return Err(e);
     }
@@ -993,6 +994,7 @@ pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<Path
     // Readers and writers back, then each restored system as at start: what its own database has that the
     // archive's data.db lacks, and a release stopped between its two commits, are not left for the next start.
     drop((_closed_apps, _closed_ledger, _closed));
+    crate::systems::hold_moves(app);
     for sys in app.systems().iter().filter(|s| names.contains(&&s.name)) {
         crate::owncoll::moved::catch_up_and_replay(app, sys);
     }

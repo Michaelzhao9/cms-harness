@@ -1167,7 +1167,8 @@ fn same<T: PartialEq + std::fmt::Debug>(wrong: &mut Vec<String>, got: T, want: T
 /// table at the source's path (the new system's file now), or puts a file of its own there. Whether the files changed
 /// places is known from the move's mark, not guessed from what they hold: the source's database goes back whole to its
 /// place and the new system is taken out; where the file at the source's path is neither of the two the move left,
-/// both stay as they are, the mark too, and nothing of the source's database is taken away.
+/// both stay as they are, the mark too, nothing of the source's database is taken away, and neither system takes
+/// anything from the database at its path.
 #[tokio::test]
 async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program_puts_at_the_source_s_path() {
     let mut wrong = vec![];
@@ -1195,12 +1196,16 @@ async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program
             } else {
                 app_db(&dir, "shop").execute_batch("CREATE TABLE IF NOT EXISTS theirs(x)").unwrap();
             }
+            let held = (data_of(&dir, "shop"), data_of(&dir, "lab"));
             let app = open(&dir);
             systems::starting(&app);
             let v = format!("{made:?} {}", if replaced { "a file put there" } else { "a table made there" });
             let lab = dir.join("systems/lab/app.db").exists();
             if replaced {
                 same(w, marks(&app).len(), 1, &format!("{v}: marks"));
+                // Which file is which not known: neither system takes anything from the one at its path.
+                held_both(w, &app, &v);
+                same(w, (data_of(&dir, "shop"), data_of(&dir, "lab")), held.clone(), &format!("{v}: both data.db as the move left them"));
                 same(w, app.system("lab").is_some() && lab, true, &format!("{v}: the system made for it is there"));
                 if lab {
                     same(w, inode(&dir, "lab"), file, &format!("{v}: the source's file where the move left it"));
@@ -1219,6 +1224,26 @@ async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Systems `shop` and `lab` held by a stopped move (`appdata::hold`): each read (which looks at its own database,
+/// and catches up in the background), then asked to catch up, which it refuses in so many words.
+fn held_both(w: &mut Vec<String>, app: &Shared, v: &str) {
+    for sys in ["shop", "lab"] {
+        let Some(s) = app.system(sys) else {
+            w.push(format!("{v}: {sys} is not there"));
+            continue;
+        };
+        drop(s.read());
+        for _ in 0..500 {
+            if !s.catching_up() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let asked = moved::catch_up(&s);
+        same(w, asked.as_ref().err().is_some_and(|e| e.contains("不在原位")), true, &format!("{v}: {sys} asked to catch up ({asked:?})"));
+    }
 }
 
 /// What data.db of system `sys` holds of its content and its own database, read off its file: every record as it
@@ -1265,21 +1290,7 @@ async fn while_two_own_databases_a_stopped_move_left_changed_places_neither_syst
             systems::starting(&app);
             same(w, marks(&app).len(), 1, &format!("{v}: the mark stands"));
             same(w, get_text(&app, "/x/").await.contains("别的程序"), false, &format!("{v}: the source's page"));
-            for sys in ["shop", "lab"] {
-                let Some(s) = app.system(sys) else {
-                    w.push(format!("{v}: {sys} is not there"));
-                    continue;
-                };
-                drop(s.read());
-                for _ in 0..500 {
-                    if !s.catching_up() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                let asked = moved::catch_up(&s);
-                same(w, asked.as_ref().err().is_some_and(|e| e.contains("换着位置")), true, &format!("{v}: {sys} asked to catch up ({asked:?})"));
-            }
+            held_both(w, &app, &v);
             same(w, (data_of(&dir, "shop"), data_of(&dir, "lab")), before.clone(), &format!("{v}: both data.db as the move left them"));
         }
         drop((theirs, at_source));
@@ -1292,6 +1303,77 @@ async fn while_two_own_databases_a_stopped_move_left_changed_places_neither_syst
         let _ = std::fs::remove_dir_all(dir);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A back end moved as a file (neither system's content in its own database), stopped after the file went, while
+/// another program holds it at the target's path: the start cannot move it back, and the mark stays. Until it can,
+/// neither system opens its own data: the source does not make a new, empty one at its own path (a run, a publish, a
+/// take-out would), so the next start, once that program lets go, finds the way back clear and puts the file back
+/// whole.
+#[tokio::test]
+async fn a_back_end_moved_as_a_file_that_cannot_go_back_at_a_start_is_not_replaced_by_an_empty_one() {
+    let mut wrong = vec![];
+    let w = &mut wrong;
+    let dir = dir();
+    {
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app, None);
+        ok(&app, &builder(), "create_system", json!({"name": "lab", "title": "实验", "note": "x"}));
+        as_before(&app, "lab");
+    }
+    let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
+    stopped_moving(&dir, "end_target", json!({"name": "x", "to": "lab", "confirm": "x", "note": "x"}));
+    assert_eq!(inode(&dir, "lab"), file, "stopped with the file at the target's path");
+    let other = app_db(&dir, "lab");
+    assert_eq!(count(&other, "SELECT count(*) FROM stock"), 1);
+    {
+        let app = open(&dir);
+        systems::starting(&app);
+        same(w, marks(&app).len(), 1, "the mark stands");
+        let s = app.system("shop").unwrap();
+        let conn = s.conn();
+        let opened = s.app(&conn).map(drop);
+        same(w, opened.as_ref().err().is_some_and(|e| e.contains("不在原位")), true, &format!("the source's own data opened ({opened:?})"));
+    }
+    drop(other);
+    let app = open(&dir);
+    systems::starting(&app);
+    same(w, marks(&app).len(), 0, "marks after it let go");
+    same(w, ends_of(&app, "lab").is_empty() && !dir.join("systems/lab/app.db").exists(), true, "nothing of it left in the target");
+    same(w, dir.join("systems/shop/app.db").exists().then(|| inode(&dir, "shop")), Some(file), "the source's file back in its place");
+    same(w, dir.join("systems/shop/app.db").exists().then(|| back_end(&dir, "shop")), Some(theirs), "its back end whole");
+    same(w, get_text(&app, "/x/").await.contains("鼓"), true, "its page");
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A whole restore while a stopped move holds two systems (`appdata::hold`): the ledger put in has no mark and the
+/// files are the archive's, so neither is held any more, and the source catches up again.
+#[tokio::test]
+async fn a_whole_restore_lets_go_of_the_systems_a_stopped_move_held() {
+    let dir = dir();
+    let archive = {
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app, Some(Made::New));
+        let mut out = std::io::Cursor::new(Vec::new());
+        cms_harness::backup::export_live(&app, &mut out).unwrap();
+        out.into_inner()
+    };
+    stopped_moving(&dir, "end_target", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+    let other = app_db(&dir, "lab");
+    assert!(count(&other, "SELECT count(*) FROM sqlite_master") > 0);
+    let app = open(&dir);
+    systems::starting(&app);
+    assert_eq!(marks(&app).len(), 1);
+    drop(other);
+    cms_harness::backup::restore_live(&app, std::io::Cursor::new(&archive)).unwrap();
+    assert!(marks(&app).is_empty());
+    let caught = moved::catch_up(&app.system("shop").unwrap());
+    assert!(caught.is_ok(), "{caught:?}");
+    assert!(get_text(&app, "/x/").await.contains("鼓"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Another program holds the source's own database open (idle, having read it): the two files do not change places,

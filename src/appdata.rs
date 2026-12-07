@@ -144,15 +144,15 @@ pub fn connect_until(home: &Path, name: &str, until: Option<std::time::Instant>)
     Ok(conn)
 }
 
-/// The systems (data folder, name) whose own databases a move left changed places, its mark standing
-/// (`systems::moving::hold`): `connect` opens none of them, so none takes anything from a database that is not its
+/// The systems (data folder, name) whose own databases a move left out of their places, its mark standing (changed
+/// places, or one moved as a file: `systems::moving::hold`): `connect` opens none of them, so none takes anything from a database that is not its
 /// own, nor writes there, until the move is put right. Every way to a system's own database from its data.db goes
 /// through `connect`: a catch-up, a request's look, a write, a release, a run.
 // ponytail: one list for the process, by data folder (a test holds several environments at once).
 static HELD: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// The words a held system's database is refused in (`held`): a catch-up refused in them is no failure to keep.
-pub const HELD_WORDS: &str = "还换着位置";
+pub const HELD_WORDS: &str = "不在原位";
 
 /// Systems `names` of the environment in `home` held (`HELD`), in place of those held there before.
 pub(crate) fn hold(home: &Path, names: Vec<String>) {
@@ -171,7 +171,7 @@ fn held(home: &Path, name: &str) -> Result<(), String> {
     let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     match held.contains(&(home, name.to_string())) {
         false => Ok(()),
-        true => Err(format!("系统“{name}”自己的数据库和另一个系统的{HELD_WORDS}（挪端停在了一半）：换回来以前，不从里面抄，也不往里写，下次启动再理")),
+        true => Err(format!("系统“{name}”自己的数据库{HELD_WORDS}（挪端停在了一半：和另一个系统的换了位置，或者整个挪到了那边）：理好以前，不从里面抄，也不往里写，下次启动再理")),
     }
 }
 

@@ -204,6 +204,8 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
         };
         if let Err(e) = &back {
             eprintln!("系统“{}”自己的数据没能挪回去，在 {}（下次启动再挪回去）：{e}", from.name, theirs.display());
+            // Held before the writers go: nothing waiting for them reaches a file that is not its own.
+            hold(app);
         }
         drop(closed);
         drop((s, t));
@@ -1120,16 +1122,25 @@ fn unmark(app: &App, end: &str) {
     hold(app);
 }
 
-/// The systems a move's mark says changed own databases with another, and whose files are not back where they were
-/// (`apart`), held (`appdata::hold`): neither takes anything from the database at its path, nor writes there, until
-/// the move is put right and its mark gone. Looked at as the systems open (`open_all`), when a way back was tried,
-/// and when a mark goes.
+/// The systems of a move whose mark says their own databases left their places, and which are not back (`apart`, or
+/// a back end moved as a file whose source has none at its place), held (`appdata::hold`): neither takes anything
+/// from the database at its path, nor writes there (nor makes a new, empty one where the moved file is to come
+/// back), until the move is put right and its mark gone. Looked at as the systems open (`open_all`), when a way back
+/// was tried, and when a mark goes.
 pub(super) fn hold(app: &App) {
     let Ok(marks) = column::<String>(&app.ledger().read(), "SELECT value FROM site_settings WHERE key LIKE 'end\\_move:%' ESCAPE '\\'", vec![]) else { return };
+    let away = |m: &Value| {
+        let own = crate::appdata::path(&app.data_dir, m["from"].as_str().unwrap_or_default());
+        match (m["swapped"].as_bool() == Some(true), m["relocated"].as_bool() == Some(true)) {
+            (true, _) => apart(m, &own),
+            (false, true) => !own.exists(),
+            (false, false) => false,
+        }
+    };
     let names = marks
         .iter()
         .filter_map(|v| serde_json::from_str::<Value>(v).ok())
-        .filter(|m| m["swapped"].as_bool() == Some(true) && apart(m, &crate::appdata::path(&app.data_dir, m["from"].as_str().unwrap_or_default())))
+        .filter(away)
         .flat_map(|m| ["from", "to"].map(|k| m[k].as_str().unwrap_or_default().to_string()))
         .collect();
     crate::appdata::hold(&app.data_dir, names);
@@ -1248,6 +1259,7 @@ fn settle_one(app: &App, end: &str, start: bool) {
                 if let Err(e) = crate::appdata::relocate(&theirs, &own) {
                     failed(&from.name, e);
                 }
+                hold(app);
             }
         }
     }
