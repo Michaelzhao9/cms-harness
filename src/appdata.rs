@@ -1789,9 +1789,20 @@ impl<'a> Own<'a> {
         app.stop_at(None);
         match written {
             Some(false) => {
-                let (pool, app) = self.lent.take().expect("lent");
+                let (pool, mut app) = self.lent.take().expect("lent");
+                // The numbers data.db gave while it held the write lock there (`owncoll::moved::handed`) are set aside
+                // before the lock goes: their records go there after the run. It wrote nothing else to commit.
+                if let Some(top) = self.locked.then(|| crate::owncoll::moved::handed(&self.sys.home, &self.sys.name)).flatten() {
+                    app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
+                    let set = crate::owncoll::moved::level(&mut *app, top).and_then(|()| app.commit().map_err(|e| e.said));
+                    app.stop_at(None);
+                    if let Err(e) = set {
+                        self.ended = Some(format!("这次运行的记录编号没能在系统自己的数据库里留出来（{e}），这次运行的改动全部撤回了：请再试一次。"));
+                    }
+                }
                 pool.give(app);
                 (self.top, self.given, self.locked) = (None, None, false);
+                crate::owncoll::moved::own_committed(&self.sys.home, &self.sys.name);
                 false
             }
             Some(true) => {
@@ -2003,7 +2014,8 @@ impl<'a> Own<'a> {
         app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
         // Holding the write lock there, it is the one to set aside the numbers data.db gave meanwhile past those set
         // aside (`owncoll::moved::handed`): their records go there after its commit.
-        let handed = (self.locked || self.wrote).then(|| crate::owncoll::moved::handed(&self.sys.home, &self.sys.name)).flatten();
+        // Not kept, it leaves them for the next holder that is (another run's may be among them).
+        let handed = (keep && (self.locked || self.wrote)).then(|| crate::owncoll::moved::handed(&self.sys.home, &self.sys.name)).flatten();
         let done = if !keep {
             Ok(false)
         } else if let Err(e) = self.given.max(handed).map_or(Ok(()), |mark| crate::owncoll::moved::level(&mut *app, mark)) {

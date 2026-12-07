@@ -1514,7 +1514,8 @@ pub fn new_ids(data: &Connection, n: usize) -> Result<Option<Vec<i64>>, String> 
 }
 
 /// For a test: what another program writes there right after the next commit of a run's own transaction there
-/// (`appdata::Own::finish`) of system `name` in `home`, on a connection of its own. Debug builds only; once.
+/// (`appdata::Own::finish`), or its giving that transaction back before a wait (`appdata::Own::pause`), of system
+/// `name` in `home`, on a connection of its own. Debug builds only; once.
 static AFTER_OWN: std::sync::Mutex<BTreeMap<PathBuf, String>> = std::sync::Mutex::new(BTreeMap::new());
 
 #[doc(hidden)]
@@ -1524,7 +1525,7 @@ pub fn after_own_commit_for_test(home: &std::path::Path, name: &str, sql: &str) 
     }
 }
 
-/// `after_own_commit_for_test`'s write, at that commit.
+/// `after_own_commit_for_test`'s write, at that commit or giving back.
 pub(crate) fn own_committed(home: &std::path::Path, name: &str) {
     let Some(sql) = AFTER_OWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&home.join(name)).filter(|_| cfg!(debug_assertions)) else { return };
     if let Err(e) = crate::appdata::connect_until(home, name, Some(Instant::now() + WAIT)).and_then(|mut c| c.batch(&sql).map_err(said)) {
@@ -1536,12 +1537,14 @@ pub(crate) fn own_committed(home: &std::path::Path, name: &str) {
 /// no other program's row takes. Past them (a run that makes more records than are left), another program's row may
 /// already have one, or take one before the run commits, so:
 /// - this process holds the write lock there (a batch's transaction there, a run's own: `Driver::held_here`): no
-///   other program writes there until that transaction commits: a batch's writes these records there; a run's own
+///   other program writes there until that transaction ends: a batch's writes these records there; a run's own
 ///   takes them in before it commits when it wrote there (`take_in`, which sets more aside past them), and else sets
-///   their numbers aside (`handed`, in `Own::finish`), the records going there after its commit (`push`). They are
-///   numbered past every number committed there, and data.db's next with them; nothing is waited for. A holder that
-///   is another run's transaction, one that then ends without a commit, sets nothing aside: another program's row
-///   there may take one of the numbers before they go there, and they are refused then (`push`), not written over.
+///   their numbers aside (`handed`) before it commits or gives its transaction back (`Own::finish`, `Own::pause`),
+///   the records going there after (`push`). They are numbered past every number committed there, and data.db's
+///   next with them; nothing is waited for. A holder that is another run's transaction and ends without a commit
+///   (the first try of a function not yet seen to only read, on the harness's reader, run again on its writer)
+///   leaves them to the next holder that commits: another program's row there may take one of the numbers before
+///   they go there, and they are refused then (`push`), not written over.
 /// - else, as `new_id` does, under the write lock there, waited for `WAIT` at most (another program writing), then
 ///   refused: data.db's next raised past every number there, and the tables' next numbers to `RESERVE` past the last
 ///   of them.
@@ -1597,9 +1600,9 @@ fn past_set_aside(data: &Connection, home: &std::path::Path, name: &str, n: usiz
 static HANDED: std::sync::Mutex<BTreeMap<PathBuf, i64>> = std::sync::Mutex::new(BTreeMap::new());
 
 /// What `past_set_aside` numbered on system `name` at `home` while this process held the write lock there, taken: for
-/// a run whose transaction there holds that lock to set aside before it commits (`level`). Its records go there after
-/// its commit (`push`), unless its own write took them in first (`take_in`), and another program's row there must not
-/// take one of their numbers meanwhile.
+/// a run whose transaction there holds that lock to set aside before it commits or gives the transaction back
+/// (`level`). The records go there after (`push`), unless its own write took them in first (`take_in`), and another
+/// program's row there must not take one of their numbers meanwhile.
 pub(crate) fn handed(home: &std::path::Path, name: &str) -> Option<i64> {
     let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
     match handed.is_empty() {
