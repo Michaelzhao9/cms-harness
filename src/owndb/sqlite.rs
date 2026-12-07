@@ -232,6 +232,10 @@ impl Driver for Sqlite {
         Some(self.wrote)
     }
 
+    fn held_here(&self) -> bool {
+        !self.holding && self.gate.as_ref().is_some_and(|g| *g.taken.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn writes(&mut self, text: &str) -> bool {
         self.conn.prepare(text).map_or(true, |st| !st.readonly())
     }

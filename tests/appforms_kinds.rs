@@ -293,11 +293,19 @@ async fn odd_columns_are_listed_and_a_save_leaves_what_its_inputs_cannot_hold() 
         let k = kind.name;
         let b = builder();
         let (tables, long) = match k {
-            "Postgres" => (
+            // `jsonpath` is Postgres 12 and later, as generated columns are (`computed`): before, no such column.
+            "Postgres" if kind.computed => (
                 "CREATE TYPE date_kind AS ENUM ('early', 'late');
                  CREATE TABLE odd(id INTEGER PRIMARY KEY, name TEXT, until TIMESTAMPTZ, amount NUMERIC(40,10), mood date_kind, span daterange, path jsonpath);
                  INSERT INTO odd VALUES (1, 'a', 'infinity', 'NaN', 'late', '[2026-01-01,2026-02-01)', '$.a'),
                    (2, 'b', '2026-12-04 10:00:00.123456+00', 1, 'early', NULL, NULL);",
+                true,
+            ),
+            "Postgres" => (
+                "CREATE TYPE date_kind AS ENUM ('early', 'late');
+                 CREATE TABLE odd(id INTEGER PRIMARY KEY, name TEXT, until TIMESTAMPTZ, amount NUMERIC(40,10), mood date_kind, span daterange);
+                 INSERT INTO odd VALUES (1, 'a', 'infinity', 'NaN', 'late', '[2026-01-01,2026-02-01)'),
+                   (2, 'b', '2026-12-04 10:00:00.123456+00', 1, 'early', NULL);",
                 true,
             ),
             "MySQL" => (
@@ -324,7 +332,10 @@ async fn odd_columns_are_listed_and_a_save_leaves_what_its_inputs_cannot_hold() 
         assert_eq!(list["total"], 2, "{k}: {list}");
         let first = &list["items"][0]["row"];
         match k {
-            "Postgres" => assert_eq!((first["mood"].as_str(), first["span"].as_str(), first["path"].as_str()), (Some("late"), Some("[2026-01-01,2026-02-01)"), Some("$.\"a\""))),
+            "Postgres" => {
+                assert_eq!((first["mood"].as_str(), first["span"].as_str()), (Some("late"), Some("[2026-01-01,2026-02-01)")), "{k}: {list}");
+                assert_eq!(first["path"].as_str(), kind.computed.then_some("$.\"a\""), "{k}: {list}");
+            }
             "MySQL" => {
                 assert_eq!(first["flags"], "101", "{k}: {list}");
                 assert!(list["locked"].to_string().contains("flags"), "{k}: {list}");
