@@ -328,3 +328,96 @@ async fn how_long_and_how_much_one_run_may_do_is_the_systems_own_to_say() {
     assert_eq!((s, &v), (StatusCode::OK, &json!(300)));
     assert_eq!(ok(&app, &reader(), "query_records", json!({"collection": "notes", "status": ["published"], "limit": 1}))["total"], json!(300));
 }
+
+/// A function that answers `{ v }`, and with `writes` makes a note first.
+fn v_of(v: i64, writes: bool) -> String {
+    let made = if writes { "db.create('notes', { text: 'n' }); " } else { "" };
+    format!("export default function () {{ {made}return {{ v: {v} }}; }}")
+}
+
+/// What a call answered, as these tests compare it: its status, and the `v` it said.
+fn v(got: (StatusCode, Value)) -> (StatusCode, Option<i64>) {
+    (got.0, got.1["v"].as_i64())
+}
+
+/// Each answer that is not what it should be, said: every case of a test is looked at before it fails.
+fn expect(wrong: &mut Vec<String>, what: &str, got: (StatusCode, Option<i64>), want: (StatusCode, Option<i64>)) {
+    if got != want {
+        wrong.push(format!("{what}: {got:?}, not {want:?}"));
+    }
+}
+
+/// What a call's door and its function are read from is kept between calls (`func::Kept`), and the very next call
+/// after a change sees it: a function published again, taken down, published anew; a surface made over its address,
+/// its door shut to visitors; a member who signs up; the door open again. On a reader (a database in a file) and at
+/// the writer (in memory, no readers), for a function that only reads and for one that writes.
+#[tokio::test]
+async fn the_next_call_sees_what_was_published_before_it() {
+    const OK: StatusCode = StatusCode::OK;
+    let mut wrong = vec![];
+    for pooled in [true, false] {
+        for writes in [false, true] {
+            let at = format!("on {}, a function that {}", if pooled { "a reader" } else { "the writer" }, if writes { "writes" } else { "reads" });
+            let app = if pooled { pooled_app() } else { app() };
+            notes(&app);
+            ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+            file(&app, "teacher/_fn/v.js", &v_of(1, writes));
+            publish_all(&app);
+            for _ in 0..3 {
+                expect(&mut wrong, &format!("{at}: published"), v(get_fn(&app, "/teacher/_fn/v").await), (OK, Some(1)));
+            }
+            file(&app, "teacher/_fn/v.js", &v_of(2, writes));
+            publish_all(&app);
+            expect(&mut wrong, &format!("{at}: published again"), v(get_fn(&app, "/teacher/_fn/v").await), (OK, Some(2)));
+            ok(&app, &builder(), "delete_site_file", json!({"path": "teacher/_fn/v.js", "note": "t"}));
+            publish_all(&app);
+            expect(&mut wrong, &format!("{at}: taken down"), (get_fn(&app, "/teacher/_fn/v").await.0, None), (StatusCode::NOT_FOUND, None));
+            file(&app, "teacher/_fn/v.js", &v_of(3, writes));
+            publish_all(&app);
+            expect(&mut wrong, &format!("{at}: published anew"), v(get_fn(&app, "/teacher/_fn/v").await), (OK, Some(3)));
+            ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "accounts": "site", "note": "建"}));
+            publish_all(&app);
+            expect(&mut wrong, &format!("{at}: a surface made over it, for members"), (get_fn(&app, "/teacher/_fn/v").await.0, None), (StatusCode::UNAUTHORIZED, None));
+            let m = member(&app, "t@example.com").await;
+            expect(&mut wrong, &format!("{at}: a member who has just signed up"), v(call(&app, Method::GET, "/teacher/_fn/v", None, &[("cookie", &m)]).await), (OK, Some(3)));
+            ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "public", "accounts": "site", "note": "开"}));
+            publish_all(&app);
+            expect(&mut wrong, &format!("{at}: open again"), v(get_fn(&app, "/teacher/_fn/v").await), (OK, Some(3)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same when the change is committed by another connection to the database, as another server on it or the
+/// command line commits one: a call looks at what its door and its function were read from in its own view of
+/// the database, not at what this server wrote.
+#[tokio::test]
+async fn the_next_call_sees_what_another_connection_committed() {
+    const OK: StatusCode = StatusCode::OK;
+    let mut wrong = vec![];
+    for writes in [false, true] {
+        let at = format!("a function that {}", if writes { "writes" } else { "reads" });
+        let app = pooled_app();
+        notes(&app);
+        ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "public", "accounts": "site", "note": "建"}));
+        file(&app, "teacher/_fn/v.js", &v_of(1, writes));
+        publish_all(&app);
+        for _ in 0..3 {
+            expect(&mut wrong, &format!("{at}: published"), v(get_fn(&app, "/teacher/_fn/v").await), (OK, Some(1)));
+        }
+        let other = another_server(&app).unwrap();
+        let door = |enter: &str| {
+            let text: String = other.query_row("SELECT published FROM options WHERE key = 'ends'", [], |r| r.get(0)).unwrap();
+            let mut ends: Value = serde_json::from_str(&text).unwrap();
+            ends[0]["enter"] = json!(enter);
+            other.execute("UPDATE options SET published = ?1 WHERE key = 'ends'", [ends.to_string()]).unwrap();
+        };
+        door("members");
+        expect(&mut wrong, &format!("{at}: the door shut there"), (get_fn(&app, "/teacher/_fn/v").await.0, None), (StatusCode::UNAUTHORIZED, None));
+        door("public");
+        expect(&mut wrong, &format!("{at}: the door open there"), v(get_fn(&app, "/teacher/_fn/v").await), (OK, Some(1)));
+        other.execute("UPDATE site_files SET published = replace(published, 'v: 1', 'v: 2') WHERE path = 'teacher/_fn/v.js'", []).unwrap();
+        expect(&mut wrong, &format!("{at}: the function published again there"), v(get_fn(&app, "/teacher/_fn/v").await), (OK, Some(2)));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

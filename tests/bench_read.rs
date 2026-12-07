@@ -106,6 +106,7 @@ async fn reads(app: &cms_harness::Shared, tag: &str, etag: &str, record: &str) {
     timed(app, &l("100 records from the content API"), "/api/v1/content/posts?limit=100", &[], StatusCode::OK).await;
     timed(app, &l("content API, a filter and a sort"), "/api/v1/content/posts?tag=b&rank__gte=10&sort=-rank&limit=20", &[], StatusCode::OK).await;
     timed(app, &l("one record from the content API"), "/api/v1/content/posts/7", &[], StatusCode::OK).await;
+    timed(app, &l("a function that touches no data"), "/_fn/hello", &[], StatusCode::OK).await;
     timed(app, &l("a page that is not there"), "/nowhere", &[], StatusCode::NOT_FOUND).await;
     timed(app, &l("a picture that is not there"), "/missing-{n}.png", &[], StatusCode::NOT_FOUND).await;
 }
@@ -133,7 +134,8 @@ async fn how_fast_reads_are_answered() {
     let item = "{% extends \"layout.html\" %}{% block main %}<article><h1>{{ item.title }}</h1><p>{{ item.body }}</p></article>{% endblock %}";
     let echo = "{% extends \"layout.html\" %}{% block main %}<p>asked for {{ request.query.n }}</p>{% endblock %}";
     for (path, content) in [("layout.html", layout.to_string()), ("index.html", page(2000)), ("echo.html", echo.to_string()), ("posts/_item.html", item.to_string()),
-        ("style.css", css), ("app.js", js), ("hero.png", base64::engine::general_purpose::STANDARD.encode(&png))] {
+        ("style.css", css), ("app.js", js), ("hero.png", base64::engine::general_purpose::STANDARD.encode(&png)),
+        ("_fn/hello.js", "export default function () { return { hello: 'there' } }".to_string())] {
         ok(&app, &who, "write_site_file", json!({ "path": path, "content": content, "note": "bench" }));
     }
     ok(&app, &who, "publish", json!({ "note": "bench" }));
