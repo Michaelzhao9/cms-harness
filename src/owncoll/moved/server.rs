@@ -292,6 +292,10 @@ pub struct Line {
 /// Most lines or rows one statement reads (`Driver::run` hands back at most `appdata::MAX_ROWS`).
 const PAGE: usize = 500;
 
+/// The most placeholders one statement there takes: 16 bits, on Postgres (the protocol's count) and MySQL (a
+/// prepared statement's).
+const PLACEHOLDERS: usize = u16::MAX as usize;
+
 fn int(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
@@ -759,13 +763,40 @@ fn fill(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &[(String, Col
     if kind == Kind::Mysql {
         db.begin(Begin::Write).map_err(said)?;
     }
+    // Many rows a statement, within the server's limits: the placeholders, and on MySQL half its packet. 8 MB a
+    // statement at most, whatever the packet: what the move holds in memory stays small (64 MB on MySQL 8.4).
+    let most = match kind {
+        Kind::Mysql => super::few(db, "SELECT @@max_allowed_packet AS n", &[])?.first().and_then(|r| int(&r["n"])).and_then(|n| usize::try_from(n).ok()).unwrap_or(1 << 22) / 2,
+        _ => usize::MAX,
+    }
+    .min(8 << 20);
     let mut moved = 0;
     for (cname, def) in defs {
         let cols = columns(def);
-        let insert = format!("INSERT INTO {}({}) VALUES ({})", kind.quote(cname), cols.iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", "), vec!["?"; cols.len()].join(", "));
+        let head = format!("INSERT INTO {}({}) VALUES ", kind.quote(cname), cols.iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", "));
+        let one = format!("({})", vec!["?"; cols.len()].join(", "));
+        let rows_most = (PLACEHOLDERS / cols.len()).max(1);
+        let mut put = |batch: &[Value], first: &Value, last: &Value| {
+            let n = batch.len() / cols.len();
+            db.run(&format!("{head}{}", vec![one.as_str(); n].join(", ")), batch, Want::Run).map(drop).map_err(|e| format!("集合 {cname} 的记录 {first} 到 {last} 搬不进去：{}", e.said))
+        };
         super::live_pieces(data, cname, &mut |piece| {
-            for (_, rec) in &piece {
-                db.run(&insert, &cells(def, rec), Want::Run).map_err(|e| format!("集合 {cname} 的记录 {} 搬不进去：{}", rec["id"], e.said))?;
+            let (mut batch, mut bytes, mut first) = (Vec::new(), 0, None);
+            for (i, (_, rec)) in piece.iter().enumerate() {
+                let row = cells(def, rec);
+                let size: usize = row.iter().map(|c| 16 + c.as_str().map_or_else(|| c.to_string().len(), str::len)).sum();
+                if !batch.is_empty() && (batch.len() / cols.len() == rows_most || bytes + size > most) {
+                    put(&batch, first.unwrap_or(&Value::Null), &piece[i - 1].1["id"])?;
+                    (batch, bytes) = (Vec::new(), 0);
+                }
+                if batch.is_empty() {
+                    first = Some(&rec["id"]);
+                }
+                batch.extend(row);
+                bytes += size;
+            }
+            if let Some((_, last)) = piece.last().filter(|_| !batch.is_empty()) {
+                put(&batch, first.unwrap_or(&Value::Null), &last["id"])?;
             }
             moved += piece.len();
             Ok(())

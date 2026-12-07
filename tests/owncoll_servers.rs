@@ -1954,3 +1954,39 @@ fn child_looks_at_a_server_that_keep_failing() {
     assert!(moved::settle_soon(&app.conn()));
     eprintln!("looks: {looks} in {} ms", took.as_millis());
 }
+
+/// The move to a server writes many rows a statement, within the server's limits: 5,000 small records of 20 fields,
+/// more than one statement's placeholders hold (65,535), and 1,500 of 8 KB each, more than one MySQL packet holds
+/// (4 MB on 5.7); every row there as it was here (the move reads each back), none missing.
+#[test]
+fn a_move_to_a_server_of_more_rows_than_one_statement_holds_keeps_every_row() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "wide");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        {
+            let app = open_site(&dir);
+            let fields: Vec<Value> = std::iter::once(json!({"name": "title", "title": "Title", "type": "text"}))
+                .chain((2..=20).map(|i| json!({"name": format!("f{i}"), "title": format!("F{i}"), "type": "text"})))
+                .collect();
+            ok(&app, &builder(), "create_collection", json!({"name": "items", "title": "Items", "read": "public", "note": "x", "fields": fields}));
+            publish_all(&app);
+            moved::move_out(&app.site()).unwrap();
+            app.site()
+                .conn()
+                .execute_batch(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6500)
+                     INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', CASE WHEN i <= 5000 THEN 's' || i ELSE printf('%.8000c', 'x') || i END), 'r' || i FROM n;",
+                )
+                .unwrap();
+            moved::move_in(&app.site()).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        }
+        let there = rows(&mut *m.h, "SELECT count(*) AS n FROM items");
+        assert_eq!(int(&there[0]["n"]), 6500, "{kind:?}");
+        drop(on);
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
