@@ -1760,7 +1760,8 @@ pub fn settle(data: &Connection) {
 }
 
 /// `settle` on a thread of its own (`System::catch_up_soon`): the system's write lock waited for `SHORT` at most.
-/// Whether data.db caught up. Not when another program holds that lock: then it is tried again later.
+/// Whether data.db caught up. Not when another program holds that lock, nor while a stopped move holds the system
+/// (`appdata::hold`, said at each start): then it is tried again later.
 pub fn settle_soon(data: &Connection) -> bool {
     caught_up(data, SHORT).is_ok()
 }
@@ -1773,8 +1774,9 @@ fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
         Kind::Sqlite => caught_up_here(data, &home, &name, wait),
         _ => caught_up_there(data, &home, &name, wait),
     };
-    // A wait for a lock is no failure: tried again later. On a server, data.db's own write lock (`SHORT`) too.
-    said_of(data, &name, &tried, |e| e.contains("占着写") || (kind != Kind::Sqlite && e.contains(crate::db::BUSY)));
+    // A wait for a lock is no failure: tried again later. On a server, data.db's own write lock (`SHORT`) too. Nor a
+    // system a stopped move holds (`appdata::hold`): the start says why, and it goes on once the move is put right.
+    said_of(data, &name, &tried, |e| e.contains("占着写") || e.contains(crate::appdata::HELD_WORDS) || (kind != Kind::Sqlite && e.contains(crate::db::BUSY)));
     tried
 }
 
