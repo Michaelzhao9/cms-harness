@@ -1328,8 +1328,8 @@ fn child_moves_and_says() {
     }
 }
 
-/// The files a move copied into the target are taken out at once when the ledger cannot be given their list (the
-/// write made to fail in a process of its own): refused, nothing of it on either side.
+/// A move whose mark cannot be given the place of the list of files it copies (the ledger's write made to fail in a
+/// process of its own) copies none: refused, nothing of it on either side.
 #[tokio::test]
 async fn the_files_a_move_copied_go_at_once_when_its_mark_cannot_list_them() {
     let dir = dir();

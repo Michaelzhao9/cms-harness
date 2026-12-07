@@ -163,11 +163,11 @@ pub fn drop_tables(app: &mut dyn Driver, names: &[String]) -> Result<(), String>
 /// The collections `names` made tables of the system's database, as a release makes a new one (`follow`): each with
 /// every record data.db's transaction `data` has live in it (the move has just written them there), and the rows held
 /// back that come with them (`held`, one at a time: written over a record's after it, and held here as they were
-/// there); then its indexes,
-/// the log's triggers, its next id past every id data.db has given, and its line in `_collections`. Nothing goes in
-/// the log. Each live one follows its live definition; one that is not live follows the definition its table followed
-/// where it comes from (`theirs`, a deleted collection's), and has no table without one. Refused when a name or an
-/// id there is taken: a collection's that is not live too, which a release would make a table of.
+/// there); then its indexes, the log's triggers, its next id past every id data.db has given, and its line in
+/// `_collections`. Nothing goes in the log. Each live one follows its live definition; one that is not live follows
+/// the definition its table followed where it comes from (`theirs`, a deleted collection's), and has no table without
+/// one. Refused when a name or an id there is taken: a collection's that is not live too, which a release would make a
+/// table of.
 pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: &mut HeldOf, theirs: &BTreeMap<String, CollectionDef>) -> Result<(), String> {
     let current: BTreeMap<String, CollectionDef> = crate::changes::live_defs(data)?.into_iter().filter(|(n, _)| names.contains(n)).collect();
     let defs: Vec<CollectionDef> = names.iter().filter_map(|n| current.get(n).or_else(|| theirs.get(n)).cloned()).collect();
