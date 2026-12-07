@@ -1620,6 +1620,70 @@ async fn a_move_holds_a_piece_of_what_it_moves_at_once_never_all_of_it() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a move looks through does not grow what it holds either: its many site files (each looked at for the
+/// collections it uses and for the bytes it is stored by), the releases of their history (each version in one of
+/// its own) and the bytes its binary files and a hand edit of one are stored by are read and put a piece at a time,
+/// the moving thread at most `MOST` bytes past what it held before.
+#[tokio::test]
+async fn a_move_of_many_files_in_many_releases_holds_a_piece_of_them_at_once() {
+    const N: i64 = 100_000;
+    const MOST: isize = 4 << 20;
+    let dir = dir();
+    let app = open(&dir);
+    two_ends(&app);
+    let site = moved_in(&app, "site", Made::New);
+    // A long name each, a short text each, and a version of each in a release of its own.
+    let path = "printf('b/%0100d.txt', i)";
+    site.conn()
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {N}) \
+             INSERT INTO site_files(path, published) SELECT {path}, '\"x\"' FROM n; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {N}) \
+             INSERT INTO releases(id, actor, note) SELECT 1000000 + i, 'x', 'r' || i FROM n; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {N}) \
+             INSERT INTO versions(release_id, target, doc, actor, note) SELECT 1000000 + i, 'file:' || {path}, '\"x\"', 'x', 'x' FROM n;"
+        ))
+        .unwrap();
+    // Binary files stored by bytes beside the database, with their history: those go too.
+    let mut some = vec![];
+    for i in 1..=3 {
+        let bytes = format!("f{i}");
+        let h = cms_harness::site::BlobHash::of(bytes.as_bytes());
+        let at = cms_harness::site::blob_path(&site.site_files(), &h);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, &bytes).unwrap();
+        let named = json!({"blob": h.as_str(), "size": 2}).to_string();
+        let path = format!("b/f{i}.png");
+        site.conn().execute("INSERT INTO site_files(path, published) VALUES (?1, ?2)", [&path, &named]).unwrap();
+        site.conn().execute("INSERT INTO versions(release_id, target, doc, actor, note) VALUES (1000001, ?1, ?2, 'x', 'x')", [format!("file:{path}"), named]).unwrap();
+        some.push(h);
+    }
+    // And bytes only a hand edit's draft of a file names (its live copy a binary's base64).
+    let h = cms_harness::site::BlobHash::of(b"f4");
+    let at = cms_harness::site::blob_path(&site.site_files(), &h);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(at, b"f4").unwrap();
+    site.conn().execute("INSERT INTO site_files(path, published) VALUES ('b/f4.png', '\"ZjQ=\"')", []).unwrap();
+    let states = json!([{"target": "file:b/f4.png", "draft": json!({"blob": h.as_str(), "size": 2}).to_string()}]).to_string();
+    site.conn().execute("INSERT INTO hand_edits(actor, what, states) VALUES ('x', 'x', ?1)", [states]).unwrap();
+    some.push(h);
+
+    let (_, most) = counting(|| ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x"})));
+    let staff = app.system("staff").unwrap();
+    assert_eq!(count(&staff.read(), "SELECT count(*) FROM site_files WHERE path LIKE 'b/0%'"), N);
+    // Each version in a release of its own there, made as it was.
+    assert_eq!(
+        count(&staff.read(), "SELECT count(DISTINCT v.release_id) FROM versions v JOIN releases r ON r.id = v.release_id WHERE v.target LIKE 'file:b/0%' AND r.note = 'r' || CAST(substr(v.target, 8, 100) AS INTEGER)"),
+        N
+    );
+    for h in &some {
+        assert_eq!(std::fs::metadata(cms_harness::site::blob_path(&staff.site_files(), h)).unwrap().len(), 2);
+    }
+    eprintln!("the move held {} KB at once", most >> 10);
+    assert!(most < MOST, "the move held {} MB at once", most >> 20);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The uploads a move copies are listed one by one in a file beside the target's own, each before it is copied: the
 /// move's mark in the ledger names that file, and stays small whatever the number of uploads. A move stopped after
 /// the target's commit is undone at the next start, every copy taken out again, and the list.

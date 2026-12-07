@@ -46,25 +46,12 @@ fn untrapped(page: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// What an address answered with: bytes made in memory, or a file beside the database (where, and its length), which
-/// is copied to its place a piece at a time and never read whole (`put`).
+/// is copied to its place a piece at a time and never read, whatever its size (`put`). Only bytes are read as text
+/// (a page, a script, the sitemap): a file beside the database holds a binary's bytes (`site::Stored::parse`), and
+/// goes out as it is.
 enum Got {
     Bytes(Vec<u8>),
     File(PathBuf, u64),
-}
-
-impl Got {
-    /// Its bytes, a file read whole: for what is read as text (a page, a script, the sitemap).
-    fn bytes(self, path: &str) -> Result<Vec<u8>, String> {
-        match self {
-            Got::Bytes(bytes) => Ok(bytes),
-            Got::File(at, _) => std::fs::read(&at).map_err(|e| format!("读取 {path} 失败：{e}")),
-        }
-    }
-}
-
-async fn get(app: &Shared, path: &str) -> Result<(StatusCode, Vec<u8>), String> {
-    let (status, got) = get_on(app, path, None).await?;
-    Ok((status, got.bytes(path)?))
 }
 
 async fn get_on(app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusCode, Got), String> {
@@ -241,7 +228,11 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             summary.skipped.push(format!("{to}（{}）", status.as_u16()));
             continue;
         }
-        let body = body.bytes(path)?;
+        let Got::Bytes(body) = body else {
+            put(&page_file(dir, to), &body)?;
+            summary.pages += 1;
+            continue;
+        };
         let text = String::from_utf8_lossy(&body);
         if text.contains("<form") || text.contains("/account/") {
             summary.need_server.push(to.clone());
@@ -266,15 +257,17 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
                 body
             }
         };
-        let body = match take_out && !names.is_empty() && !is_transpiled(rel) && (crate::site::is_script(rel) || rel.ends_with(".html")) {
-            true => Got::Bytes(built(&String::from_utf8_lossy(&body.bytes(&path)?), &names).into_owned().into_bytes()),
-            false => body,
+        let body = match body {
+            Got::Bytes(b) if take_out && !names.is_empty() && !is_transpiled(rel) && (crate::site::is_script(rel) || rel.ends_with(".html")) => {
+                Got::Bytes(built(&String::from_utf8_lossy(&b), &names).into_owned().into_bytes())
+            }
+            body => body,
         };
         // Hand edits made on a wrapped front end's page in the preview are the site's: the one stylesheet the
         // live site adds to the page, at the same place (`pages::Visit::page`).
-        let body = match take_out && rel.ends_with(".html") {
-            true => Got::Bytes(with_hand_edits(&sys.conn(), rel, body.bytes(&path)?)),
-            false => body,
+        let body = match body {
+            Got::Bytes(b) if take_out && rel.ends_with(".html") => Got::Bytes(with_hand_edits(&sys.conn(), rel, b)),
+            body => body,
         };
         for root in &roots {
             put(&under(root, rel)?, &body)?;
@@ -282,8 +275,8 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         summary.files += 1;
     }
     for path in transpiled {
-        let Some(source) = stored(&sys.conn(), &sys.site_files(), path)? else { continue };
-        let body = crate::pages::transpiled(path, &String::from_utf8_lossy(&source.bytes(path)?))?;
+        let Some(Got::Bytes(source)) = stored(&sys.conn(), &sys.site_files(), path)? else { continue };
+        let body = crate::pages::transpiled(path, &String::from_utf8_lossy(&source))?;
         let body = built(&body, &names).into_owned();
         for root in &roots {
             write(&under(root, &format!("{path}.js"))?, body.as_bytes())?;
@@ -297,34 +290,36 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             // As it came: its own `200.html` (copied with its files), or the home page of one that routes itself.
             Some((_, said)) => match files.contains(&fallback) || said["routes_itself"] != true {
                 true => None,
-                false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?.map(|got| got.bytes(&fallback)).transpose()?,
+                false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?,
             },
             // What the live site answers at an address with no file there: its `200.html`, when it has one.
-            None => {
-                let (status, body) = src.get(app, &format!("/{surface}__export_missing__"), None).await?;
-                let body = body.bytes(&fallback)?;
-                (status == StatusCode::OK).then(|| built(&untrapped(&String::from_utf8_lossy(&body)), &names).into_owned().into_bytes())
-            }
+            None => match src.get(app, &format!("/{surface}__export_missing__"), None).await? {
+                (StatusCode::OK, Got::Bytes(body)) => Some(Got::Bytes(built(&untrapped(&String::from_utf8_lossy(&body)), &names).into_owned().into_bytes())),
+                (StatusCode::OK, file) => Some(file),
+                _ => None,
+            },
         };
         if let Some(page) = page {
             for root in &roots {
-                write(&root.join(&fallback), &page)?;
+                put(&root.join(&fallback), &page)?;
             }
             summary.pages += 1;
         }
     }
     if site {
         // The site's own 404 page, for hosts that serve 404.html.
-        let (_, body) = src.get(app, "/__export_missing__", None).await?;
-        let page = built(&untrapped(&String::from_utf8_lossy(&body.bytes("404.html")?)), &names).into_owned();
+        let page = match src.get(app, "/__export_missing__", None).await?.1 {
+            Got::Bytes(body) => Got::Bytes(built(&untrapped(&String::from_utf8_lossy(&body)), &names).into_owned().into_bytes()),
+            file => file,
+        };
         for root in &roots {
-            write(&root.join("404.html"), page.as_bytes())?;
+            put(&root.join("404.html"), &page)?;
         }
         // The sitemap as search engines read it, of the public pages alone, whatever `src` draws.
-        let (status, body) = get(app, "/sitemap.xml").await?;
+        let (status, body) = get_on(app, "/sitemap.xml", None).await?;
         if status == StatusCode::OK {
             for root in &roots {
-                write(&root.join("sitemap.xml"), &body)?;
+                put(&root.join("sitemap.xml"), &body)?;
             }
             summary.files += 1;
         }
@@ -634,30 +629,47 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         Some(c) => own_defs(c)?,
         None => crate::changes::live_defs(&conn)?,
     };
-    let mut all = vec![];
-    for (name, def) in &defs {
-        let records = records(&conn, name, def, own_db.as_ref())?;
-        write(&data.join("collections").join(format!("{name}.json")), &pretty(&json!({ "about": record_keys(), "definition": def, "records": records })))?;
-        all.push((name.as_str(), def, records));
-    }
     // SQLite keeps every name that begins with `sqlite_` for itself: such a collection has no table there.
-    let (apart, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|(name, _, _)| name.starts_with("sqlite_"));
-    let apart: Vec<String> = apart.into_iter().map(|(name, _, _)| name.to_string()).collect();
+    let (apart, tables): (Vec<_>, Vec<_>) = defs.iter().cloned().partition(|(name, _)| name.starts_with("sqlite_"));
+    let apart: Vec<String> = apart.into_iter().map(|(name, _)| name).collect();
+    // Each collection's records as they are read (`each_record`), into its file and into a database of rows in the
+    // take-out's folder, which `collections_db` takes them from: never a collection whole, never every collection at
+    // once.
+    let rows_at = dir.join(".rows.db");
+    let rows = rows_db(&rows_at, &tables)?;
+    old_slugs(&conn, &rows, &defs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())?;
+    let mut top = 0;
+    for (name, def) in &defs {
+        let table = tables.iter().any(|(n, _)| n == name);
+        let mut listed = Listed::begin(&data.join("collections").join(format!("{name}.json")), &json!({ "about": record_keys(), "definition": def }))?;
+        each_record(&conn, name, def, own_db.as_ref(), &rows, &mut |r| {
+            if table {
+                top = top.max(r["id"].as_i64().unwrap_or(0));
+                put_row(&rows, name, def, &r)?;
+            }
+            listed.record(&r)
+        })?;
+        listed.end()?;
+    }
+    rows.execute_batch("COMMIT").map_err(|e| format!("准备拿出去的记录失败：{e}"))?;
+    drop(rows);
     let made_again = match own_db {
         Some(c) => unmade(&c)?,
         None => vec![],
     };
     let file = if moved { "app.db" } else { "collections.db" };
-    let repeats = collections_db(&data.join(file), &all)?;
+    let repeats = collections_db(&data.join(file), &rows_at, &tables);
+    crate::backup::remove_db(&rows_at);
+    let repeats = repeats?;
     // The harness numbers the records of every collection as one, never giving a number twice (`records`): the
     // next one, past every record that goes out (a row another program wrote in the system's database has one).
     let next: i64 = conn
         .query_row("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), (SELECT max(id) FROM records), 0) + 1", [], |r| r.get::<_, i64>(0))
         .map_err(|e| format!("读取记录的编号失败：{e}"))?
-        .max(all.iter().flat_map(|(_, _, records)| records).filter_map(|r| r["id"].as_i64()).max().unwrap_or(0) + 1);
+        .max(top + 1);
     // Each table's own numbering (AUTOINCREMENT, kept in `sqlite_sequence` once there is a table) goes on from there
     // too, so a row another program adds there has a number no record has.
-    let sequences = match all.is_empty() {
+    let sequences = match tables.is_empty() {
         true => String::new(),
         false => format!("DELETE FROM sqlite_sequence WHERE name IN (SELECT name FROM _collections); INSERT INTO sqlite_sequence(name, seq) SELECT name, {} FROM _collections;\n", next - 1),
     };
@@ -1152,66 +1164,132 @@ fn record_keys() -> Value {
     })
 }
 
-/// The live records of collection `name`, with what the record itself carries (`record_keys`). Only the fields `def`
-/// declares: a field taken out of the definition keeps its values in the stored records, and they stay behind.
-/// `own`: the copy of the system's own database, whose table holds them when its content is there (`owncoll::moved`);
-/// what data.db keeps beside them (old addresses, where a link leads) is read on `conn` all the same.
-fn records(conn: &crate::db::Connection, name: &str, def: &crate::schema::CollectionDef, own: Option<&crate::db::Connection>) -> Result<Vec<Value>, String> {
+/// How many rows a statement reads at most: each row goes on as it is read, so this bounds a piece's list of ids.
+const MOST: usize = 4096;
+
+/// Each live record of collection `name`, with what the record itself carries (`record_keys`), to `each` as it is
+/// read: one at a time, never the collection whole. Only the fields `def` declares: a field taken out of the
+/// definition keeps its values in the stored records, and they stay behind. `own`: the copy of the system's own
+/// database, whose table holds them when its content is there (`owncoll::moved`); what data.db keeps beside them
+/// (where a link leads) is read on `conn` all the same, the old addresses in `rows` (`old_slugs`).
+fn each_record(conn: &crate::db::Connection, name: &str, def: &crate::schema::CollectionDef, own: Option<&crate::db::Connection>, rows: &crate::db::Connection, each: &mut dyn FnMut(Value) -> Result<(), String>) -> Result<(), String> {
     let fail = |e: crate::db::Error| format!("读取集合 {name} 失败：{e}");
-    let mut old: std::collections::HashMap<i64, Vec<String>> = Default::default();
-    let mut st = conn.prepare("SELECT record_id, slug FROM url_history WHERE collection = ?1 ORDER BY slug").map_err(fail)?;
-    for row in st.query_map([name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(fail)? {
-        let (id, slug) = row.map_err(fail)?;
-        old.entry(id).or_default().push(slug);
-    }
-    if let Some(own) = own {
-        let cols = crate::owncoll::columns(def);
-        let q = |n: &str| crate::owncoll::Kind::Sqlite.quote(n);
-        let mut st = own.prepare(&format!("SELECT {} FROM {} ORDER BY id", cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), q(name))).map_err(fail)?;
-        let rows = st.query_map([], |r| (0..cols.len()).map(|i| r.get_ref(i).map(crate::appdata::json_of)).collect::<Result<Vec<_>, _>>()).map_err(fail)?;
-        return rows
-            .map(|row| {
-                let mut doc = crate::owncoll::record(def, &row.map_err(fail)?);
-                // The times as data.db writes them (`2024-05-02 08:00:00`), as every other take-out has them.
-                for at in ["_submitted_at", "_updated_at"] {
-                    if let Some(raw) = doc[at].as_str().filter(|t| t.len() == 19 && t.as_bytes()[10] == b' ') {
-                        doc[at] = json!(crate::query::iso(raw));
-                    }
-                }
-                let id = doc["id"].as_i64().unwrap_or_default();
-                doc["_old_slugs"] = json!(old.get(&id).cloned().unwrap_or_default());
-                linked(conn, &mut doc);
-                Ok(doc)
-            })
-            .collect();
-    }
-    let mut st = conn
-        .prepare("SELECT id, published, owner, slug, version, submitted_at, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id")
-        .map_err(fail)?;
-    let rows = st
-        .query_map([name], |r| {
-            let mut doc: Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_else(|_| json!({}));
-            // A field's name never begins with `_`: what does is the record's own (`_i18n`, `_page`).
-            let declared = |k: &String| k.starts_with('_') || def.field(k).is_some();
-            if let Some(o) = doc.as_object_mut() {
-                o.retain(|k, _| declared(k));
-                for t in o.get_mut("_i18n").and_then(Value::as_object_mut).into_iter().flat_map(|l| l.values_mut()).filter_map(Value::as_object_mut) {
-                    t.retain(|k, _| declared(k));
-                }
-            }
-            let id: i64 = r.get(0)?;
-            doc["id"] = json!(id);
-            doc["_owner"] = json!(r.get::<_, Option<i64>>(2)?);
-            doc["_slug"] = json!(r.get::<_, Option<String>>(3)?);
-            doc["_old_slugs"] = json!(old.get(&id).cloned().unwrap_or_default());
-            doc["_version"] = json!(r.get::<_, i64>(4)?);
-            doc["_submitted_at"] = json!(r.get::<_, Option<String>>(5)?.map(|at| crate::query::iso(&at)));
-            doc["_updated_at"] = json!(crate::query::iso(&r.get::<_, String>(6)?));
+    let old = |id: i64| -> Result<Vec<String>, String> {
+        let mut st = rows.prepare("SELECT slug FROM _hc_old WHERE collection = ?1 AND id = ?2 ORDER BY slug").map_err(fail)?;
+        let slugs = st.query_map(crate::db::params![name.to_string(), id], |r| r.get(0)).map_err(fail)?;
+        slugs.collect::<Result<_, _>>().map_err(fail)
+    };
+    // What `each` said, or a failure of the record's own: the rows after it are read past (the statement steps on).
+    let failed: std::cell::RefCell<Option<String>> = Default::default();
+    let mut done = |id: i64, mut doc: Value| {
+        if failed.borrow().is_some() {
+            return;
+        }
+        let said = old(id).and_then(|slugs| {
+            doc["_old_slugs"] = json!(slugs);
             linked(conn, &mut doc);
-            Ok(doc)
-        })
-        .map_err(fail)?;
-    rows.collect::<Result<_, _>>().map_err(fail)
+            each(doc)
+        });
+        *failed.borrow_mut() = said.err();
+    };
+    let cols = crate::owncoll::columns(def);
+    let q = |n: &str| crate::owncoll::Kind::Sqlite.quote(n);
+    let mut last = i64::MIN;
+    loop {
+        let ids: Vec<crate::db::Result<i64>> = match own {
+            Some(own) => {
+                let sql = format!("SELECT {} FROM {} WHERE id > ?1 ORDER BY id LIMIT {MOST}", cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), q(name));
+                let mut st = own.prepare(&sql).map_err(fail)?;
+                let ids = st.query_map([last], |r| {
+                    let row = (0..cols.len()).map(|i| r.get_ref(i).map(crate::appdata::json_of)).collect::<Result<Vec<_>, _>>()?;
+                    let mut doc = crate::owncoll::record(def, &row);
+                    // The times as data.db writes them (`2024-05-02 08:00:00`), as every other take-out has them.
+                    for at in ["_submitted_at", "_updated_at"] {
+                        if let Some(raw) = doc[at].as_str().filter(|t| t.len() == 19 && t.as_bytes()[10] == b' ') {
+                            doc[at] = json!(crate::query::iso(raw));
+                        }
+                    }
+                    let id: i64 = r.get(0)?;
+                    done(id, doc);
+                    Ok(id)
+                });
+                ids.map_err(fail)?.collect()
+            }
+            None => {
+                let mut st = conn
+                    .prepare(&format!("SELECT id, published, owner, slug, version, submitted_at, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL AND id > ?2 ORDER BY id LIMIT {MOST}"))
+                    .map_err(fail)?;
+                let ids = st.query_map(crate::db::params![name.to_string(), last], |r| {
+                    let mut doc: Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_else(|_| json!({}));
+                    // A field's name never begins with `_`: what does is the record's own (`_i18n`, `_page`).
+                    let declared = |k: &String| k.starts_with('_') || def.field(k).is_some();
+                    if let Some(o) = doc.as_object_mut() {
+                        o.retain(|k, _| declared(k));
+                        for t in o.get_mut("_i18n").and_then(Value::as_object_mut).into_iter().flat_map(|l| l.values_mut()).filter_map(Value::as_object_mut) {
+                            t.retain(|k, _| declared(k));
+                        }
+                    }
+                    let id: i64 = r.get(0)?;
+                    doc["id"] = json!(id);
+                    doc["_owner"] = json!(r.get::<_, Option<i64>>(2)?);
+                    doc["_slug"] = json!(r.get::<_, Option<String>>(3)?);
+                    doc["_version"] = json!(r.get::<_, i64>(4)?);
+                    doc["_submitted_at"] = json!(r.get::<_, Option<String>>(5)?.map(|at| crate::query::iso(&at)));
+                    doc["_updated_at"] = json!(crate::query::iso(&r.get::<_, String>(6)?));
+                    done(id, doc);
+                    Ok(id)
+                });
+                ids.map_err(fail)?.collect()
+            }
+        };
+        let ids: Vec<i64> = ids.into_iter().collect::<Result<_, _>>().map_err(fail)?;
+        if let Some(e) = failed.borrow_mut().take() {
+            return Err(e);
+        }
+        match ids.last() {
+            Some(id) if ids.len() == MOST => last = *id,
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// A collection's file (`data/collections/<name>.json`) written as its records come (`each_record`), never whole:
+/// what `pretty` writes of its `head` with `records` after it, byte for byte.
+struct Listed {
+    out: std::io::BufWriter<std::fs::File>,
+    at: PathBuf,
+    records: usize,
+}
+
+impl Listed {
+    fn begin(at: &Path, head: &Value) -> Result<Listed, String> {
+        ready(at)?;
+        let file = std::fs::File::create(at).map_err(|e| format!("写入 {} 失败：{e}", at.display()))?;
+        let mut listed = Listed { out: std::io::BufWriter::new(file), at: at.to_path_buf(), records: 0 };
+        // An object of its own, its `}` left open for `records`.
+        let head = pretty(head);
+        listed.put(&head[..head.len().saturating_sub(2)])?;
+        listed.put(b",\n  \"records\": [")?;
+        Ok(listed)
+    }
+
+    fn record(&mut self, r: &Value) -> Result<(), String> {
+        let text = String::from_utf8_lossy(&pretty(r)).replace('\n', "\n    ");
+        let before: &[u8] = if self.records == 0 { b"\n    " } else { b",\n    " };
+        self.records += 1;
+        self.put(before)?;
+        self.put(text.as_bytes())
+    }
+
+    fn end(mut self) -> Result<(), String> {
+        let after: &[u8] = if self.records == 0 { b"]\n}" } else { b"\n  ]\n}" };
+        self.put(after)?;
+        std::io::Write::flush(&mut self.out).map_err(|e| format!("写入 {} 失败：{e}", self.at.display()))
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<(), String> {
+        std::io::Write::write_all(&mut self.out, bytes).map_err(|e| format!("写入 {} 失败：{e}", self.at.display()))
+    }
 }
 
 /// `v` with every link a rich text makes to a record (`"/_r/<id>"`, which only this program turns into an address)
@@ -1240,42 +1318,92 @@ fn templates(conn: &crate::db::Connection, files: &Path, to: &Path) -> Result<us
     Ok(n)
 }
 
-/// Every collection in one plain SQLite file at `at`, for `sqlite3` and any driver: each collection's table as a
-/// system keeps it in its own database (`owncoll`), the definitions in `_collections`; and, for this file alone,
-/// the addresses records had before in `_old_slugs`. No trigger, and nothing that needs this program to read or
-/// write it. Returns the unique fields whose live values repeat, as the README names them: their index is a plain
-/// one, so the take-out still goes out.
-fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Value>)]) -> Result<Vec<String>, String> {
+/// A file of rows at `at` for a take-out to put its collections' records in as they are read (`each_record`): each
+/// collection's table of `defs` as `collections_db` makes it, `_old_slugs`, and `_hc_old`, for `old_slugs`. Its
+/// transaction is left open; `collections_db` takes the rows from it once it is committed, and it is removed.
+fn rows_db(at: &Path, defs: &[(String, crate::schema::CollectionDef)]) -> Result<crate::db::Connection, String> {
     use crate::owncoll::{self, Kind};
-    let fail = |e: crate::db::Error| format!("写 data/collections.db 失败：{e}");
-    let q = |n: &str| Kind::Sqlite.quote(n);
+    let fail = |e: crate::db::Error| format!("准备拿出去的记录失败：{e}");
     let db = crate::db::Connection::open(at).map_err(fail)?;
-    let mut ddl = format!("BEGIN;\n{};\nCREATE TABLE _old_slugs(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\n", owncoll::definitions_table(Kind::Sqlite));
-    for (_, def, _) in all {
+    let mut ddl = "BEGIN;\nCREATE TABLE _old_slugs(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\nCREATE TABLE _hc_old(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\n".to_string();
+    for (_, def) in defs {
         ddl += &owncoll::create(Kind::Sqlite, def)[0];
         ddl += ";\n";
     }
     db.execute_batch(&ddl).map_err(fail)?;
-    for (name, def, records) in all {
-        db.execute("INSERT INTO _collections(name, definition) VALUES (?1, ?2)", crate::db::params![name.to_string(), json!(def).to_string()]).map_err(fail)?;
-        let cols = owncoll::columns(def);
-        let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
-        let sql = format!("INSERT INTO {}({}) VALUES ({})", q(name), cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), marks.join(", "));
-        let mut st = db.prepare(&sql).map_err(fail)?;
-        for r in records {
-            st.execute(owncoll::cells(def, r).iter().map(crate::appdata::param).collect::<Result<Vec<_>, _>>()?).map_err(fail)?;
-            for slug in r["_old_slugs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                db.execute("INSERT INTO _old_slugs(collection, id, slug) VALUES (?1, ?2, ?3)", crate::db::params![name.to_string(), r["id"].as_i64().unwrap_or_default(), slug.to_string()]).map_err(fail)?;
+    Ok(db)
+}
+
+/// The addresses records of `names` had before (`url_history`, on `conn`), into `rows` (`rows_db`), where they are
+/// looked up by record (`each_record`): `MOST` at a time in the order of its key, never all at once.
+fn old_slugs(conn: &crate::db::Connection, rows: &crate::db::Connection, names: &[&str]) -> Result<(), String> {
+    let fail = |e: crate::db::Error| format!("读取记录以前的地址失败：{e}");
+    for name in names {
+        let mut last: Option<String> = None;
+        loop {
+            let sql = format!("SELECT record_id, slug FROM url_history WHERE collection = ?1 AND slug {} ?2 ORDER BY slug LIMIT {MOST}", if last.is_some() { ">" } else { ">=" });
+            let piece: Vec<(i64, String)> = conn
+                .prepare(&sql)
+                .and_then(|mut st| st.query_map(crate::db::params![name.to_string(), last.clone().unwrap_or_default()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+                .map_err(fail)?;
+            let mut put = rows.prepare("INSERT INTO _hc_old(collection, id, slug) VALUES (?1, ?2, ?3)").map_err(fail)?;
+            for (id, slug) in &piece {
+                put.execute(crate::db::params![name.to_string(), *id, slug.clone()]).map_err(fail)?;
+            }
+            let full = piece.len() == MOST;
+            match piece.into_iter().last() {
+                Some((_, slug)) if full => last = Some(slug),
+                _ => break,
             }
         }
     }
+    rows.execute_batch("CREATE INDEX _hc_old_of ON _hc_old(collection, id, slug)").map_err(fail)
+}
+
+/// Record `r` of collection `name` as a row of its table in `rows` (`rows_db`), with the addresses it had before.
+fn put_row(rows: &crate::db::Connection, name: &str, def: &crate::schema::CollectionDef, r: &Value) -> Result<(), String> {
+    use crate::owncoll::{self, Kind};
+    let fail = |e: crate::db::Error| format!("准备拿出去的记录失败：{e}");
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let cols = owncoll::columns(def);
+    let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let sql = format!("INSERT INTO {}({}) VALUES ({})", q(name), cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), marks.join(", "));
+    rows.prepare(&sql).and_then(|mut st| st.execute(owncoll::cells(def, r).iter().map(crate::appdata::param).collect::<Result<Vec<_>, _>>().map_err(crate::db::Error::Other)?)).map_err(fail)?;
+    for slug in r["_old_slugs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        rows.execute("INSERT INTO _old_slugs(collection, id, slug) VALUES (?1, ?2, ?3)", crate::db::params![name.to_string(), r["id"].as_i64().unwrap_or_default(), slug.to_string()]).map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// Every collection of `defs` in one plain SQLite file at `at`, for `sqlite3` and any driver: each collection's
+/// table as a system keeps it in its own database (`owncoll`), its rows taken from the file at `rows` (`rows_db`) by
+/// SQLite itself, the definitions in `_collections`; and, for this file alone, the addresses records had before in
+/// `_old_slugs`. No trigger, and nothing that needs this program to read or write it. Returns the unique fields
+/// whose live values repeat, as the README names them: their index is a plain one, so the take-out still goes out.
+fn collections_db(at: &Path, rows: &Path, defs: &[(String, crate::schema::CollectionDef)]) -> Result<Vec<String>, String> {
+    use crate::owncoll::{self, Kind};
+    let fail = |e: crate::db::Error| format!("写 data/collections.db 失败：{e}");
+    let q = |n: &str| Kind::Sqlite.quote(n);
+    let db = crate::db::Connection::open(at).map_err(fail)?;
+    db.execute("ATTACH DATABASE ?1 AS rows", [rows.to_string_lossy().into_owned()]).map_err(fail)?;
+    let mut ddl = format!("BEGIN;\n{};\nCREATE TABLE _old_slugs(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\n", owncoll::definitions_table(Kind::Sqlite));
+    for (_, def) in defs {
+        ddl += &owncoll::create(Kind::Sqlite, def)[0];
+        ddl += ";\n";
+    }
+    db.execute_batch(&ddl).map_err(fail)?;
+    for (name, def) in defs {
+        db.execute("INSERT INTO _collections(name, definition) VALUES (?1, ?2)", crate::db::params![name.clone(), json!(def).to_string()]).map_err(fail)?;
+        db.execute_batch(&format!("INSERT INTO main.{t} SELECT * FROM rows.{t}", t = q(name))).map_err(fail)?;
+    }
+    db.execute_batch("INSERT INTO main._old_slugs SELECT * FROM rows._old_slugs").map_err(fail)?;
     // The indexes, after the rows. A unique field whose live values repeat gets a plain one: rare, as every write
     // is checked, but a field made unique later is checked on the values' JSON text (`changes::check_structure`),
     // where 5 and 5.0 differ.
     let mut repeats = vec![];
     let mut ddl = String::new();
-    for (name, def, _) in all {
-        let mut def = (*def).clone();
+    for (name, def) in defs {
+        let mut def = def.clone();
         for f in def.fields.iter_mut().filter(|f| f.unique) {
             let twice = format!("SELECT 1 FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1", q(name), c = q(&f.name));
             if db.prepare(&twice).and_then(|mut st| st.exists([])).map_err(fail)? {
@@ -1289,7 +1417,7 @@ fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Va
         }
     }
     db.execute_batch(&ddl).map_err(fail)?;
-    db.execute_batch("COMMIT").map_err(fail)?;
+    db.execute_batch("COMMIT; DETACH DATABASE rows").map_err(fail)?;
     Ok(repeats)
 }
 
@@ -1651,8 +1779,16 @@ mod tests {
         }))
         .unwrap();
         let at = crate::scratch::root().join(format!("hc-collections-{:016x}.db", rand::random::<u64>()));
-        let records = vec![json!({"id": 1, "title": "雪", "code": "a", "_version": 0}), json!({"id": 2, "title": "雪", "code": "b", "_version": 0})];
-        let repeats = super::collections_db(&at, &[("drums", &def, records)]);
+        let rows_at = at.with_extension("rows.db");
+        let defs = [("drums".to_string(), def.clone())];
+        let rows = super::rows_db(&rows_at, &defs).unwrap();
+        for r in [json!({"id": 1, "title": "雪", "code": "a", "_version": 0}), json!({"id": 2, "title": "雪", "code": "b", "_version": 0})] {
+            super::put_row(&rows, "drums", &def, &r).unwrap();
+        }
+        rows.execute_batch("COMMIT").unwrap();
+        drop(rows);
+        let repeats = super::collections_db(&at, &rows_at, &defs);
+        let _ = std::fs::remove_file(&rows_at);
         let db = crate::db::Connection::open(&at).unwrap();
         let unique: Vec<(String, i64)> = db
             .prepare("SELECT name, \"unique\" FROM pragma_index_list('drums') WHERE origin = 'c' ORDER BY name")
