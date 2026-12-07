@@ -835,7 +835,8 @@ fn child_moves_x() {
 /// process of its own (`child_takes_out`) under `/usr/bin/time -l` (macOS): how long it takes and its peak memory
 /// against the records' size, each with an old address. No page lists them, and the collection has no record pages;
 /// with `HC_BENCH_TAKE_OUT_PAGES` set it is a public collection of system `site` with a page for each record, and the
-/// take-out writes every record's page and the sitemap too. Run alone:
+/// take-out writes every record's page and the sitemap too (`HC_BENCH_TAKE_OUT_CAUGHT_UP`: the records pushed into
+/// the system's own database before, not by the take-out). Run alone:
 /// `cargo test --release --test bench_commit a_take_out_of_many_records_peak -- --ignored --nocapture --test-threads=1`.
 #[test]
 #[ignore = "a measurement, run by hand in release mode"]
@@ -876,6 +877,12 @@ fn a_take_out_of_many_records_peak_memory() {
                  INSERT INTO url_history(collection, slug, record_id) SELECT collection, 'old-' || slug, id FROM records WHERE collection = 'items';"
             );
             app.system(system).unwrap().conn().execute_batch(&fill).unwrap();
+            // Records written into data.db of a system whose content is in its own database wait there to be
+            // pushed (`own_out`), which a take-out does first (`owncoll::moved::catch_up_on`): with
+            // `HC_BENCH_TAKE_OUT_CAUGHT_UP` set they are pushed here, so the take-out alone is measured.
+            if std::env::var_os("HC_BENCH_TAKE_OUT_CAUGHT_UP").is_some() {
+                cms_harness::owncoll::moved::catch_up(&app.system(system).unwrap()).unwrap();
+            }
         }
         let size = std::fs::metadata(dir.join(format!("systems/{system}/data.db"))).unwrap().len();
         let out = std::process::Command::new("/usr/bin/time")
@@ -897,6 +904,11 @@ fn a_take_out_of_many_records_peak_memory() {
         let took = said.lines().find_map(|l| l.split("taken out in ").nth(1)).unwrap_or("?").to_string();
         let peak: Vec<&str> = err.lines().map(str::trim).filter(|l| l.ends_with("maximum resident set size") || l.ends_with("peak memory footprint")).collect();
         let written = said.lines().find_map(|l| l.strip_prefix("pages ")).unwrap_or("?").to_string();
+        for phase in ["opened: ", "taken out: "] {
+            if let Some(l) = said.lines().find_map(|l| l.split_once(phase).map(|(_, l)| l)) {
+                println!("    {phase}{l}");
+            }
+        }
         // The sitemap the take-out wrote: its files, and the addresses they list together.
         let sitemap = std::fs::read_to_string(taken.join("site/sitemap.xml")).unwrap_or_default();
         let parts = sitemap.matches("<sitemap>").count();
@@ -919,8 +931,79 @@ async fn child_takes_out() {
     let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
     cms_harness::systems::open_all(&app).unwrap();
     let system = std::env::var("HC_BENCH_TAKE_OUT_SYSTEM").unwrap_or_else(|_| "shop".into());
+    println!("opened: {}", malloc_said());
+    // The most the allocator had in use at once, looked at every 50 ms while the take-out runs.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let most = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            let mut most = (0, 0.0);
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let now = malloc_in_use();
+                if now > most.0 {
+                    most = (now, started_at().elapsed().as_secs_f64());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            most
+        }
+    });
     let started = Instant::now();
     let taken = cms_harness::export::take_out(&app, &app.system(&system).unwrap(), &dir.join("taken")).await.unwrap();
     println!("taken out in {:.2} s", started.elapsed().as_secs_f64());
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (most, at) = most.join().unwrap();
+    println!("taken out: {}; at most {} MB in use, {at:.0} s after it was opened", malloc_said(), most / 1_000_000);
     println!("pages {}", taken.site.pages);
+}
+
+/// When the child's first look at its memory was.
+fn started_at() -> Instant {
+    static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(Instant::now)
+}
+
+#[cfg(target_os = "macos")]
+fn malloc_in_use() -> usize {
+    malloc_stats().size_in_use
+}
+
+#[cfg(not(target_os = "macos"))]
+fn malloc_in_use() -> usize {
+    0
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct Stats {
+    _blocks_in_use: u32,
+    size_in_use: usize,
+    _max_size_in_use: usize,
+    size_allocated: usize,
+}
+
+#[cfg(target_os = "macos")]
+fn malloc_stats() -> Stats {
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut Stats);
+    }
+    let mut m = Stats::default();
+    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut m) };
+    m
+}
+
+/// What the process's allocator holds (macOS, every zone: Rust's and SQLite's alike): in use, and taken from the
+/// system (what is freed stays taken, and resident); and the process's resident size.
+#[cfg(target_os = "macos")]
+fn malloc_said() -> String {
+    started_at();
+    let m = malloc_stats();
+    let rss = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    format!("malloc in use {} MB, taken {} MB; resident {} MB", m.size_in_use / 1_000_000, m.size_allocated / 1_000_000, rss.parse::<usize>().unwrap_or(0) * 1024 / 1_000_000)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn malloc_said() -> String {
+    String::new()
 }
