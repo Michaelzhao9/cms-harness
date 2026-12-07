@@ -264,9 +264,14 @@ impl System {
                         End::Kept
                     }
                     // What one side kept and the other did not is made good by the next catch-up.
-                    Err(e) => {
+                    Err(crate::owncoll::moved::Unkept::Lost(e)) => {
                         self.catch_up_soon();
                         End::Lost(e)
+                    }
+                    // Undone on both sides, its runs each run again alone, with a look there of their own.
+                    Err(crate::owncoll::moved::Unkept::Again(why)) => {
+                        eprintln!("{} system {}: 这一批运行写进系统自己的数据库时没有成功（{why}），一次一次重新运行。", crate::appdata::utc_now(), self.name);
+                        End::Undone
                     }
                 },
                 None => match (Instant::now(), writer.execute_batch("COMMIT")) {

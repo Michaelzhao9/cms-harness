@@ -2119,7 +2119,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         if !trial && again == Again::No && !at.read_only() && !not_moved {
             let deadline = own_kept.then(|| clock.deadline());
             let done = match call.batch {
-                Some(_) => crate::owncoll::moved::push_run(sys, at, deadline).map(|p| pushed = p),
+                Some(_) => crate::owncoll::moved::push_run(sys, at, deadline, call.second.is_some()).map(|p| pushed = p),
                 None => crate::owncoll::moved::push(at, None, deadline),
             };
             if let Err(e) = done {

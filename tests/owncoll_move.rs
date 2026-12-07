@@ -660,6 +660,46 @@ async fn a_row_a_trigger_there_changes_on_each_write_of_a_batch_on_a_moved_syste
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A run's quick pass on a moved system is written there on a thread of the batch's own once the run is kept here,
+/// while the runs after it go on (`moved::There::hand_on`). One that the system's database refuses there (a trigger
+/// of another program's) undoes the batch on both sides: its runs are run again alone, each with a look there of
+/// its own, and the refused one fails with why; the others are kept once on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_quick_pass_a_moved_systems_database_refuses_after_its_run_was_kept_has_the_batch_run_again_alone() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    app_db(&dir).execute_batch("CREATE TRIGGER no_boom BEFORE INSERT ON notes WHEN new.title LIKE 'boom%' BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;").unwrap();
+    let alone = |app: &Shared| -> usize {
+        let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 200).unwrap();
+        log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("单独重跑")).count()
+    };
+    let mut again = 0;
+    for round in 0..4 {
+        let before = alone(&app);
+        let paths = (0..16).map(|i| match i {
+            5 => format!("/_fn/one?n=boom{round}"),
+            _ => format!("/_fn/one?n=b{round}-{i}"),
+        }).collect();
+        for (p, status, body) in at_once(&app, paths).await {
+            let want = if p.contains("boom") { 500 } else { 200 };
+            assert_eq!(status.as_u16(), want, "{p}: {body}");
+        }
+        again += alone(&app) - before;
+    }
+    println!("runs run again alone: {again}");
+    // Each refused run says why in the function log, once.
+    let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 500).unwrap();
+    let refused = log.as_array().into_iter().flatten().filter(|l| l.to_string().contains("没有收下")).count();
+    assert_eq!(refused, 4, "{log}");
+    assert!(again >= 1, "in 4 rounds no batch was undone by a write there that failed after its run was kept");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
+    once_both(&app, &dir, &(0..4).flat_map(|r| (0..16).filter(|i| *i != 5).map(move |i| format!("b{r}-{i}"))).collect::<Vec<_>>());
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'boom%'"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A row another program adds there while a batch waits for the writer is copied in by the batch's first pass, which
 /// then is no quick one (the log has a line past `own_seen`): on both sides as soon as the batch is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
