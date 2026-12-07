@@ -157,3 +157,45 @@ async fn how_fast_reads_are_answered() {
         println!("({} {collection} written, {:.0} a second)", written.load(Ordering::Relaxed), written.load(Ordering::Relaxed) as f64 / began.elapsed().as_secs_f64());
     }
 }
+
+/// A search for a word 2,000 records hold, as short notes and as articles of about 3 KB, and for a word few hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn how_fast_a_search_is_answered() {
+    let app = pooled_app();
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    let who = builder();
+    let fields = json!([{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }]);
+    for name in ["notes", "articles"] {
+        ok(&app, &who, "create_collection", json!({ "name": name, "title": name, "read": "public", "create": "public", "fields": fields, "note": "bench" }));
+    }
+    // Each record holds "common" one to four times among other words, so the scores differ and many are equal.
+    let fill = "export default function (req) { const { into, words, from } = req.body; db.create(into, Array.from({ length: 250 }, (_, i) => { const n = from + i; \
+        return { title: 'post ' + n, body: Array.from({ length: words + n % 7 }, (_, w) => 'w' + (n * 31 + w * 7) % 3000).join(' ') + ' common'.repeat(1 + n % 4) + (n % 400 ? '' : ' rareword') }; })); return {}; }";
+    ok(&app, &who, "write_site_file", json!({ "path": "_fn/fill.js", "content": fill, "note": "bench" }));
+    ok(&app, &who, "publish", json!({ "note": "bench" }));
+    for (into, words) in [("notes", 6), ("articles", 500)] {
+        for from in (0..2000).step_by(250) {
+            let (s, v) = post_json(&app, "/_fn/fill", None, json!({ "into": into, "words": words, "from": from })).await;
+            assert!(s.is_success(), "{v}");
+        }
+    }
+    println!();
+    for (label, q, only, limit) in [("2,000 notes hold the word, the first 20", "common", Some("notes"), 20), ("2,000 articles of 3 KB hold it, the first 20", "common", Some("articles"), 20),
+        ("4,000 records of both hold it, the first 20", "common", None, 20), ("the same, the first 50", "common", None, 50), ("a word 10 records hold", "rareword", None, 20)] {
+        if !wanted(&format!("search(): {label}")) {
+            continue;
+        }
+        let conn = app.conn();
+        let (start, mut n) = (Instant::now(), 0u32);
+        while start.elapsed().as_secs_f64() < secs() {
+            assert_eq!(cms_harness::search::search(&conn, q, only, cms_harness::access::Viewer::Anon, limit).unwrap().len(), limit.min(if q == "rareword" { 10 } else { limit }));
+            n += 1;
+        }
+        println!("{:<64} {:>9.0} µs each", format!("search(): {label}"), start.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
+    timed(&app, "search API: 2,000 notes hold the word", "/api/v1/search?q=common&collection=notes", &[], StatusCode::OK).await;
+    timed(&app, "search API: 2,000 articles of 3 KB hold the word", "/api/v1/search?q=common&collection=articles", &[], StatusCode::OK).await;
+    timed(&app, "search API: 4,000 records of both hold the word", "/api/v1/search?q=common", &[], StatusCode::OK).await;
+    timed(&app, "search API: a word 10 records hold", "/api/v1/search?q=rareword", &[], StatusCode::OK).await;
+}

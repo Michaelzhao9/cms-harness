@@ -71,6 +71,27 @@ fn hits_follow_the_read_rules() {
     assert_eq!(only, vec![club]);
 }
 
+#[test]
+fn hits_that_match_equally_come_oldest_first_and_one_not_read_takes_no_place() {
+    let app = app();
+    posts(&app, "posts", "public");
+    posts(&app, "notes", "public");
+    posts(&app, "secret", "private");
+    // The same words match equally; a visitor reads two of the three collections they are in.
+    let names = ["posts", "notes", "secret"];
+    let equal: Vec<(usize, i64)> = (0..45).map(|i| (i % 3, add(&app, names[i % 3], "kiln", "fired on monday"))).collect();
+    let best = add(&app, "notes", "kiln kiln", "fired monday");
+    publish_all(&app);
+    let of = |keep: &dyn Fn(usize) -> bool| std::iter::once(best).chain(equal.iter().filter(|(c, _)| keep(*c)).map(|(_, id)| *id)).collect::<Vec<_>>();
+    let got = |only: Option<&str>, viewer, limit| search(&app.conn(), "kiln", only, viewer, limit).unwrap().into_iter().map(|h| h.id).collect::<Vec<_>>();
+    assert_eq!(got(None, Viewer::Key, 50), of(&|_| true));
+    assert_eq!(got(None, Viewer::Anon, 50), of(&|c| c != 2));
+    assert_eq!(got(None, Viewer::Anon, 20), of(&|c| c != 2)[..20], "the limit is filled past what a visitor may not read");
+    assert_eq!(got(Some("posts"), Viewer::Anon, 50), of(&|c| c == 0)[1..], "the best one is a note");
+    assert_eq!(got(Some("notes"), Viewer::Anon, 10), of(&|c| c == 1)[..10]);
+    assert_eq!(got(Some("secret"), Viewer::Anon, 10), Vec::<i64>::new());
+}
+
 #[tokio::test]
 async fn site_pages_rest_and_the_tool_search_alike() {
     let app = app();

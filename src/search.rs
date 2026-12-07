@@ -4,7 +4,7 @@
 //! Japanese and Korean runs become single characters and overlapping pairs, other text stays as words.
 //! Who may see a hit is decided when searching, by the same read rules as everything else.
 
-use crate::db::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -233,63 +233,72 @@ pub fn search(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::acc
 pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::access::Viewer, limit: usize, lang: Option<&crate::langs::Current>) -> Result<Vec<Hit>, String> {
     let Some(expr) = match_expr(q) else { return Ok(vec![]) };
     let fail = |e: crate::db::Error| format!("搜索失败：{e}");
-    // ponytail: reads up to 500 hits and filters by access in Rust; push the rules into SQL if sites get that big.
+    // ponytail: looks at up to 500 hits and filters by access in Rust; push the rules into SQL if sites get that big.
     // Ranking costs as much as there are matches: a word in half of a million records is ranked among its newest
     // `NEWEST` matches only, which a rarer word never reaches (it is ranked among all of them, as before).
-    let newest: i64 = conn
-        .query_row(
-            "SELECT s.rowid FROM search s JOIN records r ON r.id = s.rowid WHERE search MATCH ?1 AND (?2 IS NULL OR r.collection = ?2) \
-             ORDER BY s.rowid DESC LIMIT 1 OFFSET ?3",
-            params![expr, only, NEWEST - 1],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(fail)?
-        .unwrap_or(0);
-    let sql = "SELECT r.id, r.collection, r.owner, r.published FROM search s JOIN records r ON r.id = s.rowid
-         WHERE search MATCH ?1 AND (?2 IS NULL OR r.collection = ?2) AND s.rowid >= ?3 ORDER BY bm25(search) LIMIT 500";
-    let mut stmt = conn.prepare(sql).map_err(fail)?;
-    let rows = stmt
-        .query_map(params![expr, only, newest], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
-        })
-        .map_err(fail)?;
+    // One pass over the index gives those matches and their scores. The records are read afterwards, for the hits
+    // looked at: a search reads about as many documents as it answers with, not as many as hold the word.
+    let scored = |r: &crate::db::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?));
+    let ranked = match only {
+        None => conn
+            .prepare("SELECT rowid, bm25(search) FROM search WHERE search MATCH ?1 ORDER BY rowid DESC LIMIT ?2")
+            .and_then(|mut s| s.query_map(params![expr, NEWEST], scored)),
+        // Which collection a match is in is asked of the index that holds nothing else: the records themselves,
+        // a page each when they are articles, are not opened to be counted out.
+        Some(only) => conn
+            .prepare("SELECT s.rowid, bm25(search) FROM search s JOIN records r INDEXED BY records_collection ON r.id = s.rowid WHERE search MATCH ?1 AND r.collection = ?2 ORDER BY s.rowid DESC LIMIT ?3")
+            .and_then(|mut s| s.query_map(params![expr, only, NEWEST], scored)),
+    };
+    let mut ranked: Vec<(i64, f64)> = ranked.and_then(Iterator::collect).map_err(fail)?;
+    // Best first, and of equal matches the oldest first.
+    ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    ranked.truncate(500);
+    let mut records = conn.prepare("SELECT id, collection, owner, published FROM records WHERE id IN (SELECT value FROM json_each(?1))").map_err(fail)?;
     // Each collection's definition and what this viewer may see of it once: None when nothing.
     let mut rules: HashMap<String, Option<(crate::schema::CollectionDef, crate::access::Scope)>> = HashMap::new();
     let wanted = terms(q, true);
     let wanted: Vec<&str> = wanted.split(' ').filter(|t| !t.is_empty()).collect();
     let prefix_last = q.trim_end().chars().last().is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
     let mut out = vec![];
-    for row in rows {
-        let (id, collection, owner, doc) = row.map_err(fail)?;
-        if !rules.contains_key(&collection) {
-            let r = crate::site::visible_scope(conn, crate::site::Mode::Live, &collection, viewer, None)?;
-            rules.insert(collection.clone(), r);
-        }
-        let Some((def, scope)) = rules.get(&collection).and_then(Option::as_ref) else { continue };
-        if matches!(scope, crate::access::Scope::Owner(me) if owner != Some(*me)) {
-            continue;
-        }
-        // Only what the collection still defines counts: a removed field's text stays in the record (so the field
-        // can come back) but is neither found nor shown.
-        let doc: Value = doc.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
-        let shown = match lang.filter(|l| !l.is_default()) {
-            Some(l) if !crate::langs::visible(def, &doc, &l.code, &l.default) => continue,
-            Some(l) => crate::langs::localize(def, &doc, &l.chain, &l.default),
-            None => crate::schema::project(def, &doc),
-        };
-        let body = text_of(&shown.to_string());
-        if !contains_all(&body, &wanted, prefix_last) {
-            continue;
-        }
-        // ponytail: a read rule is asked of each hit on its own, at most once a row; ask it of a collection's hits
-        // together if searches over large rule-read collections get slow.
-        if matches!(scope, crate::access::Scope::Rule(_)) && crate::access::visible_rows(conn, def, scope, &[id], true)?.is_empty() {
-            continue;
-        }
-        out.push(Hit { id, snippet: snippet(&body, q), collection });
-        if out.len() >= limit {
-            break;
+    // As many records as are asked for are read together, and more only when some of those were no hit: a search
+    // asks the database as much for fifty hits as for five.
+    'hits: for some in ranked.chunks(limit.max(1)) {
+        let ids = Value::from(some.iter().map(|(id, _)| *id).collect::<Vec<_>>()).to_string();
+        type Record = (String, Option<i64>, Option<String>);
+        let mut read: HashMap<i64, Record> = records.query_map(params![ids], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).and_then(Iterator::collect).map_err(fail)?;
+        for (id, _) in some {
+            let id = *id;
+            // A record taken away since the index was read is no hit.
+            let Some((collection, owner, doc)) = read.remove(&id) else { continue };
+            if !rules.contains_key(&collection) {
+                let r = crate::site::visible_scope(conn, crate::site::Mode::Live, &collection, viewer, None)?;
+                rules.insert(collection.clone(), r);
+            }
+            let Some((def, scope)) = rules.get(&collection).and_then(Option::as_ref) else { continue };
+            if matches!(scope, crate::access::Scope::Owner(me) if owner != Some(*me)) {
+                continue;
+            }
+            // Only what the collection still defines counts: a removed field's text stays in the record (so the field
+            // can come back) but is neither found nor shown.
+            let doc: Value = doc.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
+            let shown = match lang.filter(|l| !l.is_default()) {
+                Some(l) if !crate::langs::visible(def, &doc, &l.code, &l.default) => continue,
+                Some(l) => crate::langs::localize(def, &doc, &l.chain, &l.default),
+                None => crate::schema::project(def, &doc),
+            };
+            let body = text_of(&shown.to_string());
+            if !contains_all(&body, &wanted, prefix_last) {
+                continue;
+            }
+            // ponytail: a read rule is asked of each hit on its own, at most once a row; ask it of a collection's hits
+            // together if searches over large rule-read collections get slow.
+            if matches!(scope, crate::access::Scope::Rule(_)) && crate::access::visible_rows(conn, def, scope, &[id], true)?.is_empty() {
+                continue;
+            }
+            out.push(Hit { id, snippet: snippet(&body, q), collection });
+            if out.len() >= limit {
+                break 'hits;
+            }
         }
     }
     Ok(out)
