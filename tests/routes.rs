@@ -258,4 +258,8 @@ fn records_without_a_slug_all_get_one_however_many() {
     cms_harness::routes::backfill(&conn).unwrap();
     let (none, different): (i64, i64) = conn.query_row("SELECT sum(slug IS NULL), count(DISTINCT slug) FROM records WHERE collection = 'news'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((none, different), (0, 2500));
+    // A start that finds none reads the slugs' index, not every record.
+    let plan: Vec<String> =
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {}", cms_harness::routes::UNSLUGGED)).unwrap().query_map(cms_harness::db::params!["news", 0, 1000], |r| r.get(3)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(plan.iter().all(|step| step.contains("records_slug")), "{plan:?}");
 }
