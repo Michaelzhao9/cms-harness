@@ -436,6 +436,12 @@ fn allowed(text: &str) -> Result<(), String> {
 /// same letters inside another name (`asset_config`, `tickets_status`) are not one.
 // ponytail: the functions found that do either; one an extension adds is the database user's rights to stop.
 fn refused_call(lower: &str) -> Option<&str> {
+    let text = |name: &str| ["query", "table", "schema", "database", "cursor"].iter().any(|of| name.strip_prefix(of).is_some_and(|r| r.starts_with("_to_xml")));
+    call_of(lower, |name| name == "set_config" || name == "ts_stat" || text(name))
+}
+
+/// The first function `lower` calls whose name `which` takes.
+fn call_of(lower: &str, which: impl Fn(&str) -> bool) -> Option<&str> {
     let b = lower.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
     let mut i = 0;
@@ -453,8 +459,7 @@ fn refused_call(lower: &str) -> Option<&str> {
         // (`set_config/**/(`), so a name with one after it is taken as a call too.
         let rest = lower[i..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '"' || c == '`');
         let called = rest.starts_with('(') || rest.starts_with("/*") || rest.starts_with("--");
-        let text = ["query", "table", "schema", "database", "cursor"].iter().any(|of| name.strip_prefix(of).is_some_and(|r| r.starts_with("_to_xml")));
-        if called && (name == "set_config" || name == "ts_stat" || text) {
+        if called && which(name) {
             return Some(name);
         }
     }
@@ -830,8 +835,9 @@ pub struct Change {
     pub did: Vec<String>,
     /// Those of the sentences that say data went: a table or a column that held rows, rows of a table that stays.
     pub lost: Vec<String>,
-    /// It could not be tried (MySQL undoes no change to a table; elsewhere the try did not end in its time): `did`
-    /// says only that, and what it would take cannot be seen before it is done.
+    /// It was not tried (MySQL undoes no change to a table; elsewhere the try did not end in its time, or would
+    /// have changed what no transaction undoes): `did` says only that, and what it would take cannot be seen before
+    /// it is done.
     pub untried: bool,
 }
 
@@ -1403,6 +1409,13 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
         (false, _) => Some(std::time::Instant::now() + MIGRATING),
     };
     staged.app.stop_at(end);
+    // Postgres does not undo `setval` with its transaction: a try would move the live sequence at every look at the
+    // review page. Not tried then, none of them: a later one may count on it. The publish does them, as on MySQL.
+    if trying && pending.iter().any(|(_, sql)| call_of(&sql.to_ascii_lowercase(), |name| name == "setval").is_some()) {
+        let untried = "迁移里调用了 setval：它一执行就真的改掉线上的序列，撤回不了，所以没有先试：发布时才做，做之前看不出它会改掉什么".to_string();
+        staged.did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![untried.clone()], lost: vec![], untried: true }).collect();
+        return Ok(Some(staged));
+    }
     match apply(&mut *staged.app, &pending, end, staged.moved) {
         Ok(did) => staged.did = did,
         // Only tried, and not in time (a big table, or another session holding one): said so, and nothing stopped

@@ -569,6 +569,32 @@ async fn a_run_that_can_never_be_asked_after_is_said_unknown_after_an_hour_of_lo
     }
 }
 
+/// F10. Postgres: `setval` is not undone with the transaction it is in. A drafted migration that calls it is not
+/// tried on the live database: a try would move the live sequence at every look at the review page. It is done when
+/// the release is kept, and asks a person like every migration that was not tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_sets_a_sequence_is_not_tried_on_the_live_database() {
+    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        db.batch("CREATE SEQUENCE orders_id_seq START 100").unwrap();
+        db.run("SELECT nextval('orders_id_seq') AS n", &[], Want::One).unwrap();
+        let mut at = || db.run("SELECT last_value AS n FROM orders_id_seq", &[], Want::One).unwrap().0[0]["n"].as_i64();
+        assert_eq!(at(), Some(100));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-s.sql", "content": "SELECT SetVal ('orders_id_seq', 1)", "note": "t" }));
+        let s = admin_session(&app, "builder").await;
+        let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+        assert_eq!(at(), Some(100), "{}: a look at the review page moved the live sequence", kind.name);
+        assert!(page.contains("setval") && page.contains("没有先试"), "{}: {page}", kind.name);
+        let site = app.site();
+        let seen = cms_harness::appdata::foresee(&site.read(), &site.home, "site");
+        assert!(seen.len() == 1 && seen[0].untried, "{}: not tried, so a person agrees to it: {seen:?}", kind.name);
+        publish_all(&app);
+        assert_eq!(at(), Some(1), "{}: the release does it", kind.name);
+    }
+}
+
 /// F4 (after E16). The functions a script's sql may not call are refused as calls, not as letters inside a name: a
 /// table `asset_config` or `tickets_status`, a column `data_to_xml_done`, are read on every kind of database.
 #[test]
