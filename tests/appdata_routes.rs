@@ -172,3 +172,52 @@ async fn the_preview_tries_a_drafted_route_with_its_own_method_and_keeps_nothing
     let (_, _, live) = get(&app, "/api/products", None).await;
     assert_eq!(live, json!({ "items": [] }), "a trial keeps nothing: {live}");
 }
+
+/// A function's `sql(…)` searches a full-text index (fts5) of its own tables: the one setting fts5 reads at every
+/// use (`PRAGMA data_version`) is let through for that, read as SQLite reads it, and nothing else with it.
+#[tokio::test]
+async fn a_function_searches_a_full_text_index_and_nothing_else_gets_through_with_it() {
+    let app = app();
+    back_end(&app);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-find.sql", "content": "CREATE VIRTUAL TABLE words USING fts5(word); INSERT INTO words(rowid, word) VALUES (7, 'snare drum'), (9, 'cymbal');", "note": "t" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/find.js", "content": r#"
+export default function (req) {
+  const tried = {};
+  for (const s of [
+    "SELECT rowid FROM words WHERE words MATCH 'drum'",
+    "INSERT INTO words(rowid, word) VALUES (11, 'drum kit')",
+    "SELECT rowid FROM words WHERE words MATCH 'drum' ORDER BY rowid",
+    "PRAGMA data_version",
+    "PRAGMA main.data_version",
+    "PRAGMA data_version = 5",
+    "SELECT * FROM pragma_data_version()",
+    "PRAGMA writable_schema = 1",
+    "PRAGMA user_version = 9",
+    "PRAGMA user_version",
+    "SELECT * FROM pragma_user_version()",
+    "PRAGMA schema_version = 1",
+    "PRAGMA foreign_keys = 0",
+    "PRAGMA query_only = 0",
+    "PRAGMA journal_mode = DELETE",
+    "SELECT * FROM pragma_database_list()",
+    "SELECT * FROM pragma_compile_options()",
+  ]) {
+    try { tried[s] = sql(s); } catch (e) { tried[s] = "refused: " + e.message; }
+  }
+  return tried;
+}
+"#, "note": "t" }));
+    write_routes(&app, "site", r#"[{"path": "/find", "fn": "find"}, {"path": "/api/products", "fn": "products"}]"#);
+    publish_all(&app);
+    let (status, _, tried) = get(&app, "/find", None).await;
+    assert_eq!(status.as_u16(), 200, "{tried}");
+    assert_eq!(tried["SELECT rowid FROM words WHERE words MATCH 'drum'"], json!([{ "rowid": 7 }]), "{tried}");
+    assert_eq!(tried["SELECT rowid FROM words WHERE words MATCH 'drum' ORDER BY rowid"], json!([{ "rowid": 7 }, { "rowid": 11 }]), "{tried}");
+    // What came through with it: the number, read, as fts5 reads it.
+    assert!(tried["SELECT * FROM pragma_data_version()"][0]["data_version"].is_i64(), "{tried}");
+    for (s, v) in tried.as_object().unwrap() {
+        let refused = v.as_str().is_some_and(|v| v.starts_with("refused"));
+        let pragma = s.starts_with("PRAGMA") || (s.contains("pragma_") && !s.contains("pragma_data_version"));
+        assert_eq!(refused, pragma, "{s}: {v}");
+    }
+}

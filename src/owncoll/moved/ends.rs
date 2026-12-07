@@ -10,6 +10,11 @@ use crate::schema::CollectionDef;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
+/// The live records a piece of a collection's holds at most, and the bytes of theirs after which it holds no more
+/// (`each_live`): as `systems::moving::backend` reads a back end's tables.
+const MOST: usize = 4096;
+const AIM: usize = 4 << 20;
+
 /// `DEFS_FIXED` taken away, for the move's own lines in `_collections`; made again after them.
 const DEFS_OPEN: &str = "DROP TRIGGER IF EXISTS _hc_collections_in; DROP TRIGGER IF EXISTS _hc_collections_out; DROP TRIGGER IF EXISTS _hc_collections_up;";
 
@@ -184,11 +189,12 @@ pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: 
         app.batch(&made[0]).map_err(said)?;
         let sql = upsert(def);
         let theirs: HashSet<i64> = held.iter().filter(|h| h.tbl == *name).map(|h| h.id).collect();
-        for (_, rec) in live(data, "collection = ?1", crate::db::Value::Text(name.clone()))? {
-            if !rec["id"].as_i64().is_some_and(|id| theirs.contains(&id)) {
-                app.run(&sql, &cells(def, &rec), Want::Run).map_err(|e| format!("集合 {name} 的记录 {} 写不进要去的系统自己的数据库：{}", rec["id"], e.said))?;
+        each_live(data, name, &mut |rec| {
+            if rec["id"].as_i64().is_some_and(|id| theirs.contains(&id)) {
+                return Ok(());
             }
-        }
+            app.run(&sql, &cells(def, &rec), Want::Run).map(drop).map_err(|e| format!("集合 {name} 的记录 {} 写不进要去的系统自己的数据库：{}", rec["id"], e.said))
+        })?;
         for h in held.iter().filter(|h| h.tbl == *name) {
             let row: Vec<Value> = columns(def).iter().map(|c| h.row.get(*c).cloned().unwrap_or(Value::Null)).collect();
             app.run(&sql, &row, Want::Run).map_err(|e| format!("集合 {name} 没有放到网站上的那一行 {} 写不进要去的系统自己的数据库：{}", h.id, e.said))?;
@@ -211,6 +217,29 @@ pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: 
     // The move's inserts into data.db put the records in its outbox; they are there now. `opened` emptied it in
     // this transaction before.
     data.execute("DELETE FROM own_out", []).map(drop).map_err(db)
+}
+
+/// The live records of collection `name` in data.db `data` (`live`), to `each` in the order of their ids, a piece at a
+/// time: `MOST` at most, and none past the one their published text passes `AIM` bytes with, so that a collection is
+/// never in memory whole.
+fn each_live(data: &Connection, name: &str, each: &mut dyn FnMut(Value) -> Result<(), String>) -> Result<(), String> {
+    let mut last = i64::MIN;
+    loop {
+        let recs = live(data, &piece(last), crate::db::Value::Text(name.to_string()))?;
+        let Some(id) = recs.last().and_then(|(_, r)| r["id"].as_i64()) else { return Ok(()) };
+        last = id;
+        for (_, rec) in recs {
+            each(rec)?;
+        }
+    }
+}
+
+/// `live`'s condition for the piece of collection `?1` after record `last`.
+fn piece(last: i64) -> String {
+    format!(
+        "id IN (SELECT id FROM (SELECT id, sum(length(CAST(published AS BLOB))) OVER (ORDER BY id) - length(CAST(published AS BLOB)) AS before
+         FROM (SELECT id, published FROM records WHERE published IS NOT NULL AND collection = ?1 AND id > {last} ORDER BY id LIMIT {MOST})) WHERE before < {AIM})"
+    )
 }
 
 /// After a move that stopped between its commits (`systems::moving`): of the collections `names`, those whose table
@@ -265,6 +294,38 @@ pub fn settle(data: &Connection, names: &[String]) -> Result<(Vec<String>, Vec<S
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A collection's live records come a piece at a time, every one once and in order, past the gaps other
+    /// collections' records and records not live leave; a piece holds no record past the one with which its records'
+    /// text passes `AIM` bytes, however small the records before were.
+    #[test]
+    fn a_collections_live_records_come_a_piece_at_a_time() {
+        let data = Connection::open_in_memory().unwrap();
+        data.execute_batch(
+            "CREATE TABLE records(id INTEGER PRIMARY KEY, collection TEXT, published TEXT, owner INTEGER, slug TEXT, version INTEGER NOT NULL DEFAULT 1, submitted_at TEXT, updated_at TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+             INSERT INTO records(id, collection, published) SELECT i * 2, CASE WHEN i % 3 = 0 THEN 'other' ELSE 'items' END, CASE WHEN i % 7 = 0 THEN NULL ELSE json_object('n', i) END FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10)
+             INSERT INTO records(id, collection, published) SELECT 30000 + i, 'items', json_object('big', replace(hex(zeroblob(524288)), '0', 'x')) FROM n;",
+        )
+        .unwrap();
+        let want: Vec<i64> = data.prepare("SELECT id FROM records WHERE collection = 'items' AND published IS NOT NULL ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        let mut got = vec![];
+        each_live(&data, "items", &mut |rec| {
+            got.push(rec["id"].as_i64().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, want);
+        // The piece that reaches the large records: the small ones left, and the large ones until 4 MB is passed.
+        let before_large: i64 = data.query_row("SELECT max(id) FROM records WHERE id < 30000 AND collection = 'items' AND published IS NOT NULL AND id <= (SELECT id FROM records WHERE collection = 'items' AND published IS NOT NULL ORDER BY id LIMIT 1 OFFSET 4095)", [], |r| r.get(0)).unwrap();
+        let ids: Vec<i64> = data.prepare(&format!("SELECT id FROM records WHERE {}", piece(before_large))).unwrap().query_map(["items"], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        let bytes: i64 = data.query_row(&format!("SELECT sum(length(CAST(published AS BLOB))) FROM records WHERE {}", piece(before_large)), ["items"], |r| r.get(0)).unwrap();
+        assert!(ids.iter().any(|i| *i > 30000) && ids.len() < MOST, "{} records", ids.len());
+        assert!(bytes as usize <= AIM + (1 << 20) + 100, "{bytes} bytes in a piece");
+    }
+
     #[test]
     fn a_name_is_found_whole_in_sql_text() {
         assert!(super::mentions("CREATE VIEW v AS SELECT * FROM \"Tasks\"", "tasks"));

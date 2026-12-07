@@ -1036,7 +1036,7 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
             shop(&app, made);
         }
         let before = state(&open(&dir), &dir);
-        let theirs = back_end(&dir, "shop");
+        let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
         stopped_moving(&dir, at, json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
         let app = open(&dir);
         assert!(app.system("lab").is_some(), "{at} {made:?}");
@@ -1046,6 +1046,7 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
             assert!(app.system("lab").is_none(), "{at}");
             assert!(!dir.join("systems/lab").exists(), "{at}");
             assert_eq!(state(&app, &dir), before, "{at}");
+            assert_eq!(inode(&dir, "shop"), file, "{at} {made:?}: its own database back in its place");
             assert!(get_text(&app, "/x/").await.contains("鼓"), "{at}");
             let _ = std::fs::remove_dir_all(dir);
             continue;
@@ -1057,6 +1058,14 @@ async fn a_whole_back_end_moved_into_a_new_system_and_stopped_is_whole_in_one_sy
         assert_eq!(back_end(&dir, "shop"), Vec::<String>::new(), "{at}");
         assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{at}");
         assert!(get_text(&app, "/x/").await.contains("鼓"), "{at}");
+        // A source whose content is in its own database: that file went, changing places with the target's.
+        if made.is_some() {
+            assert_eq!(inode(&dir, "lab"), file, "{at} {made:?}");
+            both_write(&app, &dir, "lab", "items");
+            collection(&app, "shop", "notes");
+            ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+            both_write(&app, &dir, "shop", "notes");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -1359,4 +1368,48 @@ async fn a_deleted_collection_with_drafts_goes_out_of_a_system_whose_content_is_
     assert_eq!(rows(&dir, "staff", "ideas"), live(&app, "staff", "ideas"));
     assert!(rows(&dir, "staff", "ideas")[0].contains("想法二"), "{:?}", rows(&dir, "staff", "ideas"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The inode of system `sys`'s own database: the same file wherever it is.
+fn inode(dir: &Path, sys: &str) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir.join(format!("systems/{sys}/app.db"))).unwrap().ino()
+}
+
+/// The only 端 of a system whose content is in its own database, taking the whole back end and every collection into
+/// a system made for it: the source's own database becomes the target's as it is (the same file), and the source
+/// keeps the empty one the target was made with; both take writes after, the harness's and another program's. A
+/// record showing a picture of the source's (its address is written anew) has the rows copied as before.
+#[tokio::test]
+async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_made_for_it() {
+    for (made, picture) in [(Made::New, false), (Made::Command, false), (Made::New, true)] {
+        let dir = dir();
+        let app = open(&dir);
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        shop(&app, Some(made));
+        if picture {
+            let up = ok(&app, &builder(), "upload_media", json!({"system": "shop", "filename": "a.png", "data_base64": PNG}))["path"].as_str().unwrap().to_string();
+            assert!(up.contains("~shop"), "{up}");
+            ok(&app, &builder(), "create_record", json!({"system": "shop", "collection": "items", "data": {"title": "钹", "cover": up}, "note": "x"}));
+            ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+        }
+        let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
+        let out = ok(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+        assert_eq!(out["app_data"], true, "{out}");
+        assert_eq!(inode(&dir, "lab") == file, !picture, "{made:?} {picture}");
+        assert_eq!(back_end(&dir, "lab"), theirs);
+        assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"));
+        assert!(rows(&dir, "lab", "items").iter().all(|r| !r.contains("~shop")), "{:?}", rows(&dir, "lab", "items"));
+        assert!(marks(&app).is_empty());
+        both_write(&app, &dir, "lab", "items");
+        // The source keeps its content in its own database, now empty: a collection made there goes into it.
+        let shop = app.system("shop").unwrap();
+        assert!(moved::is_moved(&shop.read()).unwrap());
+        assert_eq!(count(&app_db(&dir, "shop"), "SELECT count(*) FROM sqlite_master WHERE name IN ('items', 'stock')"), 0);
+        collection(&app, "shop", "notes");
+        ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
+        both_write(&app, &dir, "shop", "notes");
+        assert_eq!(rows(&dir, "shop", "notes"), live(&app, "shop", "notes"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

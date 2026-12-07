@@ -702,7 +702,7 @@ fn a_whole_back_end_moved_peak_memory() {
     let sizes: Vec<usize> = std::env::var("HC_BENCH_BACK_END_ROWS").ok().map_or_else(|| vec![100_000, 1_000_000], |s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect());
     println!();
     println!("{} {}: a back end's table of about 1 KB a row", std::env::consts::OS, std::env::consts::ARCH);
-    for (rows, copied) in sizes.into_iter().flat_map(|n| [(n, true), (n, false)]) {
+    for (rows, moved) in sizes.into_iter().flat_map(|n| [(n, true), (n, false)]) {
         let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let folder = Folder(base.join(format!("hc-bench-peak-{}-{nanos}", std::process::id())));
@@ -715,9 +715,10 @@ fn a_whole_back_end_moved_peak_memory() {
             cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
             let who = builder();
             ok(&app, &who, "create_system", json!({ "name": "shop", "title": "Shop", "note": "bench" }));
-            // Made new, its content is in its own database (its tables are copied); the other as an older version
-            // made it (`as_before`: its content in data.db, its file moves whole).
-            if !copied {
+            // Made new, its content is in its own database, which changes places with the one the new system was made
+            // with; the other as an older version made it (`as_before`: its content in data.db), its back end's
+            // tables copied into the new system's own database.
+            if !moved {
                 as_before(&app, "shop");
             }
             app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
@@ -728,7 +729,7 @@ fn a_whole_back_end_moved_peak_memory() {
             let stock = format!("CREATE TABLE stock(id INTEGER PRIMARY KEY, item INTEGER, note TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) INSERT INTO stock(item, note) SELECT i, printf('%.1000c', 'x') || i FROM n;");
             ok(&app, &who, "write_site_file", json!({ "system": "shop", "path": "_server/migrations/001-stock.sql", "content": stock, "note": "bench" }));
             ok(&app, &who, "publish", json!({ "system": "shop", "note": "bench" }));
-            assert_eq!(cms_harness::owncoll::moved::is_moved(&app.system("shop").unwrap().read()).unwrap(), copied);
+            assert_eq!(cms_harness::owncoll::moved::is_moved(&app.system("shop").unwrap().read()).unwrap(), moved);
         }
         let size = std::fs::metadata(dir.join("systems/shop/app.db")).unwrap().len();
         let out = std::process::Command::new("/usr/bin/time")
@@ -739,15 +740,66 @@ fn a_whole_back_end_moved_peak_memory() {
             .output()
             .unwrap();
         let (said, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success(), "{said}{err}");
+        assert!(out.status.success() && said.contains("app_data true"), "{said}{err}");
         let took = said.lines().find_map(|l| l.split("moved in ").nth(1)).unwrap_or("?").to_string();
         let peak: Vec<&str> = err.lines().map(str::trim).filter(|l| l.ends_with("maximum resident set size") || l.ends_with("peak memory footprint")).collect();
-        let how = if copied { "its tables copied" } else { "the file moved" };
+        let how = if moved { "its own database changing places" } else { "its tables copied" };
         println!("  {rows} rows, app.db {} MB, {how}: moved in {took}; {}", size / 1_000_000, peak.join("; "));
     }
 }
 
-/// The child of `a_whole_back_end_moved_peak_memory`: 端 `x` moved into a new system, how long it takes said.
+/// The peak memory of a 端 moved with a collection of `HC_BENCH_RECORDS` live records of about 1 KB each (100,000 and
+/// 1,000,000 by default) into a new system, which keeps its content in its own database: the records are written
+/// into its table there. The source as an older version made it (`as_before`), its records in data.db.
+#[test]
+#[ignore]
+fn an_end_moved_with_many_records_peak_memory() {
+    let sizes: Vec<usize> = std::env::var("HC_BENCH_RECORDS").ok().map_or_else(|| vec![100_000, 1_000_000], |s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect());
+    println!();
+    println!("{} {}: a collection of records of about 1 KB each", std::env::consts::OS, std::env::consts::ARCH);
+    for records in sizes {
+        let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = Folder(base.join(format!("hc-bench-records-{}-{nanos}", std::process::id())));
+        let dir = &folder.0;
+        std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+        {
+            let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
+            let site = cms_harness::store::open(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+            let app = cms_harness::App::new(ledger, site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+            cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+            let who = builder();
+            ok(&app, &who, "create_system", json!({ "name": "shop", "title": "Shop", "note": "bench" }));
+            as_before(&app, "shop");
+            app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+            ok(&app, &who, "set_end", json!({ "system": "shop", "name": "x", "title": "x", "note": "bench" }));
+            ok(&app, &who, "create_collection", json!({ "system": "shop", "name": "items", "title": "Items", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "bench" }));
+            ok(&app, &who, "write_site_file", json!({ "system": "shop", "path": "x/index.html", "content": "{% for p in collection('items') %}{{ p.title }}{% endfor %}", "note": "bench" }));
+            ok(&app, &who, "publish", json!({ "system": "shop", "note": "bench" }));
+            let fill = format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {records}) INSERT INTO records(collection, published) SELECT 'items', json_object('title', printf('%.1000c', 'x') || i) FROM n;");
+            app.system("shop").unwrap().conn().execute_batch(&fill).unwrap();
+        }
+        let size = std::fs::metadata(dir.join("systems/shop/data.db")).unwrap().len();
+        let out = std::process::Command::new("/usr/bin/time")
+            .arg("-l")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "child_moves_x", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HC_BENCH_MOVE_DIR", dir)
+            .output()
+            .unwrap();
+        let (said, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("moved in"), "{said}{err}");
+        let lab = cms_harness::db::Connection::open(dir.join("systems/lab/app.db")).unwrap();
+        let there: i64 = lab.query_row("SELECT count(*) FROM items", [], |r| r.get(0)).unwrap();
+        assert_eq!(there, records as i64);
+        let took = said.lines().find_map(|l| l.split("moved in ").nth(1)).unwrap_or("?").to_string();
+        let peak: Vec<&str> = err.lines().map(str::trim).filter(|l| l.ends_with("maximum resident set size") || l.ends_with("peak memory footprint")).collect();
+        println!("  {records} records, data.db {} MB: moved in {took}; {}", size / 1_000_000, peak.join("; "));
+    }
+}
+
+/// The child of `a_whole_back_end_moved_peak_memory` and `an_end_moved_with_many_records_peak_memory`: 端 `x` moved
+/// into a new system, how long it takes and whether the back end went said.
 #[test]
 #[ignore]
 fn child_moves_x() {
@@ -758,6 +810,5 @@ fn child_moves_x() {
     cms_harness::systems::open_all(&app).unwrap();
     let started = Instant::now();
     let out = ok(&app, &builder(), "move_end", json!({ "name": "x", "to": "lab", "new_title": "Lab", "confirm": "x", "note": "bench" }));
-    assert_eq!(out["app_data"], true, "{out}");
-    println!("moved in {:.2} s", started.elapsed().as_secs_f64());
+    println!("moved in {:.2} s; app_data {}", started.elapsed().as_secs_f64(), out["app_data"]);
 }
