@@ -1221,7 +1221,8 @@ fn a_back_end_that_cannot_be_copied(made: Made) {
 }
 
 /// A row held back of a collection that goes, the move stopped between the two data.db commits: the next start
-/// finishes it, the row held back in the target and no line of it left in the source.
+/// finishes it, the row held back in the target and no line of it left in the source; the file of an account that
+/// went is in the target alone, and the list of the files the move copied is gone.
 #[tokio::test]
 async fn a_held_row_of_a_move_stopped_between_the_two_data_commits_is_in_the_target_alone_after_start() {
     for made in BOTH {
@@ -1233,16 +1234,26 @@ async fn a_held_row_of_a_move_stopped_between_the_two_data_commits_is_in_the_tar
     let dir = dir();
     both_moved(&dir, made);
     let one = moved::TOP_ID + 1;
+    let pic = format!("{:032x}.png", 7);
     {
         let app = open(&dir);
         app_db(&dir, "site").execute("INSERT INTO tasks(id, title) VALUES (?1, '太大')", [one]).unwrap();
         moved::catch_up(&app.system("site").unwrap()).unwrap();
         assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 1);
+        let member = b_with_people(&app);
+        let site = app.system("site").unwrap();
+        std::fs::create_dir_all(site.uploads().join("m")).unwrap();
+        std::fs::write(site.uploads().join("m").join(&pic), b"png").unwrap();
+        site.conn().execute("INSERT INTO member_files(name, member_id, bytes) VALUES (?1, ?2, 3)", cms_harness::db::params![pic, member]).unwrap();
     }
     stopped_at(&dir, "end_between");
     let app = open(&dir);
     systems::starting(&app);
     assert!(marks(&app).is_empty());
+    let (site, staff) = (app.system("site").unwrap(), app.system("staff").unwrap());
+    assert!(!site.uploads().join("m").join(&pic).exists() && staff.uploads().join("m").join(&pic).is_file(), "the account's file went");
+    let lists: Vec<_> = std::fs::read_dir(&staff.dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".uploads")).collect();
+    assert!(lists.is_empty(), "{lists:?}");
     assert_eq!(ends_of(&app, "staff"), ["b"]);
     assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 0);
     assert_eq!(count(&app.system("site").unwrap().read(), "SELECT count(*) FROM own_out"), 0);
@@ -1356,7 +1367,7 @@ async fn the_files_a_move_copied_go_at_once_when_its_mark_cannot_list_them() {
 
 /// A row the harness holds back keeps its owner when the owner's account goes with it; one whose owner stays behind
 /// is nobody's there, as a record's is (the number would be somebody else's in the other system), and is counted
-/// among the owners cleared.
+/// among the owners cleared. The account's own file goes with it, out of the system it leaves.
 #[tokio::test]
 async fn a_held_row_keeps_an_owner_who_moves_and_loses_one_who_stays_and_says_so() {
     for made in BOTH {
@@ -1371,6 +1382,11 @@ async fn a_held_row_keeps_an_owner_who_moves_and_loses_one_who_stays_and_says_so
     two_ends(&app);
     let mover = b_with_people(&app);
     let stayer = ok(&app, &builder(), "create_member", json!({"email": "xiaoli", "password": "pass-123456", "name": "小李", "note": "x"}))["id"].as_i64().unwrap();
+    let pic = format!("{:032x}.png", 9);
+    let mine = app.system("site").unwrap().uploads().join("m");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join(&pic), b"png").unwrap();
+    app.system("site").unwrap().conn().execute("INSERT INTO member_files(name, member_id, bytes) VALUES (?1, ?2, 3)", cms_harness::db::params![pic, mover]).unwrap();
     let site = moved_in(&app, "site", made);
     staff_content(&app, made);
     let (one, two) = (moved::TOP_ID + 1, moved::TOP_ID + 2);
@@ -1383,6 +1399,7 @@ async fn a_held_row_keeps_an_owner_who_moves_and_loses_one_who_stays_and_says_so
 
     let out = ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "confirm": "b", "note": "x"}));
     assert_eq!(out["owners_cleared"], 1, "{out}");
+    assert!(!mine.join(&pic).exists() && app.system("staff").unwrap().uploads().join("m").join(&pic).is_file(), "the account's file went");
     let owners = strings(&app_db(&dir, "staff"), "SELECT concat_ws('|', id, coalesce(_owner, '-')) FROM tasks WHERE id > 4503599627370496 ORDER BY id");
     assert_eq!(owners, [format!("{one}|{mover}"), format!("{two}|-")]);
     // A member keeps their number in the system they go to (a number taken there refuses the move): the owner kept
@@ -1628,6 +1645,7 @@ async fn a_moves_mark_stays_small_whatever_it_copies_and_a_stop_takes_every_copy
     assert!(files_under(&staff.uploads()).len() > 300, "the copies are there");
     let mark: String = app.ledger().read().query_row("SELECT value FROM site_settings WHERE key = 'end_move:b'", [], |r| r.get(0)).unwrap();
     assert!(mark.len() < 4096, "the mark has {} bytes", mark.len());
+    eprintln!("the mark has {} bytes", mark.len());
     systems::starting(&app);
     assert_eq!(state(&app, &dir), before, "both as they were, no copy left");
     assert!(marks(&app).is_empty());

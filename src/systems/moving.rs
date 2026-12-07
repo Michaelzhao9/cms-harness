@@ -168,10 +168,11 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
             return Err(format!("没有挪：{e}。两个系统都和之前一样。"));
         }
     };
-    // The files copied, named in a list beside the target's data (the mark names the list, not the files: it stays
+    // The files copied, named in a list in the target's folder (the mark names the list, not the files: it stays
     // small whatever is copied). A move undone at the next start takes them out of the target again (`unmade`).
-    let list = target.dir.join(format!("moving-{token}.uploads"));
-    let copied = remark(app, &plan.end, "uploads", json!(list)).and_then(|()| copy_uploads(from, target, &s, &plan, &early, &list));
+    let name = format!("moving-{token}.uploads");
+    let list = target.dir.join(&name);
+    let copied = remark(app, &plan.end, "uploads", json!(name)).and_then(|()| copy_uploads(from, target, &s, &plan, &early, &list));
     // Whether a commit was made: refused before, nothing is left to put right.
     let begun = std::cell::Cell::new(false);
     let done = copied.as_ref().map_err(String::clone).and_then(|_| carry(app, &s, &t, from, target, &plan, &token, &begun));
@@ -205,9 +206,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     // too, and stays where it was as well.)
     // ponytail: the back office's uploads the moved records show are copied, not moved; sweep the old system's
     // uploads no record or page names any more if the space matters.
-    if let Err(e) = members_gone(from, target, end) {
-        eprintln!("挪端“{end}”挪好了，会员的文件在系统“{}”那边还留着一份：{e}", from.name);
-    }
+    members_gone(from, target, end);
     from.cache.clear();
     target.cache.clear();
     from.fns.clear();
@@ -1079,7 +1078,7 @@ fn settle_one(app: &App, end: &str, start: bool) {
         return;
     };
     if made_it {
-        if let Some(list) = mark["uploads"].as_str() {
+        if let Some(list) = listed(&to, &mark) {
             let _ = std::fs::remove_file(list);
         }
         if !witnessed(&from.conn(), end, &token) {
@@ -1103,9 +1102,9 @@ fn settle_one(app: &App, end: &str, start: bool) {
             }
         }
         // The files it copied, named in a list (`copy_uploads`); a mark of an earlier version names each one.
-        match &mark["uploads"] {
-            Value::String(list) => unmade(&to, Path::new(list)),
-            v => v.as_array().into_iter().flatten().filter_map(Value::as_str).for_each(|f| drop(std::fs::remove_file(f))),
+        match listed(&to, &mark) {
+            Some(list) => unmade(&to, &list),
+            None => mark["uploads"].as_array().into_iter().flatten().filter_map(Value::as_str).for_each(|f| drop(std::fs::remove_file(f))),
         }
         // Their own databases changed places: back, unless they are where they were. The source's holds its back
         // end (`swaps` asks for one), the one made new nothing. Their logs written into them first: another program
@@ -1166,16 +1165,19 @@ fn settle_one(app: &App, end: &str, start: bool) {
 /// The source's half of a move the target's data.db committed, on system `from`'s data.db: what `leave` takes out,
 /// witnessed; its accounts' files after, as `to` lists them (`members_gone`).
 fn finish(from: &System, to: &System, plan: &Plan, token: &str) -> Result<(), String> {
-    let conn = from.conn();
-    let tx = conn.unchecked_transaction().map_err(db)?;
-    leave(&tx, None, plan)?;
-    if plan.swapped {
-        put_settings(&tx, &plan.fresh)?;
+    {
+        let conn = from.conn();
+        let tx = conn.unchecked_transaction().map_err(db)?;
+        leave(&tx, None, plan)?;
+        if plan.swapped {
+            put_settings(&tx, &plan.fresh)?;
+        }
+        witness(&tx, &plan.end, token)?;
+        tx.commit().map_err(db)?;
+        crate::site::forget_checks(&conn);
     }
-    witness(&tx, &plan.end, token)?;
-    tx.commit().map_err(db)?;
-    crate::site::forget_checks(&conn);
-    members_gone(from, to, &plan.end)?;
+    // Its writer let go first: reading `to` may take `to`'s (`System::read`), and writers are taken in one order.
+    members_gone(from, to, &plan.end);
     Ok(())
 }
 
@@ -1364,14 +1366,24 @@ fn unmade(to: &System, list: &Path) {
 const MEMBERS: &str = "member_id IN (SELECT id FROM members WHERE surface = ?1)";
 
 /// The files of 端 `end`'s accounts (`media::MEMBER_DIR`) system `to` has, taken out of system `from`'s: they went
-/// with them. A piece at a time, as they are listed there.
-fn members_gone(from: &System, to: &System, end: &str) -> Result<(), String> {
-    backend::each_row(&to.read(), "member_files", "name", MEMBERS, &[Cell::Text(end.into())], &mut |_, row| {
+/// with them. A piece at a time, as they are listed there; with no writer held. Not done: said in the server's log,
+/// the files left in `from`.
+fn members_gone(from: &System, to: &System, end: &str) {
+    let gone = backend::each_row(&to.read(), "member_files", "name", MEMBERS, &[Cell::Text(end.into())], &mut |_, row| {
         if let [Cell::Text(n)] = row.as_slice() {
             let _ = std::fs::remove_file(from.uploads().join(crate::media::MEMBER_DIR).join(n));
         }
         Ok(())
-    })
+    });
+    if let Err(e) = gone {
+        eprintln!("{} 端“{end}”挪进了系统“{}”，它的会员的文件在系统“{}”那边还留着一份：{e}", crate::appdata::utc_now(), to.name, from.name);
+    }
+}
+
+/// The list of files a move copied into system `to` (`copy_uploads`), as its mark names it: a file of `to`'s folder.
+/// None for a mark of an earlier version, which names each file.
+fn listed(to: &System, mark: &Value) -> Option<std::path::PathBuf> {
+    Path::new(mark["uploads"].as_str()?).file_name().map(|n| to.dir.join(n))
 }
 
 /// What an option's document splits into: (what stays, what goes).
