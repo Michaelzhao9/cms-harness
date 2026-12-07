@@ -314,7 +314,7 @@ fn main() -> ExitCode {
                         println!("{} 个改动还没发布，没有拿出来：拿出来的是线上的样子。", t.pending);
                     }
                     if !t.site.skipped.is_empty() {
-                        println!("这些地址没有拿到页面或文件（括号里是状态码），README.md 里也写了：{}", t.site.skipped.join("、"));
+                        println!("这些地址没有拿到页面或文件（括号里是状态码），README.md 里也写了：{}", cms_harness::export::said(&t.site.skipped, t.site.skipped_all));
                     }
                     ExitCode::SUCCESS
                 }
@@ -359,10 +359,10 @@ fn main() -> ExitCode {
                 Ok(s) => {
                     println!("已导出到 {}：{} 个页面，{} 个文件，{} 个上传文件。", dir.display(), s.pages, s.files, s.uploads);
                     if !s.need_server.is_empty() {
-                        println!("这些页面有表单或登录，那部分还要靠服务器：{}", s.need_server.join("、"));
+                        println!("这些页面有表单或登录，那部分还要靠服务器：{}", cms_harness::export::said(&s.need_server, s.need_server_all));
                     }
                     if !s.skipped.is_empty() {
-                        println!("这些地址没有拿到页面或文件，没有导出（括号里是状态码）：{}", s.skipped.join("、"));
+                        println!("这些地址没有拿到页面或文件，没有导出（括号里是状态码）：{}", cms_harness::export::said(&s.skipped, s.skipped_all));
                     }
                     ExitCode::SUCCESS
                 }

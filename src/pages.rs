@@ -308,18 +308,25 @@ impl Visit<'_> {
             }
             return Ok(self.page(&f.template, json!({ "route": { "collection": f.collection, "id": f.id } }), StatusCode::OK));
         }
-        // No file: the sitemap and robots.txt, the one built-in page (the welcome on `/`) and, when member login is
-        // on, the account pages. A site file of the same name always wins.
+        // No file: the sitemap (past `site::SITEMAP_MOST` addresses an index of its files `sitemap-<k>.xml`) and
+        // robots.txt, the one built-in page (the welcome on `/`) and, when member login is on, the account pages. A
+        // site file of the same name always wins.
+        let sitemap = match rel {
+            "sitemap.xml" => Some(site::sitemap(self.conn, &self.app.origin)?),
+            _ => match site::sitemap_part_at(rel) {
+                Some(k) => site::sitemap_part(self.conn, &self.app.origin, k)?,
+                None => None,
+            },
+        };
+        if let Some(xml) = sitemap {
+            let resp = self.finish(([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml.clone()).into_response(), None);
+            // Kept like a page: until a page file or a record is published again. It reads no query.
+            return Ok(match self.cache_key() {
+                Some(_) => self.keep(self.bare_key(), resp, site::sitemap_deps(self.conn)?, xml.into_bytes(), true),
+                None => resp,
+            });
+        }
         match rel {
-            "sitemap.xml" => {
-                let xml = site::sitemap(self.conn, &self.app.origin)?;
-                let resp = self.finish(([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml.clone()).into_response(), None);
-                // Kept like a page: until a page file or a record is published again. It reads no query.
-                return Ok(match self.cache_key() {
-                    Some(_) => self.keep(self.bare_key(), resp, site::sitemap_deps(self.conn)?, xml.into_bytes(), true),
-                    None => resp,
-                });
-            }
             "llms.txt" => {
                 let text = site::llms(self.conn, &self.app.origin, &self.app.name(self.conn, false))?;
                 let resp = self.finish(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], text.clone()).into_response(), None);

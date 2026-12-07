@@ -699,6 +699,17 @@ pub fn pending_targets(conn: &Connection) -> Result<Vec<Target>, String> {
     Ok(out)
 }
 
+/// How many changes wait to be published: as many as `pending` lists (each target `pending_targets` names has its
+/// row), counted where they are, none read.
+pub fn pending_count(conn: &Connection) -> Result<usize, String> {
+    let waiting = "draft IS NOT NULL OR draft_deleted = 1";
+    let sql = format!(
+        "SELECT (SELECT count(*) FROM collections WHERE {waiting}) + (SELECT count(*) FROM views WHERE {waiting}) + (SELECT count(*) FROM site_files WHERE {waiting})
+         + (SELECT count(*) FROM options WHERE {waiting}) + EXISTS (SELECT 1 FROM notes WHERE draft IS NOT NULL) + (SELECT count(*) FROM records INDEXED BY records_pending WHERE {WAITS})"
+    );
+    conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(|e| format!("读取待发布清单失败：{e}"))
+}
+
 /// Pending targets as `list_pending` lists them: the preview numbers its change marks by this order.
 pub fn pending_order(conn: &Connection) -> Result<Vec<String>, String> {
     Ok(pending_targets(conn)?.iter().map(ToString::to_string).collect())

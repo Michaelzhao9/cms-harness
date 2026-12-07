@@ -16,13 +16,36 @@ pub struct Summary {
     pub pages: usize,
     pub files: usize,
     pub uploads: usize,
-    /// Pages with a form or sign-in link: on a static host they need the server for that part.
+    /// Pages with a form or sign-in link: on a static host they need the server for that part. The first `SHOWN`;
+    /// how many in all.
     pub need_server: Vec<String>,
+    pub need_server_all: usize,
     /// Addresses that were to be written and did not answer with a page or a file, each with what they answered:
-    /// not written, and said.
+    /// not written, and said. The first `SHOWN`; how many in all.
     pub skipped: Vec<String>,
+    pub skipped_all: usize,
     /// Languages on a domain of their own, each a site of its own under `<dir>/<domain>/`.
     pub domains: Vec<String>,
+}
+
+/// How many of the pages a list of them names (`Summary`): a record's pages are many, and most often one template
+/// says the same of each. The others are counted.
+pub const SHOWN: usize = 50;
+
+/// `item` onto a list of `Summary`, counted in `all`.
+fn note(list: &mut Vec<String>, all: &mut usize, item: String) {
+    *all += 1;
+    if list.len() < SHOWN {
+        list.push(item);
+    }
+}
+
+/// A list of `Summary` as it is said: its names, and how many there were where there were more.
+pub fn said(list: &[String], all: usize) -> String {
+    match all > list.len() {
+        true => format!("{} 等，共 {all} 个", list.join("、")),
+        false => list.join("、"),
+    }
 }
 
 /// Where a page's file goes: `/` and `/dir/` as `index.html`, `/about` as `about.html` (static hosts serve both
@@ -174,72 +197,74 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
     let site = sys.name == crate::systems::SITE;
     let take_out = matches!(src, Source::Copy(_));
     let live = crate::site::Mode::Live;
-    let (pages, files, domains, surfaces) = {
+    let ends = crate::ends::load(&sys.conn(), false);
+    let answered = |path: &str| site || ends.iter().any(|e| path.trim_start_matches('/').split('/').next() == Some(e.name.as_str()));
+    let wrapped = |conn: &crate::db::Connection, path: &str| take_out && crate::site::as_is(conn, live, path.trim_start_matches('/')).is_some();
+    let (mut pages, home, files, surfaces) = {
         let conn = sys.conn();
-        let ends = crate::ends::load(&conn, false);
-        let answered = |path: &str| site || ends.iter().any(|e| path.trim_start_matches('/').split('/').next() == Some(e.name.as_str()));
-        let wrapped = |path: &str| take_out && crate::site::as_is(&conn, live, path.trim_start_matches('/')).is_some();
-        // (path to fetch, host to send, path to write under `dir`)
-        let mut pages: Vec<(String, Option<String>, String)> = vec![];
-        let mut domains = vec![];
-        match crate::langs::load(&conn, false) {
-            None => pages.extend(crate::site::public_paths(&conn)?.into_iter().filter(|(p, _)| answered(p)).map(|(p, _)| (p.clone(), None, p))),
-            Some(langs) => {
-                for group in crate::site::language_groups(&conn, &langs)? {
-                    for (code, path, _) in group.into_iter().filter(|(_, p, _)| answered(p)) {
-                        match langs.get(&code).and_then(|l| l.domain.clone()) {
-                            Some(d) => {
-                                if !domains.contains(&d) {
-                                    domains.push(d.clone());
-                                }
-                                pages.push((path.clone(), Some(d.clone()), format!("/{d}{path}")))
-                            }
-                            None => pages.push((path.clone(), None, path)),
-                        }
-                    }
-                }
-            }
-        }
+        // The pages, a piece at a time below: never all of them at once.
+        let pages = crate::site::Pages::new(&conn, true)?;
         // Where a site has no home page of its own the harness draws its welcome, which leads to its back office:
         // not a page of the site. What a wrapped front end has goes out as its files, below.
         let home = crate::site::exists(&conn, live, "index.html");
-        pages.retain(|(path, _, _)| (home || path != "/") && !wrapped(path));
         // Not a file of the site: the back end's folder, a function's source, a file held back (a take-out puts
         // those in a folder of their own), or one only members may open. A page's source is drawn, not served.
         let held = crate::site::held_list(&conn, crate::site::Mode::Live).ok_or("读不出哪些站点文件不给访客（held_back）：没有导出。")?;
         let files: Vec<String> = published(&conn)?
             .into_iter()
-            .filter(|p| !p.ends_with(".html") || wrapped(p))
+            .filter(|p| !p.ends_with(".html") || wrapped(&conn, p))
             .filter(|p| answered(p) && !crate::site::is_server_path(p) && !crate::func::is_fn_path(p) && !crate::ends::closed(&ends, p))
             .filter(|p| !held.contains(p))
             .collect();
         // Each place a `200.html` answers what has no file of its own: the site, then each 端.
         let surfaces: Vec<String> = site.then(String::new).into_iter().chain(ends.iter().map(|e| format!("{}/", e.name))).collect();
-        (pages, files, domains, surfaces)
+        (pages, home, files, surfaces)
     };
     // A take-out's scripts the site transpiles go out as they came, with what the site served beside them as
     // `<name>.js`; what names them is pointed there, so the site loads on a host that knows nothing of TypeScript.
     let transpiled: Vec<&String> = if take_out { files.iter().filter(|p| is_transpiled(p)).collect() } else { vec![] };
     let names: Vec<String> = transpiled.iter().filter_map(|p| p.rsplit('/').next().map(String::from)).collect();
-    let mut summary = Summary { pages: 0, files: 0, uploads: 0, need_server: vec![], skipped: vec![], domains: domains.clone() };
-    for (path, host, to) in &pages {
-        let (status, body) = src.get(app, path, host.as_deref()).await?;
-        if status != StatusCode::OK {
-            summary.skipped.push(format!("{to}（{}）", status.as_u16()));
-            continue;
-        }
-        let Got::Bytes(body) = body else {
-            put(&page_file(dir, to), &body)?;
-            summary.pages += 1;
-            continue;
+    let mut summary = Summary { pages: 0, files: 0, uploads: 0, need_server: vec![], need_server_all: 0, skipped: vec![], skipped_all: 0, domains: vec![] };
+    loop {
+        // (path to fetch, host to send, path to write under `dir`)
+        let piece: Vec<(String, Option<String>, String)> = {
+            let conn = sys.conn();
+            let Some(groups) = pages.next(&conn)? else { break };
+            let mut piece = vec![];
+            for (code, path, _) in groups.into_iter().flatten().filter(|(_, p, _)| answered(p)) {
+                match pages.langs.as_ref().and_then(|l| l.get(&code)).and_then(|l| l.domain.clone()) {
+                    Some(d) => {
+                        if !summary.domains.contains(&d) {
+                            summary.domains.push(d.clone());
+                        }
+                        piece.push((path.clone(), Some(d.clone()), format!("/{d}{path}")))
+                    }
+                    None => piece.push((path.clone(), None, path)),
+                }
+            }
+            piece.retain(|(path, _, _)| (home || path != "/") && !wrapped(&conn, path));
+            piece
         };
-        let text = String::from_utf8_lossy(&body);
-        if text.contains("<form") || text.contains("/account/") {
-            summary.need_server.push(to.clone());
+        for (path, host, to) in &piece {
+            let (status, body) = src.get(app, path, host.as_deref()).await?;
+            if status != StatusCode::OK {
+                note(&mut summary.skipped, &mut summary.skipped_all, format!("{to}（{}）", status.as_u16()));
+                continue;
+            }
+            let Got::Bytes(body) = body else {
+                put(&page_file(dir, to), &body)?;
+                summary.pages += 1;
+                continue;
+            };
+            let text = String::from_utf8_lossy(&body);
+            if text.contains("<form") || text.contains("/account/") {
+                note(&mut summary.need_server, &mut summary.need_server_all, to.clone());
+            }
+            write(&page_file(dir, to), built(&untrapped(&text), &names).as_bytes())?;
+            summary.pages += 1;
         }
-        write(&page_file(dir, to), built(&untrapped(&text), &names).as_bytes())?;
-        summary.pages += 1;
     }
+    let domains = summary.domains.clone();
     // A language on its own domain is a site of its own (`<dir>/<domain>/`): it gets the shared files too.
     let roots: Vec<PathBuf> = std::iter::once(dir.to_path_buf()).chain(domains.iter().map(|d| dir.join(d))).collect();
     let robots = site && !files.iter().any(|p| p == "robots.txt");
@@ -251,7 +276,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             None => {
                 let (status, body) = src.get(app, &path, None).await?;
                 if status != StatusCode::OK {
-                    summary.skipped.push(format!("{path}（{}）", status.as_u16()));
+                    note(&mut summary.skipped, &mut summary.skipped_all, format!("{path}（{}）", status.as_u16()));
                     continue;
                 }
                 body
@@ -315,13 +340,30 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         for root in &roots {
             put(&root.join("404.html"), &page)?;
         }
-        // The sitemap as search engines read it, of the public pages alone, whatever `src` draws.
+        // The sitemap as search engines read it, of the public pages alone, whatever `src` draws; past
+        // `site::SITEMAP_MOST` addresses an index, with its files beside it.
         let (status, body) = get_on(app, "/sitemap.xml", None).await?;
         if status == StatusCode::OK {
+            let parts = match &body {
+                Got::Bytes(b) if b.windows(14).any(|w| w == b"<sitemapindex ") => String::from_utf8_lossy(b).matches("<sitemap>").count(),
+                _ => 0,
+            };
             for root in &roots {
                 put(&root.join("sitemap.xml"), &body)?;
             }
             summary.files += 1;
+            for k in 1..=parts {
+                let name = format!("sitemap-{k}.xml");
+                let (status, body) = get_on(app, &format!("/{name}"), None).await?;
+                if status != StatusCode::OK {
+                    note(&mut summary.skipped, &mut summary.skipped_all, format!("/{name}（{}）", status.as_u16()));
+                    continue;
+                }
+                for root in &roots {
+                    put(&root.join(&name), &body)?;
+                }
+                summary.files += 1;
+            }
         }
     }
     // At the address its pages and its records name them by (`System::upload_url`): on any host they are found where
@@ -476,7 +518,9 @@ struct Call {
     /// Empty when only the address is known (found in the front end as it went out).
     method: String,
     address: String,
+    /// The first `SHOWN` files it is in; how many more of the front end as it went out are (`harness_calls`).
     files: Vec<String>,
+    more: usize,
     /// The code around the first place it is called: what it sends, what it reads of the answer.
     near: String,
     /// What answered it in the harness.
@@ -586,7 +630,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
                 return Err(format!("站点文件“{first}”和“{p}”的名字只差大小写：在不分大小写的磁盘上它们是同一个文件，拿出去会互相覆盖。先把其中一个改个名字。"));
             }
         }
-        (crate::ends::load(&conn, false), crate::appdata::hosts(&conn, true), held, crate::changes::pending(&conn)?.len())
+        (crate::ends::load(&conn, false), crate::appdata::hosts(&conn, true), held, crate::changes::pending_count(&conn)?)
     };
     let data = dir.join("data");
     std::fs::create_dir_all(&data).map_err(|e| format!("建不了 {}：{e}", data.display()))?;
@@ -641,7 +685,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let mut top = 0;
     for (name, def) in &defs {
         let table = tables.iter().any(|(n, _)| n == name);
-        let mut listed = Listed::begin(&data.join("collections").join(format!("{name}.json")), &json!({ "about": record_keys(), "definition": def }))?;
+        let mut listed = Listed::begin(&data.join("collections").join(format!("{name}.json")), &json!({ "about": record_keys(), "definition": def }), "records")?;
         each_record(&conn, name, def, own_db.as_ref(), &rows, &mut |r| {
             if table {
                 top = top.max(r["id"].as_i64().unwrap_or(0));
@@ -685,10 +729,8 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     };
     write(&data.join("schema.json"), &pretty(&definitions_schema()))?;
     write(&data.join("views.json"), &pretty(&views(&conn)?))?;
-    let people = people(&conn)?;
-    write(&data.join("people.json"), &pretty(&people))?;
-    let member_files = member_files(sys, &conn, &data)?;
-    write(&data.join("member-files.json"), &pretty(&member_files))?;
+    let n_people = people(&conn, &data.join("people.json"))?;
+    let count = member_files(sys, &conn, &data)?;
     let title = crate::systems::titles(&app.ledger().read()).into_iter().find(|(n, _)| *n == sys.name).map(|(_, t)| t);
     write(&dir.join("system.json"), &pretty(&shape(&conn, &sys.name, title, &ends)?))?;
     let back_end = back_end(&conn, &sys.site_files(), &dir.join("back-end"))?;
@@ -698,7 +740,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let written = crate::site::file(&conn, crate::site::Mode::Live, crate::appdata::INTERFACE)?.unwrap_or_default();
     let wrapped: Vec<String> = crate::changes::setting(&conn, crate::site::AS_IS, false).as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !k.is_empty()).cloned().collect();
     drop(conn);
-    let mut harness = harness_calls(&dir.join("site"), &names);
+    let mut harness = harness_calls(&dir.join("site"), &names)?;
     let mut own: Vec<Call> = vec![];
     let asks = { crate::wrap::read_front_end(&live, &live.conn(), "")? };
     for a in asks["asks"].as_array().into_iter().flatten() {
@@ -710,7 +752,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         let near = a["near"].as_str().unwrap_or_default().to_string();
         if let Some(what) = harness_service(&address, &names) {
             for f in &files {
-                add(&mut harness, method, &address, &what, f, &near);
+                add(&mut harness, method, &address, &what, f, &near, false);
             }
             continue;
         }
@@ -720,7 +762,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         };
         let at = a["host"].as_str().map(|h| format!("前端是向 `{h}` 请求它的。")).unwrap_or_default();
         let guess = if a["method_is"] == "guess" { "方法是猜的，打开文件确认一下。" } else { "" };
-        own.push(Call { method: method.into(), address, files, near, answer: format!("{answer}{at}{guess}") });
+        own.push(Call { method: method.into(), address, files, more: 0, near, answer: format!("{answer}{at}{guess}") });
     }
     // A 端's function answers at its own address (`/<端>/_fn/<name>`): the system's own back end, its code in
     // `back-end/`, not a service of the harness.
@@ -740,13 +782,12 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let entry = |c: &Call, tail: &str| {
         let head = if c.method.is_empty() { c.address.clone() } else { format!("{} {}", c.method, c.address) };
         let files: Vec<String> = c.files.iter().map(|f| format!("`{f}`")).collect();
-        format!("### `{head}`{tail}\n\n{}\n\n用到它的文件：{}\n\n前端里调用它的地方：\n\n~~~~\n{}\n~~~~\n\n", c.answer, files.join("、"), c.near.trim())
+        format!("### `{head}`{tail}\n\n{}\n\n用到它的文件：{}\n\n前端里调用它的地方：\n\n~~~~\n{}\n~~~~\n\n", c.answer, said(&files, files.len() + c.more), c.near.trim())
     };
     let mut doc = format!("# 接口：{}\n\n前端（`site/` 里的页面和脚本）会请求下面这些地址。给它配一个后端，就是让这些地址照样回答。\n\n", sys.name);
     doc += &doors(&ends);
     doc += &format!("## 要换掉的 harness 服务（{} 个）\n\n这些地址原来由 harness 自己回答，拿出去以后没有了：每一个都要你的后端接住，或者把前端里的调用改掉。\n\n", harness.len());
     doc.extend(harness.iter().map(|c| entry(c, " — harness 服务，需要替换")));
-    let count = member_files["files"].as_array().map_or(0, Vec::len);
     if count > 0 {
         doc += &format!(
             "## 会员上传的文件（{count} 个）\n\n记录里写着 `{}m/<文件名>` 的，是会员自己上传的文件，在 `data/member-files/` 里，谁传的写在 `data/member-files.json`。原来 harness 在这个地址上回答它，只给这几种人：上传它的会员本人、后台的管理员、带密钥的程序，以及能读到引用它的线上记录的人（照那条记录所在集合的读规则）；别人问，回答 404，和没有这个文件一样。你的后端要在这个地址上照这个规矩回答。\n\n",
@@ -773,12 +814,12 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     }
     let uploads: serde_json::Map<String, Value> = UPLOADS.iter().map(|(ext, kind)| (ext.to_string(), json!(kind))).collect();
     write(&dir.join("standalone").join("server.mjs"), SERVER.replace("const UPLOADS = {};", &format!("const UPLOADS = {};", Value::Object(uploads))).as_bytes())?;
-    let n_people = people["people"].as_array().map_or(0, Vec::len);
-    let fallbacks: Vec<String> = files_in(&dir.join("site"))
-        .iter()
-        .filter_map(|f| f.strip_prefix(dir.join("site")).ok()?.to_str()?.strip_suffix(crate::site::FALLBACK).map(String::from))
-        .filter(|f| f.is_empty() || f.ends_with('/'))
-        .collect();
+    let mut fallbacks: Vec<String> = vec![];
+    each_file(&dir.join("site"), &mut |f| {
+        let at = f.strip_prefix(dir.join("site")).ok().and_then(|f| f.to_str()?.strip_suffix(crate::site::FALLBACK).map(String::from));
+        fallbacks.extend(at.filter(|f| f.is_empty() || f.ends_with('/')));
+        Ok(())
+    })?;
     let said = Said {
         name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), templates, back_end: &back_end,
         hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, apart: &apart, wrapped: &wrapped, pending, site: &site, moved,
@@ -1023,7 +1064,7 @@ fn readme(s: &Said) -> String {
         s.pending
     );
     if !s.site.skipped.is_empty() {
-        out += &format!("- 这些地址取的时候没有拿到页面或文件（括号里是回答的状态码）：{}。\n", s.site.skipped.join("、"));
+        out += &format!("- 这些地址取的时候没有拿到页面或文件（括号里是回答的状态码）：{}。\n", said(&s.site.skipped, s.site.skipped_all));
     }
     out
 }
@@ -1253,8 +1294,9 @@ fn each_record(conn: &crate::db::Connection, name: &str, def: &crate::schema::Co
     }
 }
 
-/// A collection's file (`data/collections/<name>.json`) written as its records come (`each_record`), never whole:
-/// what `pretty` writes of its `head` with `records` after it, byte for byte.
+/// A file written as its items come, never whole: what `pretty` writes of its `head` with the list `key` after it
+/// (and `end_with`'s `tail` after that), byte for byte. A collection's (`data/collections/<name>.json`, its records
+/// as `each_record` reads them), the people's, the member files'.
 struct Listed {
     out: std::io::BufWriter<std::fs::File>,
     at: PathBuf,
@@ -1262,14 +1304,14 @@ struct Listed {
 }
 
 impl Listed {
-    fn begin(at: &Path, head: &Value) -> Result<Listed, String> {
+    fn begin(at: &Path, head: &Value, key: &str) -> Result<Listed, String> {
         ready(at)?;
         let file = std::fs::File::create(at).map_err(|e| format!("写入 {} 失败：{e}", at.display()))?;
         let mut listed = Listed { out: std::io::BufWriter::new(file), at: at.to_path_buf(), records: 0 };
         // An object of its own, its `}` left open for `records`.
         let head = pretty(head);
         listed.put(&head[..head.len().saturating_sub(2)])?;
-        listed.put(b",\n  \"records\": [")?;
+        listed.put(format!(",\n  \"{key}\": [").as_bytes())?;
         Ok(listed)
     }
 
@@ -1281,9 +1323,22 @@ impl Listed {
         self.put(text.as_bytes())
     }
 
-    fn end(mut self) -> Result<(), String> {
-        let after: &[u8] = if self.records == 0 { b"]\n}" } else { b"\n  ]\n}" };
+    fn end(self) -> Result<(), String> {
+        self.end_with(&json!({}))
+    }
+
+    /// The list closed, then what `tail` (an object) holds, each after the list: where it sorts after it.
+    fn end_with(mut self, tail: &Value) -> Result<(), String> {
+        let after: &[u8] = if self.records == 0 { b"]" } else { b"\n  ]" };
         self.put(after)?;
+        match tail.as_object().is_some_and(|o| !o.is_empty()) {
+            true => {
+                let tail = pretty(tail);
+                self.put(b",")?;
+                self.put(&tail[1..])?;
+            }
+            false => self.put(b"\n}")?,
+        }
         std::io::Write::flush(&mut self.out).map_err(|e| format!("写入 {} 失败：{e}", self.at.display()))
     }
 
@@ -1490,14 +1545,21 @@ fn views(conn: &crate::db::Connection) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-/// Members' own uploads (`media::MEMBER_DIR`) copied into `data/member-files/`, and who each is whose.
-fn member_files(sys: &crate::System, conn: &crate::db::Connection, data: &Path) -> Result<Value, String> {
+/// Members' own uploads (`media::MEMBER_DIR`) copied into `data/member-files/`, and who each is whose, in
+/// `data/member-files.json`, written as they come (`Listed`): never all at once. How many.
+fn member_files(sys: &crate::System, conn: &crate::db::Connection, data: &Path) -> Result<usize, String> {
     let fail = |e: crate::db::Error| format!("读取会员的文件失败：{e}");
     let from = sys.uploads().join(crate::media::MEMBER_DIR);
-    let mut names: Vec<String> = std::fs::read_dir(&from).into_iter().flatten().flatten().filter(|e| e.path().is_file()).filter_map(|e| e.file_name().into_string().ok()).collect();
-    names.sort();
-    let mut files = vec![];
-    for name in names {
+    let about = json!({
+        "files": "会员自己上传的每个文件。",
+        "name": "在 data/member-files/ 里的文件名。",
+        "address": "记录里指向它的地址：原来只有上传它的会员、后台的管理员、带密钥的程序和能读到引用它的线上记录的人打得开。",
+        "owner": "上传它的会员（data/people.json 里的 id）；不知道是谁的，是 null。",
+        "bytes": "大小（字节）。", "created": "上传的时间（UTC）。",
+        "records": "线上引用它的记录的 id。",
+    });
+    let mut listed = Listed::begin(&data.join("member-files.json"), &json!({ "about": about }), "files")?;
+    crate::db::each_name_in(&from, &|name| from.join(name).is_file(), &mut |name| {
         let owner: Option<(i64, i64, String)> =
             conn.query_row("SELECT member_id, bytes, created_at FROM member_files WHERE name = ?1", [&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
         let mut st = conn.prepare("SELECT u.record FROM file_uses u JOIN records r ON r.id = u.record WHERE u.name = ?1 AND r.published IS NOT NULL ORDER BY u.record").map_err(fail)?;
@@ -1505,22 +1567,14 @@ fn member_files(sys: &crate::System, conn: &crate::db::Connection, data: &Path) 
         let to = data.join("member-files").join(&name);
         std::fs::create_dir_all(data.join("member-files")).map_err(|e| format!("复制会员的文件失败：{e}"))?;
         std::fs::copy(from.join(&name), &to).map_err(|e| format!("复制会员的文件 {name} 失败：{e}"))?;
-        files.push(json!({
+        listed.record(&json!({
             "name": name, "address": format!("{}{}/{name}", sys.upload_url(), crate::media::MEMBER_DIR),
             "owner": owner.as_ref().map(|o| o.0), "bytes": owner.as_ref().map(|o| o.1), "created": owner.map(|o| o.2), "records": records,
-        }));
-    }
-    Ok(json!({
-        "about": {
-            "files": "会员自己上传的每个文件。",
-            "name": "在 data/member-files/ 里的文件名。",
-            "address": "记录里指向它的地址：原来只有上传它的会员、后台的管理员、带密钥的程序和能读到引用它的线上记录的人打得开。",
-            "owner": "上传它的会员（data/people.json 里的 id）；不知道是谁的，是 null。",
-            "bytes": "大小（字节）。", "created": "上传的时间（UTC）。",
-            "records": "线上引用它的记录的 id。",
-        },
-        "files": files,
-    }))
+        }))
+    })?;
+    let n = listed.records;
+    listed.end()?;
+    Ok(n)
 }
 
 /// The shape of the system, for `system.json`: its 端 and their doors as `ends` has them, what its live settings
@@ -1606,25 +1660,9 @@ fn pretty(v: &Value) -> Vec<u8> {
 
 /// The accounts of the system on `conn`, each with its password hash as stored (a standard Argon2id PHC string), and
 /// the tags it can give them.
-fn people(conn: &crate::db::Connection) -> Result<Value, String> {
+/// Written to `at` (`data/people.json`) as they come (`Listed`), never all at once; how many.
+fn people(conn: &crate::db::Connection, at: &Path) -> Result<usize, String> {
     let fail = |e: crate::db::Error| format!("读取人员失败：{e}");
-    let mut st = conn.prepare("SELECT id, email, name, status, created_at, last_login, data, surface, password_hash FROM members ORDER BY id").map_err(fail)?;
-    let people: Vec<Value> = st
-        .query_map([], |r| {
-            let mut data: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({}));
-            let tags = crate::members::tags_of(&data);
-            if let Some(o) = data.as_object_mut() {
-                o.remove(crate::members::TAGS);
-            }
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?, "account": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "tags": tags, "attributes": data,
-                "status": r.get::<_, String>(3)?, "created": r.get::<_, String>(4)?, "last_login": r.get::<_, Option<String>>(5)?,
-                "end": r.get::<_, String>(7)?, "password_hash": r.get::<_, String>(8)?,
-            }))
-        })
-        .map_err(fail)?
-        .collect::<Result<_, _>>()
-        .map_err(fail)?;
     let mut tags: Vec<String> = vec![];
     // A system with one list of people keeps its tags once, not as a draft (`ends::People`); never set there, they
     // are what its live 端 carry, as they are for a system whose 端 each keep their own (`ends::load`).
@@ -1651,7 +1689,25 @@ fn people(conn: &crate::db::Connection) -> Result<Value, String> {
         "end": "账号属于哪个端；空的是网站本身的，或者整个系统共用的那一份。",
         "password_hash": HASH,
     });
-    Ok(json!({ "about": about, "tags": tags, "people": people }))
+    // `about`, `people`, `tags`: as `pretty` writes the three, in the order of their names.
+    let mut listed = Listed::begin(at, &json!({ "about": about }), "people")?;
+    let person = |r: &crate::db::Row| -> crate::db::Result<Value> {
+            let mut data: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({}));
+            let tags = crate::members::tags_of(&data);
+            if let Some(o) = data.as_object_mut() {
+                o.remove(crate::members::TAGS);
+            }
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?, "account": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "tags": tags, "attributes": data,
+                "status": r.get::<_, String>(3)?, "created": r.get::<_, String>(4)?, "last_login": r.get::<_, Option<String>>(5)?,
+                "end": r.get::<_, String>(7)?, "password_hash": r.get::<_, String>(8)?,
+            }))
+    };
+    let mut st = conn.prepare("SELECT id, email, name, status, created_at, last_login, data, surface, password_hash FROM members ORDER BY id").map_err(fail)?;
+    st.each([], fail, |r| listed.record(&person(r).map_err(fail)?).map(|()| true))?;
+    let n = listed.records;
+    listed.end_with(&json!({ "tags": tags }))?;
+    Ok(n)
 }
 
 /// What the harness did at `address` (a path), when only the harness answers it: what someone taking the system out
@@ -1687,31 +1743,37 @@ fn harness_service(address: &str, collections: &[String]) -> Option<String> {
     })
 }
 
-/// Adds a place `file` calls harness `address` at, once per address.
-fn add(found: &mut Vec<Call>, method: &str, address: &str, what: &str, file: &str, near: &str) {
+/// Adds a place `file` calls harness `address` at, once per address: the file named among its first `SHOWN`, and
+/// counted past them (`more`) when `counted`, a file of the front end as it went out met once (`harness_calls`).
+fn add(found: &mut Vec<Call>, method: &str, address: &str, what: &str, file: &str, near: &str, counted: bool) {
     match found.iter_mut().find(|c| c.address == address) {
         Some(c) => {
             if !c.files.iter().any(|f| f == file) {
-                c.files.push(file.to_string());
+                match c.files.len() < SHOWN {
+                    true => c.files.push(file.to_string()),
+                    false => c.more += usize::from(counted),
+                }
             }
             if c.method.is_empty() {
                 c.method = method.to_string();
             }
         }
-        None => found.push(Call { method: method.into(), address: address.into(), files: vec![file.into()], near: near.into(), answer: what.into() }),
+        None => found.push(Call { method: method.into(), address: address.into(), files: vec![file.into()], more: 0, near: near.into(), answer: what.into() }),
     }
 }
 
 /// Every address in the front end as it went out (`site`: rendered pages and served scripts) that only the harness
 /// answers. Read as text: an address a script puts together from pieces is found by its first piece.
-fn harness_calls(site: &Path, collections: &[String]) -> Vec<Call> {
+fn harness_calls(site: &Path, collections: &[String]) -> Result<Vec<Call>, String> {
     let mut found: Vec<Call> = vec![];
-    for file in files_in(site) {
-        let rel = file.strip_prefix(site).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+    each_file(site, &mut |file| {
+        let rel = file.strip_prefix(site).unwrap_or(file).to_string_lossy().replace('\\', "/");
         if !matches!(rel.rsplit('.').next(), Some("html" | "js" | "mjs")) {
-            continue;
+            return Ok(());
         }
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let Ok(text) = std::fs::read_to_string(file) else { return Ok(()) };
+        // Each address once a file.
+        let mut here = std::collections::HashSet::new();
         let folder = rel.rsplit_once('/').map_or("", |(d, _)| d);
         let edge = |c: char| c.is_whitespace() || "\"'`()<>,;=${}[]|\\^*".contains(c);
         let mut start = 0;
@@ -1731,12 +1793,13 @@ fn harness_calls(site: &Path, collections: &[String]) -> Vec<Call> {
                 continue;
             };
             let path = if path.len() > 1 { path.trim_end_matches('/').to_string() } else { path };
-            if let Some(what) = harness_service(&path, collections) {
-                add(&mut found, "", &path, &what, &format!("site/{rel}"), around(&text, at));
+            if let Some(what) = harness_service(&path, collections).filter(|_| here.insert(path.clone())) {
+                add(&mut found, "", &path, &what, &format!("site/{rel}"), around(&text, at), true);
             }
         }
-    }
-    found
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// The text around offset `at`, cut at character boundaries.
@@ -1751,18 +1814,16 @@ fn around(text: &str, at: usize) -> &str {
     &text[from..to]
 }
 
-fn files_in(dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            out.extend(files_in(&p));
-        } else {
-            out.push(p);
+/// Each file under `dir`, in the order of their paths: each folder's names a piece at a time (`db::each_name_in`),
+/// never every path at once.
+fn each_file(dir: &Path, each: &mut dyn FnMut(&Path) -> Result<(), String>) -> Result<(), String> {
+    crate::db::each_name_in(dir, &|_| true, &mut |name| {
+        let p = dir.join(name);
+        match p.is_dir() {
+            true => each_file(&p, each),
+            false => each(&p),
         }
-    }
-    out.sort();
-    out
+    })
 }
 
 #[cfg(test)]
