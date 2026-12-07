@@ -289,7 +289,11 @@ pub fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db)?;
-    let ids: Vec<i64> = (first..).take(docs.len()).collect();
+    // On a system whose content is on a server, from the counter there (`owncoll::moved::new_ids`).
+    let ids: Vec<i64> = match crate::owncoll::moved::new_ids(conn, docs.len())? {
+        Some(ids) => ids,
+        None => (first..).take(docs.len()).collect(),
+    };
     let slugs = crate::routes::slugs_for_new(conn, def, &ids, docs)?;
     let texts: Vec<String> = docs.iter().map(Value::to_string).collect();
     let at = if submitted { "datetime('now')" } else { "NULL" };

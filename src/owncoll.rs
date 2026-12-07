@@ -79,6 +79,12 @@ pub fn create(kind: Kind, def: &CollectionDef) -> Vec<String> {
     out
 }
 
+/// The names of the indexes `create` makes for `def` after its table, in its order (`query::index_name`).
+pub(crate) fn index_names(def: &CollectionDef) -> Vec<String> {
+    let single = def.fields.iter().filter(|f| f.unique || f.index).map(|f| f.name.clone());
+    single.chain(def.indexes.iter().map(|n| n.join("+"))).map(|n| crate::query::index_name(&def.name, &n)).collect()
+}
+
 /// The table of the definitions, a row each: `name`, and `definition` as its JSON.
 pub fn definitions_table(kind: Kind) -> String {
     let (name, definition) = match kind {
@@ -98,13 +104,13 @@ fn charset(kind: Kind) -> &'static str {
 
 /// Text of any length (a text field holds up to `schema::MAX_TEXT` characters), where a plain index cannot take it:
 /// a Postgres btree entry holds about 2,700 bytes, a MySQL index holds a prefix of a text column.
-fn long(f: &FieldDef) -> bool {
+pub(crate) fn long(f: &FieldDef) -> bool {
     matches!(f.kind, FieldType::Text | FieldType::Select)
 }
 
 /// On MySQL, the column of unique text field `field`'s SHA-256, which its unique index is on: an index on an
 /// expression itself needs 8.0.13, and one on a prefix would refuse two texts that differ only after it.
-fn hashed(field: &str) -> String {
+pub(crate) fn hashed(field: &str) -> String {
     format!("_sha256_{field}")
 }
 

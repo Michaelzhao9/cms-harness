@@ -200,10 +200,10 @@ fn child_on_a_server_database() {
     let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
     let dir = PathBuf::from(dir);
     let app = open(&dir);
-    assert!(!is_moved(&app, "site"), "a site whose own database is a server's keeps its content in data.db");
+    assert!(!is_moved(&app, "site"), "a site whose own database is a server's that does not answer keeps its content in data.db");
     first_admin(&app);
     ok(&app, &builder(), "create_system", json!({"name": "shop", "title": "店", "note": "x"}));
-    assert!(!is_moved(&app, "shop"), "so does a system made new whose own database is a server's");
+    assert!(!is_moved(&app, "shop"), "so does a system made new whose own database is a server's that does not answer");
     for sys in ["site", "shop"] {
         notes(&app, sys);
         note(&app, sys, "一");
@@ -213,8 +213,9 @@ fn child_on_a_server_database() {
     println!("checked on a server database");
 }
 
-/// A system whose own database is on a server (its address in the environment) keeps its content in data.db this
-/// round, made new or not: in a process of its own, the address set for it alone.
+/// A system whose own database is on a server (its address in the environment) that does not answer at its making
+/// keeps its content in data.db, made new or not (`moved::start`; one that answers has it moved there,
+/// tests/owncoll_servers.rs): in a process of its own, the address set for it alone.
 #[test]
 fn a_system_whose_own_database_is_on_a_server_starts_with_its_content_in_data_db() {
     let dir = dir();
