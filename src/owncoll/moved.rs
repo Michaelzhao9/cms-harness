@@ -321,7 +321,7 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
     if let Some(until) = sql {
         app.stop_at(Some(until.max(Instant::now() + WAIT)));
     }
-    // A table changed goes through every row of it: the time a move has.
+    // A table changed goes through every row of it: `LONG` for that.
     if defs {
         app.stop_at(Some(Instant::now() + LONG));
     }

@@ -1,8 +1,8 @@
 //! The bookkeeping of a system's content in a database on a server (Postgres, MySQL), the counterpart of the SQLite
 //! statements in `moved`: the one counter every collection's record numbers come from (`_hc_ids`), the releases, the
 //! last batch, the place, a row's numbers and versions on each collection table, the guard on `_collections`, and
-//! the log of changed records with its reader and its sweep. Nothing here opens a database; nothing in the harness
-//! calls it yet.
+//! the log of changed records with its reader and its sweep; the move there and back on a connection the caller opens
+//! (`move_in`, `move_back`), which no command calls yet.
 //!
 //! **The log is a set, not an order.** `_hc_changes` keeps one line per record changed there, `(tbl, id)` its
 //! primary key, stamped `n`: a fresh number at each change (a sequence on Postgres, a counter table on MySQL),
@@ -28,13 +28,13 @@
 //! `open_defs` lets the harness write `_collections`: for the transaction (or, on MySQL, until set back). It is not a
 //! lock: it only keeps another program from changing the definitions by mistake.
 
-use super::super::{columns, Kind};
+use super::super::{cells, columns, create, definitions_table, record, Kind};
 use super::TOP_ID;
-use crate::db::Connection;
+use crate::db::{params, Connection};
 use crate::owndb::{Begin, Driver, Ends, Fail, Want};
 use crate::schema::CollectionDef;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What `_collections` refuses to anyone but the harness.
 const FIXED: &str = "_collections 是 harness 搬内容时记下的集合定义，不能改";
@@ -51,6 +51,8 @@ fn removal_said(kind: Kind) -> &'static str {
 }
 
 /// What makes the bookkeeping in a database of `kind` (a server's), before any collection table's triggers.
+/// `_hc_place` first: whatever a move that stops leaves there (MySQL keeps each table change as it is made), the next
+/// move finds by it (`leftovers`).
 /// `schema`: Postgres's, where they are made (`current_schema()`), which its functions name as theirs.
 pub fn bookkeeping(kind: Kind, schema: &str) -> Vec<String> {
     let note = format!("CMS Harness: which database this is to the harness. To stop the harness for good: {}", removal_said(kind));
@@ -62,11 +64,11 @@ pub fn bookkeeping(kind: Kind, schema: &str) -> Vec<String> {
             // A row's content: every column but `id` and what the harness keeps beside the fields.
             let beside: Vec<String> = std::iter::once("id").chain(super::super::META.iter().copied().filter(|m| ![crate::langs::KEY, crate::canvas::PAGE].contains(m))).map(|m| format!("'{m}'")).collect();
             vec![
+                "CREATE TABLE _hc_place(k integer PRIMARY KEY CHECK (k = 1), token text NOT NULL)".into(),
+                format!("COMMENT ON TABLE _hc_place IS '{}'", note.replace('\'', "''")),
                 "CREATE SEQUENCE _hc_ids".into(),
                 "CREATE TABLE _hc_releases(harness text PRIMARY KEY, token text NOT NULL, actor text NOT NULL, note text NOT NULL, targets text NOT NULL, fingerprint text NOT NULL)".into(),
                 "CREATE TABLE _hc_batch(k integer PRIMARY KEY CHECK (k = 1), token bigint NOT NULL)".into(),
-                "CREATE TABLE _hc_place(k integer PRIMARY KEY CHECK (k = 1), token text NOT NULL)".into(),
-                format!("COMMENT ON TABLE _hc_place IS '{}'", note.replace('\'', "''")),
                 // A row added without an id takes the next; one with an id of its own (up to `TOP_ID`) raises the
                 // counter past it. One added without `_updated_at` gets the time, as data.db writes it. Content
                 // changed and `_version` left as it was: raised, as data.db's version moves.
@@ -128,10 +130,10 @@ END $$"
             ]
         }
         Kind::Mysql => vec![
+            format!("CREATE TABLE _hc_place(k INT PRIMARY KEY, token VARCHAR(64) NOT NULL) COMMENT='{}'", note.replace('\'', "''")),
             "CREATE TABLE _hc_ids(n BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY)".into(),
             "CREATE TABLE _hc_releases(harness VARCHAR(191) PRIMARY KEY, token VARCHAR(64) NOT NULL, actor TEXT NOT NULL, note MEDIUMTEXT NOT NULL, targets MEDIUMTEXT NOT NULL, fingerprint VARCHAR(191) NOT NULL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin".into(),
             "CREATE TABLE _hc_batch(k INT PRIMARY KEY, token BIGINT NOT NULL)".into(),
-            format!("CREATE TABLE _hc_place(k INT PRIMARY KEY, token VARCHAR(64) NOT NULL) COMMENT='{}'", note.replace('\'', "''")),
             // The log's stamps: one row a stamp given, trimmed by the sweep down to the top row, which MySQL 5.7
             // counts its next number from at a restart.
             "CREATE TABLE _hc_n(n BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY)".into(),
@@ -496,4 +498,478 @@ fn trim(db: &mut dyn Driver, t: &str) {
     if let Some(top) = int(&top[0]["n"]) {
         let _ = db.run(&format!("DELETE FROM {t} WHERE n < ?"), &[json!(top)], Want::Run);
     }
+}
+
+
+/// data.db's name for itself in a database on a server, written into `_hc_place` by each move, so that what a move
+/// left there is told from another data.db's content (another harness's, or another system's on the same database).
+/// Made at the first move to a server, before anything is made there, and kept for good.
+const PLACE: &str = "own_place";
+
+/// Every table of the bookkeeping, `_hc_place` last (Postgres's counters are sequences, not among them).
+const BOOKS: [&str; 6] = ["_hc_releases", "_hc_batch", "_hc_ids", "_hc_n", "_hc_changes", "_hc_place"];
+
+fn kind_of(db: &dyn Driver) -> Result<Kind, String> {
+    match db.kind() {
+        "Postgres" => Ok(Kind::Postgres),
+        "MySQL" => Ok(Kind::Mysql),
+        other => Err(format!("内容搬进 {other} 的数据库，目前只做 SQLite、Postgres 和 MySQL。")),
+    }
+}
+
+/// Which of the tables `names` the database has.
+fn present(db: &mut dyn Driver, kind: Kind, names: &[&str]) -> Result<HashSet<String>, String> {
+    if names.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let marks = vec!["?"; names.len()].join(", ");
+    let sql = match kind {
+        Kind::Postgres => format!("SELECT tablename AS t FROM pg_tables WHERE schemaname = current_schema() AND tablename IN ({marks})"),
+        _ => format!("SELECT TABLE_NAME AS t FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ({marks})"),
+    };
+    let args: Vec<Value> = names.iter().map(|n| json!(n)).collect();
+    Ok(super::few(db, &sql, &args)?.iter().filter_map(|r| r["t"].as_str().map(String::from)).collect())
+}
+
+/// The collections `_collections` there names, with their definitions, read outside any transaction (MySQL: under
+/// `LOCK TABLES`, where one would let the locks go).
+fn defs_there(db: &mut dyn Driver) -> Result<BTreeMap<String, CollectionDef>, String> {
+    super::few(db, "SELECT name, definition FROM _collections", &[])?
+        .iter()
+        .map(|r| {
+            let name = r["name"].as_str().unwrap_or_default().to_string();
+            let def = serde_json::from_str(r["definition"].as_str().unwrap_or_default()).map_err(|e| format!("系统自己数据库里集合 {name} 的定义读不出来：{e}"))?;
+            Ok((name, def))
+        })
+        .collect()
+}
+
+/// The command's own limits there: no time limit on a statement (a big collection takes what it takes), and the
+/// move's (`long`) on a wait for another's lock.
+fn limits(db: &mut dyn Driver, kind: Kind) -> Result<(), String> {
+    db.stop_at(None);
+    let long = super::long();
+    db.batch(&match kind {
+        Kind::Postgres => format!("SET lock_timeout = '{}ms'", long.as_millis().max(1)),
+        _ => format!("SET SESSION lock_wait_timeout = {0}; SET SESSION innodb_lock_wait_timeout = {0}", long.as_secs().max(1)),
+    })
+    .map_err(super::said)
+}
+
+/// Every writer of `tables` held off until the end, readers not: Postgres, in the transaction open, before its first
+/// read (which fixes what it sees); MySQL, `LOCK TABLES`, under which no transaction may begin (one lets the locks go).
+fn lock(db: &mut dyn Driver, kind: Kind, tables: &[String], what: &str) -> Result<(), String> {
+    let list: Vec<String> = tables.iter().map(|t| kind.quote(t)).collect();
+    let sql = match kind {
+        Kind::Postgres => format!("LOCK TABLE {} IN EXCLUSIVE MODE", list.join(", ")),
+        _ => format!("LOCK TABLES {}", list.iter().map(|t| format!("{t} WRITE")).collect::<Vec<_>>().join(", ")),
+    };
+    db.batch(&sql).map_err(|e| format!("系统自己数据库里的集合表一直被别的程序占着写，{what}内容等它的写锁等了 {} 秒也没等到（{}）：什么都没有动，稍后再{what}。", super::long().as_secs_f64(), e.said))
+}
+
+/// What `lock` holds, let go: Postgres's transaction ended (kept, `keep`), MySQL's tables unlocked.
+fn unlock(db: &mut dyn Driver, kind: Kind, keep: bool) -> Result<(), String> {
+    match (kind, keep) {
+        (Kind::Postgres, true) => db.commit().map_err(super::said),
+        (Kind::Postgres, false) => {
+            db.rollback();
+            Ok(())
+        }
+        _ => db.batch("UNLOCK TABLES").map_err(super::said),
+    }
+}
+
+/// The log as it is, `count:sum` of its stamps: any write since changes it (a new stamp is a number never given).
+fn fingerprint(db: &mut dyn Driver) -> Result<String, String> {
+    let r = super::few(db, "SELECT count(*) AS c, coalesce(sum(n), 0) AS s FROM _hc_changes", &[])?;
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    Ok(r.first().map_or_else(|| "0:0".into(), |r| format!("{}:{}", text(&r["c"]), text(&r["s"]))))
+}
+
+/// The collection tables `names`, `_collections` and the bookkeeping taken away, those of `there` the database has:
+/// the collection tables first (their triggers with them), `_hc_place` last, so that what a stop leaves on MySQL is
+/// still found by `leftovers`. In the transaction or under the locks of `lock`.
+fn drop_all(db: &mut dyn Driver, kind: Kind, names: &[String], there: &HashSet<String>) -> Result<(), String> {
+    let mut ddl: Vec<String> = names.iter().chain([&"_collections".to_string()]).filter(|n| there.contains(*n)).map(|n| format!("DROP TABLE {}", kind.quote(n))).collect();
+    match kind {
+        Kind::Postgres => ddl.extend(removal(kind, &[])),
+        _ => ddl.extend(BOOKS.iter().filter(|t| there.contains(**t)).map(|t| format!("DROP TABLE {t}"))),
+    }
+    for sql in ddl {
+        db.batch(&sql).map_err(super::said)?;
+    }
+    Ok(())
+}
+
+/// What a move or a move back that stopped left there, taken away when it is this data.db's (`_hc_place`'s token is
+/// `own_place`) and nothing changed there since: the log as the move back left it (`own_left`), or none, after a move
+/// that stopped. Anything else is refused, so that a write made since, or another harness's content, is never lost.
+/// Its own transaction there (MySQL: under `LOCK TABLES`), committed.
+fn leftovers(data: &Connection, db: &mut dyn Driver, kind: Kind) -> Result<(), String> {
+    let mut there = present(db, kind, &["_collections"].into_iter().chain(BOOKS).collect::<Vec<_>>())?;
+    if there.is_empty() {
+        return Ok(());
+    }
+    // The bookkeeping makes `_hc_place` first, and the move back takes it away last.
+    if !there.contains("_hc_place") || (there.contains("_collections") && !there.contains("_hc_changes")) {
+        let mut found: Vec<&String> = there.iter().collect();
+        found.sort();
+        return Err(format!("系统自己的数据库里已经有 {}，不是 harness 搬内容时留下的那一套：没有搬。", found.iter().map(|t| t.as_str()).collect::<Vec<_>>().join("、")));
+    }
+    let token = super::few(db, "SELECT token FROM _hc_place", &[])?.first().and_then(|r| r["token"].as_str().map(String::from));
+    if token.is_some() && token != super::setting(data, PLACE)? {
+        return Err("系统自己的数据库里已经有别的 harness（另一份数据）搬进去的内容：没有搬，也没有拿掉它们。两份数据不能共用一个数据库放内容。".into());
+    }
+    let names: Vec<String> = match there.contains("_collections") {
+        true => super::few(db, "SELECT name FROM _collections", &[])?.iter().filter_map(|r| r["name"].as_str().map(String::from)).collect(),
+        false => vec![],
+    };
+    there.extend(present(db, kind, &names.iter().map(String::as_str).collect::<Vec<_>>())?);
+    let mut held: Vec<String> = names.iter().chain([&"_collections".to_string()]).filter(|n| there.contains(*n)).cloned().collect();
+    held.extend(BOOKS.iter().filter(|t| there.contains(**t) && (kind == Kind::Mysql || **t == "_hc_changes")).map(|t| t.to_string()));
+    if kind == Kind::Postgres {
+        db.begin(Begin::Write).map_err(super::said)?;
+    }
+    if let Err(e) = lock(db, kind, &held, "搬") {
+        db.rollback();
+        return Err(e);
+    }
+    let done = (|| {
+        if there.contains("_hc_changes") && fingerprint(db)? != super::setting(data, super::LEFT)?.unwrap_or_else(|| "0:0".into()) {
+            return Err("系统自己的数据库里还有上一次搬内容留下的集合表，之后又被改过：没有搬，免得丢掉那些改动。先看一下那几张表。".to_string());
+        }
+        drop_all(db, kind, &names, &there)
+    })();
+    let ended = unlock(db, kind, done.is_ok());
+    done.and(ended)?;
+    super::unset(data, super::LEFT)
+}
+
+/// `move-content` to a server: the system's live collections go into tables of its database there (`db`, the
+/// harness's connection to it), which is what is live from then on. How many collections and records it moved.
+///
+/// data.db's write lock first, as everywhere: a first transaction takes away what an earlier move left (`leftovers`)
+/// and keeps data.db's name there (`own_place`), committed before anything is made there; then the move, data.db's
+/// second transaction committed after the one there. Postgres: the move is one transaction there. MySQL keeps each
+/// table change as it is made: the tables, `_collections` naming each before it is made, then the rows in one
+/// transaction, then the indexes and triggers; a stop or a failure leaves what the next move takes away first (a
+/// failure, at once, when nothing changed there since).
+pub fn move_in(data: &Connection, db: &mut dyn Driver, name: &str) -> Result<(usize, usize), String> {
+    let kind = kind_of(db)?;
+    triggers_allowed(db)?;
+    limits(db, kind)?;
+    let already = || format!("系统“{name}”的内容已经在它自己的数据库里了。");
+    let place = {
+        let tx = data.savepoint("hc_own_place").map_err(super::db)?;
+        if super::is_moved(data)? {
+            return Err(already());
+        }
+        leftovers(data, db, kind)?;
+        let place = match super::setting(data, PLACE)? {
+            Some(place) => place,
+            None => {
+                let place = format!("{:016x}", rand::random::<u64>());
+                super::set(data, PLACE, &place)?;
+                place
+            }
+        };
+        tx.release().map_err(super::db)?;
+        place
+    };
+    let tx = data.savepoint("hc_own_move").map_err(super::db)?;
+    if super::is_moved(data)? {
+        return Err(already());
+    }
+    let defs = crate::changes::live_defs(data)?;
+    if let Some(taken) = present(db, kind, &defs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())?.into_iter().next() {
+        return Err(format!("系统自己的数据库里已经有一张叫 {taken} 的表，和集合同名：没有搬。"));
+    }
+    let top = super::top(data)?;
+    if kind == Kind::Postgres {
+        db.begin(Begin::Write).map_err(super::said)?;
+    }
+    let done = match fill(data, db, kind, &defs, top, &place) {
+        Ok(done) => done,
+        Err(e) => {
+            match kind {
+                Kind::Postgres => db.rollback(),
+                _ => {
+                    db.rollback();
+                    let _ = leftovers(data, db, kind);
+                }
+            }
+            return Err(e);
+        }
+    };
+    if kind == Kind::Postgres {
+        db.commit().map_err(super::said)?;
+    }
+    // data.db second: a stop before it leaves data.db as it was, and the next move takes away what is there.
+    data.execute_batch(super::OUTBOX).map_err(super::db)?;
+    data.execute_batch(&format!("{COPIED}; DELETE FROM own_copied;")).map_err(super::db)?;
+    super::set(data, super::HOME, name)?;
+    super::set(data, super::SEEN, "0")?;
+    super::unset(data, super::LEFT)?;
+    tx.release().map_err(super::db)?;
+    Ok(done)
+}
+
+/// The move there itself (see `move_in`), in the transaction open on Postgres.
+fn fill(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &[(String, CollectionDef)], top: i64, place: &str) -> Result<(usize, usize), String> {
+    let said = super::said;
+    let schema = match kind {
+        Kind::Postgres => super::few(db, "SELECT current_schema() AS s", &[])?.first().and_then(|r| r["s"].as_str().map(String::from)).unwrap_or_default(),
+        _ => String::new(),
+    };
+    for sql in bookkeeping(kind, &schema) {
+        db.batch(&sql).map_err(said)?;
+        if sql.starts_with("CREATE TABLE _hc_place") {
+            db.run("INSERT INTO _hc_place(k, token) VALUES (1, ?)", &[json!(place)], Want::Run).map_err(said)?;
+        }
+    }
+    db.batch(&definitions_table(kind)).map_err(said)?;
+    for (cname, def) in defs {
+        // Named before its table is made: a stop between leaves a name with no table, which the next move passes.
+        db.run("INSERT INTO _collections(name, definition) VALUES (?, ?)", &[json!(cname), json!(json!(def).to_string())], Want::Run).map_err(said)?;
+        db.batch(&create(kind, def)[0]).map_err(said)?;
+    }
+    // The rows in one transaction, and the counter past data.db's last id.
+    if kind == Kind::Mysql {
+        db.begin(Begin::Write).map_err(said)?;
+    }
+    let mut moved = 0;
+    for (cname, def) in defs {
+        let cols = columns(def);
+        let insert = format!("INSERT INTO {}({}) VALUES ({})", kind.quote(cname), cols.iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", "), vec!["?"; cols.len()].join(", "));
+        let records = super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?;
+        for (_, rec) in &records {
+            db.run(&insert, &cells(def, rec), Want::Run).map_err(|e| format!("集合 {cname} 的记录 {} 搬不进去：{}", rec["id"], e.said))?;
+        }
+        moved += records.len();
+    }
+    if top > 0 {
+        let raise = match kind {
+            Kind::Postgres => "SELECT setval('_hc_ids', ?) AS n",
+            _ => "INSERT INTO _hc_ids(n) VALUES (?)",
+        };
+        db.run(raise, &[json!(top)], Want::All).map_err(said)?;
+    }
+    if kind == Kind::Mysql {
+        db.commit().map_err(said)?;
+    }
+    for (cname, def) in defs {
+        for sql in &create(kind, def)[1..] {
+            db.batch(sql).map_err(|e| format!("集合 {cname} 的索引建不了（唯一的字段里有重复的值？）：{}", e.said))?;
+        }
+        for sql in table(kind, def) {
+            db.batch(&sql).map_err(said)?;
+        }
+    }
+    for sql in fixed(kind) {
+        db.batch(&sql).map_err(said)?;
+    }
+    // Every row back as it went in.
+    for (cname, def) in defs {
+        let mut there = vec![];
+        pages(db, kind, def, &mut |page| {
+            there.extend(page.iter().map(|r| record(def, &row(def, r))));
+            Ok(())
+        })?;
+        let here: Vec<Value> = super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?.iter().map(|(_, r)| record(def, &cells(def, r))).collect();
+        if there != here {
+            return Err(format!("集合 {cname} 搬进去以后读出来和原来的不一样（{}）：没有搬。", super::differs(def, &here, &there)));
+        }
+    }
+    Ok((defs.len(), moved))
+}
+
+/// Row `r` (as the driver gives it) in `columns` order.
+fn row(def: &CollectionDef, r: &Value) -> Vec<Value> {
+    columns(def).iter().map(|c| r[*c].clone()).collect()
+}
+
+/// Every row of `def`'s table there, by id, a page at a time handed to `take` (each read on its own: on Postgres in
+/// the transaction open, on MySQL under its locks).
+fn pages(db: &mut dyn Driver, kind: Kind, def: &CollectionDef, take: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(), String> {
+    let names = columns(def).iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", ");
+    let t = kind.quote(&def.name);
+    let mut after: Option<i64> = None;
+    loop {
+        let page = match after {
+            None => super::few(db, &format!("SELECT {names} FROM {t} ORDER BY id LIMIT {PAGE}"), &[])?,
+            Some(a) => super::few(db, &format!("SELECT {names} FROM {t} WHERE id > ? ORDER BY id LIMIT {PAGE}"), &[json!(a)])?,
+        };
+        let full = page.len() == PAGE;
+        after = page.last().and_then(|r| int(&r["id"]));
+        take(page)?;
+        if !full {
+            return Ok(());
+        }
+    }
+}
+
+/// `move-content --back` from a server: what the tables there have is copied into data.db, and data.db is what is
+/// live again; then the collection tables, `_collections` and the bookkeeping leave the database there. How many live
+/// records data.db has. Refused when `_hc_place` there does not hold this data.db's name.
+///
+/// Every writer of the collection tables there is held off first (`lock`), waiting for one already writing to
+/// commit, and until the end: every row there is copied (a full read, not the log alone, so a change no trigger saw,
+/// a `TRUNCATE` on MySQL, is taken too). A record data.db changed and has not written there (its outbox) keeps data.db's
+/// version, unless the log there names it since data.db last copied it: then the one there is live, and data.db's
+/// becomes its draft. data.db commits first; a stop before the tables there are taken away leaves them for the next
+/// move, which takes them away while the log is as it was (`own_left`).
+pub fn move_back(data: &Connection, db: &mut dyn Driver) -> Result<i64, String> {
+    let kind = kind_of(db)?;
+    limits(db, kind)?;
+    let tx = data.savepoint("hc_own_back").map_err(super::db)?;
+    if !super::is_moved(data)? {
+        return Err("系统的内容本来就在 harness 这里。".into());
+    }
+    // This data.db's content, not another's that the address names (`leftovers`).
+    let token = match present(db, kind, &["_hc_place"])?.is_empty() {
+        true => None,
+        false => super::few(db, "SELECT token FROM _hc_place", &[])?.first().and_then(|r| r["token"].as_str().map(String::from)),
+    };
+    if token.is_none() || token != super::setting(data, PLACE)? {
+        return Err("系统自己的数据库里的内容不是这份数据搬进去的（另一个 harness 的，或者地址指错了数据库）：没有搬回，什么都没有动。".into());
+    }
+    // Read before anything is locked: Postgres fixes what a transaction sees at its first read.
+    let defs = defs_there(db)?;
+    let names: Vec<String> = defs.keys().cloned().collect();
+    let mut there = present(db, kind, &names.iter().map(String::as_str).chain(["_collections"]).chain(BOOKS).collect::<Vec<_>>())?;
+    there.extend(names.iter().cloned());
+    let mut held: Vec<String> = names.iter().cloned().chain(["_collections".to_string()]).collect();
+    held.extend(BOOKS.iter().filter(|t| there.contains(**t) && (kind == Kind::Mysql || **t == "_hc_changes")).map(|t| t.to_string()));
+    if kind == Kind::Postgres {
+        db.begin(Begin::Write).map_err(super::said)?;
+    }
+    if let Err(e) = lock(db, kind, &held, "搬回") {
+        db.rollback();
+        return Err(e);
+    }
+    let done = (|| {
+        let left = fingerprint(db)?;
+        take_back(data, db, kind, &defs)?;
+        data.execute_batch(&format!("{}\nDROP TABLE IF EXISTS own_copied;", super::OUTBOX_GONE)).map_err(super::db)?;
+        for key in [super::HOME, super::SEEN, super::RELEASE, super::FAILED, super::BATCH, super::BASE, super::RESERVED] {
+            super::unset(data, key)?;
+        }
+        super::set(data, super::LEFT, &left)?;
+        let count: i64 = data.query_row("SELECT count(*) FROM records WHERE published IS NOT NULL", [], |r| r.get(0)).map_err(super::db)?;
+        // data.db first: from here it is what is live.
+        tx.release().map_err(super::db)?;
+        Ok(count)
+    })();
+    let count = match done {
+        Ok(count) => count,
+        Err(e) => {
+            let _ = unlock(db, kind, false);
+            return Err(e);
+        }
+    };
+    drop_all(db, kind, &names, &there)
+        .and_then(|()| unlock(db, kind, true))
+        .map_err(|e| {
+            let _ = unlock(db, kind, false);
+            format!("内容已经搬回 harness，可系统自己数据库里的集合表没能拿掉（下次搬进去之前会拿掉）：{e}")
+        })?;
+    // Nothing is left there to take away.
+    super::unset(data, super::LEFT)?;
+    Ok(count)
+}
+
+/// The rows there copied into data.db (see `move_back`), and read back equal; refused while a row there cannot go
+/// live (`copy_in` holds it).
+fn take_back(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &BTreeMap<String, CollectionDef>) -> Result<(), String> {
+    let dbe = super::db;
+    // What the log names since data.db last copied it: a record (tbl, id), or a whole table emptied (id 0).
+    let copied = copied(data)?;
+    let named: Vec<Line> = lines(db).map_err(super::said)?.into_iter().filter(|l| copied.get(&(l.tbl.clone(), l.id)) != Some(&l.n)).collect();
+    let (ids, emptied): (HashSet<i64>, HashSet<&str>) = (named.iter().map(|l| l.id).collect(), named.iter().filter(|l| l.id == 0).map(|l| l.tbl.as_str()).collect());
+    // data.db's outbox: kept as data.db has it, or, named there, its draft.
+    let out: Vec<(i64, Option<String>)> = {
+        let mut st = data.prepare("SELECT o.id, r.collection FROM own_out o LEFT JOIN records r ON r.id = o.id ORDER BY o.id").map_err(dbe)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(dbe)?.collect::<Result<_, _>>().map_err(dbe)?
+    };
+    let mut kept: HashSet<i64> = HashSet::new();
+    for (id, collection) in out {
+        match ids.contains(&id) || collection.as_deref().is_some_and(|c| emptied.contains(c)) {
+            true => {
+                data.execute("UPDATE records SET draft = published WHERE id = ?1 AND draft IS NULL AND draft_deleted = 0 AND published IS NOT NULL", [id]).map_err(dbe)?;
+                eprintln!("{} 记录 {id} 在这里和系统自己的数据库里都改过：留下系统自己数据库里的，这里的改动成了它的草稿。", crate::appdata::utc_now());
+            }
+            false => {
+                kept.insert(id);
+            }
+        }
+    }
+    // Every row there copied in, and every live record here with none there taken off the site; a record data.db's
+    // copy cleaned (`copy_in`) is data.db's from here.
+    let (mut cleaned, mut top) = (HashSet::new(), 0);
+    for (cname, def) in defs {
+        let mut seen = HashSet::new();
+        pages(db, kind, def, &mut |page| {
+            for r in &page {
+                let Some(id) = int(&r["id"]) else { continue };
+                seen.insert(id);
+                top = top.max(id.min(TOP_ID));
+                if !kept.contains(&id) && super::copy_in(data, def, id, Some(row(def, r).as_slice()))? {
+                    cleaned.insert(id);
+                }
+            }
+            Ok(())
+        })?;
+        for (_, rec) in super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))? {
+            let id = rec["id"].as_i64().unwrap_or_default();
+            if !seen.contains(&id) && !kept.contains(&id) {
+                super::copy_in(data, def, id, None)?;
+            }
+        }
+    }
+    // A row held for a record another collection's row named before it was copied: looked at again until no more
+    // go live.
+    loop {
+        let held: Vec<(String, i64)> = {
+            let mut st = data.prepare("SELECT tbl, id FROM own_held ORDER BY tbl, id").map_err(dbe)?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(dbe)?.collect::<Result<_, _>>().map_err(dbe)?
+        };
+        let mut fewer = false;
+        for (tbl, id) in &held {
+            let Some(def) = defs.get(tbl) else { continue };
+            let rows = super::few(db, &format!("SELECT {} FROM {} WHERE id = ?", columns(def).iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", "), kind.quote(tbl)), &[json!(id)])?;
+            if super::copy_in(data, def, *id, rows.first().map(|r| row(def, r)).as_deref())? {
+                cleaned.insert(*id);
+            }
+            fewer |= !data.query_row("SELECT EXISTS (SELECT 1 FROM own_held WHERE tbl = ?1 AND id = ?2)", params![tbl, id], |r| r.get::<_, bool>(0)).map_err(dbe)?;
+        }
+        if !fewer {
+            break;
+        }
+    }
+    let (held, all) = super::held(data)?;
+    if all > 0 {
+        let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h["collection"].as_str().unwrap_or_default(), h["id"], h["why"].as_str().unwrap_or_default())).collect();
+        return Err(format!("系统自己的数据库里有 {all} 条记录没有放到网站上，先在那边改好再搬回（{}）。", some.join("；")));
+    }
+    // No id given there is given again here: rows', and the counter's.
+    let counter = match kind {
+        Kind::Postgres => "SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS n FROM _hc_ids",
+        _ => "SELECT coalesce(max(n), 0) AS n FROM _hc_ids",
+    };
+    let given = super::few(db, counter, &[])?.first().and_then(|r| int(&r["n"])).unwrap_or(0);
+    super::keep_ids(data, top.max(given.min(TOP_ID)))?;
+    // Every live row read back equal, but those data.db keeps as its own.
+    let ours = |id: i64| kept.contains(&id) || cleaned.contains(&id);
+    for (cname, def) in defs {
+        let mut there = vec![];
+        pages(db, kind, def, &mut |page| {
+            there.extend(page.iter().filter(|r| int(&r["id"]).is_some_and(|id| !ours(id))).map(|r| record(def, &row(def, r))));
+            Ok(())
+        })?;
+        let here: Vec<Value> = super::live(data, "collection = ?1", crate::db::Value::Text(cname.clone()))?.iter().filter(|(_, r)| !ours(r["id"].as_i64().unwrap_or_default())).map(|(_, r)| record(def, &cells(def, r))).collect();
+        if there != here {
+            return Err(format!("集合 {cname} 在这里和在系统自己的数据库里读出来不一样（{}）：没有搬回。", super::differs(def, &here, &there)));
+        }
+    }
+    Ok(())
 }

@@ -4,11 +4,11 @@
 //!
 //! What a unique field calls the same must be the same on every kind, and on the take-out's `collections.db` (the
 //! SQLite tables here): the cases are run on each and must come out alike.
-#[path = "common/scratch.rs"]
-mod scratch;
+mod common;
 use cms_harness::owncoll::{self, Kind};
 use cms_harness::owndb::{self, Driver, Want};
 use cms_harness::schema::CollectionDef;
+use common::{builder, ok, publish_all, scratch};
 use serde_json::{json, Value};
 
 fn kinds(dir: &std::path::Path) -> Vec<(Kind, String)> {
@@ -448,7 +448,7 @@ impl Moved {
     /// granted to the other program's.
     fn make(&mut self, defs: &[&CollectionDef]) {
         use cms_harness::owncoll::moved::server;
-        let (kind, tag, h, admin) = (self.kind, self.tag.clone(), &mut self.h, &mut self.admin);
+        let (kind, h) = (self.kind, &mut self.h);
         let schema = match kind {
             Kind::Postgres => rows(&mut **h, "SELECT current_schema() AS s")[0]["s"].as_str().unwrap().to_string(),
             _ => String::new(),
@@ -465,16 +465,31 @@ impl Moved {
             h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
         }
         for d in defs {
-            let grant = match kind {
-                Kind::Postgres => format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO hc_o_{tag}", d.name),
-                _ => format!("GRANT SELECT, INSERT, UPDATE, DELETE ON hc_{tag}.{} TO 'hc_o_{tag}'@'%'", d.name),
-            };
-            match kind {
-                Kind::Postgres => h.batch(&grant),
-                _ => admin.batch(&grant),
-            }
-            .unwrap_or_else(|e| panic!("{kind:?}: {grant}: {}", e.said));
+            self.grant(&d.name);
         }
+    }
+
+    /// Collection table `table` granted to the other program's role.
+    fn grant(&mut self, table: &str) {
+        let (kind, tag) = (self.kind, &self.tag);
+        let grant = match kind {
+            Kind::Postgres => format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO hc_o_{tag}"),
+            _ => format!("GRANT SELECT, INSERT, UPDATE, DELETE ON hc_{tag}.{table} TO 'hc_o_{tag}'@'%'"),
+        };
+        match kind {
+            Kind::Postgres => self.h.batch(&grant),
+            _ => self.admin.batch(&grant),
+        }
+        .unwrap_or_else(|e| panic!("{kind:?}: {grant}: {}", e.said));
+    }
+
+    /// How many objects the database holds: tables, sequences, indexes, functions, triggers.
+    fn objects(&mut self) -> i64 {
+        let sql = match self.kind {
+            Kind::Postgres => "SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = current_schema()) + (SELECT count(*) FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname = current_schema()) AS n",
+            _ => "SELECT (SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()) + (SELECT count(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()) AS n",
+        };
+        int(&rows(&mut *self.h, sql)[0]["n"])
     }
 
     /// Another program's connection, which waits a second at most for a lock another holds: a wait is an error.
@@ -725,6 +740,270 @@ fn the_sweep_on_a_server_takes_copied_lines_and_leaves_held_and_changed_ones() {
         m.gone();
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A site in a new folder with a live collection `gear` (a unique long title, a number, a yes or no, a list, rich
+/// text, a date), its content in data.db as before a move: three records published, one with a translation. Its
+/// data.db, opened as the move opens it; the site itself is gone by then, so nothing writes through it while data.db
+/// says its content is on the server.
+fn gear_site(dir: &std::path::Path) -> cms_harness::db::Connection {
+    let env = cms_harness::store::open_environment(dir, &dir.join("harness.db")).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.to_path_buf(), "http://127.0.0.1:4200".into(), "测试站".into());
+    cms_harness::systems::open_all(&app).unwrap();
+    common::as_before(&app, "site");
+    ok(&app, &builder(), "create_collection", json!({"name": "gear", "title": "器材", "read": "public", "note": "x", "fields": [
+        {"name": "title", "title": "名称", "type": "text", "unique": true}, {"name": "stars", "title": "评分", "type": "number"},
+        {"name": "done", "title": "完成", "type": "boolean"}, {"name": "tags", "title": "标签", "type": "select", "options": ["甲", "乙"], "multiple": true},
+        {"name": "body", "title": "介绍", "type": "richtext"}, {"name": "day", "title": "日子", "type": "date"}]}));
+    for data in [
+        json!({"title": "鼓".repeat(3000), "stars": 4.5, "done": true, "tags": ["甲", "乙"], "body": "<p>一</p>", "day": "2024-05-01"}),
+        json!({"title": "二", "stars": 3, "done": false}),
+        json!({"title": "三"}),
+    ] {
+        ok(&app, &builder(), "create_record", json!({"collection": "gear", "data": data, "note": "x"}));
+    }
+    publish_all(&app);
+    app.conn().execute("UPDATE records SET published = json_set(published, '$._i18n', json('{\"en\":{\"title\":\"two\"}}')) WHERE json_extract(published, '$.title') = '二'", []).unwrap();
+    drop(app);
+    data_db(dir)
+}
+
+/// The site's data.db, on a connection of its own, as the move opens it.
+fn data_db(dir: &std::path::Path) -> cms_harness::db::Connection {
+    let data = cms_harness::store::connect(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+    cms_harness::search::register(&data).unwrap();
+    data
+}
+
+/// `gear`'s records in data.db by id: the live copy (none when not live) and the draft.
+fn gear(data: &cms_harness::db::Connection) -> std::collections::BTreeMap<i64, (Option<Value>, Option<Value>)> {
+    let mut st = data.prepare("SELECT id, published, draft FROM records WHERE collection = 'gear' ORDER BY id").unwrap();
+    let parse = |s: Option<String>| s.map(|s| serde_json::from_str::<Value>(&s).unwrap());
+    st.query_map([], |r| Ok((r.get::<_, i64>(0)?, (parse(r.get(1)?), parse(r.get(2)?))))).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn setting(data: &cms_harness::db::Connection, key: &str) -> Option<String> {
+    use cms_harness::db::OptionalExtension;
+    data.query_row("SELECT value FROM site_settings WHERE key = ?1", [key], |r| r.get(0)).optional().unwrap()
+}
+
+/// What a move to a server that stopped between its two commits leaves in data.db: nothing of the move.
+fn forget(data: &cms_harness::db::Connection) {
+    data.execute_batch("DELETE FROM site_settings WHERE key IN ('content_home', 'own_seen'); DROP TRIGGER own_out_new; DROP TRIGGER own_out_change; DROP TRIGGER own_out_gone; DROP TABLE own_out; DROP TABLE own_held; DROP TABLE own_sent; DROP TABLE own_copied;").unwrap();
+}
+
+/// 5b: a system's content moves to a server and back. Moved in: every live record a row, read back equal (a long
+/// unique title, 4.5, a yes, a list, rich text, a translation), the log empty, data.db's outbox and copied stamps
+/// made, the counter past data.db's last id. Then another program changes a row, deletes one and adds one (its id
+/// from the counter), and data.db changes two records it has not written there (its outbox): one the other program
+/// changed too, one it did not. Moved back: the other program's writes are in data.db; the record both changed keeps
+/// the server's, data.db's as its draft; the one only data.db changed keeps data.db's; no id taken there is given
+/// again here; nothing of the harness's is left there. Moved in again and emptied there at once (`TRUNCATE`, which
+/// MySQL logs no line for): moved back, no record is live.
+#[test]
+fn a_systems_content_moves_to_a_server_and_back_with_what_another_program_wrote_there() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let dir = scratch::dir();
+        let data = gear_site(&dir);
+        let mut m = Moved::empty(kind, &url, "movein");
+        let before = gear(&data);
+        let ids: Vec<i64> = before.keys().copied().collect();
+        assert_eq!(server::move_in(&data, &mut *m.h, "site").unwrap_or_else(|e| panic!("{kind:?}: {e}")), (1, 3), "{kind:?}");
+        assert_eq!(setting(&data, "content_home").as_deref(), Some("site"), "{kind:?}");
+        assert!(m.lines().is_empty(), "{kind:?}: the move's own rows logged: {:?}", m.lines());
+        let def = gear_def(&data);
+        let there = rows(&mut *m.h, &format!("SELECT {} FROM gear ORDER BY id", owncoll::columns(&def).iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", ")));
+        assert_eq!(there.iter().map(|r| int(&r["id"])).collect::<Vec<_>>(), ids, "{kind:?}");
+        let first = owncoll::record(&def, &owncoll::columns(&def).iter().map(|c| there[0][*c].clone()).collect::<Vec<_>>());
+        assert_eq!((first["stars"].clone(), first["done"].clone(), first["tags"].clone()), (json!(4.5), json!(true), json!(["甲", "乙"])), "{kind:?}: {there:?}");
+
+        // Another program's writes there, and data.db's own not written there.
+        m.grant("gear");
+        let mut o = m.outside();
+        let (only_here, both, gone) = (ids[2], ids[1], ids[0]);
+        data.execute("UPDATE records SET published = json_set(published, '$.stars', 8) WHERE id = ?1", [only_here]).unwrap();
+        data.execute("UPDATE records SET published = json_set(published, '$.stars', 7) WHERE id = ?1", [both]).unwrap();
+        exec(&mut *o, kind, &format!("UPDATE gear SET stars = 6 WHERE id = {both}"));
+        exec(&mut *o, kind, &format!("DELETE FROM gear WHERE id = {gone}"));
+        exec(&mut *o, kind, "INSERT INTO gear(title, stars) VALUES ('外面的', 2)");
+        let added = int(&rows(&mut *o, "SELECT id FROM gear WHERE title = '外面的'")[0]["id"]);
+        assert!(added > only_here, "{kind:?}: {added} from the counter, past data.db's {only_here}");
+
+        let live = server::move_back(&data, &mut *m.h).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(live, 3, "{kind:?}");
+        let after = gear(&data);
+        let stars = |id: i64| after[&id].0.as_ref().map(|p| p["stars"].clone());
+        assert_eq!(after[&gone].0, None, "{kind:?}: deleted there");
+        assert_eq!((stars(both), after[&both].1.as_ref().map(|d| d["stars"].clone())), (Some(json!(6)), Some(json!(7))), "{kind:?}: both changed it");
+        assert_eq!(stars(only_here), Some(json!(8)), "{kind:?}: only data.db changed it");
+        assert_eq!((after[&added].0.as_ref().map(|p| p["title"].clone()), stars(added)), (Some(json!("外面的")), Some(json!(2))), "{kind:?}");
+        assert_eq!(after[&both].0.as_ref().unwrap()["_i18n"], before[&both].0.as_ref().unwrap()["_i18n"], "{kind:?}");
+        assert_eq!(setting(&data, "content_home"), None, "{kind:?}");
+        let next: i64 = data.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'records'", [], |r| r.get(0)).unwrap();
+        assert!(next >= added, "{kind:?}: data.db would give {added} again");
+        assert_eq!(m.objects(), 0, "{kind:?}: the harness's left there");
+
+        // Moved in again, emptied there at once.
+        server::move_in(&data, &mut *m.h, "site").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        exec(&mut *m.h, kind, "TRUNCATE TABLE gear");
+        assert_eq!(server::move_back(&data, &mut *m.h).unwrap_or_else(|e| panic!("{kind:?}: {e}")), 0, "{kind:?}");
+        assert!(gear(&data).values().all(|(p, _)| p.is_none()), "{kind:?}");
+        assert_eq!(m.objects(), 0, "{kind:?}");
+        drop(o);
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// `gear`'s definition, as data.db has it.
+fn gear_def(data: &cms_harness::db::Connection) -> CollectionDef {
+    cms_harness::changes::live_defs(data).unwrap().into_iter().find(|(n, _)| n == "gear").unwrap().1
+}
+
+/// 5b: what a move to a server leaves when it stops (MySQL commits each table change by itself; a stop between the two
+/// commits leaves data.db without the move) is taken away by the next move when it is this data.db's and nothing
+/// changed there since: after the triggers, after the bookkeeping alone. A row another program changed since is not
+/// taken away: refused, the write kept. Another data.db's content there (another harness), or a `_collections` of
+/// the database's own: refused, nothing taken away.
+#[test]
+fn a_move_to_a_server_that_stopped_is_taken_away_and_one_changed_since_or_not_its_own_is_refused() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let dir = scratch::dir();
+        let data = gear_site(&dir);
+        let mut m = Moved::empty(kind, &url, "stopped");
+        let moved = |data: &cms_harness::db::Connection, m: &mut Moved| server::move_in(data, &mut *m.h, "site").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        moved(&data, &mut m);
+        forget(&data);
+        // Stopped before the triggers.
+        let untriggered = match kind {
+            Kind::Postgres => "DROP TRIGGER _hc_log ON gear; DROP TRIGGER _hc_before ON gear; DROP TRIGGER _hc_fixed ON _collections",
+            _ => "DROP TRIGGER _hc_ai_gear; DROP TRIGGER _hc_bi_gear; DROP TRIGGER `_hc_collections_insert`",
+        };
+        m.h.batch(untriggered).unwrap_or_else(|e| panic!("{kind:?}: {}", e.said));
+        moved(&data, &mut m);
+        forget(&data);
+        // Stopped after the bookkeeping, before the definitions.
+        m.h.batch("DROP TABLE gear").unwrap();
+        m.h.batch("DROP TABLE _collections").unwrap();
+        moved(&data, &mut m);
+        assert_eq!(gear(&data).len(), 3, "{kind:?}");
+        forget(&data);
+
+        // Changed since.
+        m.grant("gear");
+        let mut o = m.outside();
+        exec(&mut *o, kind, "UPDATE gear SET stars = 9 WHERE title = '二'");
+        let e = server::move_in(&data, &mut *m.h, "site").unwrap_err();
+        assert!(e.contains("之后又被改过"), "{kind:?}: {e}");
+        assert_eq!(int(&rows(&mut *o, "SELECT count(*) AS n FROM gear WHERE stars = 9")[0]["n"]), 1, "{kind:?}");
+
+        // As a move back that stopped before the tables went left it: the log as data.db noted it.
+        let log = rows(&mut *m.h, "SELECT count(*) AS c, coalesce(sum(n), 0) AS s FROM _hc_changes");
+        data.execute("INSERT INTO site_settings(key, value) VALUES ('own_left', ?1)", [format!("{}:{}", int(&log[0]["c"]), int(&log[0]["s"]))]).unwrap();
+        moved(&data, &mut m);
+        assert_eq!(setting(&data, "own_left"), None, "{kind:?}");
+        m.grant("gear");
+
+        // Another data.db's, whatever its log says.
+        exec(&mut *m.h, kind, "DELETE FROM _hc_changes");
+        let other_dir = scratch::dir();
+        let other = gear_site(&other_dir);
+        let e = server::move_in(&other, &mut *m.h, "site").unwrap_err();
+        assert!(e.contains("别的 harness"), "{kind:?}: {e}");
+        assert_eq!(int(&rows(&mut *o, "SELECT count(*) AS n FROM gear")[0]["n"]), 3, "{kind:?}");
+
+        // The database's own `_collections`, beside nothing of the harness's.
+        drop(o);
+        m.gone();
+        let mut m = Moved::empty(kind, &url, "stopped");
+        m.h.batch(&owncoll::definitions_table(kind)).unwrap();
+        let e = server::move_in(&other, &mut *m.h, "site").unwrap_err();
+        assert!(e.contains("_collections"), "{kind:?}: {e}");
+        assert_eq!(setting(&other, "content_home"), None, "{kind:?}");
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other_dir);
+    }
+}
+
+/// 5b: a move to a server that fails leaves nothing there (Postgres: its one transaction undone; MySQL, which kept its
+/// table changes: taken away at once) and data.db as it was: two live records with one unique title, which the
+/// unique index there refuses. Put right, it moves. A move back to a database whose content is not this data.db's
+/// (`_hc_place` holds another's name: another harness's, or an address that names the wrong database) is refused,
+/// nothing copied in and nothing taken away there.
+#[test]
+fn a_failed_move_to_a_server_leaves_nothing_and_a_move_back_from_another_data_dbs_content_is_refused() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let dir = scratch::dir();
+        let data = gear_site(&dir);
+        let mut m = Moved::empty(kind, &url, "failed");
+        let three = "json_extract(published, '$.title') = '三'";
+        data.execute(&format!("UPDATE records SET published = json_set(published, '$.title', '二') WHERE {three}"), []).unwrap();
+        let e = server::move_in(&data, &mut *m.h, "site").unwrap_err();
+        assert!(e.contains("gear"), "{kind:?}: {e}");
+        assert_eq!(m.objects(), 0, "{kind:?}: left there");
+        assert_eq!(setting(&data, "content_home"), None, "{kind:?}");
+        data.execute("UPDATE records SET published = json_set(published, '$.title', '三') WHERE id = (SELECT max(id) FROM records WHERE collection = 'gear')", []).unwrap();
+        assert_eq!(server::move_in(&data, &mut *m.h, "site").unwrap_or_else(|e| panic!("{kind:?}: {e}")), (1, 3), "{kind:?}");
+
+        let (objects, before) = (m.objects(), gear(&data));
+        let ours = setting(&data, "own_place").unwrap();
+        data.execute("UPDATE site_settings SET value = 'another' WHERE key = 'own_place'", []).unwrap();
+        let e = server::move_back(&data, &mut *m.h).unwrap_err();
+        assert!(e.contains("不是这份数据"), "{kind:?}: {e}");
+        assert_eq!((m.objects(), gear(&data)), (objects, before), "{kind:?}");
+        assert_eq!(setting(&data, "content_home").as_deref(), Some("site"), "{kind:?}");
+        data.execute("UPDATE site_settings SET value = ?1 WHERE key = 'own_place'", [ours]).unwrap();
+        server::move_back(&data, &mut *m.h).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(m.objects(), 0, "{kind:?}");
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 5b: the move back waits for another program's write there that is not committed yet, and takes it: it holds every
+/// writer of the collection tables off before it reads (Postgres: `LOCK TABLE` before the transaction's first read;
+/// MySQL: `LOCK TABLES`). Certain: the test sees the move back wait in the server's own lists, then commits.
+#[test]
+fn a_move_back_from_a_server_waits_for_another_programs_open_write_and_takes_it() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let dir = scratch::dir();
+        let data = gear_site(&dir);
+        let mut m = Moved::empty(kind, &url, "waitback");
+        server::move_in(&data, &mut *m.h, "site").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        m.grant("gear");
+        let mut o = m.outside();
+        o.batch("START TRANSACTION").unwrap();
+        exec(&mut *o, kind, "UPDATE gear SET stars = 11 WHERE title = '二'");
+        let (mut h, home) = (m.harness(), dir.clone());
+        let back = std::thread::spawn(move || server::move_back(&data_db(&home), &mut *h));
+        let waiting = match kind {
+            Kind::Postgres => "SELECT count(*) AS n FROM pg_locks l JOIN pg_database d ON d.oid = l.database WHERE NOT l.granted AND d.datname = 'hc_waitback'",
+            _ => "SELECT count(*) AS n FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND DB = 'hc_waitback'",
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while int(&rows(&mut *m.admin, waiting)[0]["n"]) == 0 {
+            assert!(!back.is_finished(), "{kind:?}: moved back without waiting: {:?}", back.join());
+            assert!(std::time::Instant::now() < until, "{kind:?}: never waited");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        o.batch("COMMIT").unwrap();
+        back.join().unwrap().unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let two = gear(&data).into_values().filter_map(|(p, _)| p).find(|p| p["title"] == json!("二")).unwrap();
+        assert_eq!(two["stars"], json!(11), "{kind:?}");
+        assert_eq!(m.objects(), 0, "{kind:?}");
+        drop(o);
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// What one look whether the log changed costs (run by hand: `--ignored`): the count and the sum of its stamps, one
