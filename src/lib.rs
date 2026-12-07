@@ -189,6 +189,7 @@ impl App {
         let _ = site.me.set(Arc::downgrade(&site));
         let harness_id = harness_id(&ledger);
         let _ = site.harness.set(harness_id.clone());
+        appdata::named(&data_dir, &harness_id);
         Arc::new_cyclic(|me| App {
             me: me.clone(),
             harness_id,

@@ -170,11 +170,13 @@ fn names(app: &mut dyn Driver) -> Result<Vec<String>, String> {
 
 /// Why a write was not kept: a conflict with the system's database (`changed`), or it could not take it. `settle`:
 /// what it changed meanwhile is to be copied in, so that a try again is not refused for the same change (not for a
-/// record whose row there is held, which a try again finds held still).
+/// record whose row there is held, which a try again finds held still). `unknown`: its commit there got no answer,
+/// and asking after it found nothing out: it may be kept there, and is not to be done again (`ended`).
 #[derive(Debug)]
 pub struct NotPushed {
     pub changed: bool,
     pub settle: bool,
+    pub unknown: bool,
     pub said: String,
 }
 
@@ -185,7 +187,7 @@ impl From<NotPushed> for String {
 }
 
 fn failed(said: impl Into<String>) -> NotPushed {
-    NotPushed { changed: false, settle: false, said: said.into() }
+    NotPushed { changed: false, settle: false, unknown: false, said: said.into() }
 }
 
 fn db(e: crate::db::Error) -> String {
@@ -194,6 +196,57 @@ fn db(e: crate::db::Error) -> String {
 
 fn said(e: crate::owndb::Fail) -> String {
     e.said
+}
+
+/// For a test: the next commit there (`push`, `There::commit` in turn) keeps what it commits and is said to have
+/// got no answer; `ask`: whether asking after it then finds out. Debug builds only; once.
+static LOSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[doc(hidden)]
+pub fn lose_next_answer_for_test(ask: bool) {
+    if cfg!(debug_assertions) {
+        LOSE.store(if ask { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The ticket of the transaction of `app` there, which has written all it is to write (on Postgres the ticket names
+/// it by the id its writes gave it): what its commit is asked after by should it get no answer (`ended`). Its name
+/// is begun with the environment's, whose look sweeps it (`appdata::settle`). None on SQLite: its commit answers.
+fn ticket(data: &Connection, home: &std::path::Path, app: &mut dyn Driver) -> Option<String> {
+    if app.kind() == "SQLite" {
+        return None;
+    }
+    let home = data.system().map_or_else(|| home.to_path_buf(), |(home, _)| home);
+    app.ticket(&crate::appdata::commit_name(&crate::appdata::name_of(&home)), None)
+}
+
+/// How a commit there ended (`done`). One whose answer was lost (`Ends::Unknown`) is found out by its `ticket`,
+/// asked after on a new connection (`ask`): kept, it is as if answered; undone, refused with why. Not found out, it
+/// is refused in words that say it may be kept there and is not to be done again: what it kept there the catch-up
+/// copies in (`settle`), as another program's.
+fn ended(done: Result<(), crate::owndb::Fail>, ticket: Option<&str>, ask: impl FnOnce(&str) -> Option<bool>) -> Result<(), NotPushed> {
+    let lose = match cfg!(debug_assertions) && done.is_ok() {
+        true => LOSE.swap(0, std::sync::atomic::Ordering::Relaxed),
+        false => 0,
+    };
+    let e = match done {
+        Ok(()) if lose == 0 => return Ok(()),
+        Ok(()) => crate::owndb::Fail { said: "（测试）提交发出去以后没有等到回答".into(), ends: crate::owndb::Ends::Unknown },
+        Err(e) => e,
+    };
+    if e.ends != crate::owndb::Ends::Unknown {
+        return Err(failed(e.said));
+    }
+    match ticket.filter(|_| lose != 2).and_then(ask) {
+        Some(true) => Ok(()),
+        Some(false) => Err(failed(e.said)),
+        None => Err(NotPushed {
+            changed: false,
+            settle: true,
+            unknown: true,
+            said: format!("这次的改动提交给了系统自己的数据库，{}，也问不出那边存没存下：存下了的话，harness 跟上那边以后这里就有，不用再做一次。", e.said.trim_end_matches('。')),
+        }),
+    }
 }
 
 /// The log triggers of `def`'s table, and the one that raises `_version` when another program changes what the record
@@ -388,7 +441,12 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
         app.rollback();
         return Err(e);
     }
-    app.commit().map_err(|e| failed(said(e)))?;
+    let ticket = ticket(data, &home, &mut *app);
+    ended(app.commit(), ticket.as_deref(), |t| {
+        let until = Instant::now() + crate::owndb::SETTLE;
+        let mut c = crate::appdata::connect_until(&home, &name, Some(until)).ok()?;
+        crate::appdata::asked_on(&mut *c, t, until)
+    })?;
     // The test of a crash between the two commits: the system's database has it, data.db does not.
     if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "between") {
         std::process::abort();
@@ -588,7 +646,8 @@ impl There {
         let crash = std::env::var("HC_TEST_OWNCOLL_CRASH").ok().filter(|_| cfg!(debug_assertions)).unwrap_or_default();
         let done = match together {
             false => {
-                let there = app.commit().map_err(said);
+                let ticket = ticket(data, &PathBuf::new(), &mut *app);
+                let there = ended(app.commit(), ticket.as_deref(), |t| crate::appdata::asked(&pool, t)).map_err(|e| e.said);
                 server::lock_wait_out(&mut *app);
                 pool.give(app);
                 match there {
@@ -1754,7 +1813,7 @@ fn changed_there(id: i64, tbl: &str, sql: bool) -> NotPushed {
         true => format!("记录 {id}（集合 {tbl}）在系统自己的数据库里刚被改过（这次运行用 sql 改的，或者别的程序改的），这次运行又用 db 写了它，这次的改动没有存下：一次运行里，一条记录只用一种写法，sql 或者 db。"),
         false => format!("记录 {id} 刚刚在系统自己的数据库里被别的程序改过（集合 {tbl}），这次的改动没有存下：请重新读一遍再改。"),
     };
-    NotPushed { changed: true, settle: true, said }
+    NotPushed { changed: true, settle: true, unknown: false, said }
 }
 
 /// What to do with a record data.db changed (it is in the outbox) that the system's database changed too, since
@@ -1913,6 +1972,7 @@ fn held_again(data: &Connection, app: &mut dyn Driver, both: Both, named: Vec<(S
                 return Err(NotPushed {
                     changed: true,
                     settle: false,
+                    unknown: false,
                     said: format!("记录 {id}（集合 {tbl}）的改动没有存下，免得写掉别的程序在系统自己数据库里对它的改动：那一行放不到网站上（{why}）。先在那边把它改好，它上了网站以后再改这条记录。"),
                 });
             }

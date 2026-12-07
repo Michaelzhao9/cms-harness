@@ -1757,12 +1757,7 @@ impl<'a> Own<'a> {
     /// `draft`: a chain of trials' copy, the one the run before this one wrote to. `lock_first`: the run is not run
     /// again if what it read is changed under it.
     pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, lock_first: bool) -> Own<'a> {
-        // Begun with the environment's name: another environment's look leaves it alone (`settle`). Thirty-two
-        // characters, as MySQL's table has held since before names (`VARCHAR(32)`): eight, a dot, 92 random bits.
-        let id = match sys.harness.get().filter(|h| !h.is_empty()) {
-            Some(named) => format!("{named}.{:023x}", rand::random::<u128>() >> 36),
-            None => format!("{:032x}", rand::random::<u128>()),
-        };
+        let id = commit_name(sys.harness.get().map_or("", String::as_str));
         Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id }
     }
 
@@ -2035,19 +2030,49 @@ impl<'a> Own<'a> {
     }
 }
 
+/// A new name for a commit in a system's own database (`Driver::ticket`), begun with the environment's name
+/// `harness`: another environment's look leaves it alone (`settle`). Thirty-two characters, as MySQL's table has held
+/// since before names (`VARCHAR(32)`): eight, a dot, 92 random bits.
+pub(crate) fn commit_name(harness: &str) -> String {
+    match harness.is_empty() {
+        false => format!("{harness}.{:023x}", rand::random::<u128>() >> 36),
+        true => format!("{:032x}", rand::random::<u128>()),
+    }
+}
+
+/// Each environment's own name (`App::harness_id`) by its data folder: for a write that has only data.db in hand
+/// (`owncoll::moved::push`). Several environments may run in one process (the tests).
+static NAMES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The environment whose data folder is `home` is named `harness` (`App::new`).
+pub(crate) fn named(home: &Path, harness: &str) {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(home.to_path_buf(), harness.to_string());
+}
+
+/// The name of the environment whose data folder is `home`; empty when none said.
+pub(crate) fn name_of(home: &Path) -> String {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(home).cloned().unwrap_or_default()
+}
+
 /// Whether the transaction `ticket` names was kept, asked on a new connection (`Driver::committed`) until the
 /// database can say, for `SETTLE` at most: after a commit that got no answer.
 pub(crate) fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
     // The connection that went likely went with the others idle beside it (a restart): a new one.
     let mut c = pool.renew(Some(until)).ok()?;
+    let said = asked_on(&mut *c, ticket, until);
+    pool.give(c);
+    said
+}
+
+/// `asked`, on connection `c`, until `until`.
+pub(crate) fn asked_on(c: &mut dyn Driver, ticket: &str, until: std::time::Instant) -> Option<bool> {
     c.stop_at(Some(until));
     let mut said = c.committed(ticket);
     while said.is_none() && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(100));
         said = c.committed(ticket);
     }
-    pool.give(c);
     said
 }
 

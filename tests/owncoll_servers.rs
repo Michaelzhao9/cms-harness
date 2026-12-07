@@ -2076,6 +2076,49 @@ fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its
 /// program's trigger there makes each new row slow) is kept, alike on both sides: past the lock, a batch's writes
 /// there have no limit, as a release's. Before, it was stopped at 2 s, and the run again alone too. The connection
 /// the batch had goes back to the pool with the server's own lock waits.
+#[test]
+fn a_publish_whose_commit_there_got_no_answer_is_asked_after_kept_when_kept_and_said_unknown_when_it_cannot_be_found_out() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "lost");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+
+        // Kept there, its answer lost: asked after, found kept, and kept here too.
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "失答", "stars": 4}, "note": "x"}));
+        moved::lose_next_answer_for_test(true);
+        let done = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"}));
+        assert!(done.is_ok(), "{kind:?}: {done:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (3, &there), "{kind:?}");
+
+        // Kept there, and asking after it finds nothing out: said so, and not to be done again; the catch-up then
+        // copies in what it kept, as after a stop between the two commits.
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "问不到", "stars": 5}, "note": "x"}));
+        moved::lose_next_answer_for_test(false);
+        let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+        assert!(e.contains("不知道成没成") && e.contains("不用再做一次") && !e.contains("再试"), "{kind:?}: {e}");
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (4, &there), "{kind:?}");
+        assert_eq!(note(&app, "问不到").1, Some(5.0), "{kind:?}");
+
+        // Each push's ticket there is the environment's, which its look sweeps (`owndb::mine`).
+        if kind == Kind::Mysql {
+            let tickets = rows(&mut *m.h, "SELECT id FROM _hc_commits WHERE run IS NULL");
+            assert!(!tickets.is_empty(), "{kind:?}");
+            let mine = format!("{}.", app.harness_id);
+            assert!(tickets.iter().all(|t| t["id"].as_str().is_some_and(|id| id.starts_with(&mine))), "{kind:?}: {tickets:?} not {mine}");
+        }
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The silence after which a connection is given up, as `after` until dropped.
 struct Silent;
 
