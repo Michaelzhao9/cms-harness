@@ -1686,18 +1686,20 @@ pub fn load(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<A
     Ok(Arc::new(Loaded { name: name.to_string(), main, modules, time, calls }))
 }
 
-/// The live functions of one system as `live` last loaded them, by address; the largest request body its
-/// functions take (`appdata::max_body`) as last read; and how many of its runs hold one of the server's threads now
-/// (`calls::run_live`).
+/// The live functions of one system as `live` last loaded them, by address; its live 端 as a call's door last read
+/// them (`Look::ends`); the largest request body its functions take (`appdata::max_body`) as last read; and how
+/// many of its runs hold one of the server's threads now (`calls::run_live`).
 #[derive(Default)]
 pub struct Kept {
     found: std::sync::Mutex<std::collections::HashMap<(String, bool), Found>>,
+    ends: std::sync::Mutex<Option<(EndsFrom, Arc<Vec<crate::ends::End>>)>>,
     pub max_body: crate::cache::Recent<usize>,
     pub running: AtomicUsize,
 }
 
 /// What an address was found to be: the counters it was read under (`epochs`, keys and their sum), and the
 /// function, if any, with what loading it said.
+#[derive(Clone)]
 struct Found {
     keys: Vec<String>,
     sum: i64,
@@ -1708,9 +1710,68 @@ struct Found {
 const MAX_KEPT: usize = 10_000;
 
 impl Kept {
-    /// Forgets every function (after a restore swaps the database under it: its counters may count from anywhere).
+    /// Forgets every function and the 端 (after a restore swaps the database under it: its counters may count from
+    /// anywhere).
     pub fn clear(&self) {
         self.found.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.ends.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// What the live 端 are read from (`ends::load`): the counter of the published settings, which moves whenever one
+/// of them is published, the 端 among them (`cache::TRIGGERS`); and the two site settings it reads besides, which no
+/// counter counts, compared as they are: whether the system has one list of people (`accounts`), and that list.
+#[derive(Clone, PartialEq)]
+struct EndsFrom(i64, Option<String>, Option<String>);
+
+/// One look, in the view a call reads in, at what its door and its function were read from (`calls::admit`): the
+/// counters of the function kept for its address, and what the live 端 are read from (`EndsFrom`). One small
+/// question for both, in place of reading the 端 and their people again and asking the function's counters apart.
+pub struct Look {
+    /// The function kept for the address.
+    held: Option<Found>,
+    /// The sum of those counters now, and what the 端 are read from now; `None` when the look failed, and then
+    /// each is read again.
+    now: Option<(i64, EndsFrom)>,
+}
+
+/// `Look` at what a call to the live function at `path` meets first.
+pub fn look(conn: &Connection, kept: &Kept, path: &str) -> Look {
+    let held = kept.found.lock().unwrap_or_else(|e| e.into_inner()).get(&(path.to_string(), false)).cloned();
+    let keys: &[String] = held.as_ref().map_or(&[], |h| &h.keys);
+    let sql = format!(
+        "SELECT (SELECT total(n) FROM epochs WHERE key IN ({})), (SELECT total(n) FROM epochs WHERE key = 'settings'),
+         (SELECT value FROM site_settings WHERE key = 'accounts'), (SELECT value FROM site_settings WHERE key = 'people')",
+        vec!["?"; keys.len()].join(",")
+    );
+    let now = conn
+        .query_row(&sql, crate::db::params_from_iter(keys), |r| Ok((r.get::<_, f64>(0)? as i64, EndsFrom(r.get::<_, f64>(1)? as i64, r.get(2)?, r.get(3)?))))
+        .ok();
+    Look { held, now }
+}
+
+impl Look {
+    /// The live 端 (`ends::load`): those kept, while what they were read from is what the look found; else read
+    /// again, after the look, and kept under it, so never kept under a look newer than they are.
+    pub fn ends(&self, conn: &Connection, kept: &Kept) -> Arc<Vec<crate::ends::End>> {
+        let Some((_, from)) = &self.now else { return Arc::new(crate::ends::load(conn, false)) };
+        if let Some((was, ends)) = &*kept.ends.lock().unwrap_or_else(|e| e.into_inner()) {
+            if was == from {
+                return ends.clone();
+            }
+        }
+        let ends = Arc::new(crate::ends::load(conn, false));
+        *kept.ends.lock().unwrap_or_else(|e| e.into_inner()) = Some((from.clone(), ends.clone()));
+        ends
+    }
+
+    /// The function at `path`, as `live` finds it: the one kept, while its counters sum to what they did.
+    pub fn live(self, conn: &Connection, kept: &Kept, path: &str) -> Option<Result<Arc<Loaded>, String>> {
+        match (self.held, self.now) {
+            (Some(held), Some((now, _))) if held.sum == now => held.loaded,
+            (_, Some(_)) => found_live(conn, kept, path, false),
+            (_, None) => live(conn, kept, path, false),
+        }
     }
 }
 
@@ -1736,6 +1797,12 @@ pub fn live(conn: &Connection, kept: &Kept, path: &str, private: bool) -> Option
             return loaded;
         }
     }
+    found_live(conn, kept, path, private)
+}
+
+/// `live` when what it kept is not to be had: the function found and loaded, and kept.
+fn found_live(conn: &Connection, kept: &Kept, path: &str, private: bool) -> Option<Result<Arc<Loaded>, String>> {
+    let at = (path.to_string(), private);
     // The counters and the files are read in one view, so what is kept is never newer than the counters it is kept
     // under.
     let view = if conn.in_transaction() { None } else { conn.savepoint("hc_fn_look").ok() };

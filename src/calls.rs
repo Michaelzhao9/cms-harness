@@ -35,15 +35,17 @@ pub(crate) enum Ran {
 /// surface only members may enter: its functions are behind the same door as its pages.
 fn admit(sys: &System, conn: &Connection, mode: Mode, call: &Call) -> Result<Result<Arc<func::Loaded>, String>, Said> {
     let rel = call.path.trim_start_matches('/');
-    if mode == Mode::Live {
-        match crate::ends::door(conn, &crate::ends::load(conn, false), rel, call.member.as_ref()) {
-            crate::ends::Door::Open => {}
-            crate::ends::Door::Login => return Err(said(401, "请先登录。")),
-            crate::ends::Door::Refused => return Err(said(403, "你的账号不能用这个功能。")),
-        }
-    }
     let found = match mode {
-        Mode::Live => func::live(conn, &sys.fns, &call.path, false),
+        Mode::Live => {
+            // The 端 and the function as kept, after one look at what they were read from (`func::Look`).
+            let look = func::look(conn, &sys.fns, &call.path);
+            match crate::ends::door(conn, &look.ends(conn, &sys.fns), rel, call.member.as_ref()) {
+                crate::ends::Door::Open => {}
+                crate::ends::Door::Login => return Err(said(401, "请先登录。")),
+                crate::ends::Door::Refused => return Err(said(403, "你的账号不能用这个功能。")),
+            }
+            look.live(conn, &sys.fns, &call.path)
+        }
         Mode::Preview => func::file_of(conn, mode, &call.path).map(|(name, source)| func::load(conn, mode, &name, &source)),
     };
     found.ok_or_else(|| said(404, "没有这个功能。"))
