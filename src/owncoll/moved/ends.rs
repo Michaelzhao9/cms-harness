@@ -8,7 +8,7 @@ use crate::db::{params, Connection, OptionalExtension};
 use crate::owndb::{Begin, Driver, Sqlite, Want};
 use crate::schema::CollectionDef;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// The live records a piece of a collection's holds at most, and the bytes of theirs after which it holds no more
 /// (`each_live`): as `systems::moving::backend` reads a back end's tables.
@@ -67,13 +67,16 @@ pub fn writing(home: &std::path::Path, name: &str) -> Result<Sqlite, String> {
     Ok(app)
 }
 
-/// What leaves the system's database `app` with the collections `names` (`going`): the rows of theirs data.db holds
-/// back, and the definitions their tables there follow (a deleted collection's too, whose table stays there until it
-/// is live again).
+/// What leaves the system's database `app` with the collections `names` (`going`): the definitions their tables
+/// there follow (a deleted collection's too, whose table stays there until it is live again). The rows of theirs
+/// data.db holds back go as `each_held` reads them.
 pub struct Going {
-    pub held: Vec<Held>,
     pub defs: BTreeMap<String, CollectionDef>,
 }
+
+/// The rows held back of a collection that goes, to the function given, one at a time (`each_held`): what `take_in`
+/// writes into the other system's database.
+pub type HeldOf<'a> = dyn FnMut(&str, &mut dyn FnMut(Held) -> Result<(), String>) -> Result<(), String> + 'a;
 
 /// Before the collections `names` leave the system's database `app`: why they cannot (`Err`), or what goes with them.
 /// They cannot while anything there that is not the harness's is on one of their tables or names one (an index, a
@@ -116,18 +119,26 @@ pub fn going(app: &mut dyn Driver, data: &Connection, names: &[String], back_end
             theirs.join("、")
         ));
     }
-    let mut out = vec![];
-    for n in names {
-        let mut st = data.prepare("SELECT id, why, draft FROM own_held WHERE tbl = ?1 ORDER BY id").map_err(db)?;
-        let lines: Vec<(i64, String, bool)> = st.query_map([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
+    Ok(Going { defs: there.into_iter().filter(|(n, _)| names.contains(n)).collect() })
+}
+
+/// The rows of collection `name` that data.db `data` holds back (`own_held`), as the system's database `app` has
+/// them, to `each` in the order of their ids: their lines `MOST` at a time, their rows one at a time, so that they
+/// are never in memory all at once.
+pub fn each_held(app: &mut dyn Driver, data: &Connection, name: &str, each: &mut dyn FnMut(Held) -> Result<(), String>) -> Result<(), String> {
+    let one = format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(name));
+    let mut last = i64::MIN;
+    loop {
+        let mut st = data.prepare(&format!("SELECT id, why, draft FROM own_held WHERE tbl = ?1 AND id > ?2 ORDER BY id LIMIT {MOST}")).map_err(db)?;
+        let lines: Vec<(i64, String, bool)> = st.query_map(params![name, last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
+        let Some(&(end, ..)) = lines.last() else { return Ok(()) };
         for (id, why, draft) in lines {
-            let rows = few(app, &format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(n)), &[json!(id)])?;
-            if let Some(Value::Object(row)) = rows.into_iter().next() {
-                out.push(Held { tbl: n.clone(), id, why, draft, row });
+            if let Some(Value::Object(row)) = few(app, &one, &[json!(id)])?.into_iter().next() {
+                each(Held { tbl: name.to_string(), id, why, draft, row })?;
             }
         }
+        last = end;
     }
-    Ok(Going { held: out, defs: there.into_iter().filter(|(n, _)| names.contains(n)).collect() })
 }
 
 /// Whether SQL text `sql` names `word` (a table's name, ASCII) as a whole name, in any case.
@@ -151,12 +162,13 @@ pub fn drop_tables(app: &mut dyn Driver, names: &[String]) -> Result<(), String>
 
 /// The collections `names` made tables of the system's database, as a release makes a new one (`follow`): each with
 /// every record data.db's transaction `data` has live in it (the move has just written them there), and the rows held
-/// back that come with them (`held`: written over a record's, and held here as they were there); then its indexes,
+/// back that come with them (`held`, one at a time: written over a record's after it, and held here as they were
+/// there); then its indexes,
 /// the log's triggers, its next id past every id data.db has given, and its line in `_collections`. Nothing goes in
 /// the log. Each live one follows its live definition; one that is not live follows the definition its table followed
 /// where it comes from (`theirs`, a deleted collection's), and has no table without one. Refused when a name or an
 /// id there is taken: a collection's that is not live too, which a release would make a table of.
-pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: &[Held], theirs: &BTreeMap<String, CollectionDef>) -> Result<(), String> {
+pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: &mut HeldOf, theirs: &BTreeMap<String, CollectionDef>) -> Result<(), String> {
     let current: BTreeMap<String, CollectionDef> = crate::changes::live_defs(data)?.into_iter().filter(|(n, _)| names.contains(n)).collect();
     let defs: Vec<CollectionDef> = names.iter().filter_map(|n| current.get(n).or_else(|| theirs.get(n)).cloned()).collect();
     for n in names {
@@ -174,16 +186,14 @@ pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: 
         )
         .optional()
         .map_err(db)?;
-    let mut clash = taken;
-    let mine = "SELECT EXISTS (SELECT 1 FROM own_held WHERE id = ?1) OR EXISTS (SELECT 1 FROM records WHERE id = ?1 AND collection NOT IN (SELECT value FROM json_each(?2)))";
-    for h in held {
-        if clash.is_none() && data.query_row(mine, params![h.id, all], |r| r.get::<_, bool>(0)).map_err(db)? {
-            clash = Some((h.tbl.clone(), h.id));
-        }
+    let clash = |(tbl, id): (String, i64)| format!("编号 {id} 在两个系统里都有（集合 {tbl}，有一边那一行没有放到网站上）：先在系统自己的数据库里改掉那一行的编号或者删掉它，再挪");
+    if let Some(taken) = taken {
+        return Err(clash(taken));
     }
-    if let Some((tbl, id)) = clash {
-        return Err(format!("编号 {id} 在两个系统里都有（集合 {tbl}，有一边那一行没有放到网站上）：先在系统自己的数据库里改掉那一行的编号或者删掉它，再挪"));
-    }
+    // A held row's id held there already, or another collection's record there; the lines of those that come, written
+    // as they come, are none.
+    let mine = "SELECT EXISTS (SELECT 1 FROM own_held WHERE id = ?1 AND tbl NOT IN (SELECT value FROM json_each(?2))) \
+                OR EXISTS (SELECT 1 FROM records WHERE id = ?1 AND collection NOT IN (SELECT value FROM json_each(?2)))";
     let top = top(data)?;
     app.batch(DEFS_OPEN).map_err(said)?;
     for def in &defs {
@@ -191,17 +201,19 @@ pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: 
         let made = create(Kind::Sqlite, def);
         app.batch(&made[0]).map_err(said)?;
         let sql = upsert(def);
-        let theirs: HashSet<i64> = held.iter().filter(|h| h.tbl == *name).map(|h| h.id).collect();
         each_live(data, name, &mut |rec| {
-            if rec["id"].as_i64().is_some_and(|id| theirs.contains(&id)) {
-                return Ok(());
-            }
             app.run(&sql, &cells(def, &rec), Want::Run).map(drop).map_err(|e| format!("集合 {name} 的记录 {} 写不进要去的系统自己的数据库：{}", rec["id"], e.said))
         })?;
-        for h in held.iter().filter(|h| h.tbl == *name) {
+        // The table has no constraint but its id yet (`create`: the rest come after): a held row with a record's id
+        // takes its place whole (`upsert`).
+        held(name, &mut |h| {
+            if data.query_row(mine, params![h.id, all], |r| r.get::<_, bool>(0)).map_err(db)? {
+                return Err(clash((h.tbl, h.id)));
+            }
             let row: Vec<Value> = columns(def).iter().map(|c| h.row.get(*c).cloned().unwrap_or(Value::Null)).collect();
             app.run(&sql, &row, Want::Run).map_err(|e| format!("集合 {name} 没有放到网站上的那一行 {} 写不进要去的系统自己的数据库：{}", h.id, e.said))?;
-        }
+            data.execute("INSERT INTO own_held(tbl, id, why, draft) VALUES (?1, ?2, ?3, ?4)", params![h.tbl, h.id, h.why, h.draft]).map(drop).map_err(db)
+        })?;
         let repeats = repeats(app, def)?;
         if !repeats.is_empty() {
             return Err(format!("唯一的字段有重复的值（算上没放到网站上的行），在要去的系统自己的数据库里建不了唯一的索引：{}", repeats.join("；")));
@@ -214,9 +226,6 @@ pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: 
     app.batch(DEFS_FIXED).map_err(said)?;
     // Every collection table's next id past the ids that came, the ones there before included.
     app.run("UPDATE sqlite_sequence SET seq = ? WHERE seq < ? AND name IN (SELECT name FROM _collections)", &[json!(top), json!(top)], Want::Run).map_err(said)?;
-    for h in held {
-        data.execute("INSERT INTO own_held(tbl, id, why, draft) VALUES (?1, ?2, ?3, ?4)", params![h.tbl, h.id, h.why, h.draft]).map_err(db)?;
-    }
     // The move's inserts into data.db put the records in its outbox; they are there now. `opened` emptied it in
     // this transaction before.
     data.execute("DELETE FROM own_out", []).map(drop).map_err(db)

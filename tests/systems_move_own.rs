@@ -14,6 +14,68 @@ use std::path::{Path, PathBuf};
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
+/// The bytes a thread has allocated and not freed while it counts (`counting`), and the most there were at once.
+/// Each thread its own: another test, or a thread the harness runs in the background, is not counted. SQLite's own
+/// memory is not either: it asks the system, not Rust.
+struct Counting;
+
+thread_local! {
+    static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static TOP: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn counted(bytes: isize) {
+    if ON.try_with(std::cell::Cell::get).unwrap_or(false) {
+        let now = NOW.with(|n| {
+            n.set(n.get() + bytes);
+            n.get()
+        });
+        TOP.with(|t| t.set(t.get().max(now)));
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            counted(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            counted(layout.size() as isize);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, layout) };
+        counted(-(layout.size() as isize));
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, layout, size) };
+        if !q.is_null() {
+            counted(size as isize - layout.size() as isize);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// The most bytes `f` held at once on this thread, past what it held when it began.
+fn counting<T>(f: impl FnOnce() -> T) -> (T, isize) {
+    NOW.with(|n| n.set(0));
+    TOP.with(|t| t.set(0));
+    ON.with(|o| o.set(true));
+    let out = f();
+    ON.with(|o| o.set(false));
+    (out, TOP.with(std::cell::Cell::get))
+}
+
 /// What a system's own back end puts on a collection's table that stays: an index, a trigger and a view.
 fn own_on(table: &str) -> String {
     format!("CREATE INDEX own_by_{table} ON {table}(title);\nCREATE TRIGGER own_touch_{table} AFTER UPDATE ON {table} BEGIN SELECT 1; END;\nCREATE VIEW own_{table} AS SELECT id, title FROM {table};")
@@ -1489,5 +1551,54 @@ async fn a_system_whose_database_is_on_a_server_lets_no_end_out_and_no_back_end_
     ok(&app, &builder(), "move_end", json!({"name": "b", "to": "remote", "confirm": "b", "note": "x"}));
     assert_eq!(titles(&app, "remote", "tasks"), ["乙的任务"]);
     assert!(!moved::is_moved(&app.system("remote").unwrap().read()).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a move holds at once does not grow with what it moves: its site files' history (40 versions of 2 MB), the
+/// rows held back (40 of 1 MB, and one over a live record's) and an upload of 64 MB are never all in memory, the
+/// moving thread at most `MOST` bytes past what it held before.
+#[tokio::test]
+async fn a_move_holds_a_piece_of_what_it_moves_at_once_never_all_of_it() {
+    const MOST: isize = 32 << 20;
+    let dir = dir();
+    let app = open(&dir);
+    let up = two_ends(&app);
+    let site = moved_in(&app, "site", Made::New);
+    {
+        let c = site.conn();
+        let release: i64 = c.query_row("INSERT INTO releases(actor, note) VALUES ('x', 'x') RETURNING id", [], |r| r.get(0)).unwrap();
+        c.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) \
+             INSERT INTO versions(release_id, target, doc, prev, actor, note) SELECT ?1, 'file:b/index.html', printf('%.1000000c', 'd'), printf('%.1000000c', 'p'), 'x', 'x' FROM n",
+            [release],
+        )
+        .unwrap();
+    }
+    let task = count(&site.read(), "SELECT id FROM records WHERE collection = 'tasks'");
+    app_db(&dir, "site")
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) INSERT INTO tasks(id, title) SELECT {} + i, printf('%.1000000c', 'h') FROM n; \
+             UPDATE tasks SET title = NULL WHERE id = {task};",
+            moved::TOP_ID
+        ))
+        .unwrap();
+    moved::catch_up(&site).unwrap();
+    assert_eq!(count(&site.read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 41);
+    let name = up.strip_prefix(site.upload_url().as_str()).unwrap().to_string();
+    std::fs::File::create(site.uploads().join(&name)).unwrap().set_len(64 << 20).unwrap();
+
+    let (out, most) = counting(|| ok(&app, &builder(), "move_end", json!({"name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x"})));
+    assert_eq!(out["records"], 1, "{out}");
+    let staff = app.system("staff").unwrap();
+    // Everything went: the history, the rows held back (the one over the record's in its place), the picture.
+    assert_eq!(count(&staff.read(), "SELECT count(*) FROM versions WHERE target = 'file:b/index.html' AND length(doc) = 1000000"), 40);
+    assert_eq!(count(&staff.read(), "SELECT count(*) FROM own_held WHERE tbl = 'tasks'"), 41);
+    assert_eq!(count(&app_db(&dir, "staff"), "SELECT count(*) FROM tasks WHERE length(title) = 1000000"), 40);
+    assert_eq!(count(&app_db(&dir, "staff"), &format!("SELECT count(*) FROM tasks WHERE id = {task} AND title IS NULL")), 1);
+    assert_eq!(titles(&app, "staff", "tasks"), ["乙的任务"]);
+    let there = std::fs::metadata(staff.uploads().join(&name)).unwrap();
+    assert_eq!(there.len(), 64 << 20);
+    eprintln!("the move held {} KB at once", most >> 10);
+    assert!(most < MOST, "the move held {} MB at once", most >> 20);
     let _ = std::fs::remove_dir_all(dir);
 }

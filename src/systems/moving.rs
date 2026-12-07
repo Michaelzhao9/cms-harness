@@ -666,18 +666,27 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     };
     let going = match s_app.as_mut().filter(|_| plan.s_moved) {
         Some(app) => own::going(app, &ss, &plan.collections, plan.copies())?,
-        None => own::Going { held: vec![], defs: BTreeMap::new() },
+        None => own::Going { defs: BTreeMap::new() },
     };
-    let mut held = going.held;
-    if !held.is_empty() && t_app.is_none() {
-        let some: Vec<String> = held.iter().take(3).map(|h| format!("集合 {} 的记录 {}：{}", h.tbl, h.id, h.why)).collect();
-        return Err(format!(
-            "系统“{}”自己的数据库里有 {} 条跟着走的记录没有放到网站上（{}）：要去的系统“{}”的内容在 harness 这里，那几行到那边没有地方放。先在那边改好或者删掉，再挪",
-            from.name,
-            held.len(),
-            some.join("；"),
-            target.name
-        ));
+    if let (Some(app), None) = (s_app.as_mut().filter(|_| plan.s_moved), t_app.as_ref()) {
+        let (mut held, mut some) = (0, vec![]);
+        for name in &plan.collections {
+            own::each_held(app, &ss, name, &mut |h| {
+                held += 1;
+                if some.len() < 3 {
+                    some.push(format!("集合 {} 的记录 {}：{}", h.tbl, h.id, h.why));
+                }
+                Ok(())
+            })?;
+        }
+        if held > 0 {
+            return Err(format!(
+                "系统“{}”自己的数据库里有 {held} 条跟着走的记录没有放到网站上（{}）：要去的系统“{}”的内容在 harness 这里，那几行到那边没有地方放。先在那边改好或者删掉，再挪",
+                from.name,
+                some.join("；"),
+                target.name
+            ));
+        }
     }
     // What the back end made in the source's own database, its content's tables apart.
     let back_end = match (plan.copies(), s_app.as_mut()) {
@@ -758,31 +767,43 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
         put_settings(&ss, &plan.fresh)?;
         ts.execute("DELETE FROM own_out", []).map_err(db)?;
     }
-    // The drafted options split, and the rows that went taken out of the old one.
-    leave(&ss, Some(&ts), plan)?;
-    crate::changes::sync_all_indexes(&ts)?;
     if let Some(app) = t_app.as_mut() {
-        // The rows held back come as the records do: at the new system's upload address, nobody's when their owner
-        // is not one of the moved accounts (counted with the records').
+        // The rows held back come as the records do, one at a time (their lines leave the source's data.db with
+        // `leave`, after): at the new system's upload address, nobody's when their owner is not one of the moved
+        // accounts (counted with the records').
         let movers: BTreeSet<i64> = column(&ts, mine, vec![end.clone()])?.into_iter().collect();
-        for h in &mut held {
-            for v in h.row.values_mut() {
-                if let Value::String(text) = v {
-                    *text = rebase(text, &old, &new);
-                }
-            }
-            if h.row.get("_owner").and_then(Value::as_i64).is_some_and(|o| !movers.contains(&o)) {
-                h.row.insert("_owner".into(), Value::Null);
-                counts.owners_cleared += 1;
-            }
-        }
-        own::take_in(app, &ts, &plan.collections, &held, &going.defs)?;
+        let mut src = s_app.as_mut().filter(|_| plan.s_moved);
+        let cleared = &mut counts.owners_cleared;
+        own::take_in(
+            app,
+            &ts,
+            &plan.collections,
+            &mut |name: &str, each: &mut dyn FnMut(own::Held) -> Result<(), String>| {
+                let Some(src) = src.as_mut() else { return Ok(()) };
+                own::each_held(&mut **src, &ss, name, &mut |mut h| {
+                    for v in h.row.values_mut() {
+                        if let Value::String(text) = v {
+                            *text = rebase(text, &old, &new);
+                        }
+                    }
+                    if h.row.get("_owner").and_then(Value::as_i64).is_some_and(|o| !movers.contains(&o)) {
+                        h.row.insert("_owner".into(), Value::Null);
+                        *cleared += 1;
+                    }
+                    each(h)
+                })
+            },
+            &going.defs,
+        )?;
         if let Some(src) = s_app.as_ref().filter(|_| plan.copies()) {
             // The lines of its history it added there, in the mark: a start after a stop takes them out of one side.
             let copied = backend::copy(app.conn(), src.conn(), &back_end)?;
             remark(env, &plan.end, "history", json!({ "past": copied.past, "last": copied.last }))?;
         }
     }
+    // The drafted options split, and the rows that went taken out of the old one.
+    leave(&ss, Some(&ts), plan)?;
+    crate::changes::sync_all_indexes(&ts)?;
     if let Some(app) = s_app.as_mut() {
         if plan.s_moved {
             own::drop_tables(app, &plan.collections)?;
@@ -1294,25 +1315,23 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
         }
         Ok(())
     })?;
-    let mut texts: Vec<Option<String>> = vec![];
+    // The site files' texts and their history's the same way. A binary file's bytes are not text (`blobs_of`).
+    let mut text_of = |_: &[Cell], row: Vec<Cell>| {
+        if let [Cell::Text(path), texts @ ..] = row.as_slice() {
+            for t in texts.iter().filter(|_| !crate::site::is_binary(path)) {
+                if let Cell::Text(t) = t {
+                    named(t);
+                }
+            }
+        }
+        Ok(())
+    };
     let mut fargs = vec![];
-    let files = rows(s, &format!("SELECT path, published, draft FROM site_files WHERE {}", in_folders(&plan.folders, &mut fargs)), fargs, |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
-    })?;
+    let files = in_folders(&plan.folders, &mut fargs);
+    backend::each_row(s, "site_files", "path, published, draft", &files, &fargs, &mut text_of)?;
+    backend::each_row(s, "versions", "substr(target, 6), doc, prev", &format!("target IN (SELECT 'file:' || path FROM site_files WHERE {files})"), &fargs, &mut text_of)?;
     // Named since they were put in before the writers (`carry_over`).
     let blobs: BTreeMap<crate::site::BlobHash, u64> = blobs_of(s, plan)?.into_iter().filter(|(h, size)| put.get(h) != Some(size)).collect();
-    let mut vargs = vec![];
-    let versions = rows(s, &format!("SELECT substr(target, 6), doc, prev FROM versions WHERE target IN (SELECT 'file:' || path FROM site_files WHERE {})", in_folders(&plan.folders, &mut vargs)), vargs, |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
-    })?;
-    for (path, p, d) in files.iter().cloned().chain(versions) {
-        if !crate::site::is_binary(&path) {
-            texts.extend([p, d]);
-        }
-    }
-    for text in texts.iter().flatten() {
-        named(text);
-    }
     names.extend(plan.member_files.iter().map(|n| format!("{}/{n}", crate::media::MEMBER_DIR)));
     let mut made = vec![];
     for name in names {
