@@ -368,14 +368,17 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
     let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY)));
     let mut app = open(&home, &name, WAIT).map_err(busy)?;
     // The wait for the lock there has its limit (`WAIT`), the writes after it none: a big release takes what it
-    // takes, the writer here held meanwhile. On a server each wait for a row's lock has `WAIT` (the server's own lock
-    // timeout), the statements none, from the start; on SQLite, once the transaction has the file's write lock.
+    // takes, the writer here held meanwhile. On SQLite the transaction's first statement takes the file's write lock;
+    // on a server each wait for another's lock has `WAIT` (the server's own lock timeout), and the server's first
+    // answers (the setting, the transaction's start) `WAIT` too: one that does not answer holds the writer no longer.
     if kind != Kind::Sqlite {
-        server::limits(&mut *app, kind, WAIT).map_err(busy)?;
+        server::lock_wait(&mut *app, kind, WAIT).map_err(busy)?;
     }
     // MySQL keeps each table change as it is made: a release's, before its transaction (`server::prepare`).
     if defs && kind == Kind::Mysql {
+        app.stop_at(None);
         server::prepare(&mut *app, release)?;
+        app.stop_at(Some(Instant::now() + WAIT));
     }
     app.begin(writes(kind)).map_err(|e| busy(said(e)))?;
     // A run that wrote there by `sql` keeps its own time.

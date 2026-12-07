@@ -1386,7 +1386,7 @@ fn a_catch_up_that_must_happen_waits_for_a_log_held_a_few_seconds() {
 }
 
 /// 5c: `move-content` to a server and back runs on a connection of its own: the system's pooled connections have
-/// none of its limits on them afterwards.
+/// none of its limits on them afterwards; nor after a publish and a look, which set theirs on their own.
 #[test]
 fn the_move_to_a_server_and_back_leaves_no_limit_on_the_systems_pooled_connections() {
     use cms_harness::owncoll::moved;
@@ -1412,8 +1412,13 @@ fn the_move_to_a_server_and_back_leaves_no_limit_on_the_systems_pooled_connectio
         assert_eq!(limits(), before, "{kind:?}: after the move back");
         moved::move_in(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
         assert_eq!(limits(), before, "{kind:?}: after the move");
+        // A write's push and a look set their own limits there, on connections of their own.
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "三", "stars": 3}, "note": "x"}));
+        publish_all(&app);
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(limits(), before, "{kind:?}: after a publish and a look");
         let (here, there) = alike(&app, &mut m);
-        assert_eq!((here.len(), &here), (2, &there), "{kind:?}");
+        assert_eq!((here.len(), &here), (3, &there), "{kind:?}");
         drop((sys, app, on));
         m.gone();
         let _ = std::fs::remove_dir_all(dir);
@@ -1986,6 +1991,46 @@ fn a_move_to_a_server_of_more_rows_than_one_statement_holds_keeps_every_row() {
         let there = rows(&mut *m.h, "SELECT count(*) AS n FROM items");
         assert_eq!(int(&there[0]["n"]), 6500, "{kind:?}");
         drop(on);
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A write whose record's row another program holds there (a change not committed yet) waits for it 2 s, the server's
+/// own lock timeout, and is refused in words that say it waited for data another holds; once that program ends, the
+/// same write goes through.
+#[test]
+fn a_write_waits_two_seconds_for_a_row_another_program_holds_there_and_says_so() {
+    use std::time::{Duration, Instant};
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "held");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        m.grant("notes");
+        let mut o = m.outside();
+        o.batch(if kind == Kind::Postgres { "BEGIN" } else { "START TRANSACTION" }).unwrap();
+        exec(&mut *o, kind, "UPDATE notes SET stars = 9 WHERE title = '一'");
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            o.batch("ROLLBACK").unwrap();
+            o
+        });
+        let one = note(&app, "一").0;
+        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 7}, "note": "x"}));
+        let began = Instant::now();
+        let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+        let took = began.elapsed();
+        drop(held.join().unwrap());
+        assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(4500), "{kind:?}: {took:?}: {e}");
+        assert!(e.contains("等得太久"), "{kind:?}: {e}");
+        eprintln!("{kind:?}: after {took:?}: {e}");
+        publish_all(&app);
+        assert_eq!(note(&app, "一"), (one, Some(7.0), None), "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((app, on));
         m.gone();
         let _ = std::fs::remove_dir_all(dir);
     }

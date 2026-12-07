@@ -226,6 +226,8 @@ impl Postgres {
             "40001" => Fail { said: "系统自己的数据（Postgres）在这次运行读过以后被别的运行改了，这次运行的改动全部撤回了：请再试一次。".into(), ends: Ends::Stale },
             "40P01" => Fail { said: "这次运行和别的运行互相等着对方的锁（死锁），Postgres 撤回了这一次：请再试一次。".into(), ends: Ends::Stale },
             "57014" => Fail::run("这次运行的时间用完了，正在做的那条 sql 被停下了。"),
+            // A wait for another's lock past `lock_timeout` (the harness's writes there set it), as MySQL's 1205.
+            "55P03" => Fail::run("这次运行等别的运行占着的数据等得太久，Postgres 不再等了，这次运行的改动全部撤回了：请再试一次。"),
             "25006" => Fail::statement("这里只能查询，不能改数据。"),
             _ => {
                 let more = [db.detail(), db.hint()].into_iter().flatten().collect::<Vec<_>>().join(" ");
