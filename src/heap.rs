@@ -160,7 +160,8 @@ impl Heap {
         if let Some(last) = self.chunks.last_mut() {
             last.used = self.small.at as usize - last.base as usize;
         }
-        let base = unsafe { alloc::alloc(chunk_layout()) };
+        // Until it is kept, the heap is read as bytes (`bytes`): none of them may be memory nothing was written to.
+        let base = unsafe { if self.kept.is_none() { alloc::alloc_zeroed(chunk_layout()) } else { alloc::alloc(chunk_layout()) } };
         if base.is_null() {
             return false;
         }
@@ -245,7 +246,7 @@ impl Heap {
         }
     }
 
-    /// Every byte in use in the chunks, with where it is.
+    /// Every byte in use in the chunks, with where it is. For a heap not kept yet: its chunks were given zeroed.
     pub fn bytes(&self) -> Vec<(usize, Vec<u8>)> {
         let last = self.chunks.len().wrapping_sub(1);
         self.chunks.iter().enumerate().map(|(i, c)| {
