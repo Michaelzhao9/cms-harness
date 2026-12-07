@@ -2403,6 +2403,34 @@ fn bench_a_function_run_of_many_statements_on_a_server() {
     }
 }
 
+/// What `access::pushed`'s two looks at whether a visitor's write goes there cost (run by hand in release mode:
+/// `--ignored`): visitor submissions a second, one after another, each committed there and here.
+#[test]
+#[ignore = "a measurement, run by hand in release mode"]
+fn bench_visitor_submissions_on_a_server() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "subs");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        ok(&app, &builder(), "create_collection", json!({"name": "signups", "title": "报名", "read": "private", "create": "public", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+        publish_all(&app);
+        let version = server_version(&mut m, kind);
+        let submit = |i: usize| {
+            let who = cms_harness::access::Submitter::Public(format!("k{i}"));
+            cms_harness::access::submit(&app.conn(), "signups", &json!({"title": format!("t{i}")}), &who).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        };
+        (0..20).for_each(submit);
+        let at = std::time::Instant::now();
+        (20..520).for_each(submit);
+        eprintln!("SUBS {kind:?} {version}: {:.1} submissions/s", 500.0 / at.elapsed().as_secs_f64());
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// After review: a publish with migrations, whose records commit there with them (`appdata::Staged::keep`), and whose
 /// commit there got no answer, is asked after as one without migrations is (`moved::commit_asked`): found kept, it is
 /// live; not found out, it is said not known, the catch-up copies in its records, and publishing again goes live
