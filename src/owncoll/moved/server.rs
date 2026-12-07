@@ -1,8 +1,15 @@
 //! The bookkeeping of a system's content in a database on a server (Postgres, MySQL), the counterpart of the SQLite
 //! statements in `moved`: the one counter every collection's record numbers come from (`_hc_ids`), the releases, the
-//! last batch, the place, a row's numbers and versions on each collection table, and the guard on `_collections`.
-//! Statements only, one each; nothing here opens a database. The log of changed rows is not here yet: how it is read
-//! without a lock on the server is the lead's to accept first.
+//! last batch, the place, a row's numbers and versions on each collection table, the guard on `_collections`, and
+//! the log of changed records with its reader and its sweep. Nothing here opens a database; nothing in the harness
+//! calls it yet.
+//!
+//! **The log is a set, not an order.** `_hc_changes` keeps one line per record changed there, `(tbl, id)` its
+//! primary key, stamped `n`: a fresh number at each change (a sequence on Postgres, a counter table on MySQL),
+//! never an order, since a number is given at the write and not at the commit. data.db notes the stamp it copied
+//! (`own_copied`); a pass copies every line whose stamp differs (`pass`), and the sweep takes away the lines whose
+//! stamp is still the copied one (`sweep`). No writer waits for another because of it: an upsert on the primary
+//! key locks only its own line (a unique secondary key would lock the gap before a line it found, on MySQL).
 //!
 //! **Who runs them.** Postgres: the functions run as their owner (`SECURITY DEFINER`, with a fixed `search_path`),
 //! so another program's role takes a record number with nothing granted on the counter. MySQL: a trigger runs as its
@@ -21,9 +28,13 @@
 //! `open_defs` lets the harness write `_collections`: for the transaction (or, on MySQL, until set back). It is not a
 //! lock: it only keeps another program from changing the definitions by mistake.
 
-use super::super::Kind;
+use super::super::{columns, Kind};
 use super::TOP_ID;
+use crate::db::Connection;
+use crate::owndb::{Begin, Driver, Fail, Want};
 use crate::schema::CollectionDef;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// What `_collections` refuses to anyone but the harness.
 const FIXED: &str = "_collections 是 harness 搬内容时记下的集合定义，不能改";
@@ -34,8 +45,8 @@ const IDS_KEY: i64 = 0x68_63_5f_69_64_73;
 /// The removal statements, as the place's comment says them on each kind.
 fn removal_said(kind: Kind) -> &'static str {
     match kind {
-        Kind::Postgres => "DROP FUNCTION _hc_before(), _hc_fixed() CASCADE; DROP TABLE _hc_releases, _hc_batch, _hc_place; DROP SEQUENCE _hc_ids;",
-        _ => "DROP TABLE _hc_releases, _hc_batch, _hc_place, _hc_ids, and each trigger whose name begins _hc_ (DROP TRIGGER ...).",
+        Kind::Postgres => "DROP FUNCTION _hc_before(), _hc_fixed(), _hc_log(), _hc_truncated() CASCADE; DROP TABLE _hc_releases, _hc_batch, _hc_place, _hc_changes; DROP SEQUENCE _hc_ids, _hc_n;",
+        _ => "DROP TABLE _hc_releases, _hc_batch, _hc_place, _hc_ids, _hc_changes, _hc_n, and each trigger whose name begins _hc_ (DROP TRIGGER ...).",
     }
 }
 
@@ -90,6 +101,30 @@ END $$",
                     beside = beside.join(", "),
                 ),
                 format!("CREATE FUNCTION _hc_fixed() RETURNS trigger LANGUAGE plpgsql {path} AS $$\nBEGIN\n  IF current_setting('hc.defs', true) IS DISTINCT FROM 'open' THEN\n    RAISE EXCEPTION '{FIXED}';\n  END IF;\n  RETURN NULL;\nEND $$"),
+                "CREATE SEQUENCE _hc_n".into(),
+                "CREATE TABLE _hc_changes(tbl text NOT NULL, id bigint NOT NULL, n bigint NOT NULL, PRIMARY KEY (tbl, id))".into(),
+                // The record a row was before and is after, each stamped afresh: the old id of a row whose id
+                // changed is a record gone. `NEW` is not read in a delete (unassigned on Postgres 10).
+                format!(
+                    "CREATE FUNCTION _hc_log() RETURNS trigger LANGUAGE plpgsql {path} AS $$
+DECLARE
+  k bigint := nextval('_hc_n');
+BEGIN
+  IF TG_OP <> 'INSERT' THEN
+    INSERT INTO _hc_changes(tbl, id, n) VALUES (TG_TABLE_NAME, OLD.id, k) ON CONFLICT (tbl, id) DO UPDATE SET n = EXCLUDED.n;
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO _hc_changes(tbl, id, n) VALUES (TG_TABLE_NAME, NEW.id, k) ON CONFLICT (tbl, id) DO UPDATE SET n = EXCLUDED.n;
+  ELSIF TG_OP = 'UPDATE' THEN
+    IF NEW.id IS DISTINCT FROM OLD.id THEN
+      INSERT INTO _hc_changes(tbl, id, n) VALUES (TG_TABLE_NAME, NEW.id, k) ON CONFLICT (tbl, id) DO UPDATE SET n = EXCLUDED.n;
+    END IF;
+  END IF;
+  RETURN NULL;
+END $$"
+                ),
+                // A table emptied at once (no row trigger fires): a line for the whole table, id 0.
+                format!("CREATE FUNCTION _hc_truncated() RETURNS trigger LANGUAGE plpgsql {path} AS $$\nBEGIN\n  INSERT INTO _hc_changes(tbl, id, n) VALUES (TG_TABLE_NAME, 0, nextval('_hc_n')) ON CONFLICT (tbl, id) DO UPDATE SET n = EXCLUDED.n;\n  RETURN NULL;\nEND $$"),
             ]
         }
         Kind::Mysql => vec![
@@ -97,6 +132,10 @@ END $$",
             "CREATE TABLE _hc_releases(harness VARCHAR(191) PRIMARY KEY, token VARCHAR(64) NOT NULL, actor TEXT NOT NULL, note MEDIUMTEXT NOT NULL, targets MEDIUMTEXT NOT NULL, fingerprint VARCHAR(191) NOT NULL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin".into(),
             "CREATE TABLE _hc_batch(k INT PRIMARY KEY, token BIGINT NOT NULL)".into(),
             format!("CREATE TABLE _hc_place(k INT PRIMARY KEY, token VARCHAR(64) NOT NULL) COMMENT='{}'", note.replace('\'', "''")),
+            // The log's stamps: one row a stamp given, trimmed by the sweep down to the top row, which MySQL 5.7
+            // counts its next number from at a restart.
+            "CREATE TABLE _hc_n(n BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY)".into(),
+            "CREATE TABLE _hc_changes(tbl VARCHAR(64) NOT NULL, id BIGINT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY (tbl, id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin".into(),
         ],
     }
 }
@@ -108,9 +147,18 @@ pub fn table(kind: Kind, def: &CollectionDef) -> Vec<String> {
     let t = q(&def.name);
     match kind {
         Kind::Sqlite => vec![],
-        Kind::Postgres => vec![format!("CREATE TRIGGER _hc_before BEFORE INSERT OR UPDATE ON {t} FOR EACH ROW EXECUTE PROCEDURE _hc_before()")],
+        // The log's triggers fire whatever `session_replication_role` says (a restore, a subscriber's apply):
+        // only `DISABLE TRIGGER` stops them.
+        Kind::Postgres => vec![
+            format!("CREATE TRIGGER _hc_before BEFORE INSERT OR UPDATE ON {t} FOR EACH ROW EXECUTE PROCEDURE _hc_before()"),
+            format!("CREATE TRIGGER _hc_log AFTER INSERT OR UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE PROCEDURE _hc_log()"),
+            format!("ALTER TABLE {t} ENABLE ALWAYS TRIGGER _hc_log"),
+            format!("CREATE TRIGGER _hc_truncated AFTER TRUNCATE ON {t} FOR EACH STATEMENT EXECUTE PROCEDURE _hc_truncated()"),
+            format!("ALTER TABLE {t} ENABLE ALWAYS TRIGGER _hc_truncated"),
+        ],
         Kind::Mysql => {
             let named = |what: &str| q(&format!("_hc_{what}_{}", def.name));
+            let tbl = format!("'{}'", def.name.replace('\'', "''"));
             let content: Vec<String> = def.fields.iter().map(|f| f.name.as_str()).chain([crate::langs::KEY, crate::canvas::PAGE]).map(|c| format!("NEW.{c} <=> OLD.{c}", c = q(c))).collect();
             let (u, v) = (q("_updated_at"), q("_version"));
             vec![
@@ -139,9 +187,29 @@ END",
                     named("bu"),
                     content = content.join(" AND "),
                 ),
+                log(&named("ai"), &t, &tbl, &["NEW.id"]),
+                log(&named("au"), &t, &tbl, &["OLD.id", "NEW.id"]),
+                log(&named("ad"), &t, &tbl, &["OLD.id"]),
             ]
         }
     }
+}
+
+/// MySQL's trigger `name` on table `t` (`tbl` its name as a string) that stamps the lines of records `ids` (`NEW.id`,
+/// `OLD.id`) afresh, after the write: one stamp for the row's change, both lines when its id changed.
+fn log(name: &str, t: &str, tbl: &str, ids: &[&str]) -> String {
+    let event = match ids {
+        ["NEW.id"] => "INSERT",
+        ["OLD.id"] => "DELETE",
+        _ => "UPDATE",
+    };
+    let upsert = |id: &str| format!("INSERT INTO _hc_changes(tbl, id, n) VALUES ({tbl}, {id}, k) ON DUPLICATE KEY UPDATE n = k;");
+    let lines = match ids {
+        [old, new] => format!("{}\n  IF NOT ({new} <=> {old}) THEN\n    {}\n  END IF;", upsert(old), upsert(new)),
+        [id] => upsert(id),
+        _ => unreachable!("one or two ids"),
+    };
+    format!("CREATE TRIGGER {name} AFTER {event} ON {t} FOR EACH ROW BEGIN\n  DECLARE k BIGINT;\n  INSERT INTO _hc_n() VALUES ();\n  SET k = LAST_INSERT_ID();\n  {lines}\nEND")
 }
 
 /// The triggers that keep `_collections` as the harness wrote it (`open_defs` lets it).
@@ -173,15 +241,249 @@ pub fn removal(kind: Kind, tables: &[String]) -> Vec<String> {
     match kind {
         Kind::Sqlite => vec![],
         Kind::Postgres => vec![
-            "DROP FUNCTION IF EXISTS _hc_before(), _hc_fixed() CASCADE".into(),
-            "DROP TABLE IF EXISTS _hc_releases, _hc_batch, _hc_place".into(),
-            "DROP SEQUENCE IF EXISTS _hc_ids".into(),
+            "DROP FUNCTION IF EXISTS _hc_before(), _hc_fixed(), _hc_log(), _hc_truncated() CASCADE".into(),
+            "DROP TABLE IF EXISTS _hc_releases, _hc_batch, _hc_place, _hc_changes".into(),
+            "DROP SEQUENCE IF EXISTS _hc_ids, _hc_n".into(),
         ],
         Kind::Mysql => {
-            let mut out: Vec<String> = tables.iter().flat_map(|t| ["bi", "bu"].map(|w| format!("DROP TRIGGER IF EXISTS {}", Kind::Mysql.quote(&format!("_hc_{w}_{t}"))))).collect();
+            let mut out: Vec<String> = tables.iter().flat_map(|t| ["bi", "bu", "ai", "au", "ad"].map(|w| format!("DROP TRIGGER IF EXISTS {}", Kind::Mysql.quote(&format!("_hc_{w}_{t}"))))).collect();
             out.extend(["insert", "update", "delete"].map(|w| format!("DROP TRIGGER IF EXISTS `_hc_collections_{w}`")));
-            out.push("DROP TABLE IF EXISTS _hc_releases, _hc_batch, _hc_place, _hc_ids".into());
+            out.push("DROP TABLE IF EXISTS _hc_releases, _hc_batch, _hc_place, _hc_ids, _hc_changes, _hc_n".into());
             out
         }
     }
+}
+
+/// data.db's note of what it copied from the log there: each line's stamp as it was when its row was copied.
+pub const COPIED: &str = "CREATE TABLE IF NOT EXISTS own_copied(tbl TEXT NOT NULL, id INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(tbl, id))";
+
+/// What may not make a trigger on MySQL, as the server says it (ERROR 1419).
+const NEED_SUPER: &str = "log_bin_trust_function_creators";
+
+/// What the harness says then.
+const REFUSED_TRIGGERS: &str = "这个 MySQL 开着二进制日志（binary log），数据库的用户没有 SUPER 权限，不能建触发器，内容放不过去：请服务器的管理员把 log_bin_trust_function_creators 设成 1（托管的数据库在它的参数组里设），或者给这个用户 SUPER 权限，再来一次。harness 自己不改服务器的设置。";
+
+/// Whether the database lets the harness's user make triggers, asked before anything is made there. MySQL with the
+/// binary log on refuses a user without SUPER unless the server's owner sets `log_bin_trust_function_creators`
+/// (ERROR 1419): a trigger on a table that is not there is refused for that first, and otherwise for the missing
+/// table, so asking makes nothing. The harness never sets a server's setting itself.
+pub fn triggers_allowed(db: &mut dyn Driver) -> Result<(), String> {
+    if db.kind() != "MySQL" {
+        return Ok(());
+    }
+    match db.batch("CREATE TRIGGER _hc_may BEFORE INSERT ON _hc_not_a_table FOR EACH ROW SET @hc_may = 1") {
+        Err(e) if e.said.contains(NEED_SUPER) => Err(REFUSED_TRIGGERS.into()),
+        _ => Ok(()),
+    }
+}
+
+/// A line of the log there: record `id` of collection `tbl` changed, stamped `n`; id 0, the whole table emptied
+/// (`TRUNCATE`, Postgres). With its row as it is there (`pass`), none when it is gone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub tbl: String,
+    pub id: i64,
+    pub n: i64,
+    pub row: Option<Value>,
+}
+
+/// Most lines or rows one statement reads (`Driver::run` hands back at most `appdata::MAX_ROWS`).
+const PAGE: usize = 500;
+
+fn int(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// Every line of the log there, read a page at a time in the order of its key.
+fn lines(db: &mut dyn Driver) -> Result<Vec<Line>, Fail> {
+    let mut out: Vec<Line> = vec![];
+    loop {
+        let (sql, after) = match out.last() {
+            None => (format!("SELECT tbl, id, n FROM _hc_changes ORDER BY tbl, id LIMIT {PAGE}"), vec![]),
+            Some(l) => (format!("SELECT tbl, id, n FROM _hc_changes WHERE tbl > ? OR (tbl = ? AND id > ?) ORDER BY tbl, id LIMIT {PAGE}"), vec![json!(l.tbl), json!(l.tbl), json!(l.id)]),
+        };
+        let (rows, _) = db.run(&sql, &after, Want::All)?;
+        let rows = rows.as_array().cloned().unwrap_or_default();
+        let full = rows.len() == PAGE;
+        for r in rows {
+            let (Some(tbl), Some(id), Some(n)) = (r["tbl"].as_str(), int(&r["id"]), int(&r["n"])) else { continue };
+            out.push(Line { tbl: tbl.to_string(), id, n, row: None });
+        }
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
+/// The lines there whose stamp data.db has not copied (`copied`, from `own_copied`), each with its row (`defs`'
+/// columns) as it is there. The lines are read first and their rows after them, in one snapshot (`Begin::Trial`:
+/// REPEATABLE READ, on MySQL a consistent read that locks nothing), so no row is older than the stamp it comes
+/// with: a change committed after the lines were read is a new stamp, for the next pass. A line of a table `defs`
+/// does not name comes without a row.
+pub fn pass(db: &mut dyn Driver, copied: &HashMap<(String, i64), i64>, defs: &HashMap<String, CollectionDef>) -> Result<Vec<Line>, Fail> {
+    pass_between(db, copied, defs, &mut || {})
+}
+
+/// `pass`, with `between` run after the lines were read and before the rows are: for a test, another program's
+/// commit there.
+#[doc(hidden)]
+pub fn pass_between(db: &mut dyn Driver, copied: &HashMap<(String, i64), i64>, defs: &HashMap<String, CollectionDef>, between: &mut dyn FnMut()) -> Result<Vec<Line>, Fail> {
+    db.begin(Begin::Trial)?;
+    let read = read_pass(db, copied, defs, between);
+    db.rollback();
+    read
+}
+
+fn read_pass(db: &mut dyn Driver, copied: &HashMap<(String, i64), i64>, defs: &HashMap<String, CollectionDef>, between: &mut dyn FnMut()) -> Result<Vec<Line>, Fail> {
+    let mut due: Vec<Line> = lines(db)?.into_iter().filter(|l| copied.get(&(l.tbl.clone(), l.id)) != Some(&l.n)).collect();
+    between();
+    let mut tables: Vec<&str> = due.iter().filter(|l| l.id != 0).map(|l| l.tbl.as_str()).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut found: HashMap<(String, i64), Value> = HashMap::new();
+    for tbl in tables.into_iter().map(str::to_string).collect::<Vec<_>>() {
+        let Some(def) = defs.get(&tbl) else { continue };
+        let ids: Vec<Value> = due.iter().filter(|l| l.tbl == tbl && l.id != 0).map(|l| json!(l.id)).collect();
+        let names = columns(def).iter().map(|c| db.quote(c)).collect::<Vec<_>>().join(", ");
+        for some in ids.chunks(PAGE) {
+            let sql = format!("SELECT {names} FROM {} WHERE id IN ({})", db.quote(&tbl), vec!["?"; some.len()].join(", "));
+            let (rows, _) = db.run(&sql, some, Want::All)?;
+            for row in rows.as_array().into_iter().flatten() {
+                if let Some(id) = int(&row["id"]) {
+                    found.insert((tbl.clone(), id), row.clone());
+                }
+            }
+        }
+    }
+    for l in &mut due {
+        l.row = found.remove(&(l.tbl.clone(), l.id));
+    }
+    Ok(due)
+}
+
+/// What data.db has copied of the log there (`own_copied`).
+pub fn copied(data: &Connection) -> Result<HashMap<(String, i64), i64>, String> {
+    let mut st = data.prepare("SELECT tbl, id, n FROM own_copied").map_err(|e| e.to_string())?;
+    let rows = st.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, i64>(1)?), r.get::<_, i64>(2)?))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// Notes `lines`' stamps as copied: in data.db's transaction that copies their rows, which commits after the one
+/// there, so a line is never noted ahead of its row.
+pub fn note_copied(data: &Connection, lines: &[Line]) -> Result<(), String> {
+    let mut st = data.prepare("INSERT OR REPLACE INTO own_copied(tbl, id, n) VALUES (?1, ?2, ?3)").map_err(|e| e.to_string())?;
+    for l in lines {
+        st.execute(crate::db::params![l.tbl, l.id, l.n]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Whether this MySQL (`version`, as `SELECT VERSION()` says it) skips rows another transaction holds
+/// (`FOR UPDATE SKIP LOCKED`): MySQL 8 and later, MariaDB 10.6 and later.
+fn skips_locked(version: &str) -> bool {
+    let mut parts = version.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse::<u32>().ok());
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    match version.to_ascii_lowercase().contains("mariadb") {
+        true => (major, minor) >= (10, 6),
+        false => major >= 8,
+    }
+}
+
+/// Takes away the lines there whose stamp is still the one data.db copied, and then data.db's notes of them (and
+/// its notes of lines no longer there): a line another transaction holds, or one changed since, stays for a later
+/// sweep. Postgres and MySQL 8 skip a held line (`SKIP LOCKED`); MySQL 5.7 waits for it at most a second
+/// (`innodb_lock_wait_timeout`, this connection's own) and leaves it. On MySQL, the stamps' and record numbers'
+/// counter rows below the top go too. Run on a connection of its own, after data.db's commit; how many lines went.
+pub fn sweep(db: &mut dyn Driver, kind: Kind, data: &Connection) -> Result<usize, Fail> {
+    let copied = copied(data).map_err(Fail::statement)?;
+    let there = lines(db)?;
+    let present: HashMap<(String, i64), i64> = there.iter().map(|l| ((l.tbl.clone(), l.id), l.n)).collect();
+    let due: Vec<&Line> = there.iter().filter(|l| copied.get(&(l.tbl.clone(), l.id)) == Some(&l.n)).collect();
+    let mut gone: Vec<(String, i64, i64)> = copied.iter().filter(|(k, _)| !present.contains_key(*k)).map(|((t, i), n)| (t.clone(), *i, *n)).collect();
+    let mut went = 0;
+    if kind == Kind::Mysql {
+        db.batch("SET SESSION innodb_lock_wait_timeout = 1")?;
+    }
+    let skip = match kind {
+        Kind::Mysql => db.run("SELECT VERSION() AS v", &[], Want::One)?.0[0]["v"].as_str().is_some_and(skips_locked),
+        _ => true,
+    };
+    for some in due.chunks(PAGE / 2) {
+        let (cond, params) = matching(some, true);
+        let deleted: Vec<(String, i64)> = match kind {
+            Kind::Postgres => {
+                let sql = format!("WITH s AS (SELECT tbl, id FROM _hc_changes WHERE {cond} FOR UPDATE SKIP LOCKED) DELETE FROM _hc_changes c USING s WHERE c.tbl = s.tbl AND c.id = s.id RETURNING c.tbl, c.id");
+                db.run(&sql, &params, Want::All)?.0.as_array().into_iter().flatten().filter_map(|r| Some((r["tbl"].as_str()?.to_string(), int(&r["id"])?))).collect()
+            }
+            _ => mysql_sweep(db, some, skip)?,
+        };
+        went += deleted.len();
+        gone.extend(some.iter().filter(|l| deleted.contains(&(l.tbl.clone(), l.id))).map(|l| (l.tbl.clone(), l.id, l.n)));
+    }
+    if kind == Kind::Mysql {
+        for t in ["_hc_n", "_hc_ids"] {
+            trim(db, t);
+        }
+    }
+    let mut st = data.prepare("DELETE FROM own_copied WHERE tbl = ?1 AND id = ?2 AND n = ?3").map_err(|e| Fail::statement(e.to_string()))?;
+    for (t, i, n) in gone {
+        st.execute(crate::db::params![t, i, n]).map_err(|e| Fail::statement(e.to_string()))?;
+    }
+    Ok(went)
+}
+
+/// `(tbl = ? AND id = ?[ AND n = ?]) OR …` for `lines`, and its values.
+fn matching(lines: &[&Line], stamped: bool) -> (String, Vec<Value>) {
+    let one = if stamped { "(tbl = ? AND id = ? AND n = ?)" } else { "(tbl = ? AND id = ?)" };
+    let params = lines.iter().flat_map(|l| [json!(l.tbl), json!(l.id)].into_iter().chain(stamped.then(|| json!(l.n)))).collect();
+    (vec![one; lines.len()].join(" OR "), params)
+}
+
+/// MySQL's sweep of `lines`, in a READ COMMITTED transaction of its own (no gap locked, a line that does not match
+/// let go at once): the held ones skipped (`skip`), or each waited for a second and left. The lines that went.
+fn mysql_sweep(db: &mut dyn Driver, lines: &[&Line], skip: bool) -> Result<Vec<(String, i64)>, Fail> {
+    db.batch("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; START TRANSACTION")?;
+    let done = (|| -> Result<Vec<(String, i64)>, Fail> {
+        if skip {
+            let (cond, params) = matching(lines, true);
+            let (rows, _) = db.run(&format!("SELECT tbl, id FROM _hc_changes WHERE {cond} FOR UPDATE SKIP LOCKED"), &params, Want::All)?;
+            let held: Vec<(String, i64)> = rows.as_array().into_iter().flatten().filter_map(|r| Some((r["tbl"].as_str()?.to_string(), int(&r["id"])?))).collect();
+            let mine: Vec<&Line> = lines.iter().copied().filter(|l| held.contains(&(l.tbl.clone(), l.id))).collect();
+            if !mine.is_empty() {
+                let (cond, params) = matching(&mine, false);
+                db.run(&format!("DELETE FROM _hc_changes WHERE {cond}"), &params, Want::Run)?;
+            }
+            return Ok(held);
+        }
+        let mut went = vec![];
+        for l in lines {
+            let (cond, params) = matching(&[l], true);
+            // A held line: a lock wait of a second, this statement undone, the line left.
+            if let Ok((changed, _)) = db.run(&format!("DELETE FROM _hc_changes WHERE {cond}"), &params, Want::Run) {
+                if changed["changes"].as_u64() == Some(1) {
+                    went.push((l.tbl.clone(), l.id));
+                }
+            }
+        }
+        Ok(went)
+    })();
+    match done {
+        Ok(went) => db.batch("COMMIT").map(|()| went),
+        Err(e) => {
+            let _ = db.batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// MySQL's counter table `t` down to its top row (READ COMMITTED: a row an open transaction holds is waited for a
+/// second, and the trim left for the next sweep).
+fn trim(db: &mut dyn Driver, t: &str) {
+    let Ok((top, _)) = db.run(&format!("SELECT max(n) AS n FROM {t}"), &[], Want::One) else { return };
+    let Some(top) = int(&top[0]["n"]) else { return };
+    if db.batch("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; START TRANSACTION").is_err() {
+        return;
+    }
+    let done = db.run(&format!("DELETE FROM {t} WHERE n < ?"), &[json!(top)], Want::Run);
+    let _ = db.batch(if done.is_ok() { "COMMIT" } else { "ROLLBACK" });
 }

@@ -211,6 +211,7 @@ fn int(v: &Value) -> i64 {
 fn the_bookkeeping_on_a_server_numbers_rows_as_one_and_keeps_no_writer_waiting() {
     use cms_harness::owncoll::moved::server;
     use cms_harness::owndb::Begin;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
     let def = |name: &str, unique: bool| -> CollectionDef {
         serde_json::from_value(json!({"name": name, "title": name, "fields": [{"name": "title", "title": "名称", "type": "text", "unique": unique}, {"name": "size", "title": "尺寸", "type": "number"}]})).unwrap()
     };
@@ -371,4 +372,357 @@ fn the_bookkeeping_on_a_server_numbers_rows_as_one_and_keeps_no_writer_waiting()
             admin.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
         }
     }
+}
+
+/// The tests that make triggers on MySQL, one at a time: one of them turns the server's
+/// `log_bin_trust_function_creators` off for a while (the harness never sets it; a test may).
+static TRIGGERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn servers() -> Vec<(Kind, String)> {
+    let out: Vec<(Kind, String)> = [(Kind::Postgres, "HC_TEST_PG_URL"), (Kind::Mysql, "HC_TEST_MYSQL_URL")].into_iter().filter_map(|(k, v)| std::env::var(v).ok().map(|u| (k, u))).collect();
+    if out.is_empty() {
+        eprintln!("HC_TEST_PG_URL and HC_TEST_MYSQL_URL not set: not run");
+    }
+    out
+}
+
+/// `url` with database `database`, same user.
+fn url_on(url: &str, database: &str) -> String {
+    let (base, _) = url.rsplit_once('/').unwrap();
+    format!("{base}/{database}")
+}
+
+fn drums(name: &str) -> CollectionDef {
+    serde_json::from_value(json!({"name": name, "title": name, "fields": [{"name": "title", "title": "名称", "type": "text"}, {"name": "size", "title": "尺寸", "type": "number"}]})).unwrap()
+}
+
+/// A system's database on a server with its content moved there: database `hc_<tag>`, the harness's role `hc_h_<tag>`
+/// (its owner, not a superuser) and another program's `hc_o_<tag>` (the collection tables only); the collections made
+/// with the bookkeeping and the log.
+struct Moved {
+    kind: Kind,
+    url: String,
+    tag: String,
+    admin: Box<dyn Driver>,
+    h: Box<dyn Driver>,
+}
+
+impl Moved {
+    fn new(kind: Kind, url: &str, tag: &str, defs: &[&CollectionDef]) -> Moved {
+        let mut m = Moved::empty(kind, url, tag);
+        m.make(defs);
+        m
+    }
+
+    /// The database and the roles, nothing in it.
+    fn empty(kind: Kind, url: &str, tag: &str) -> Moved {
+        let mut admin = owndb::connect(url, "own").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let fresh: Vec<String> = match kind {
+            Kind::Postgres => vec![
+                format!("DROP DATABASE IF EXISTS hc_{tag}"),
+                format!("DROP ROLE IF EXISTS hc_o_{tag}"),
+                format!("DROP ROLE IF EXISTS hc_h_{tag}"),
+                format!("CREATE ROLE hc_h_{tag} LOGIN PASSWORD 'hc-test-only'"),
+                format!("CREATE ROLE hc_o_{tag} LOGIN PASSWORD 'hc-test-only'"),
+                format!("CREATE DATABASE hc_{tag} OWNER hc_h_{tag}"),
+            ],
+            _ => vec![
+                "SET GLOBAL log_bin_trust_function_creators = 1".into(),
+                format!("DROP DATABASE IF EXISTS hc_{tag}"),
+                format!("DROP USER IF EXISTS 'hc_h_{tag}'@'%'"),
+                format!("DROP USER IF EXISTS 'hc_o_{tag}'@'%'"),
+                format!("CREATE DATABASE hc_{tag} DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_bin"),
+                format!("CREATE USER 'hc_h_{tag}'@'%' IDENTIFIED BY 'hc-test-only'"),
+                format!("CREATE USER 'hc_o_{tag}'@'%' IDENTIFIED BY 'hc-test-only'"),
+                format!("GRANT ALL ON hc_{tag}.* TO 'hc_h_{tag}'@'%'"),
+            ],
+        };
+        for sql in &fresh {
+            admin.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        let h = owndb::connect(&url_as(url, &format!("hc_h_{tag}"), &format!("hc_{tag}")), "own").unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        Moved { kind, url: url.to_string(), tag: tag.to_string(), admin, h }
+    }
+
+    /// The collections `defs`, the bookkeeping and the log, made by the harness's role; the collection tables
+    /// granted to the other program's.
+    fn make(&mut self, defs: &[&CollectionDef]) {
+        use cms_harness::owncoll::moved::server;
+        let (kind, tag, h, admin) = (self.kind, self.tag.clone(), &mut self.h, &mut self.admin);
+        let schema = match kind {
+            Kind::Postgres => rows(&mut **h, "SELECT current_schema() AS s")[0]["s"].as_str().unwrap().to_string(),
+            _ => String::new(),
+        };
+        let made: Vec<String> = defs
+            .iter()
+            .flat_map(|d| owncoll::create(kind, d))
+            .chain([owncoll::definitions_table(kind)])
+            .chain(server::bookkeeping(kind, &schema))
+            .chain(defs.iter().flat_map(|d| server::table(kind, d)))
+            .chain(server::fixed(kind))
+            .collect();
+        for sql in &made {
+            h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        for d in defs {
+            let grant = match kind {
+                Kind::Postgres => format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO hc_o_{tag}", d.name),
+                _ => format!("GRANT SELECT, INSERT, UPDATE, DELETE ON hc_{tag}.{} TO 'hc_o_{tag}'@'%'", d.name),
+            };
+            match kind {
+                Kind::Postgres => h.batch(&grant),
+                _ => admin.batch(&grant),
+            }
+            .unwrap_or_else(|e| panic!("{kind:?}: {grant}: {}", e.said));
+        }
+    }
+
+    /// Another program's connection, which waits a second at most for a lock another holds: a wait is an error.
+    fn outside(&self) -> Box<dyn Driver> {
+        let mut o = owndb::connect(&url_as(&self.url, &format!("hc_o_{}", self.tag), &format!("hc_{}", self.tag)), "own").unwrap_or_else(|e| panic!("{:?}: {e}", self.kind));
+        o.batch(match self.kind {
+            Kind::Postgres => "SET lock_timeout = '1s'",
+            _ => "SET SESSION innodb_lock_wait_timeout = 1",
+        })
+        .unwrap();
+        o
+    }
+
+    /// The harness's role on a connection of its own.
+    fn harness(&self) -> Box<dyn Driver> {
+        owndb::connect(&url_as(&self.url, &format!("hc_h_{}", self.tag), &format!("hc_{}", self.tag)), "own").unwrap_or_else(|e| panic!("{:?}: {e}", self.kind))
+    }
+
+    /// The lines of the log there, `(tbl, id)` and stamp.
+    fn lines(&mut self) -> Vec<(String, i64, i64)> {
+        rows(&mut *self.h, "SELECT tbl, id, n FROM _hc_changes ORDER BY tbl, id").iter().map(|r| (r["tbl"].as_str().unwrap().to_string(), int(&r["id"]), int(&r["n"]))).collect()
+    }
+
+    fn gone(mut self) {
+        drop(self.h);
+        let tag = &self.tag;
+        let out: Vec<String> = match self.kind {
+            Kind::Postgres => vec![format!("DROP DATABASE hc_{tag}"), format!("DROP ROLE hc_o_{tag}"), format!("DROP ROLE hc_h_{tag}")],
+            _ => vec![format!("DROP DATABASE hc_{tag}"), format!("DROP USER 'hc_o_{tag}'@'%'"), format!("DROP USER 'hc_h_{tag}'@'%'")],
+        };
+        for sql in out {
+            self.admin.batch(&sql).unwrap_or_else(|e| panic!("{:?}: {sql}: {}", self.kind, e.said));
+        }
+    }
+}
+
+fn exec(db: &mut dyn Driver, kind: Kind, sql: &str) {
+    db.run(sql, &[], Want::Run).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+}
+
+/// Condition 1 of the log: no writer waits for another because of it. Another program changes rows whose lines are
+/// there (10 and 20) and leaves its transaction open, holding those lines; a second changes rows whose lines are
+/// not there yet, next to them in the key (9 and 11), between two held ones (15) and past the last (21), and adds a
+/// row next to one the first added and holds (29 and 31 beside 30): each commits without waiting (it waits a second
+/// at most for a lock, then fails). Every change has its line, each stamped apart.
+#[test]
+fn the_log_on_a_server_keeps_no_writer_waiting_for_a_line_another_holds() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    let snares = drums("snares");
+    for (kind, url) in servers() {
+        let mut m = Moved::new(kind, &url, "logwait", &[&snares]);
+        let mut o = m.outside();
+        for id in [9, 10, 11, 15, 20, 21] {
+            exec(&mut *o, kind, &format!("INSERT INTO snares(id, title) VALUES ({id}, 't{id}')"));
+        }
+        // As a sweep leaves it: only the lines of 10 and 20.
+        exec(&mut *m.h, kind, "DELETE FROM _hc_changes WHERE id NOT IN (10, 20)");
+        let before = m.lines();
+        // Each program at its server's own isolation (MySQL REPEATABLE READ, Postgres READ COMMITTED).
+        o.batch("START TRANSACTION").unwrap();
+        exec(&mut *o, kind, "UPDATE snares SET size = 1 WHERE id IN (10, 20)");
+        exec(&mut *o, kind, "INSERT INTO snares(id, title) VALUES (30, 't30')");
+        let mut second = m.outside();
+        for sql in ["UPDATE snares SET size = 2 WHERE id = 9", "UPDATE snares SET size = 2 WHERE id = 11", "UPDATE snares SET size = 2 WHERE id = 15", "UPDATE snares SET size = 2 WHERE id = 21", "INSERT INTO snares(id, title) VALUES (29, 't29')", "INSERT INTO snares(id, title) VALUES (31, 't31')", "DELETE FROM snares WHERE id = 21"] {
+            second.batch("START TRANSACTION").unwrap();
+            second.run(sql, &[], Want::Run).unwrap_or_else(|e| panic!("{kind:?}: {sql} waited for the other program's transaction: {}", e.said));
+            second.batch("COMMIT").unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        o.batch("COMMIT").unwrap();
+        let after = m.lines();
+        let ids: Vec<i64> = after.iter().map(|l| l.1).collect();
+        assert_eq!(ids, [9, 10, 11, 15, 20, 21, 29, 30, 31], "{kind:?}: {after:?}");
+        let mut stamps: Vec<i64> = after.iter().map(|l| l.2).collect();
+        stamps.sort_unstable();
+        stamps.dedup();
+        assert_eq!(stamps.len(), after.len(), "{kind:?}: a stamp given twice: {after:?}");
+        for (b, a) in before.iter().zip(after.iter().filter(|l| [10, 20].contains(&l.1))) {
+            assert!(a.2 != b.2, "{kind:?}: {b:?} not stamped again: {a:?}");
+        }
+        drop((o, second));
+        m.gone();
+    }
+}
+
+/// Condition 2: a pass reads the lines first and their rows after them in one snapshot, so a row never comes older
+/// than its stamp. Another program commits a change between the two reads (and does not wait for the pass's reads:
+/// a consistent read locks nothing): the pass copies the row as it was with the stamp it had, and the next pass
+/// copies the change. Noted, a third pass finds nothing.
+#[test]
+fn a_pass_on_a_server_copies_a_change_committed_between_its_two_reads_in_the_next() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    let snares = drums("snares");
+    let defs: std::collections::HashMap<String, CollectionDef> = [("snares".to_string(), snares.clone())].into();
+    let dir = scratch::root().join(format!("owncoll-pass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (kind, url) in servers() {
+        let data = cms_harness::db::Connection::open(dir.join(format!("{kind:?}.db"))).unwrap();
+        data.execute_batch(server::COPIED).unwrap();
+        let m = Moved::new(kind, &url, "pass", &[&snares]);
+        let mut o = m.outside();
+        exec(&mut *o, kind, "INSERT INTO snares(id, title) VALUES (1, 'old')");
+        exec(&mut *o, kind, "INSERT INTO snares(id, title) VALUES (2, 'two')");
+        let title = |l: &server::Line| l.row.as_ref().map(|r| r["title"].as_str().unwrap_or_default().to_string());
+        let mut reader = m.harness();
+        let first = server::pass_between(&mut *reader, &server::copied(&data).unwrap(), &defs, &mut || {
+            o.run("UPDATE snares SET title = 'new' WHERE id = 1", &[], Want::Run).unwrap_or_else(|e| panic!("{kind:?}: the change waited for the pass's reads: {}", e.said));
+        })
+        .unwrap_or_else(|e| panic!("{kind:?}: {}", e.said));
+        let one = first.iter().find(|l| l.id == 1).unwrap();
+        assert_eq!(title(one), Some("old".into()), "{kind:?}: the row as it was when its line was read");
+        server::note_copied(&data, &first).unwrap();
+        let second = server::pass(&mut *reader, &server::copied(&data).unwrap(), &defs).unwrap();
+        assert_eq!(second.iter().map(|l| (l.id, title(l))).collect::<Vec<_>>(), [(1, Some("new".to_string()))], "{kind:?}: the change committed between the reads");
+        assert!(second[0].n != one.n, "{kind:?}");
+        server::note_copied(&data, &second).unwrap();
+        // Gone there: the line comes without a row.
+        exec(&mut *o, kind, "DELETE FROM snares WHERE id = 2");
+        let third = server::pass(&mut *reader, &server::copied(&data).unwrap(), &defs).unwrap();
+        assert_eq!(third.iter().map(|l| (l.id, l.row.is_none())).collect::<Vec<_>>(), [(2, true)], "{kind:?}");
+        server::note_copied(&data, &third).unwrap();
+        assert!(server::pass(&mut *reader, &server::copied(&data).unwrap(), &defs).unwrap().is_empty(), "{kind:?}");
+        drop((o, reader));
+        m.gone();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Condition 3: changes no row trigger sees. Postgres: `TRUNCATE` leaves a line for the whole table (id 0); a foreign
+/// key's cascade fires the row triggers; `session_replication_role = replica` (a restore, a subscriber) does not
+/// stop the log's triggers (`ENABLE ALWAYS`); `DISABLE TRIGGER` does: no line, the limit. MySQL: `TRUNCATE` and a
+/// foreign key's cascade leave no line, the limits (the way back is a full pass).
+#[test]
+fn changes_on_a_server_that_fire_no_row_trigger_leave_a_line_or_are_the_stated_limits() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (snares, toms) = (drums("snares"), drums("toms"));
+    for (kind, url) in servers() {
+        let mut m = Moved::new(kind, &url, "untriggered", &[&snares, &toms]);
+        let mut o = m.outside();
+        // A foreign key of the owner's, from toms to snares, deleting with it.
+        exec(&mut *m.h, kind, "ALTER TABLE toms ADD COLUMN snare BIGINT");
+        exec(&mut *m.h, kind, "ALTER TABLE toms ADD CONSTRAINT toms_snare FOREIGN KEY (snare) REFERENCES snares(id) ON DELETE CASCADE");
+        exec(&mut *o, kind, "INSERT INTO snares(id, title) VALUES (1, 's')");
+        exec(&mut *o, kind, "INSERT INTO toms(id, title, snare) VALUES (2, 't', 1)");
+        exec(&mut *m.h, kind, "DELETE FROM _hc_changes");
+        exec(&mut *o, kind, "DELETE FROM snares WHERE id = 1");
+        let cascaded = m.lines().iter().any(|l| l.0 == "toms" && l.1 == 2);
+        assert_eq!(cascaded, kind == Kind::Postgres, "{kind:?}: a cascade's delete logged: {:?}", m.lines());
+        assert_eq!(int(&rows(&mut *o, "SELECT count(*) AS n FROM toms")[0]["n"]), 0, "{kind:?}");
+
+        exec(&mut *o, kind, "INSERT INTO snares(id, title) VALUES (3, 's')");
+        exec(&mut *m.h, kind, "DELETE FROM _hc_changes");
+        exec(&mut *m.h, kind, "TRUNCATE TABLE toms");
+        let whole: Vec<(String, i64, i64)> = m.lines();
+        assert_eq!(whole.iter().any(|l| l.0 == "toms" && l.1 == 0), kind == Kind::Postgres, "{kind:?}: TRUNCATE's line: {whole:?}");
+
+        if kind == Kind::Postgres {
+            // A superuser's session as a restore runs it.
+            let mut su = owndb::connect(&url_on(&url, "hc_untriggered"), "own").unwrap();
+            exec(&mut *m.h, kind, "DELETE FROM _hc_changes");
+            su.batch("SET session_replication_role = replica").unwrap();
+            exec(&mut *su, kind, "INSERT INTO snares(id, title) VALUES (4, 'restored')");
+            assert!(m.lines().iter().any(|l| l.0 == "snares" && l.1 == 4), "{kind:?}: a replica role's write logged: {:?}", m.lines());
+            // As `pg_restore --disable-triggers` does it.
+            su.batch("SET session_replication_role = DEFAULT; ALTER TABLE snares DISABLE TRIGGER ALL").unwrap();
+            exec(&mut *su, kind, "INSERT INTO snares(id, title) VALUES (5, 'unseen')");
+            su.batch("ALTER TABLE snares ENABLE TRIGGER ALL").unwrap();
+            assert!(!m.lines().iter().any(|l| l.1 == 5), "{kind:?}: DISABLE TRIGGER, the limit: {:?}", m.lines());
+        }
+        drop(o);
+        m.gone();
+    }
+}
+
+/// Condition 4: MySQL with the binary log on refuses triggers to a user without SUPER (ERROR 1419) unless the server's
+/// owner sets `log_bin_trust_function_creators`. Asked before anything is made, it is said in words that name that
+/// setting, and nothing is made there; with it set, or the binary log off (MySQL 5.7's default), or on Postgres, it
+/// is allowed. The server's setting is turned off and on by the test as root, never by the harness.
+#[test]
+fn a_mysql_that_refuses_triggers_to_the_harness_is_said_before_anything_is_made_there() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "may");
+        server::triggers_allowed(&mut *m.h).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        if kind == Kind::Mysql {
+            let log_bin = int(&rows(&mut *m.admin, "SELECT @@log_bin AS b")[0]["b"]) == 1;
+            m.admin.batch("SET GLOBAL log_bin_trust_function_creators = 0").unwrap();
+            let said = server::triggers_allowed(&mut *m.h);
+            m.admin.batch("SET GLOBAL log_bin_trust_function_creators = 1").unwrap();
+            match log_bin {
+                true => assert!(said.as_ref().is_err_and(|e| e.contains("log_bin_trust_function_creators")), "{kind:?}: {said:?}"),
+                false => assert!(said.is_ok(), "{kind:?}: the binary log is off: {said:?}"),
+            }
+            eprintln!("{kind:?}: binary log {log_bin}: {said:?}");
+            let made = int(&rows(&mut *m.admin, "SELECT (SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'hc_may') + (SELECT count(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'hc_may') AS n")[0]["n"]);
+            assert_eq!(made, 0, "{kind:?}: something made there");
+        }
+        m.gone();
+    }
+}
+
+/// The sweep: it takes away the lines data.db copied that still have the stamp it copied, and then data.db's notes
+/// of them; it leaves a line changed since it was copied, and one another program's open transaction holds
+/// (skipped on Postgres and MySQL 8, waited for a second on MySQL 5.7). Once that transaction commits, the next
+/// pass copies both changes and the next sweep takes their lines. On MySQL the counters keep their top row only.
+#[test]
+fn the_sweep_on_a_server_takes_copied_lines_and_leaves_held_and_changed_ones() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    let snares = drums("snares");
+    let defs: std::collections::HashMap<String, CollectionDef> = [("snares".to_string(), snares.clone())].into();
+    let dir = scratch::root().join(format!("owncoll-sweep-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (kind, url) in servers() {
+        let data = cms_harness::db::Connection::open(dir.join(format!("{kind:?}.db"))).unwrap();
+        data.execute_batch(server::COPIED).unwrap();
+        let mut m = Moved::new(kind, &url, "sweep", &[&snares]);
+        let (mut o, mut holder, mut sweeper) = (m.outside(), m.outside(), m.harness());
+        for id in 1..=5 {
+            exec(&mut *o, kind, &format!("INSERT INTO snares(id, title) VALUES ({id}, 's{id}')"));
+        }
+        let first = server::pass(&mut *sweeper, &server::copied(&data).unwrap(), &defs).unwrap();
+        assert_eq!(first.len(), 5, "{kind:?}");
+        server::note_copied(&data, &first).unwrap();
+        exec(&mut *o, kind, "UPDATE snares SET size = 9 WHERE id = 4");
+        holder.batch("START TRANSACTION").unwrap();
+        exec(&mut *holder, kind, "UPDATE snares SET size = 8 WHERE id = 5");
+        let went = server::sweep(&mut *sweeper, kind, &data).unwrap_or_else(|e| panic!("{kind:?}: {}", e.said));
+        assert_eq!(went, 3, "{kind:?}");
+        assert_eq!(m.lines().iter().map(|l| l.1).collect::<Vec<_>>(), [4, 5], "{kind:?}");
+        let mut noted: Vec<i64> = server::copied(&data).unwrap().into_keys().map(|(_, id)| id).collect();
+        noted.sort_unstable();
+        assert_eq!(noted, [4, 5], "{kind:?}");
+        holder.batch("COMMIT").unwrap();
+        let second = server::pass(&mut *sweeper, &server::copied(&data).unwrap(), &defs).unwrap();
+        let sizes: Vec<(i64, f64)> = second.iter().map(|l| (l.id, l.row.as_ref().unwrap()["size"].as_f64().unwrap())).collect();
+        assert_eq!(sizes, [(4, 9.0), (5, 8.0)], "{kind:?}");
+        server::note_copied(&data, &second).unwrap();
+        assert_eq!(server::sweep(&mut *sweeper, kind, &data).unwrap(), 2, "{kind:?}");
+        assert!(m.lines().is_empty() && server::copied(&data).unwrap().is_empty(), "{kind:?}");
+        if kind == Kind::Mysql {
+            for t in ["_hc_n", "_hc_ids"] {
+                assert_eq!(int(&rows(&mut *m.h, &format!("SELECT count(*) AS n FROM {t}"))[0]["n"]), 1, "{kind:?}: {t} keeps its top row");
+            }
+        }
+        drop((o, holder, sweeper));
+        m.gone();
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
