@@ -311,6 +311,11 @@ async fn an_end_moves_into_a_system_whose_content_is_in_its_own_database_made(ma
     assert_eq!(count(&t, "SELECT count(*) FROM _collections WHERE name = 'tasks'"), 1);
     assert!(count(&t, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'tasks' AND name LIKE '\\_hc\\_%' ESCAPE '\\'") >= 4);
     assert_eq!(objects(&t, "docs"), staying, "the collection that was there is not made again");
+    // The new table's next number is past those set aside too: another program's next row there takes none that
+    // data.db gives without asking there.
+    let reserved = staff.read().query_row("SELECT value FROM site_settings WHERE key = 'own_reserved'", [], |r| r.get::<_, String>(0)).ok().and_then(|v| v.parse::<i64>().ok());
+    let seq = count(&t, "SELECT seq FROM sqlite_sequence WHERE name = 'tasks'");
+    assert!(reserved.is_some_and(|r| seq >= r), "tasks' next number there {seq}, set aside up to {reserved:?}");
     drop(t);
     assert_eq!(outbox(&app, "staff"), 0);
     assert!(get_text(&app, "/b/").await.contains("乙的任务"));

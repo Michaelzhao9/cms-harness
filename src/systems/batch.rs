@@ -37,6 +37,9 @@ pub enum End {
     Kept,
     /// Its commit failed: nothing of it is kept.
     Lost(String),
+    /// Kept in the system's own database, or perhaps, and not here (`owncoll::moved::Unkept::Unknown`): what of it
+    /// is there comes here with the next catch-up.
+    Unknown(String),
     /// A statement of a run after this one ended the whole transaction: nothing of it is kept, and this run is to
     /// be run again, alone.
     Undone,
@@ -62,6 +65,8 @@ pub(super) struct Batches {
     foreign: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Its thread that writes a batch's quick passes there, kept between batches (`owncoll::moved::Threads`).
     away: std::sync::Arc<crate::owncoll::moved::Threads>,
+    /// How long its batches take runs, in ms, when a test set it (`System::batch_budget_for_test`); 0: `BUDGET`.
+    budget_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -81,6 +86,14 @@ struct State {
 impl Batches {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How long a batch takes runs: `BUDGET`, or what a test set.
+    fn budget(&self) -> Duration {
+        match self.budget_ms.load(Ordering::Relaxed) {
+            0 => BUDGET,
+            ms => Duration::from_millis(ms),
+        }
     }
 }
 
@@ -104,7 +117,9 @@ impl std::ops::Deref for Joined<'_> {
 impl Joined<'_> {
     /// What the run is told of its batch (`func::Call::batch`).
     pub fn batch(&self) -> Option<crate::func::Batch> {
-        self.batch.map(|(_, began, joined)| crate::func::Batch { began, joined })
+        // The run is cut `BUDGET` after `began` (`func::Clock`): with a budget a test set, as long after its beginning.
+        let later = self.sys.batches.budget().saturating_sub(BUDGET);
+        self.batch.map(|(_, began, joined)| crate::func::Batch { began: began + later, joined })
     }
 
     /// The run has ended, with what it signalled (`func::Outcome::signals`): its batch is committed, or with
@@ -121,7 +136,8 @@ impl Joined<'_> {
         }
         // Still holding the writer: after what the runs before it signalled, before what the ones after it will.
         state.signals.extend(signals);
-        if !(may_wait && batches.waiting.load(Ordering::SeqCst) > 0 && began.elapsed() < BUDGET) {
+        let budget = batches.budget();
+        if !(may_wait && batches.waiting.load(Ordering::SeqCst) > 0 && began.elapsed() < budget) {
             return self.sys.settle(&writer, &mut state);
         }
         state.waits.entry(number).or_default().0 += 1;
@@ -138,9 +154,9 @@ impl Joined<'_> {
             }
             // Woken when it ends; or, if nobody has ended it by the time it was to, it ends it itself: one waiting
             // to join may have given up on the writer.
-            let left = (began + BUDGET).saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            let left = (began + budget).saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
             state = batches.ended.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
-            if state.waits.get(&number).is_some_and(|w| w.1.is_none()) && began.elapsed() >= BUDGET {
+            if state.waits.get(&number).is_some_and(|w| w.1.is_none()) && began.elapsed() >= budget {
                 // Never waiting for the writer while holding the batches: whoever holds it may be about to end it.
                 drop(state);
                 let held = match self.sys.conn.try_lock() {
@@ -184,7 +200,7 @@ impl System {
         }
         let mut state = self.batches.state();
         if let Some((number, began)) = state.open {
-            if may_join && began.elapsed() < BUDGET && writer.in_transaction() {
+            if may_join && began.elapsed() < self.batches.budget() && writer.in_transaction() {
                 state.runs += 1;
                 drop(state);
                 return Joined { writer: Some(writer), sys: self, batch: Some((number, began, true)) };
@@ -211,6 +227,14 @@ impl System {
         (state.open, state.runs) = (Some((number, began)), 1);
         drop(state);
         Joined { writer: Some(writer), sys: self, batch: Some((number, began, false)) }
+    }
+
+    /// For a test, in a debug build only (nothing in a release): this system's batches take runs for `budget` from
+    /// their beginning in place of `BUDGET`, so that runs a test asks one after another fall into one batch.
+    pub fn batch_budget_for_test(&self, budget: Duration) {
+        if cfg!(debug_assertions) {
+            self.batches.budget_ms.store(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1), Ordering::Relaxed);
+        }
     }
 
     /// The open batch's transaction in the system's own database, for the run that holds the writer.
@@ -291,6 +315,10 @@ impl System {
                     Err(crate::owncoll::moved::Unkept::Lost(e)) => {
                         self.catch_up_soon();
                         End::Lost(e)
+                    }
+                    Err(crate::owncoll::moved::Unkept::Unknown(e)) => {
+                        self.catch_up_soon();
+                        End::Unknown(e)
                     }
                     // Undone on both sides, its runs each run again alone, with a look there of their own.
                     Err(crate::owncoll::moved::Unkept::Again(why)) => {

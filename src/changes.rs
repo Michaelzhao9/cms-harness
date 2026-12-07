@@ -1645,7 +1645,10 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
                 if e.settle {
                     crate::owncoll::moved::settle(conn);
                 }
-                return Err(format!("发布被拦下，什么都没有上线：{}", e.said));
+                return Err(match e.unknown {
+                    true => format!("发布不知道成没成：{}", e.said),
+                    false => format!("发布被拦下，什么都没有上线：{}", e.said),
+                });
             }
         };
         if let Some(own) = own {

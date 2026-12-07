@@ -292,6 +292,10 @@ pub struct Line {
 /// Most lines or rows one statement reads (`Driver::run` hands back at most `appdata::MAX_ROWS`).
 const PAGE: usize = 500;
 
+/// The most placeholders one statement there takes: 16 bits, on Postgres (the protocol's count) and MySQL (a
+/// prepared statement's).
+const PLACEHOLDERS: usize = u16::MAX as usize;
+
 fn int(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
@@ -565,16 +569,41 @@ pub(super) fn defs_there(db: &mut dyn Driver) -> Result<BTreeMap<String, Collect
     }
 }
 
-/// The command's own limits there: no time limit on a statement (a big collection takes what it takes), and the
-/// move's (`long`) on a wait for another's lock.
-fn limits(db: &mut dyn Driver, kind: Kind) -> Result<(), String> {
+/// No time limit on a statement there (a big collection, a big release, takes what it takes), and `wait` on each
+/// wait for another's lock (the server's own lock timeout: whole seconds on MySQL, one at least). The settings stay
+/// with the session: a connection kept for the next look has its wait set again at each, before its first answer.
+fn limits(db: &mut dyn Driver, kind: Kind, wait: std::time::Duration) -> Result<(), String> {
     db.stop_at(None);
-    let long = super::long();
+    lock_wait(db, kind, wait)
+}
+
+/// `wait` on each wait there for another's lock, the statement's own time left as it is.
+pub(super) fn lock_wait(db: &mut dyn Driver, kind: Kind, wait: std::time::Duration) -> Result<(), String> {
     db.batch(&match kind {
-        Kind::Postgres => format!("SET lock_timeout = '{}ms'", long.as_millis().max(1)),
-        _ => format!("SET SESSION lock_wait_timeout = {0}; SET SESSION innodb_lock_wait_timeout = {0}", long.as_secs().max(1)),
+        Kind::Postgres => format!("SET lock_timeout = '{}ms'", wait.as_millis().max(1)),
+        _ => format!("SET SESSION lock_wait_timeout = {0}; SET SESSION innodb_lock_wait_timeout = {0}", wait.as_secs().max(1)),
     })
     .map_err(super::said)
+}
+
+/// A batch's wait for another's lock there (`push_run`), in its transaction just begun: on Postgres for that
+/// transaction alone; on MySQL for the connection, which the pool lends to runs too: set back to the server's own by
+/// `lock_wait_out` before it goes back.
+pub(super) fn lock_wait_in(db: &mut dyn Driver, kind: Kind, wait: std::time::Duration) -> Result<(), String> {
+    match kind {
+        Kind::Sqlite => Ok(()),
+        Kind::Postgres => db.batch(&format!("SET LOCAL lock_timeout = '{}ms'", wait.as_millis().max(1))).map_err(super::said),
+        Kind::Mysql => lock_wait(db, kind, wait),
+    }
+}
+
+/// MySQL's waits for another's lock set back to the server's own (`lock_wait_in`); the answer waited for `WAIT` at
+/// most. Nothing elsewhere.
+pub(super) fn lock_wait_out(db: &mut dyn Driver) {
+    if db.kind() == "MySQL" {
+        db.stop_at(Some(std::time::Instant::now() + super::WAIT));
+        let _ = db.batch("SET SESSION lock_wait_timeout = DEFAULT; SET SESSION innodb_lock_wait_timeout = DEFAULT");
+    }
 }
 
 /// Every writer of `tables` held off until the end, readers not: Postgres, in the transaction open, before its first
@@ -678,7 +707,7 @@ fn leftovers(data: &Connection, db: &mut dyn Driver, kind: Kind) -> Result<(), S
 pub fn move_in(data: &Connection, db: &mut dyn Driver, name: &str) -> Result<(usize, usize), String> {
     let kind = kind_of(db)?;
     triggers_allowed(db)?;
-    limits(db, kind)?;
+    limits(db, kind, super::long())?;
     let already = || format!("系统“{name}”的内容已经在它自己的数据库里了。");
     let place = {
         let tx = data.savepoint("hc_own_place").map_err(super::db)?;
@@ -759,13 +788,40 @@ fn fill(data: &Connection, db: &mut dyn Driver, kind: Kind, defs: &[(String, Col
     if kind == Kind::Mysql {
         db.begin(Begin::Write).map_err(said)?;
     }
+    // Many rows a statement, within the server's limits: the placeholders, and on MySQL half its packet. 8 MB a
+    // statement at most, whatever the packet: what the move holds in memory stays small (64 MB on MySQL 8.4).
+    let most = match kind {
+        Kind::Mysql => super::few(db, "SELECT @@max_allowed_packet AS n", &[])?.first().and_then(|r| int(&r["n"])).and_then(|n| usize::try_from(n).ok()).unwrap_or(1 << 22) / 2,
+        _ => usize::MAX,
+    }
+    .min(8 << 20);
     let mut moved = 0;
     for (cname, def) in defs {
         let cols = columns(def);
-        let insert = format!("INSERT INTO {}({}) VALUES ({})", kind.quote(cname), cols.iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", "), vec!["?"; cols.len()].join(", "));
+        let head = format!("INSERT INTO {}({}) VALUES ", kind.quote(cname), cols.iter().map(|c| kind.quote(c)).collect::<Vec<_>>().join(", "));
+        let one = format!("({})", vec!["?"; cols.len()].join(", "));
+        let rows_most = (PLACEHOLDERS / cols.len()).max(1);
+        let mut put = |batch: &[Value], first: &Value, last: &Value| {
+            let n = batch.len() / cols.len();
+            db.run(&format!("{head}{}", vec![one.as_str(); n].join(", ")), batch, Want::Run).map(drop).map_err(|e| format!("集合 {cname} 的记录 {first} 到 {last} 搬不进去：{}", e.said))
+        };
         super::live_pieces(data, cname, &mut |piece| {
-            for (_, rec) in &piece {
-                db.run(&insert, &cells(def, rec), Want::Run).map_err(|e| format!("集合 {cname} 的记录 {} 搬不进去：{}", rec["id"], e.said))?;
+            let (mut batch, mut bytes, mut first) = (Vec::new(), 0, None);
+            for (i, (_, rec)) in piece.iter().enumerate() {
+                let row = cells(def, rec);
+                let size: usize = row.iter().map(|c| 16 + c.as_str().map_or_else(|| c.to_string().len(), str::len)).sum();
+                if !batch.is_empty() && (batch.len() / cols.len() == rows_most || bytes + size > most) {
+                    put(&batch, first.unwrap_or(&Value::Null), &piece[i - 1].1["id"])?;
+                    (batch, bytes) = (Vec::new(), 0);
+                }
+                if batch.is_empty() {
+                    first = Some(&rec["id"]);
+                }
+                batch.extend(row);
+                bytes += size;
+            }
+            if let Some((_, last)) = piece.last().filter(|_| !batch.is_empty()) {
+                put(&batch, first.unwrap_or(&Value::Null), &last["id"])?;
             }
             moved += piece.len();
             Ok(())
@@ -886,7 +942,7 @@ fn page(db: &mut dyn Driver, kind: Kind, def: &CollectionDef, after: Option<i64>
 /// move, which takes them away while the log is as it was (`own_left`).
 pub fn move_back(data: &Connection, db: &mut dyn Driver) -> Result<i64, String> {
     let kind = kind_of(db)?;
-    limits(db, kind)?;
+    limits(db, kind, super::long())?;
     let tx = data.savepoint("hc_own_back").map_err(super::db)?;
     if !super::is_moved(data)? {
         return Err("系统的内容本来就在 harness 这里。".into());
@@ -1526,13 +1582,15 @@ pub(super) fn release_line(kind: Kind) -> &'static str {
 /// data.db's write lock; with nothing to copy, nothing to write and nothing held back, nothing more. Else data.db's
 /// write lock, then a transaction there (`exchange`, the system's version kept in a conflict), committed there and
 /// then in data.db. Then the lines copied are swept away there, a failure of that said in the log only.
-pub(super) fn caught_up(data: &Connection, db: &mut dyn Driver) -> Result<(), String> {
+pub(super) fn caught_up(data: &Connection, db: &mut dyn Driver, wait: std::time::Duration) -> Result<(), String> {
     let kind = kind_of(db)?;
     // Its first answer within the caller's wait (`caught_up_there`: the background look's `WAIT`): a server that does
-    // not answer, or a log another program holds, holds the system's writer that long at most. Once it answers, a
-    // move's wait: a long log is read whole.
+    // not answer, or a log another program holds, holds the system's writer that long at most. Once it answers, no
+    // limit: a long log is read whole, and copied whole; each wait for a row's lock there has `wait`.
+    // The lock wait first: a connection kept from the last look has that look's.
+    lock_wait(db, kind, wait)?;
     super::few(db, "SELECT 1 AS one FROM _hc_changes LIMIT 1", &[])?;
-    db.stop_at(Some(std::time::Instant::now() + super::LONG));
+    db.stop_at(None);
     let copied = copied(data)?;
     let due = due_lines(db, &copied).map_err(super::said)?;
     if !due.is_empty() || super::outbox(data)? || super::holds(data)? {

@@ -362,8 +362,11 @@ fn broken(e: String) -> Refused {
 
 /// The write's transaction `whole` committed, after its records went to the system's own database, when its
 /// content lives there (`owncoll::moved::push`). Refused for a conflict, it is undone and what the system's
-/// database changed is copied in (`settle`), so that a try again is not refused for the same change.
+/// database changed is copied in (`settle`), so that a try again is not refused for the same change. Kept there and
+/// not here, it is copied in from there the same way, and the visitor is not told to do it again.
 fn pushed(conn: &Connection, whole: crate::db::Savepoint<'_>) -> Result<(), crate::owncoll::moved::NotPushed> {
+    // Whether the push commits there: it has records to write.
+    let sends = crate::owncoll::moved::is_moved(conn).unwrap_or(false) && crate::owncoll::moved::outbox(conn).unwrap_or(true);
     if let Err(e) = crate::owncoll::moved::push(conn, None, None) {
         whole.rollback();
         if e.settle {
@@ -371,7 +374,16 @@ fn pushed(conn: &Connection, whole: crate::db::Savepoint<'_>) -> Result<(), crat
         }
         return Err(e);
     }
-    whole.release().map_err(|e| crate::owncoll::moved::NotPushed { changed: false, settle: false, said: db(e) })
+    whole.release().map_err(|e| {
+        if sends {
+            crate::owncoll::moved::settle(conn);
+        }
+        let said = match sends {
+            true => format!("这次的改动存进了系统自己的数据库，这里没能存下（{}）：harness 跟上那边以后这里就有，不用再做一次。", db(e)),
+            false => db(e),
+        };
+        crate::owncoll::moved::NotPushed { changed: false, settle: false, unknown: sends, said }
+    })
 }
 
 /// A write the system's own database did not take (`owncoll::moved::push`): a conflict when it changed the same

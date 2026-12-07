@@ -121,3 +121,35 @@ fn a_revoked_keys_schedules_do_not_wait_for_a_key_of_the_same_name() {
     create_key(&app.ledger().conn(), "bot", &role_scopes("builder")).unwrap();
     assert_eq!(status(&app, waiting).0, "cancelled", "what the old key left waiting is not the new key's to run");
 }
+
+/// A system whose chores do not end (its writer held, as by its own database on a server that does not answer) holds
+/// up no other system's: a schedule due in `b` is published in the same tick, and the tick does not wait for `site`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_system_whose_chores_do_not_end_does_not_hold_up_the_others() {
+    let app = app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "b", "title": "乙", "note": "x" }));
+    ok(&app, &builder(), "create_collection", json!({ "system": "b", "name": "news", "title": "新闻", "read": "public", "note": "x",
+        "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+    ok(&app, &builder(), "publish", json!({ "system": "b", "note": "x" }));
+    let id = ok(&app, &builder(), "create_record", json!({ "system": "b", "collection": "news", "note": "x", "data": { "title": "到点上线" } }))["id"].as_i64().unwrap();
+    let b = app.system("b").unwrap();
+    let later = schedule::create(&b.conn(), &builder(), "2000-01-01 00:00:00", Some(vec![format!("record:{id}")]), "定时").unwrap();
+    // `site`'s writer held for 3 s from now.
+    let (held, a) = (std::sync::Arc::new(std::sync::Barrier::new(2)), app.clone());
+    let holder = {
+        let held = held.clone();
+        std::thread::spawn(move || {
+            let _writer = a.conn();
+            held.wait();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        })
+    };
+    held.wait();
+    let (ticking, started) = (std::sync::Arc::default(), std::time::Instant::now());
+    schedule::tick(&app, &ticking, std::time::Duration::from_millis(300)).await;
+    let took = started.elapsed();
+    let done: String = b.conn().query_row("SELECT status FROM schedules WHERE id = ?1", [later], |r| r.get(0)).unwrap();
+    assert!(took < std::time::Duration::from_secs(2) && done == "done", "took {took:?}, b's schedule {done}");
+    holder.join().unwrap();
+}

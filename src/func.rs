@@ -673,6 +673,9 @@ pub struct Outcome {
     /// Its own database got the commit and did not say whether it kept it: the visitor is told so (`UNSURE`), and
     /// `record` notes it for `appdata::settle` to find out. The commit's id, and its ticket (`Driver::ticket`).
     pub unsure: Option<(String, Option<String>)>,
+    /// What it wrote went to its own database and whether that kept it could not be found out
+    /// (`owncoll::moved::NotPushed`): the visitor is told so (`UNSURE`); the catch-up brings in what was kept.
+    pub unknown: bool,
     /// Its line in the function log is written already, in the run's own commit (`record` writes no other).
     pub logged: bool,
     /// What it kept in its own database is committed: its batch is committed at once, after it (`Joined::finish`).
@@ -2351,6 +2354,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                     true => format!("{}。{OWN_KEPT}", e.said),
                     false => e.said.clone(),
                 });
+                out.unknown = e.unknown;
                 // In a batch the writer's transaction is still open: then it is settled in the background, once the
                 // batch has let the writer go (`System::catch_up_soon`).
                 if e.settle {

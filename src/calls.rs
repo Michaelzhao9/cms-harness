@@ -65,7 +65,7 @@ pub(crate) fn respond_as(sys: &System, conn: &Connection, mode: Mode, call: Call
     }
     let resp = match (&out.error, mode) {
         // The script's own words go to the log (and to the builder in preview), never to a visitor.
-        (Some(_), Mode::Live) => said(500, if out.unsure.is_some() { func::UNSURE } else { func::FAILED }),
+        (Some(_), Mode::Live) => said(500, if out.unsure.is_some() || out.unknown { func::UNSURE } else { func::FAILED }),
         (Some(e), Mode::Preview) => (500, json!({ "error": e, "logs": out.logs })),
         (None, _) => (out.status, out.body.clone()),
     };
@@ -227,7 +227,7 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             // its batch: when that was not kept, it is written again (one whose own statement undid its batch
             // wrote it alone, after). What it counted of wrong passwords went with the batch.
             (Ran::Answered(resp, run), end) if resp.0 >= 400 => {
-                if let (Some(run), End::Lost(_) | End::Undone) = (run, &end) {
+                if let (Some(run), End::Lost(_) | End::Unknown(_) | End::Undone) = (run, &end) {
                     let (call, out) = *run;
                     func::record(&app.conn(), &call, &out);
                 }
@@ -238,18 +238,23 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             // A run that kept something in its own database committed its batch itself, after that: what it kept
             // there stays, and the log says so; the visitor is told it failed, as before batches.
             (Ran::Answered(_, run), end) => {
-                let cause = match &end {
-                    End::Lost(e) => format!("（{e}）"),
-                    _ => String::new(),
+                let (cause, unknown) = match &end {
+                    End::Lost(e) => (format!("（{e}）"), false),
+                    End::Unknown(e) => (format!("（{e}）"), true),
+                    _ => (String::new(), false),
                 };
                 let kept_own = run.as_ref().is_some_and(|r| r.1.kept_own);
                 if let Some(run) = run {
                     let (call, out) = *run;
-                    let why = if kept_own { format!("{}{cause}", func::OWN_KEPT) } else { format!("{NOT_KEPT}{cause}") };
+                    let why = match (unknown, kept_own) {
+                        (true, _) => format!("{UNKNOWN}{cause}"),
+                        (false, true) => format!("{}{cause}", func::OWN_KEPT),
+                        (false, false) => format!("{NOT_KEPT}{cause}"),
+                    };
                     let lost = func::Outcome { status: 500, error: Some(why), logs: out.logs, ms: out.ms, ..Default::default() };
                     func::record(&app.conn(), &call, &lost);
                 }
-                said(500, if kept_own { func::FAILED } else { NOT_KEPT })
+                said(500, if unknown { func::UNSURE } else if kept_own { func::FAILED } else { NOT_KEPT })
             }
             // A run that calls a service (Outside services) stays on a reader while it waits, and moves to the
             // writer only when it starts to write: it is known to call a service first and write after.
@@ -311,6 +316,10 @@ const QUICK: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// What a run in a batch whose commit failed is told (the error itself goes to the function log).
 pub const NOT_KEPT: &str = "这次的改动没有存下：和它一起提交的一批没能写进数据库。请再试一次。";
+
+/// What the function log says of a run whose batch went to the system's own database and was perhaps kept there, not
+/// here (`End::Unknown`).
+const UNKNOWN: &str = "这一批运行交给了系统自己的数据库，那边可能已经存下，这里没有存下：harness 跟上那边以后这里就有，不要再做一次。";
 
 /// What a run whose batch a later run's statement undid, or whose batch's writes to the system's own database did not
 /// all go in (`owncoll::moved::Unkept::Again`), says before it is run again alone.

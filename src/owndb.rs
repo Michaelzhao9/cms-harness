@@ -77,6 +77,27 @@ pub fn threads(name: &str) -> usize {
 /// then, and the writer of the harness's database may be held meanwhile.
 pub const SETTLE: Duration = Duration::from_secs(5);
 
+/// How long one statement or commit on a server may go without an answer where its caller set no deadline: past
+/// it the server, though still connected, is taken as gone, the statement is stopped there and the connection given
+/// up (`call` in each driver). Work that keeps answering has no limit; one that answers nothing would hold its caller,
+/// the writer of a system's database among them, for ever. Five minutes; a test may set it.
+static SILENT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5 * 60 * 1000);
+
+pub(crate) fn silent() -> Duration {
+    Duration::from_millis(SILENT_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What a statement that went unanswered that long is told as.
+pub(crate) const SILENT_SAID: &str = "服务器连着，但 5 分钟没有回答这条 sql：当它断了，连接放弃了，这次运行的改动全部撤回了。";
+
+/// For a test: `silent`'s five minutes as `after`. Debug builds only.
+#[doc(hidden)]
+pub fn silent_for_test(after: Duration) {
+    if cfg!(debug_assertions) {
+        SILENT_MS.store(u64::try_from(after.as_millis()).unwrap_or(u64::MAX).max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// What a statement's failure means for the run it is part of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ends {
@@ -188,6 +209,12 @@ pub trait Driver: Send {
     /// a read may write (`SELECT place_order(?)`). `None` when it cannot say for certain. A transaction is given
     /// back unkept only when this says it wrote nothing (`appdata::Own::pause`).
     fn written(&mut self) -> Option<bool>;
+    /// Another connection of this process to the same database holds its turn to write (SQLite's one write lock a
+    /// file, taken in turns here): a batch's transaction there, a run's own. False where the database has no such
+    /// turn (a server's writers take row locks).
+    fn held_here(&self) -> bool {
+        false
+    }
     /// Just before the commit of a transaction that wrote: what names it to another connection (`committed`), when
     /// the database can say afterwards whether it was kept; `None` when it cannot. `id`: the commit's own, new each
     /// time; `run`: which run, when it has the harness's data to keep too, for `appdata::settle` to find it by. One

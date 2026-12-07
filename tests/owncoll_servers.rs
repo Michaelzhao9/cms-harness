@@ -1386,7 +1386,7 @@ fn a_catch_up_that_must_happen_waits_for_a_log_held_a_few_seconds() {
 }
 
 /// 5c: `move-content` to a server and back runs on a connection of its own: the system's pooled connections have
-/// none of its limits on them afterwards.
+/// none of its limits on them afterwards; nor after a publish and a look, which set theirs on their own.
 #[test]
 fn the_move_to_a_server_and_back_leaves_no_limit_on_the_systems_pooled_connections() {
     use cms_harness::owncoll::moved;
@@ -1412,8 +1412,13 @@ fn the_move_to_a_server_and_back_leaves_no_limit_on_the_systems_pooled_connectio
         assert_eq!(limits(), before, "{kind:?}: after the move back");
         moved::move_in(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
         assert_eq!(limits(), before, "{kind:?}: after the move");
+        // A write's push and a look set their own limits there, on connections of their own.
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "三", "stars": 3}, "note": "x"}));
+        publish_all(&app);
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(limits(), before, "{kind:?}: after a publish and a look");
         let (here, there) = alike(&app, &mut m);
-        assert_eq!((here.len(), &here), (2, &there), "{kind:?}");
+        assert_eq!((here.len(), &here), (3, &there), "{kind:?}");
         drop((sys, app, on));
         m.gone();
         let _ = std::fs::remove_dir_all(dir);
@@ -1823,4 +1828,431 @@ fn child_moves_content() {
     }
     .unwrap();
     println!("took {:.2} s", started.elapsed().as_secs_f64());
+}
+
+/// A release of many records whose writes there take longer than the wait for a lock there (2 s): the statements
+/// there have no limit, and the release is kept, alike on both sides. Another program's trigger there makes each
+/// new row slow.
+#[test]
+fn a_release_of_many_records_whose_writes_there_take_longer_than_the_wait_is_kept() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "slow");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let slow: &[&str] = match kind {
+            Kind::Postgres => &[
+                "CREATE FUNCTION slow_notes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.004); RETURN NULL; END $$",
+                "CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW EXECUTE PROCEDURE slow_notes()",
+            ],
+            _ => &["CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW SET @slow = SLEEP(0.004)"],
+        };
+        for sql in slow {
+            m.h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        for i in 0..1000 {
+            ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": format!("多{i}"), "stars": 1}, "note": "x"}));
+        }
+        let began = std::time::Instant::now();
+        let out = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "多"}));
+        let took = began.elapsed();
+        assert!(out.is_ok(), "{kind:?}: after {took:?}: {out:?}");
+        assert!(took > std::time::Duration::from_secs(2), "{kind:?}: the writes there took {took:?}: not past the wait");
+        // There in pages: a read through the driver gives a run's most rows (1,000) and one.
+        let (here, _) = alike(&app, &mut m);
+        let mut there: Notes = vec![];
+        loop {
+            let last = there.last().map_or(0, |n| n.0);
+            let page = rows(&mut *m.h, &format!("SELECT id, title, stars FROM notes WHERE id > {last} ORDER BY id LIMIT 500"));
+            if page.is_empty() {
+                break;
+            }
+            there.extend(page.iter().map(|r| (int(&r["id"]), r["title"].as_str().unwrap().to_string(), r["stars"].as_f64())));
+        }
+        assert_eq!((here.len(), there.len()), (1002, 1002), "{kind:?}");
+        assert_eq!(here.iter().zip(&there).find(|(a, b)| a != b), None, "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Looks at a server that keep failing (the log renamed there) are said once, in the server's log and in
+/// `own_failed` alike, then at most once a minute (here 300 ms) while they keep failing, and once when one goes
+/// through: never at every look. In a child process, whose log this reads; data.db counts each write of
+/// `own_failed`.
+#[test]
+fn looks_at_a_server_that_keep_failing_are_said_once_then_once_a_minute_then_once_one_goes_through() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let m = Moved::empty(kind, &url, "stuck");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        drop(server_site(&dir));
+        let data_path = dir.join("systems/site/data.db");
+        cms_harness::db::Connection::open(&data_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE said(n INTEGER);
+                 CREATE TRIGGER said_i AFTER INSERT ON site_settings WHEN new.key = 'own_failed' BEGIN INSERT INTO said VALUES (1); END;
+                 CREATE TRIGGER said_u AFTER UPDATE ON site_settings WHEN new.key = 'own_failed' BEGIN INSERT INTO said VALUES (1); END;",
+            )
+            .unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_looks_at_a_server_that_keep_failing", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HC_TEST_STUCK_DIR", &dir)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{kind:?}: {log}");
+        let e = log.lines().find_map(|l| l.strip_prefix("first: ")).unwrap_or_else(|| panic!("{kind:?}: {log}")).to_string();
+        let (looks, ms): (usize, u128) = log
+            .lines()
+            .find_map(|l| {
+                let (n, ms) = l.strip_prefix("looks: ")?.split_once(" in ")?;
+                Some((n.parse().ok()?, ms.trim_end_matches(" ms").parse().ok()?))
+            })
+            .unwrap_or_else(|| panic!("{kind:?}: {log}"));
+        let said = log.lines().filter(|l| !l.starts_with("first: ") && l.contains(e.as_str())).count();
+        let back = log.lines().filter(|l| l.contains("又追上了")).count();
+        assert!(looks >= 50, "{kind:?}: {looks} looks: {log}");
+        assert!((2..=2 + usize::try_from(ms / 300).unwrap()).contains(&said), "{kind:?}: said {said} times in {looks} looks over {ms} ms: {log}");
+        assert_eq!(back, 1, "{kind:?}: {log}");
+        let data = cms_harness::db::Connection::open(&data_path).unwrap();
+        let n = |sql: &str| data.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(usize::try_from(n("SELECT count(*) FROM said")).unwrap(), said, "{kind:?}: {log}");
+        assert_eq!(n("SELECT count(*) FROM site_settings WHERE key = 'own_failed'"), 0, "{kind:?}");
+        eprintln!("{kind:?}: {looks} looks over {ms} ms, said {said} times and once back:\n{}", log.lines().filter(|l| l.contains(e.as_str()) || l.contains("又追上了")).collect::<Vec<_>>().join("\n"));
+        drop((data, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The child of `looks_at_a_server_that_keep_failing_are_said_once_then_once_a_minute_then_once_one_goes_through`:
+/// the log renamed there, looks that fail for a second at least, 50 at least, then the log back and two that go
+/// through.
+#[test]
+#[ignore]
+fn child_looks_at_a_server_that_keep_failing() {
+    use cms_harness::owncoll::moved;
+    use std::time::{Duration, Instant};
+    let Ok(dir) = std::env::var("HC_TEST_STUCK_DIR") else { return };
+    let app = open_site(std::path::Path::new(&dir));
+    let mut h = owndb::connect(&std::env::var("HC_SYSTEM_DB_SITE").unwrap(), "own").unwrap();
+    h.batch("ALTER TABLE _hc_changes RENAME TO _hc_changes_away").unwrap();
+    let sys = app.system("site").unwrap();
+    moved::say_every_for_test(Duration::from_millis(300));
+    let e = moved::catch_up(&sys).unwrap_err();
+    eprintln!("first: {e}");
+    let began = Instant::now();
+    let mut looks = 1;
+    while began.elapsed() < Duration::from_secs(1) || looks < 50 {
+        assert!(!moved::settle_soon(&app.conn()));
+        looks += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let took = began.elapsed();
+    h.batch("ALTER TABLE _hc_changes_away RENAME TO _hc_changes").unwrap();
+    assert!(moved::settle_soon(&app.conn()));
+    assert!(moved::settle_soon(&app.conn()));
+    eprintln!("looks: {looks} in {} ms", took.as_millis());
+}
+
+/// The move to a server writes many rows a statement, within the server's limits: 5,000 small records of 20 fields,
+/// more than one statement's placeholders hold (65,535), and 1,500 of 8 KB each, more than one MySQL packet holds
+/// (4 MB on 5.7); every row there as it was here (the move reads each back), none missing.
+#[test]
+fn a_move_to_a_server_of_more_rows_than_one_statement_holds_keeps_every_row() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "wide");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        {
+            let app = open_site(&dir);
+            let fields: Vec<Value> = std::iter::once(json!({"name": "title", "title": "Title", "type": "text"}))
+                .chain((2..=20).map(|i| json!({"name": format!("f{i}"), "title": format!("F{i}"), "type": "text"})))
+                .collect();
+            ok(&app, &builder(), "create_collection", json!({"name": "items", "title": "Items", "read": "public", "note": "x", "fields": fields}));
+            publish_all(&app);
+            moved::move_out(&app.site()).unwrap();
+            app.site()
+                .conn()
+                .execute_batch(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6500)
+                     INSERT INTO records(collection, published, slug) SELECT 'items', json_object('title', CASE WHEN i <= 5000 THEN 's' || i ELSE printf('%.8000c', 'x') || i END), 'r' || i FROM n;",
+                )
+                .unwrap();
+            moved::move_in(&app.site()).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        }
+        let there = rows(&mut *m.h, "SELECT count(*) AS n FROM items");
+        assert_eq!(int(&there[0]["n"]), 6500, "{kind:?}");
+        drop(on);
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A write whose record's row another program holds there (a change not committed yet) waits for it 2 s, the server's
+/// own lock timeout, and is refused in words that say it waited for data another holds; once that program ends, the
+/// same write goes through.
+#[test]
+fn a_write_waits_two_seconds_for_a_row_another_program_holds_there_and_says_so() {
+    use std::time::{Duration, Instant};
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "held");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        m.grant("notes");
+        let mut o = m.outside();
+        o.batch(if kind == Kind::Postgres { "BEGIN" } else { "START TRANSACTION" }).unwrap();
+        exec(&mut *o, kind, "UPDATE notes SET stars = 9 WHERE title = '一'");
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            o.batch("ROLLBACK").unwrap();
+            o
+        });
+        let one = note(&app, "一").0;
+        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 7}, "note": "x"}));
+        let began = Instant::now();
+        let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+        let took = began.elapsed();
+        drop(held.join().unwrap());
+        assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(4500), "{kind:?}: {took:?}: {e}");
+        assert!(e.contains("等得太久"), "{kind:?}: {e}");
+        eprintln!("{kind:?}: after {took:?}: {e}");
+        publish_all(&app);
+        assert_eq!(note(&app, "一"), (one, Some(7.0), None), "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// After review: a collection's row a function run changes on a server through a function of the database's own,
+/// called in a statement that reads (`SELECT bump(…)`), is copied in by the run as one it changes by `sql`: data.db
+/// has it once the run is done, before any look there, with no `db` call after it or with one, whose `db.get` reads
+/// the change.
+#[test]
+fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its_db_get_and_copied_in_at_its_commit() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "viafn");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let migration = match kind {
+            Kind::Postgres => "CREATE FUNCTION bump(s integer) RETURNS integer LANGUAGE sql AS $$ UPDATE notes SET stars = s WHERE title = '一' RETURNING 1 $$;",
+            _ => "CREATE FUNCTION bump(s INT) RETURNS INT MODIFIES SQL DATA BEGIN UPDATE notes SET stars = s WHERE title = '一'; RETURN 1; END",
+        };
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-bump.sql", "content": migration, "note": "t"}));
+        let bump = "export default function (req) { sql('SELECT bump(?) AS b', [Number(req.query.s)]); return req.query.id ? db.get('notes', Number(req.query.id)).stars : 'done' }";
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/bump.js", "content": bump, "note": "t"}));
+        publish_all(&app);
+        let one = note(&app, "一").0;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/bump?s=8"));
+        assert_eq!((status.as_u16(), body.clone()), (200, json!("done")), "{kind:?}");
+        assert_eq!(note(&app, "一"), (one, Some(8.0), None), "{kind:?}: with no db call after it");
+        let (status, body) = runtime.block_on(ask(&app, &format!("/_fn/bump?s=9&id={one}")));
+        assert_eq!((status.as_u16(), body.as_f64()), (200, Some(9.0)), "{kind:?}: {body}");
+        assert_eq!(note(&app, "一"), (one, Some(9.0), None), "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// After review: a batched run whose records' writes there take longer than the wait for a lock there (2 s; another
+/// program's trigger there makes each new row slow) is kept, alike on both sides: past the lock, a batch's writes
+/// there have no limit, as a release's. Before, it was stopped at 2 s, and the run again alone too. The connection
+/// the batch had goes back to the pool with the server's own lock waits.
+#[test]
+fn a_publish_whose_commit_there_got_no_answer_is_asked_after_kept_when_kept_and_said_unknown_when_it_cannot_be_found_out() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "lost");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+
+        // Kept there, its answer lost: asked after, found kept, and kept here too.
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "失答", "stars": 4}, "note": "x"}));
+        moved::lose_next_answer_for_test(true);
+        let done = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"}));
+        assert!(done.is_ok(), "{kind:?}: {done:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (3, &there), "{kind:?}");
+
+        // Kept there, and asking after it finds nothing out: said so, and not to be done again; the catch-up then
+        // copies in what it kept, as after a stop between the two commits.
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "问不到", "stars": 5}, "note": "x"}));
+        moved::lose_next_answer_for_test(false);
+        let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+        assert!(e.contains("不知道成没成") && e.contains("不用再做一次") && !e.contains("再试"), "{kind:?}: {e}");
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (4, &there), "{kind:?}");
+        assert_eq!(note(&app, "问不到").1, Some(5.0), "{kind:?}");
+
+        // Each push's ticket there is the environment's, which its look sweeps (`owndb::mine`).
+        if kind == Kind::Mysql {
+            let tickets = rows(&mut *m.h, "SELECT id FROM _hc_commits WHERE run IS NULL");
+            assert!(!tickets.is_empty(), "{kind:?}");
+            let mine = format!("{}.", app.harness_id);
+            assert!(tickets.iter().all(|t| t["id"].as_str().is_some_and(|id| id.starts_with(&mine))), "{kind:?}: {tickets:?} not {mine}");
+        }
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// After review: a function's run whose batch's commit there got no answer that asking after it could find out is
+/// told it is not known whether it was kept, and not to do it again (as a publish is), never to try again; the
+/// catch-up then copies in what it kept there. Before, the visitor was told it was not kept, to try again.
+#[test]
+fn a_run_whose_commit_there_got_no_answer_is_told_it_is_not_known_not_to_try_again() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "runlost");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        with_one(&app);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        moved::lose_next_answer_for_test(false);
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/one?n=lost"));
+        let said = body.to_string();
+        assert!(status == axum::http::StatusCode::INTERNAL_SERVER_ERROR && said.contains("不要马上再提交") && !said.contains("再试"), "{kind:?}: {status} {said}");
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert!(here == there && here.iter().any(|n| n.1 == "lost"), "{kind:?}: {here:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The silence after which a connection is given up, as `after` until dropped.
+struct Silent;
+
+impl Silent {
+    fn after(after: std::time::Duration) -> Silent {
+        cms_harness::owndb::silent_for_test(after);
+        Silent
+    }
+}
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        cms_harness::owndb::silent_for_test(std::time::Duration::from_secs(300));
+    }
+}
+
+#[test]
+fn a_statement_there_that_gets_no_answer_past_the_silence_gives_its_connection_up_and_the_run_is_refused() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "silent");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }).id }", "note": "t"}));
+        publish_all(&app);
+        app.site().fn_writes.lock().unwrap().insert("/_fn/one".to_string());
+        app.site().fn_quick.lock().unwrap().insert("/_fn/one".to_string());
+        let (here_before, _) = alike(&app, &mut m);
+        // Another program's trigger there that holds each row's insert for ten seconds: the server, still
+        // connected, says nothing that long.
+        let slow: &[&str] = match kind {
+            Kind::Postgres => &[
+                "CREATE FUNCTION mute_notes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$",
+                "CREATE TRIGGER mute_notes AFTER INSERT ON notes FOR EACH ROW EXECUTE PROCEDURE mute_notes()",
+            ],
+            _ => &["CREATE TRIGGER mute_notes AFTER INSERT ON notes FOR EACH ROW SET @mute = SLEEP(10)"],
+        };
+        for sql in slow {
+            m.h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        let silent = Silent::after(std::time::Duration::from_millis(1500));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let began = std::time::Instant::now();
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/one?n=没有回答"));
+        let took = began.elapsed();
+        drop(silent);
+        let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 5).unwrap();
+        // The silence, a stop's grace there, and a catch-up's wait behind what the stopped statement held.
+        assert!(took < std::time::Duration::from_secs(8), "{kind:?}: waited {took:?} for a server that said nothing: {status} {body}\n{log}");
+        assert_ne!(status.as_u16(), 200, "{kind:?}: {body}\n{log}");
+        assert!(log.to_string().contains("没有回答"), "{kind:?}: {log}");
+        // Nothing of the run kept, here or there, once the stopped statement there has ended.
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (here_before.len(), &there), "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept_on_a_server() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "slowrun");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        let limits = || {
+            let pool = sys.own_conns().unwrap();
+            let mut c = pool.take(Some(std::time::Instant::now() + std::time::Duration::from_secs(5))).unwrap();
+            let got = rows(&mut *c, match kind {
+                Kind::Postgres => "SELECT current_setting('lock_timeout') AS a, current_setting('statement_timeout') AS b",
+                _ => "SELECT @@SESSION.lock_wait_timeout AS a, @@SESSION.innodb_lock_wait_timeout AS b",
+            });
+            pool.give(c);
+            got
+        };
+        let before = limits();
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/many.js", "content": "export default function (req) { return db.create('notes', Array.from({ length: 100 }, (_, i) => ({ title: req.query.n + i, stars: 1 }))).length }", "note": "t"}));
+        publish_all(&app);
+        app.site().fn_writes.lock().unwrap().insert("/_fn/many".to_string());
+        app.site().fn_quick.lock().unwrap().insert("/_fn/many".to_string());
+        let slow: &[&str] = match kind {
+            Kind::Postgres => &[
+                "CREATE FUNCTION slow_notes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.03); RETURN NULL; END $$",
+                "CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW EXECUTE PROCEDURE slow_notes()",
+            ],
+            _ => &["CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW SET @slow = SLEEP(0.03)"],
+        };
+        for sql in slow {
+            m.h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let began = std::time::Instant::now();
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/many?n=慢"));
+        let took = began.elapsed();
+        assert_eq!((status.as_u16(), body.clone()), (200, json!(100)), "{kind:?}: after {took:?}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/many"), 5).unwrap());
+        assert!(took > std::time::Duration::from_secs(2), "{kind:?}: the writes there took {took:?}: not past the wait");
+        assert_eq!(limits(), before, "{kind:?}: the batch's connection back in the pool");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (102, &there), "{kind:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

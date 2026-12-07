@@ -147,3 +147,61 @@ pub fn run_due(ledger: &Connection, conn: &Connection) -> Result<usize, String> 
     }
     Ok(due.len())
 }
+
+/// The systems whose chores (`tick`) have not ended yet.
+#[derive(Default)]
+pub struct Ticking(std::sync::Mutex<std::collections::HashSet<String>>);
+
+/// A system's place in `Ticking`, given up when its chores end, however they end.
+struct Turn(std::sync::Arc<Ticking>, String);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
+
+/// The harness's chores, every system one after another (every 20 s, `main`): members' files and site files no
+/// longer named, old changes, catching up with the system's own database, scheduled publishes. A system whose chores
+/// have not ended after `wait` (its own database on a server that does not answer, say) is not waited for: the
+/// others go on, and it has no chores again until those end.
+pub async fn tick(app: &crate::Shared, ticking: &std::sync::Arc<Ticking>, wait: std::time::Duration) {
+    for sys in app.systems() {
+        let name = sys.name.clone();
+        if !ticking.0.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone()) {
+            continue;
+        }
+        let (turn, a) = (Turn(ticking.clone(), name.clone()), app.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            chores(&a, &sys);
+        });
+        if let Ok(Err(e)) = tokio::time::timeout(wait, done).await {
+            eprintln!("系统“{name}”的定时任务出错：{e}");
+        }
+    }
+}
+
+fn chores(app: &crate::App, sys: &crate::systems::System) {
+    // Members' files no live record has held for a day go too.
+    if let Err(e) = crate::media::sweep(sys) {
+        eprintln!("系统“{}”清理会员文件出错：{e}", sys.name);
+    }
+    // Site files' bytes no row has named for a month, and uploads left unfinished for a day.
+    if let Err(e) = crate::blobs::sweep(sys) {
+        eprintln!("系统“{}”清理站点文件出错：{e}", sys.name);
+    }
+    // Changes older than a week are forgotten.
+    if let Err(e) = crate::feed::prune(&sys.conn()) {
+        eprintln!("系统“{}”清理变化记录出错：{e}", sys.name);
+    }
+    sys.settle_when_due();
+    // A look whether another program wrote in the system's own database (`System::read`), which has data.db catch
+    // up in the background, for a site no one reads: its writes wait for that.
+    drop(sys.read());
+    // The system's writer first, then the ledger (`App::ledger`).
+    let conn = sys.conn();
+    if let Err(e) = run_due(&app.ledger().read(), &conn) {
+        eprintln!("系统“{}”定时发布出错：{e}", sys.name);
+    }
+}
