@@ -751,10 +751,44 @@ async fn migrations_found_undone_at_first_use_on_mysql_are_kept_as_made() {
         let mut db = owndb::connect(&kind.url, "site").unwrap();
         db.batch("DELETE FROM t WHERE id = 7; DELETE FROM _hc_migrations WHERE name IN ('002-a.sql', '003-b.sql')").unwrap();
         // What a system's first use does (`Systems::own_pool`).
-        let said = cms_harness::appdata::migrate(&app.site().conn(), &mut *owndb::connect(&kind.url, "site").unwrap(), || Ok(())).unwrap_err();
+        let said = cms_harness::appdata::migrate(&app.site().conn(), &app.system("site").unwrap().home, "site", &mut *owndb::connect(&kind.url, "site").unwrap(), || Ok(())).unwrap_err();
         let (recorded, _) = db.run("SELECT name FROM _hc_migrations WHERE name = '002-a.sql'", &[], Want::All).unwrap();
         let (made, _) = db.run("SELECT id FROM t WHERE id = 7", &[], Want::All).unwrap();
         assert!(said.contains("003-b.sql") && said.contains("这之前做成的迁移留着"), "{}: {said}", kind.name);
         assert_eq!((recorded.as_array().map(Vec::len), made.as_array().map(Vec::len)), (Some(1), Some(1)), "{}: 002 kept, as said: {said}", kind.name);
+    }
+}
+
+/// After review: migrations found undone at a system's first use, whose commit there got no answer, are asked after as
+/// a publish's are (`owncoll::moved::commit_asked`): found kept, they are done; not found out, the one who asked is
+/// told it is not known, and the next look finds them kept and does not do them again. Before, such a commit was not
+/// asked after. Postgres only: MySQL keeps each migration as it is made, with no commit of them to lose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrations_found_undone_whose_commit_got_no_answer_are_asked_after() {
+    use cms_harness::owncoll::moved;
+    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-a.sql", "content": "INSERT INTO t VALUES (7)", "note": "a" }));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/003-b.sql", "content": "INSERT INTO t VALUES (8)", "note": "b" }));
+        publish_all(&app);
+        let home = app.system("site").unwrap().home.clone();
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let count = |db: &mut Box<dyn Driver>, sql: &str| db.run(sql, &[], Want::All).unwrap().0.as_array().map_or(0, Vec::len);
+        let migrate = || cms_harness::appdata::migrate(&app.site().conn(), &home, "site", &mut *owndb::connect(&kind.url, "site").unwrap(), || Ok(()));
+
+        // Not found out: said not known, and kept there all the same; the next look does nothing again.
+        db.batch("DELETE FROM t WHERE id = 7; DELETE FROM _hc_migrations WHERE name = '002-a.sql'").unwrap();
+        moved::lose_next_answer_for_test(false);
+        let said = migrate().unwrap_err();
+        assert!(said.contains("问不出") && said.contains("不知道"), "{}: {said}", kind.name);
+        assert_eq!(migrate(), Ok(vec![]), "{}", kind.name);
+        assert_eq!(count(&mut db, "SELECT id FROM t WHERE id = 7"), 1, "{}", kind.name);
+
+        // Found kept: done, as if answered.
+        db.batch("DELETE FROM t WHERE id = 8; DELETE FROM _hc_migrations WHERE name = '003-b.sql'").unwrap();
+        moved::lose_next_answer_for_test(true);
+        assert_eq!(migrate(), Ok(vec!["003-b.sql".to_string()]), "{}", kind.name);
+        assert_eq!(count(&mut db, "SELECT id FROM t WHERE id = 8"), 1, "{}", kind.name);
     }
 }

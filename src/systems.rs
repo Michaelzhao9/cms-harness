@@ -133,7 +133,7 @@ impl System {
             let until = until.min(std::time::Instant::now() + std::time::Duration::from_secs(30));
             let mut app = pool.take(Some(until))?;
             app.stop_at(Some(until));
-            let done = crate::appdata::migrate(conn, &mut *app, || crate::appdata::backup(&self.home, &self.name, crate::owncoll::moved::is_moved(conn)?));
+            let done = crate::appdata::migrate(conn, &self.home, &self.name, &mut *app, || crate::appdata::backup(&self.home, &self.name, crate::owncoll::moved::is_moved(conn)?));
             pool.give(app);
             done?;
             own.checked = Some(writes);

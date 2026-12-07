@@ -1290,8 +1290,9 @@ fn outside_note(app: &dyn Driver) -> String {
 /// Applies, in order, the published migrations `app` has not had yet, all in one transaction: one that fails undoes
 /// them all and says which. `before` runs first, only when there is something to apply (the caller's backup). What
 /// was applied, by name. A publish does this itself (`stage`); this is for the data found behind its files: a
-/// backup put back, a version switched, a system from before migrations were applied at the publish.
-pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
+/// backup put back, a version switched, a system from before migrations were applied at the publish. `home` and
+/// `name`: the system's, where a commit whose answer was lost is asked after (`owncoll::moved::commit_asked`).
+pub fn migrate(conn: &Connection, home: &Path, name: &str, app: &mut dyn Driver, before: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
     let pending = pending(app, migrations(conn, crate::site::Mode::Live)?, true, &mut vec![])?;
     if pending.is_empty() {
         return Ok(vec![]);
@@ -1323,9 +1324,9 @@ pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() ->
     if until.is_some() {
         app.stop_at(Some(std::time::Instant::now() + AROUND));
     }
-    app.commit().map_err(|e| match e.ends {
-        Ends::Unknown => format!("提交迁移时没有等到 {kind} 的回答，表有没有改好现在不知道：先看一下那个数据库里的表。{}", e.said),
-        _ => e.said,
+    crate::owncoll::moved::commit_asked(conn, home, name, app).map_err(|e| match e.unknown {
+        true => format!("提交迁移时没有等到 {kind} 的回答，也问不出那边存没存下，表有没有改好现在不知道：先看一下那个数据库里的表。"),
+        false => e.said,
     })?;
     Ok(done.into_iter().map(|c| c.name).collect())
 }
