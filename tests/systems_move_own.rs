@@ -1397,25 +1397,24 @@ fn inode(dir: &Path, sys: &str) -> u64 {
 /// a system made for it: the source's own database becomes the target's as it is (the same file), and the source
 /// keeps the empty one the target was made with; both take writes after, the harness's and another program's. A
 /// record showing a picture of the source's (its address is written anew) has the rows copied as before.
-/// Sixteen runs of `x/_fn/add` at once while the test holds system `sys`'s writer: they share batches, which set
-/// record numbers aside in its own database (`own_reserved`).
-async fn runs_at_once(app: &Shared, sys: &str, tag: &str) {
+/// Sixteen runs of `x/_fn/add` in system `sys`, one after another (nothing held, nothing timed): each a batch of its
+/// own, which commits there and here at once on record numbers set aside in its own database (`own_reserved`), all
+/// but one that sets them aside first.
+async fn runs_in_batches(app: &Shared, sys: &str, tag: &str) {
     let s = app.system(sys).unwrap();
     s.fn_writes.lock().unwrap().insert("/x/_fn/add".to_string());
     s.fn_quick.lock().unwrap().insert("/x/_fn/add".to_string());
-    let held = s.conn();
-    let tasks: Vec<_> = (0..16).map(|i| {
-        let (app, path) = (app.clone(), format!("/x/_fn/add?t={tag}{i}"));
-        tokio::spawn(async move { get(&app, &path, None).await.0 })
-    }).collect();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    drop(held);
-    for t in tasks {
-        assert_eq!(t.await.unwrap(), 200);
+    let (at_once, in_turn) = s.moved_commits();
+    for i in 0..16 {
+        let (status, _, body) = get(app, &format!("/x/_fn/add?t={tag}{i}"), None).await;
+        assert_eq!(status, 200, "{body}");
     }
+    let (now_at_once, now_in_turn) = s.moved_commits();
+    assert_eq!(now_at_once + now_in_turn, at_once + in_turn + 16, "{sys}");
+    assert!(now_at_once >= at_once + 15, "{sys}: {:?}", s.moved_commits());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_made_for_it() {
     for (made, picture) in [(Made::New, false), (Made::Command, false), (Made::New, true)] {
         let dir = dir();
@@ -1429,11 +1428,11 @@ async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_mad
             ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
         }
         // Function runs in batches first: data.db keeps the numbers they set aside there, and that account goes with
-        // the file.
+        // the file; runs after, in the system it went to, take numbers past it.
         app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
         ok(&app, &builder(), "write_site_file", json!({"system": "shop", "path": "x/_fn/add.js", "content": "export default function (req) { return db.create('items', { title: req.query.t }) }", "note": "x"}));
         ok(&app, &builder(), "publish", json!({"system": "shop", "note": "x"}));
-        runs_at_once(&app, "shop", "前").await;
+        runs_in_batches(&app, "shop", "前").await;
         let reserved = |sys: &str| count(&app.system(sys).unwrap().read(), "SELECT count(*) FROM site_settings WHERE key = 'own_reserved'");
         assert_eq!(reserved("shop"), 1, "{made:?} {picture}");
         let (theirs, file) = (back_end(&dir, "shop"), inode(&dir, "shop"));
@@ -1444,7 +1443,7 @@ async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_mad
         assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"));
         assert!(rows(&dir, "lab", "items").iter().all(|r| !r.contains("~shop")), "{:?}", rows(&dir, "lab", "items"));
         assert!(marks(&app).is_empty());
-        runs_at_once(&app, "lab", "后").await;
+        runs_in_batches(&app, "lab", "后").await;
         both_write(&app, &dir, "lab", "items");
         assert_eq!(rows(&dir, "lab", "items"), live(&app, "lab", "items"), "{made:?} {picture}");
         assert_eq!(titles(&app, "lab", "items").iter().filter(|t| t.starts_with('前') || t.starts_with('后')).count(), 32);

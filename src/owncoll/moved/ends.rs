@@ -27,7 +27,7 @@ pub struct Held {
     pub row: serde_json::Map<String, Value>,
 }
 
-/// The system's own database of data.db `data`, open for writing for the whole of a move (`LONG`). Caught up before
+/// The system's own database of data.db `data`, open for writing for the whole of a move (`writing`). Caught up before
 /// (`catch_up_on`, committed as every write is, the system's database first), so that the move's transaction there
 /// holds the move alone: what it writes in the one that commits last (the source's, `systems::moving`) is only what
 /// a start takes away again. Refused when another program wrote there since. Nothing for a system whose content is
@@ -53,14 +53,17 @@ pub fn opened(data: &Connection) -> Result<Option<Sqlite>, String> {
     }
 }
 
-/// System `name`'s own database (a SQLite file, in data folder `home`), open for writing for the whole of a move
-/// (`LONG`), as a run's connection to it is (`owndb::Sqlite`): the move reads and writes it as a run does, and copies
-/// a back end's tables from it row by row (`Sqlite::conn`).
+/// System `name`'s own database (a SQLite file, in data folder `home`), open for writing for the whole of a move, as
+/// a run's connection to it is (`owndb::Sqlite`): the move reads and writes it as a run does, and copies a back end's
+/// tables from it row by row (`Sqlite::conn`). `LONG` to get its write lock (another program writing there); the
+/// work after has no time limit, as a migration of a SQLite file has none: another program's writes there wait for
+/// it, or end at their own wait.
 pub fn writing(home: &std::path::Path, name: &str) -> Result<Sqlite, String> {
     let Some(file) = crate::appdata::file(home, name) else { return Err(crate::appdata::not_here(name, "它不能跟着搬到别的系统")) };
     let mut app = Sqlite::new(crate::appdata::open_file(&file, name)?);
     app.stop_at(Some(std::time::Instant::now() + LONG));
     app.begin(Begin::Write).map_err(said)?;
+    app.stop_at(None);
     Ok(app)
 }
 
@@ -254,6 +257,8 @@ pub fn settle(data: &Connection, names: &[String]) -> Result<(Vec<String>, Vec<S
     let tx = data.savepoint("hc_end_settle").map_err(db)?;
     let mut app = open(&home, &name, LONG)?;
     app.begin(Begin::Write).map_err(said)?;
+    // No time limit once it has the lock (`writing`): a table taken out of a big database takes what it takes.
+    app.stop_at(None);
     let done = (|| {
         let seen: i64 = setting(data, SEEN)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         let there = moved_defs(&mut *app)?;
