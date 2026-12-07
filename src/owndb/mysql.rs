@@ -34,6 +34,9 @@ pub struct Mysql {
     /// How to reach the server on a connection of its own, and this connection's id there: to stop its statement.
     opts: mysql::Opts,
     id: u32,
+    /// When the server it is on started (`started`): a ticket says it, as a connection's number there is that
+    /// connection's only until the server starts again.
+    since: Option<i64>,
     /// The system's, for counting its threads (`Live`).
     name: String,
     /// In a comment at the head of each statement sent: a statement is stopped only where the server shows it
@@ -51,6 +54,14 @@ pub struct Mysql {
     /// Why the open transaction cannot be kept: the server ended it itself, or the row a commit is asked after by
     /// was not written. Its commit keeps nothing and says so.
     dead: Option<String>,
+}
+
+/// When the server started, in its own clock's seconds (to a second or two: now less its uptime, each a whole
+/// number). `None` where it does not say.
+fn started(c: &mut mysql::Conn) -> Option<i64> {
+    let (_, up) = c.query_first::<(String, String), _>("SHOW GLOBAL STATUS LIKE 'Uptime'").ok()??;
+    let now = c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").ok()??;
+    Some(now - up.parse::<i64>().ok()?)
 }
 
 /// How long a stopped statement is given to say so before its connection is given up.
@@ -110,7 +121,7 @@ impl Mysql {
                 let _ = c.query_drop("SET SESSION session_track_transaction_info = 'STATE'");
                 // The server's own number for it, which one in between may not pass on as it is.
                 let id = c.query_first::<u32, _>("SELECT CONNECTION_ID()").ok().flatten().unwrap_or(c.connection_id());
-                let _ = said.send(Ok(id));
+                let _ = said.send(Ok((id, started(&mut c))));
                 for job in inbox {
                     job(&mut c);
                 }
@@ -118,8 +129,8 @@ impl Mysql {
             .map_err(|e| failed(&e.to_string()))?;
         // One that takes the connection and says nothing is not waited for; the thread left with it ends when the
         // server or the network lets it.
-        let id = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Ok(id)) => id,
+        let (id, since) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Ok(found)) => found,
             Ok(Err(e)) => {
                 eprintln!("system {name}: connecting to its MySQL database: {e}");
                 return Err(failed(match &e {
@@ -132,7 +143,7 @@ impl Mysql {
             }
             Err(_) => return Err(failed("服务器没有回应")),
         };
-        Ok(Mysql { jobs: Some(jobs), opts, id, name: name.to_string(), mark: format!("/* hc {:016x} */ ", rand::random::<u64>()), deadline: None, open: false, state: None, spent: false, ran: None, dead: None })
+        Ok(Mysql { jobs: Some(jobs), opts, id, since, name: name.to_string(), mark: format!("/* hc {:016x} */ ", rand::random::<u64>()), deadline: None, open: false, state: None, spent: false, ran: None, dead: None })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is stopped.
@@ -405,7 +416,11 @@ impl Driver for Mysql {
             c.query_first::<u32, _>("SELECT CONNECTION_ID()")
         });
         match set {
-            Ok(Ok(Some(conn))) => Some(format!("{conn}:{id}")),
+            // With when its server started, where that could be asked: without it nothing is ended (`committed`).
+            Ok(Ok(Some(conn))) => Some(match self.since {
+                Some(since) => format!("{conn}@{since}:{id}"),
+                None => format!("{conn}:{id}"),
+            }),
             // Not written: the transaction may have been ended with it (a deadlock), and nothing could say
             // afterwards whether it was kept. It is not.
             Ok(Err(e)) => {
@@ -421,17 +436,20 @@ impl Driver for Mysql {
     }
 
     fn committed(&mut self, ticket: &str) -> Option<bool> {
-        let (conn, id) = ticket.split_once(':')?;
+        let (who, id) = ticket.split_once(':')?;
+        let (conn, since) = who.split_once('@').map_or((who, None), |(conn, since)| (conn, since.parse::<i64>().ok()));
         let (conn, id) = (conn.parse::<u32>().ok()?, id.to_string());
         let said = self.call(move |c| {
             c.query_drop("SET SESSION innodb_lock_wait_timeout = 1")?;
             let look = |c: &mut mysql::Conn| c.exec_first::<u8, _, _>("SELECT 1 FROM _hc_commits WHERE id = ? LOCK IN SHARE MODE", (id.as_str(),));
             let mut said = look(c);
-            // The row is held: the transaction that wrote it is open on the server still, the commit not reached
-            // (a network that lost what was sent, not the connection). It is held on the connection the ticket
-            // names: the server has not started again since, or nothing would hold it, so that number is not
-            // another's. Ended there, the transaction is kept or undone, and asked after again.
-            if matches!(&said, Err(mysql::Error::MySqlError(e)) if e.code == 1205) {
+            // The row is held: the transaction that wrote it may be open on the server still, the commit not
+            // reached (a network that lost what was sent, not the connection), on the connection the ticket names.
+            // Ended there, the transaction is kept or undone, and asked after again. Only on the server run the
+            // ticket was given in: after a restart nothing of that transaction is open, the row is held by another
+            // (a sweep of old rows, a program of the owner's), and the number is another session's by now.
+            let same = since.zip(started(c)).is_some_and(|(then, now)| (then - now).abs() <= 2);
+            if same && matches!(&said, Err(mysql::Error::MySqlError(e)) if e.code == 1205) {
                 let _ = c.query_drop(format!("KILL {conn}"));
                 said = look(c);
             }

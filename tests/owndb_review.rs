@@ -351,6 +351,35 @@ fn what_cannot_be_read_of_an_address_is_said_without_it() {
     assert!(e.contains("sslrootcert") && !e.contains("zzroot") && !e.contains("nowhere"), "{e}");
 }
 
+/// E14. MySQL: a lost commit asked after with its row held ends the connection its ticket names only on the server
+/// run the ticket was given in. After a restart that number is another session's (and nothing of the transaction
+/// is open): it is left alone, and the answer is "not known" until the row is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asking_after_a_lost_commit_on_mysql_ends_no_session_of_another_server_run() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let mut held = owndb::connect(&kind.url, "site").unwrap();
+        held.begin(Begin::Write).unwrap();
+        held.run("INSERT INTO t VALUES (14)", &[], Want::Run).unwrap();
+        let ticket = held.ticket(&format!("{}.e14", app.harness_id), None).unwrap();
+        let (who, id) = ticket.split_once(':').unwrap();
+        let (conn, since) = who.split_once('@').expect("a ticket says which run of the server gave it");
+        let mut asker = owndb::connect(&kind.url, "site").unwrap();
+        // The ticket as a run of the server an hour older would have given it.
+        let older = format!("{conn}@{}:{id}", since.parse::<i64>().unwrap() - 3600);
+        assert_eq!(asker.committed(&older), None, "held: not known");
+        assert!(held.run("SELECT 1 AS one", &[], Want::One).is_ok(), "the session that has the number now was ended");
+        // As it was given: that session is ended, its transaction with it.
+        let started = Instant::now();
+        while asker.committed(&ticket) != Some(false) {
+            assert!(started.elapsed() < Duration::from_secs(60), "never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(held.commit().is_err());
+    }
+}
+
 /// E17. MySQL names the database user and the harness's host in a refusal for want of rights (`'user'@'host'`),
 /// which goes to the function log: said without them.
 #[test]
