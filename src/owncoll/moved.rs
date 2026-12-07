@@ -585,6 +585,10 @@ pub enum Unkept {
     /// A write there that a quick pass handed on failed, or the log there had a line the batch did not write
     /// (`There::again`): its runs are run again, a run at a time, each with its own look there.
     Again(String),
+    /// Kept there, or perhaps (its commit got no answer that asking after it found out), and not here: its runs are
+    /// told it is not known whether they were kept and not to do them again; what of it is there, the next
+    /// catch-up copies in.
+    Unknown(String),
 }
 
 impl There {
@@ -647,19 +651,22 @@ impl There {
         let done = match together {
             false => {
                 let ticket = ticket(data, &PathBuf::new(), &mut *app);
-                let there = ended(app.commit(), ticket.as_deref(), |t| crate::appdata::asked(&pool, t)).map_err(|e| e.said);
+                let there = ended(app.commit(), ticket.as_deref(), |t| crate::appdata::asked(&pool, t));
                 server::lock_wait_out(&mut *app);
                 pool.give(app);
                 match there {
                     Err(e) => {
                         undo_here(data);
-                        Err(e)
+                        Err(match e.unknown {
+                            true => Unkept::Unknown(e.said),
+                            false => Unkept::Lost(e.said),
+                        })
                     }
                     Ok(()) => {
                         if crash == "between" {
                             std::process::abort();
                         }
-                        here(data).map(|()| Kept::InTurn)
+                        here(data).map(|()| Kept::InTurn).map_err(Unkept::Unknown)
                     }
                 }
             }
@@ -703,7 +710,7 @@ impl There {
                 server::lock_wait_out(&mut *app);
                 pool.give(app);
                 match (there, here) {
-                    (Ok(()), here) => here.map(|()| Kept::AtOnce),
+                    (Ok(()), here) => here.map(|()| Kept::AtOnce).map_err(Unkept::Unknown),
                     // Kept here, not there: written there again now, as a look there would; failing that, by the
                     // next look (the batch's records still listed), which is to come soon.
                     (Err(e), Ok(())) => {
@@ -728,13 +735,13 @@ impl There {
                             }
                         })
                     }
-                    (Err(e), Err(_)) => Err(e),
+                    (Err(e), Err(_)) => Err(Unkept::Lost(e)),
                 }
             }
         };
         timing::spent(timing::COMMIT, committing, Instant::now());
         timing::batch(together);
-        done.map_err(Unkept::Lost)
+        done
     }
 
     /// The batch's records listed here and its token on both sides (`resolve`), in their transactions.

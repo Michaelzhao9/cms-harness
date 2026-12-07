@@ -2119,6 +2119,34 @@ fn a_publish_whose_commit_there_got_no_answer_is_asked_after_kept_when_kept_and_
     }
 }
 
+/// After review: a function's run whose batch's commit there got no answer that asking after it could find out is
+/// told it is not known whether it was kept, and not to do it again (as a publish is), never to try again; the
+/// catch-up then copies in what it kept there. Before, the visitor was told it was not kept, to try again.
+#[test]
+fn a_run_whose_commit_there_got_no_answer_is_told_it_is_not_known_not_to_try_again() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "runlost");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        with_one(&app);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        moved::lose_next_answer_for_test(false);
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/one?n=lost"));
+        let said = body.to_string();
+        assert!(status == axum::http::StatusCode::INTERNAL_SERVER_ERROR && said.contains("不要马上再提交") && !said.contains("再试"), "{kind:?}: {status} {said}");
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert!(here == there && here.iter().any(|n| n.1 == "lost"), "{kind:?}: {here:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The silence after which a connection is given up, as `after` until dropped.
 struct Silent;
 

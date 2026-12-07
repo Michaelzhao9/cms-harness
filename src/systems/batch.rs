@@ -37,6 +37,9 @@ pub enum End {
     Kept,
     /// Its commit failed: nothing of it is kept.
     Lost(String),
+    /// Kept in the system's own database, or perhaps, and not here (`owncoll::moved::Unkept::Unknown`): what of it
+    /// is there comes here with the next catch-up.
+    Unknown(String),
     /// A statement of a run after this one ended the whole transaction: nothing of it is kept, and this run is to
     /// be run again, alone.
     Undone,
@@ -312,6 +315,10 @@ impl System {
                     Err(crate::owncoll::moved::Unkept::Lost(e)) => {
                         self.catch_up_soon();
                         End::Lost(e)
+                    }
+                    Err(crate::owncoll::moved::Unkept::Unknown(e)) => {
+                        self.catch_up_soon();
+                        End::Unknown(e)
                     }
                     // Undone on both sides, its runs each run again alone, with a look there of their own.
                     Err(crate::owncoll::moved::Unkept::Again(why)) => {
