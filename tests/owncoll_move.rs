@@ -676,36 +676,34 @@ async fn a_quick_pass_a_moved_systems_database_refuses_after_its_run_was_kept_ha
     let dir = dir();
     let app = batched_site(&dir);
     app_db(&dir).execute_batch("CREATE TRIGGER no_boom BEFORE INSERT ON notes WHEN new.title LIKE 'boom%' BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;").unwrap();
-    // Runs run again because their batch was undone (`calls::UNDONE`), not because one was cut from a batch too old;
-    // counted in the whole log (`func::log` gives the last 100 lines).
-    let alone = |app: &Shared| count(&app.conn(), "SELECT count(*) FROM fn_log WHERE path = '/_fn/one' AND logs LIKE '%所在的一批整个撤回%'");
-    // The path needs the refused run to join a batch after the batch's first run, within `BUDGET`, with a run waiting
-    // behind it: how runs fall into batches no test can set, so rounds until it was taken, up to 25 (the log keeps
-    // `func::LOG_ROWS`, 500 lines: 25 rounds of 16 and the reruns of one stay under it).
-    let (mut again, mut rounds) = (0, 0);
-    while again == 0 && rounds < 25 {
-        let round = rounds;
-        rounds += 1;
-        let before = alone(&app);
-        let paths = (0..16).map(|i| match i {
-            5 => format!("/_fn/one?n=boom{round}"),
-            _ => format!("/_fn/one?n=b{round}-{i}"),
-        }).collect();
-        for (p, status, body) in at_once(&app, paths).await {
-            let want = if p.contains("boom") { 500 } else { 200 };
-            assert_eq!(status.as_u16(), want, "{p}: {body}");
-        }
-        again += alone(&app) - before;
-    }
-    println!("runs run again alone: {again} in {rounds} rounds");
-    assert!(again >= 1, "in {rounds} rounds no batch was undone by a write there that failed after its run was kept");
-    // Each refused run says why in the function log, once.
-    let refused = count(&app.conn(), "SELECT count(*) FROM fn_log WHERE path = '/_fn/one' AND (coalesce(error, '') || logs) LIKE '%没有收下%'");
-    assert_eq!(refused, rounds, "{}", cms_harness::func::log(&app.conn(), Some("/_fn/one"), 100).unwrap());
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 5000}}"#, "note": "t"}));
+    with_fn(&app, "slow", "export default function (req) { const end = Date.now() + Number(req.query.w); while (Date.now() < end) {} return db.create('notes', { title: req.query.n, stars: 1 }) }");
+    // The path needs the refused run to join a batch after its first run, with a run waiting behind it. The batch
+    // takes runs for 10 s here, not 10 ms (`batch_budget_for_test`), and the runs come in that order: the first is
+    // under way 600 ms, the refused one waits behind it and is under way 2 s, the third comes in the middle of those.
+    app.system("site").unwrap().batch_budget_for_test(std::time::Duration::from_secs(10));
+    let start = |p: &'static str| {
+        let app = app.clone();
+        tokio::spawn(async move { ask(&app, p).await })
+    };
+    let first = start("/_fn/slow?n=first&w=600");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let boom = start("/_fn/slow?n=boom&w=2000");
+    tokio::time::sleep(std::time::Duration::from_millis(1350)).await;
+    let last = start("/_fn/slow?n=last&w=0");
+    let (boom, first, last) = (boom.await.unwrap(), first.await.unwrap(), last.await.unwrap());
+    let log = cms_harness::func::log(&app.conn(), Some("/_fn/slow"), 20).unwrap();
+    assert_eq!(boom.0.as_u16(), 500, "{boom:?}\n{log}");
+    assert_eq!((first.0.as_u16(), last.0.as_u16()), (200, 200), "{first:?} {last:?}\n{log}");
+    // The two kept were run again alone (`calls::UNDONE`), and the refused one says why, once.
+    let alone = count(&app.conn(), "SELECT count(*) FROM fn_log WHERE path = '/_fn/slow' AND logs LIKE '%所在的一批整个撤回%'");
+    assert_eq!(alone, 2, "{log}");
+    let refused = count(&app.conn(), "SELECT count(*) FROM fn_log WHERE path = '/_fn/slow' AND (coalesce(error, '') || logs) LIKE '%没有收下%'");
+    assert_eq!(refused, 1, "{log}");
     let (here, there) = alike_soon(&app, &dir).await;
     assert_eq!(here, there);
     assert_eq!(count(&app.conn(), "SELECT count(*) FROM own_out"), 0);
-    once_both(&app, &dir, &(0..rounds).flat_map(|r| (0..16).filter(|i| *i != 5).map(move |i| format!("b{r}-{i}"))).collect::<Vec<_>>());
+    once_both(&app, &dir, &["first".to_string(), "last".to_string()]);
     assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE 'boom%'"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
