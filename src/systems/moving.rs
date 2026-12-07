@@ -134,7 +134,12 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     for (sys, conn) in [(from, &*s), (target, &*t)] {
         crate::owncoll::moved::catch_up_on(conn).map_err(|e| format!("没有挪：系统“{}”自己数据库里的改动要先抄过来，没有抄成（{e}）。两个系统都和之前一样。", sys.name))?;
     }
-    let plan = plan(from, target, &s, &t, end)?;
+    let mut plan = plan(from, target, &s, &t, end)?;
+    // Everything of the source's own database goes into a system made for it: the two files change places (`swaps`).
+    plan.swapped = made && swaps(from, target, &s, &plan)?;
+    if plan.swapped {
+        plan.fresh = own_settings(&t)?;
+    }
     let token = format!("{:016x}", rand::random::<u64>());
     // Marked first, in the ledger (after the systems' writers, as everywhere): a stop anywhere after this is put
     // right at the next start (`settle_moves`).
@@ -142,13 +147,14 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     // The own data goes as a file, closed on both sides (after the writers, as everywhere), before the rows: back
     // where it was if they do not go. Its log written into it first: one file, moved by one rename.
     let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&target.home, &target.name));
-    let closed = match plan.relocated() {
+    let closed = match plan.relocated() || plan.swapped {
         true => from.close_app().and_then(|f| Ok((f, target.close_app()?))).map(Some),
         false => Ok(None),
     };
-    let placed = closed.and_then(|c| match c.is_some() {
-        true => flushed(&own).and_then(|()| crate::appdata::relocate(&own, &theirs)).map(|()| c),
-        false => Ok(c),
+    let placed = closed.and_then(|c| match (c.is_some(), plan.swapped) {
+        (true, false) => flushed(&own).and_then(|()| crate::appdata::relocate(&own, &theirs)).map(|()| c),
+        (true, true) => flushed(&own).and_then(|()| flushed(&theirs)).and_then(|()| exchange(&own, &theirs)).map(|()| c),
+        (false, _) => Ok(c),
     });
     let closed = match placed {
         Ok(c) => c,
@@ -173,9 +179,10 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
         for f in copied.iter().flatten() {
             let _ = std::fs::remove_file(f);
         }
-        let back = match closed.is_some() {
-            true => crate::appdata::relocate(&theirs, &own),
-            false => Ok(()),
+        let back = match (closed.is_some(), plan.swapped) {
+            (true, false) => crate::appdata::relocate(&theirs, &own),
+            (true, true) => exchange(&theirs, &own),
+            (false, _) => Ok(()),
         };
         if let Err(e) = &back {
             eprintln!("系统“{}”自己的数据没能挪回去，在 {}（下次启动再挪回去）：{e}", from.name, theirs.display());
@@ -231,6 +238,86 @@ fn flushed(file: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// Whether the source's own database can change places with the one of the system made for it (`exchange`) instead
+/// of its rows being copied: its only 端 takes the whole back end and every collection there, into a system made
+/// new whose own database holds nothing yet, and nothing in it would be written otherwise than it is (no upload
+/// address of the source's in a record, no record of somebody who stays, no row held back, nothing waiting to be
+/// written either way). Where files cannot change places in one step, never.
+fn swaps(from: &System, target: &System, s: &Connection, plan: &Plan) -> Result<bool, String> {
+    if !(plan.app && plan.s_moved && plan.t_moved && !plan.collections.is_empty() && cfg!(any(target_os = "macos", target_os = "linux"))) {
+        return Ok(false);
+    }
+    let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&target.home, &target.name));
+    let opened = |file: &std::path::Path| Connection::open(file).map_err(|e| format!("系统自己的数据打不开：{e}"));
+    let mine: Vec<String> = column(&opened(&own)?, "SELECT name FROM _collections", vec![])?;
+    if mine.iter().any(|n| !plan.collections.contains(n)) {
+        return Ok(false);
+    }
+    let t = opened(&theirs)?;
+    if !column::<String>(&t, "SELECT name FROM _collections", vec![])?.is_empty() || !backend::objects(&t, &["_collections".to_string()])?.is_empty() {
+        return Ok(false);
+    }
+    let mut args = vec![Cell::Text(plan.end.clone()), Cell::Text(from.upload_url())];
+    let names = within(&plan.collections, &mut args);
+    let rewritten: bool = s
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM records WHERE collection IN ({names}) AND published IS NOT NULL
+                   AND ((owner IS NOT NULL AND owner NOT IN (SELECT id FROM members WHERE surface = ?1)) OR instr(published, ?2) > 0))
+                 OR EXISTS (SELECT 1 FROM own_held) OR EXISTS (SELECT 1 FROM own_out) OR EXISTS (SELECT 1 FROM own_sent)"
+            ),
+            args,
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    Ok(!rewritten)
+}
+
+/// What data.db `c` keeps of its system's own database (`owncoll::moved`: its `own_` settings), by key.
+fn own_settings(c: &Connection) -> Result<Value, String> {
+    let lines: Vec<(String, String)> = rows(c, "SELECT key, value FROM site_settings WHERE key LIKE 'own\\_%' ESCAPE '\\'", vec![], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(Value::Object(lines.into_iter().map(|(k, v)| (k, Value::String(v))).collect()))
+}
+
+/// `settings` (`own_settings`) made data.db `c`'s, in place of its own.
+fn put_settings(c: &Connection, settings: &Value) -> Result<(), String> {
+    c.execute("DELETE FROM site_settings WHERE key LIKE 'own\\_%' ESCAPE '\\'", []).map_err(db)?;
+    for (k, v) in settings.as_object().into_iter().flatten() {
+        c.execute("INSERT INTO site_settings(key, value) VALUES (?1, ?2)", crate::db::params![k, v.as_str().unwrap_or_default()]).map_err(db)?;
+    }
+    Ok(())
+}
+
+/// Whether the database at `file` has a table `name`.
+fn has_table(file: &std::path::Path, name: &str) -> bool {
+    Connection::open(file).and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |r| r.get::<_, i64>(0))).is_ok_and(|n| n > 0)
+}
+
+/// The two closed databases `a` and `b` (`flushed`: their logs empty) change places, in one step of the file system:
+/// either both have, or neither.
+fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    for p in [a, b] {
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{side}", p.display()));
+        }
+    }
+    let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
+    let (ca, cb) = (c(a)?, c(b)?);
+    // SAFETY: both are C strings that live past the call.
+    #[cfg(target_os = "macos")]
+    let done = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
+    // SAFETY: as above; 2 is RENAME_EXCHANGE.
+    #[cfg(target_os = "linux")]
+    let done = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, ca.as_ptr(), libc::AT_FDCWD, cb.as_ptr(), 2) } as i32;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let done = -1;
+    match done {
+        0 => Ok(()),
+        _ => Err(format!("{} 和 {} 换不了位置：{}", a.display(), b.display(), std::io::Error::last_os_error())),
+    }
+}
+
 /// What a move takes, or why it cannot be made.
 struct Plan {
     end: String,
@@ -247,6 +334,11 @@ struct Plan {
     /// goes to.
     s_moved: bool,
     t_moved: bool,
+    /// The source's own database and the one of the system made for it change places (`swaps`), and what each
+    /// data.db keeps of its own database (`own_settings`) with them: the target's as it was made, `fresh`, the
+    /// source's from then on.
+    swapped: bool,
+    fresh: Value,
 }
 
 impl Plan {
@@ -264,14 +356,26 @@ impl Plan {
     /// Whether the back end's tables are copied from the one database into the other (`backend`): either keeps its
     /// content there.
     fn copies(&self) -> bool {
-        self.app && (self.s_moved || self.t_moved)
+        self.app && (self.s_moved || self.t_moved) && !self.swapped
     }
 
     /// The part of the plan the next start needs to finish a move from the source's side (`leave`), from its mark.
     fn from_mark(end: &str, mark: &Value) -> Plan {
         let names = |k: &str| -> Vec<String> { mark[k].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect() };
         let app = mark["app"].as_bool().unwrap_or(false);
-        Plan { end: end.into(), folders: folders(end, app), app, files: 0, collections: names("collections"), views: names("views"), member_files: vec![], s_moved: false, t_moved: false }
+        Plan {
+            end: end.into(),
+            folders: folders(end, app),
+            app,
+            files: 0,
+            collections: names("collections"),
+            views: names("views"),
+            member_files: vec![],
+            s_moved: false,
+            t_moved: false,
+            swapped: mark["swapped"].as_bool().unwrap_or(false),
+            fresh: mark["fresh"].clone(),
+        }
     }
 }
 
@@ -409,7 +513,7 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
         return Err(format!("要去的系统里已经有叫“{n}”的定时任务了：先改掉一边的名字再挪。"));
     }
     let member_files = column(s, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(end.into())])?;
-    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, member_files, s_moved, t_moved })
+    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, member_files, s_moved, t_moved, swapped: false, fresh: Value::Null })
 }
 
 /// Whether a function's address goes with 端 `end`: in its folder, or in `_server/` when the back end goes too.
@@ -500,12 +604,12 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     // The systems' own databases, in the order the writers are taken (`carry_over`): the content's side of each that
     // keeps it there when collections go, and both when the back end's tables are copied.
     let first = |sys: &System| (sys.name != SITE, sys.name.clone());
-    let s_open = |data: &Connection| match (plan.s_moved && plan.own()) || plan.copies() {
+    let s_open = |data: &Connection| match !plan.swapped && ((plan.s_moved && plan.own()) || plan.copies()) {
         true if plan.s_moved => own::opened(data),
         true => own::writing(&from.home, &from.name).map(Some),
         false => Ok(None),
     };
-    let t_open = |data: &Connection| if (plan.t_moved && plan.own()) || plan.copies() { own::opened(data) } else { Ok(None) };
+    let t_open = |data: &Connection| if !plan.swapped && ((plan.t_moved && plan.own()) || plan.copies()) { own::opened(data) } else { Ok(None) };
     let (mut s_app, mut t_app) = match first(from) < first(target) {
         true => {
             let s_app = s_open(&ss)?;
@@ -603,6 +707,16 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
         if let Some(n) = ts.last_id(table).map_err(db)?.max(highest) {
             ts.set_last_id(table, n).map_err(db)?;
         }
+    }
+    // The two own databases changed places: what each data.db keeps of its own goes with it, and the records just
+    // written into the target's are there already (its outbox emptied, as `take_in` empties it).
+    if plan.swapped {
+        put_settings(&ts, &own_settings(&ss)?)?;
+        put_settings(&ss, &plan.fresh)?;
+        for id in column::<String>(&ss, "SELECT id FROM own_commits", vec![])? {
+            ts.execute("INSERT OR IGNORE INTO own_commits(id) VALUES (?1)", [id]).map_err(db)?;
+        }
+        ts.execute("DELETE FROM own_out", []).map_err(db)?;
     }
     // The drafted options split, and the rows that went taken out of the old one.
     leave(&ss, Some(&ts), plan)?;
@@ -801,6 +915,7 @@ fn mark(app: &App, plan: &Plan, from: &System, target: &System, token: &str, mad
     let value = json!({
         "token": token, "from": from.name, "to": target.name, "collections": plan.collections, "views": plan.views,
         "app": plan.app, "relocated": plan.relocated(), "copies": plan.copies(), "made": made,
+        "swapped": plan.swapped, "fresh": plan.fresh,
     })
     .to_string();
     app.ledger()
@@ -911,6 +1026,17 @@ fn settle_one(app: &App, end: &str, start: bool) {
         for file in mark["uploads"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let _ = std::fs::remove_file(file);
         }
+        // Their own databases changed places: back, unless they are where they were (the source's holds its
+        // collections' tables).
+        if start && plan.swapped {
+            let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&to.home, &to.name));
+            let holds = |file: &std::path::Path| plan.collections.first().is_some_and(|n| has_table(file, n));
+            if !holds(&own) && holds(&theirs) {
+                if let Err(e) = exchange(&theirs, &own) {
+                    failed(&from.name, e);
+                }
+            }
+        }
         if start && mark["relocated"].as_bool() == Some(true) {
             let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&to.home, &to.name));
             if theirs.exists() && !own.exists() {
@@ -954,6 +1080,9 @@ fn finish(from: &System, plan: &Plan, token: &str) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(db)?;
     let files: Vec<String> = column(&tx, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(plan.end.clone())])?;
     leave(&tx, None, plan)?;
+    if plan.swapped {
+        put_settings(&tx, &plan.fresh)?;
+    }
     witness(&tx, &plan.end, token)?;
     tx.commit().map_err(db)?;
     for name in files {
@@ -1069,12 +1198,30 @@ fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobH
 /// folder, and the bytes moved site files are stored by (`site-files`, `put_blobs`) that were not put in before.
 /// Returns the uploads made (removed again if the move fails).
 fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put: &BTreeMap<crate::site::BlobHash, u64>) -> Result<Vec<PathBuf>, String> {
+    let old = from.upload_url();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut named = |text: &str| {
+        for (at, _) in text.match_indices(old.as_str()) {
+            let rest = &text[at + old.len()..];
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '/')).unwrap_or(rest.len());
+            let name = &rest[..end];
+            if !name.starts_with('~') && !name.contains("..") && !name.is_empty() {
+                names.insert(name.to_string());
+            }
+        }
+    };
+    // The records a piece at a time (`backend::each_row`): never all their text at once.
     let mut args = vec![];
     let coll = within(&plan.collections, &mut args);
+    backend::each_row(s, "records", "published, draft", &format!("collection IN ({coll})"), &args, &mut |_, texts| {
+        for t in &texts {
+            if let Cell::Text(t) = t {
+                named(t);
+            }
+        }
+        Ok(())
+    })?;
     let mut texts: Vec<Option<String>> = vec![];
-    for (p, d) in rows(s, &format!("SELECT published, draft FROM records WHERE collection IN ({coll})"), args, |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))? {
-        texts.extend([p, d]);
-    }
     let mut fargs = vec![];
     let files = rows(s, &format!("SELECT path, published, draft FROM site_files WHERE {}", in_folders(&plan.folders, &mut fargs)), fargs, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
@@ -1090,17 +1237,8 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
             texts.extend([p, d]);
         }
     }
-    let old = from.upload_url();
-    let mut names: BTreeSet<String> = BTreeSet::new();
     for text in texts.iter().flatten() {
-        for (at, _) in text.match_indices(old.as_str()) {
-            let rest = &text[at + old.len()..];
-            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '/')).unwrap_or(rest.len());
-            let name = &rest[..end];
-            if !name.starts_with('~') && !name.contains("..") && !name.is_empty() {
-                names.insert(name.to_string());
-            }
-        }
+        named(text);
     }
     names.extend(plan.member_files.iter().map(|n| format!("{}/{n}", crate::media::MEMBER_DIR)));
     let mut made = vec![];
