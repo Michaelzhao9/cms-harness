@@ -63,6 +63,10 @@ struct Kept {
     image: Vec<Box<[u8]>>,
 }
 
+/// How many chunks a run took over the kept ones stay with the heap for the next run (`restore`), 32 MB: asked of
+/// the system again each time, a run that makes much begins by waiting for pages the last one had.
+const SPARE: usize = 32;
+
 /// See the module.
 pub struct Heap {
     small: Small,
@@ -72,6 +76,11 @@ pub struct Heap {
     held: usize,
     bound: usize,
     kept: Option<Kept>,
+    /// Chunks no run holds anything in, the next to cut from (`SPARE`). Not counted in `held` until one is.
+    spare: Vec<*mut u8>,
+    /// How many chunks were asked of the system.
+    #[cfg(test)]
+    asked: usize,
 }
 
 fn chunk_layout() -> Layout {
@@ -84,7 +93,17 @@ fn large_layout(room: usize) -> Option<Layout> {
 
 impl Heap {
     pub fn shared() -> Rc<UnsafeCell<Heap>> {
-        Rc::new(UnsafeCell::new(Heap { small: Small { at: null_mut(), end: null_mut(), free: [null_mut(); CLASSES] }, chunks: Vec::new(), large: null_mut(), held: 0, bound: usize::MAX, kept: None }))
+        Rc::new(UnsafeCell::new(Heap {
+            small: Small { at: null_mut(), end: null_mut(), free: [null_mut(); CLASSES] },
+            chunks: Vec::new(),
+            large: null_mut(),
+            held: 0,
+            bound: usize::MAX,
+            kept: None,
+            spare: Vec::new(),
+            #[cfg(test)]
+            asked: 0,
+        }))
     }
 
     /// The most the engine may hold from now on, whatever it has given back for use again: asking for more is
@@ -160,11 +179,22 @@ impl Heap {
         if let Some(last) = self.chunks.last_mut() {
             last.used = self.small.at as usize - last.base as usize;
         }
-        // Until it is kept, the heap is read as bytes (`bytes`): none of them may be memory nothing was written to.
-        let base = unsafe { if self.kept.is_none() { alloc::alloc_zeroed(chunk_layout()) } else { alloc::alloc(chunk_layout()) } };
-        if base.is_null() {
-            return false;
-        }
+        let base = match self.spare.pop() {
+            Some(base) => base,
+            None => {
+                // Until it is kept, the heap is read as bytes (`bytes`): none of them may be memory nothing was
+                // written to.
+                let base = unsafe { if self.kept.is_none() { alloc::alloc_zeroed(chunk_layout()) } else { alloc::alloc(chunk_layout()) } };
+                if base.is_null() {
+                    return false;
+                }
+                #[cfg(test)]
+                {
+                    self.asked += 1;
+                }
+                base
+            }
+        };
         self.held += CHUNK;
         self.chunks.push(Chunk { base, used: 0 });
         self.small.at = base;
@@ -288,7 +318,8 @@ impl Heap {
     }
 
     /// Puts the engine's memory back as `keep` saw it, byte for byte, and gives the system back what it took
-    /// since. Whoever calls it holds nothing of the engine's that was made since: no value, no context in use.
+    /// since, but for `SPARE` chunks the next run cuts from first. Whoever calls it holds nothing of the engine's
+    /// that was made since: no value, no context in use.
     pub fn restore(&mut self) {
         let Some(kept) = &self.kept else { return };
         unsafe {
@@ -299,7 +330,14 @@ impl Heap {
                 alloc::dealloc(link as *mut u8, large_layout(room).unwrap());
             }
             for c in self.chunks.drain(kept.image.len()..) {
-                alloc::dealloc(c.base, chunk_layout());
+                if self.spare.len() < SPARE {
+                    // Nothing the engine may still point at, as the kept chunks' ends below.
+                    #[cfg(debug_assertions)]
+                    ptr::write_bytes(c.base, 0xA5, CHUNK);
+                    self.spare.push(c.base);
+                } else {
+                    alloc::dealloc(c.base, chunk_layout());
+                }
             }
             for (c, image) in self.chunks.iter_mut().zip(&kept.image) {
                 ptr::copy_nonoverlapping(image.as_ptr(), c.base, image.len());
@@ -323,8 +361,8 @@ impl Drop for Heap {
                 let room = (*(link.add(1) as *mut Head)).room;
                 alloc::dealloc(link as *mut u8, large_layout(room).unwrap());
             }
-            for c in self.chunks.drain(..) {
-                alloc::dealloc(c.base, chunk_layout());
+            for base in self.chunks.drain(..).map(|c| c.base).chain(self.spare.drain(..)) {
+                alloc::dealloc(base, chunk_layout());
             }
         }
     }
@@ -445,6 +483,33 @@ mod tests {
         let heap = unsafe { &*heap.get() };
         assert!(heap.large.is_null(), "every large block went back to the system");
         assert_eq!(heap.held, heap.chunks.len() * CHUNK);
+    }
+
+    #[test]
+    fn the_chunks_a_run_took_are_the_next_run_s_and_no_more_than_so_many_stay() {
+        let heap = Heap::shared();
+        let mut arena = Arena(heap.clone());
+        let h = || unsafe { &mut *heap.get() };
+        fill(arena.alloc(64), 64, 1);
+        assert!(h().keep());
+        let (held, asked) = (h().held(), h().asked);
+        // Five chunks' worth and a little: the same again asks the system for nothing.
+        let run = |arena: &mut Arena| (0..5 * CHUNK / 4096 + 9).map(|_| arena.alloc(4000)).collect::<Vec<_>>();
+        let first = run(&mut arena);
+        let took = h().asked - asked;
+        assert!(took >= 5, "{took}");
+        h().restore();
+        assert_eq!((h().held(), h().spare.len()), (held, took), "not held, and kept for the next run");
+        let again = run(&mut arena);
+        assert_eq!(h().asked - asked, took, "the second run asked the system for no chunk");
+        assert!(first.len() == again.len() && again.iter().all(|p| !p.is_null()));
+        assert_eq!(h().held(), held + took * CHUNK, "a chunk in use counts");
+        h().restore();
+        // A run that took more than stay: the rest goes back to the system.
+        let many: Vec<*mut u8> = (0..(SPARE + 6) * CHUNK / 4096).map(|_| arena.alloc(4000)).collect();
+        assert!(many.iter().all(|p| !p.is_null()));
+        h().restore();
+        assert_eq!((h().held(), h().spare.len()), (held, SPARE));
     }
 
     #[test]
