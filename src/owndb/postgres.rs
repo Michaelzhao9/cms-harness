@@ -145,7 +145,11 @@ impl Postgres {
             Some(Ok(())) => {}
             _ => return Err(self.lost()),
         }
-        let Some(deadline) = self.deadline else { return heard.recv().map_err(|_| self.lost()) };
+        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone.
+        let (deadline, quiet) = match self.deadline {
+            Some(at) => (at, false),
+            None => (Instant::now() + super::silent(), true),
+        };
         match heard.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(r) => return Ok(r),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
@@ -168,6 +172,9 @@ impl Postgres {
         // A cancel that reaches the server after the statement ended stops whatever the connection runs next:
         // it runs nothing more.
         self.broken = true;
+        if quiet {
+            return Err(Fail::run(super::SILENT_SAID));
+        }
         answer.map_err(|_| {
             Fail::run("这次运行的时间用完了，正在做的那条 sql 停不下来，连接放弃了；这次运行的改动全部撤回了。")
         })

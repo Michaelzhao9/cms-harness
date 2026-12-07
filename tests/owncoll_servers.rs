@@ -2076,6 +2076,67 @@ fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its
 /// program's trigger there makes each new row slow) is kept, alike on both sides: past the lock, a batch's writes
 /// there have no limit, as a release's. Before, it was stopped at 2 s, and the run again alone too. The connection
 /// the batch had goes back to the pool with the server's own lock waits.
+/// The silence after which a connection is given up, as `after` until dropped.
+struct Silent;
+
+impl Silent {
+    fn after(after: std::time::Duration) -> Silent {
+        cms_harness::owndb::silent_for_test(after);
+        Silent
+    }
+}
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        cms_harness::owndb::silent_for_test(std::time::Duration::from_secs(300));
+    }
+}
+
+#[test]
+fn a_statement_there_that_gets_no_answer_past_the_silence_gives_its_connection_up_and_the_run_is_refused() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "silent");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }).id }", "note": "t"}));
+        publish_all(&app);
+        app.site().fn_writes.lock().unwrap().insert("/_fn/one".to_string());
+        app.site().fn_quick.lock().unwrap().insert("/_fn/one".to_string());
+        let (here_before, _) = alike(&app, &mut m);
+        // Another program's trigger there that holds each row's insert for ten seconds: the server, still
+        // connected, says nothing that long.
+        let slow: &[&str] = match kind {
+            Kind::Postgres => &[
+                "CREATE FUNCTION mute_notes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$",
+                "CREATE TRIGGER mute_notes AFTER INSERT ON notes FOR EACH ROW EXECUTE PROCEDURE mute_notes()",
+            ],
+            _ => &["CREATE TRIGGER mute_notes AFTER INSERT ON notes FOR EACH ROW SET @mute = SLEEP(10)"],
+        };
+        for sql in slow {
+            m.h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        let silent = Silent::after(std::time::Duration::from_millis(1500));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let began = std::time::Instant::now();
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/one?n=没有回答"));
+        let took = began.elapsed();
+        drop(silent);
+        let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 5).unwrap();
+        // The silence, a stop's grace there, and a catch-up's wait behind what the stopped statement held.
+        assert!(took < std::time::Duration::from_secs(8), "{kind:?}: waited {took:?} for a server that said nothing: {status} {body}\n{log}");
+        assert_ne!(status.as_u16(), 200, "{kind:?}: {body}\n{log}");
+        assert!(log.to_string().contains("没有回答"), "{kind:?}: {log}");
+        // Nothing of the run kept, here or there, once the stopped statement there has ended.
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (here_before.len(), &there), "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept_on_a_server() {
     let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
