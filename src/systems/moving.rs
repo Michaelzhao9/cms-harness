@@ -89,7 +89,11 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
     }
     let moved = ready.and_then(|()| carry_over(app, &from, &target, end, made));
     if moved.is_err() && made {
-        let _ = take_out(app, to, target);
+        // The move's own mark still there: what it left in the system made for it (the source's own database, the
+        // two still changed places) is put right at the next start, which takes that system away after.
+        if !move_marked(app, end) {
+            let _ = take_out(app, to, target);
+        }
         unmark_made(app, end);
         return moved;
     }
@@ -181,7 +185,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
         }
         let back = match (closed.is_some(), plan.swapped) {
             (true, false) => crate::appdata::relocate(&theirs, &own),
-            (true, true) => exchange(&theirs, &own),
+            (true, true) => flushed(&theirs).and_then(|()| flushed(&own)).and_then(|()| exchange(&theirs, &own)),
             (false, _) => Ok(()),
         };
         if let Err(e) = &back {
@@ -288,14 +292,14 @@ fn put_settings(c: &Connection, settings: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the database at `file` has a table `name`.
-fn has_table(file: &std::path::Path, name: &str) -> bool {
-    Connection::open(file).and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |r| r.get::<_, i64>(0))).is_ok_and(|n| n > 0)
-}
-
 /// The two closed databases `a` and `b` (`flushed`: their logs empty) change places, in one step of the file system:
 /// either both have, or neither.
 fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
+    for p in [a, b] {
+        if std::fs::metadata(format!("{}-wal", p.display())).is_ok_and(|m| m.len() > 0) {
+            return Err(format!("{} 还有改动没写进文件（还有连接开着它）", p.display()));
+        }
+    }
     for p in [a, b] {
         for side in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{side}", p.display()));
@@ -736,9 +740,6 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     if plan.swapped {
         put_settings(&ts, &own_settings(&ss)?)?;
         put_settings(&ss, &plan.fresh)?;
-        for id in column::<String>(&ss, "SELECT id FROM own_commits", vec![])? {
-            ts.execute("INSERT OR IGNORE INTO own_commits(id) VALUES (?1)", [id]).map_err(db)?;
-        }
         ts.execute("DELETE FROM own_out", []).map_err(db)?;
     }
     // The drafted options split, and the rows that went taken out of the old one.
@@ -972,6 +973,14 @@ fn mark_made(app: &App, end: &str, from: &str, to: &str) -> Result<(), String> {
         .map_err(|e| format!("没有挪：挪之前要在总账里记一笔，没有记成（{e}）。两个系统都和之前一样。"))
 }
 
+/// Whether the move of `end`'s own mark (with its token) is in the ledger.
+fn move_marked(app: &App, end: &str) -> bool {
+    app.ledger()
+        .read()
+        .query_row("SELECT count(*) FROM site_settings WHERE key = ?1 AND json_extract(value, '$.token') <> ''", [mark_key(end)], |r| r.get::<_, i64>(0))
+        .is_ok_and(|n| n > 0)
+}
+
 /// `mark_made`'s mark taken away, the move's own (with its token) left for `settle_one`.
 fn unmark_made(app: &App, end: &str) {
     let _ = app.ledger().conn().execute("DELETE FROM site_settings WHERE key = ?1 AND json_extract(value, '$.token') = ''", [mark_key(end)]);
@@ -1049,14 +1058,23 @@ fn settle_one(app: &App, end: &str, start: bool) {
         for file in mark["uploads"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let _ = std::fs::remove_file(file);
         }
-        // Their own databases changed places: back, unless they are where they were (the source's holds its
-        // collections' tables).
-        if start && plan.swapped {
+        // Their own databases changed places: back, unless they are where they were. The source's holds its back
+        // end (`swaps` asks for one), the one made new nothing. Their logs written into them first: another program
+        // may have written to either since the stop. At a start only (the move's own way back is `carry_over`'s);
+        // until they are back, nothing more is done to either.
+        if plan.swapped {
             let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&to.home, &to.name));
-            let holds = |file: &std::path::Path| plan.collections.first().is_some_and(|n| has_table(file, n));
+            let holds = |file: &std::path::Path| {
+                file.exists() && Connection::open(file).ok().and_then(|c| backend::objects(&c, &["_collections".to_string()]).ok()).is_some_and(|o| !o.is_empty())
+            };
             if !holds(&own) && holds(&theirs) {
-                if let Err(e) = exchange(&theirs, &own) {
+                let back = match start {
+                    true => flushed(&theirs).and_then(|()| flushed(&own)).and_then(|()| exchange(&theirs, &own)),
+                    false => Err("两个系统自己的数据库还换着位置，下次启动换回来".to_string()),
+                };
+                if let Err(e) = back {
                     failed(&from.name, e);
+                    return;
                 }
             }
         }
