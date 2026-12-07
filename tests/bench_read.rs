@@ -166,15 +166,17 @@ async fn how_fast_a_search_is_answered() {
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
     let who = builder();
     let fields = json!([{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }]);
-    for name in ["notes", "articles"] {
-        ok(&app, &who, "create_collection", json!({ "name": name, "title": name, "read": "public", "create": "public", "fields": fields, "note": "bench" }));
+    for (name, read) in [("notes", "public"), ("articles", "public"), ("secret", "private")] {
+        ok(&app, &who, "create_collection", json!({ "name": name, "title": name, "read": read, "create": "public", "fields": fields, "note": "bench" }));
     }
-    // Each record holds "common" one to four times among other words, so the scores differ and many are equal.
+    // Each record holds "common" one to four times among other words, so the scores differ and many are equal; those
+    // of `secret` also "hush".
     let fill = "export default function (req) { const { into, words, from } = req.body; db.create(into, Array.from({ length: 250 }, (_, i) => { const n = from + i; \
-        return { title: 'post ' + n, body: Array.from({ length: words + n % 7 }, (_, w) => 'w' + (n * 31 + w * 7) % 3000).join(' ') + ' common'.repeat(1 + n % 4) + (n % 400 ? '' : ' rareword') }; })); return {}; }";
+        return { title: 'post ' + n, body: Array.from({ length: words + n % 7 }, (_, w) => 'w' + (n * 31 + w * 7) % 3000).join(' ') + ' common'.repeat(1 + n % 4) + (n % 400 ? '' : ' rareword') + (into === 'secret' ? ' hush' : '') }; })); return {}; }";
     ok(&app, &who, "write_site_file", json!({ "path": "_fn/fill.js", "content": fill, "note": "bench" }));
     ok(&app, &who, "publish", json!({ "note": "bench" }));
-    for (into, words) in [("notes", 6), ("articles", 500)] {
+    // `secret`, which a visitor cannot read, last: its records are the newest, the first a search ranks.
+    for (into, words) in [("notes", 6), ("articles", 500), ("secret", 6)] {
         for from in (0..2000).step_by(250) {
             let (s, v) = post_json(&app, "/_fn/fill", None, json!({ "into": into, "words": words, "from": from })).await;
             assert!(s.is_success(), "{v}");
@@ -198,4 +200,16 @@ async fn how_fast_a_search_is_answered() {
     timed(&app, "search API: 2,000 articles of 3 KB hold the word", "/api/v1/search?q=common&collection=articles", &[], StatusCode::OK).await;
     timed(&app, "search API: 4,000 records of both hold the word", "/api/v1/search?q=common", &[], StatusCode::OK).await;
     timed(&app, "search API: a word 10 records hold", "/api/v1/search?q=rareword", &[], StatusCode::OK).await;
+    // Only the 2,000 a visitor cannot read hold the word: each of the 500 ranked first is read and is no hit.
+    let label = "search(): a word only 2,000 a visitor cannot read hold";
+    if wanted(label) {
+        let conn = app.conn();
+        let (start, mut n) = (Instant::now(), 0u32);
+        while start.elapsed().as_secs_f64() < secs() {
+            assert!(cms_harness::search::search(&conn, "hush", None, cms_harness::access::Viewer::Anon, 20).unwrap().is_empty());
+            n += 1;
+        }
+        println!("{label:<64} {:>9.0} µs each", start.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
+    timed(&app, "search API: a word only records a visitor cannot read hold", "/api/v1/search?q=hush", &[], StatusCode::OK).await;
 }
