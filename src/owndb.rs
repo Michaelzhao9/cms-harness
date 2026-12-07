@@ -156,10 +156,15 @@ pub struct Dialect {
     pub overriding: &'static str,
 }
 
-/// For `Driver::unsettled`, as a `LIKE` pattern: the ids of commits environment `harness` noted (`App::harness_id`;
-/// hex, no `%` or `_` in it). An unnamed one matches none, leaving it those from before names.
-pub fn mine(harness: &str) -> Value {
-    Value::from(if harness.is_empty() { String::new() } else { format!("{harness}.%") })
+/// For `Driver::unsettled`: the condition that takes the commits environment `harness` noted (`App::harness_id`;
+/// hex, no `%` or `_` in it), and its values. An unnamed one (its ledger could neither give nor keep a name at that
+/// start) takes the ones without a name, and only those: to a named one they are another's, whose harness half it
+/// cannot see, and it would say them lost and take them away.
+pub fn mine(harness: &str) -> (&'static str, Vec<Value>) {
+    match harness.is_empty() {
+        true => ("id NOT LIKE '%.%'", vec![]),
+        false => ("id LIKE ?", vec![Value::from(format!("{harness}.%"))]),
+    }
 }
 
 /// What the harness asks of a system's own database. Values cross as JSON: integers, floats, text, booleans and

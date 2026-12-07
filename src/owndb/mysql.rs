@@ -472,14 +472,14 @@ impl Driver for Mysql {
         // A hundred thousand a statement, and again while one was full: with nothing else waiting the next look is
         // an hour on, and a system that writes more than that an hour would keep more rows each hour. Past the
         // look's time the statement fails, and the look comes again a minute later.
-        let mine = [crate::owndb::mine(harness)];
+        let (of, mine) = crate::owndb::mine(harness);
         loop {
-            let (did, _) = self.run("DELETE FROM _hc_commits WHERE run IS NULL AND at < CURRENT_TIMESTAMP - INTERVAL 1 HOUR AND (id LIKE ? OR id NOT LIKE '%.%') LIMIT 100000", &mine, Want::Run)?;
+            let (did, _) = self.run(&format!("DELETE FROM _hc_commits WHERE run IS NULL AND at < CURRENT_TIMESTAMP - INTERVAL 1 HOUR AND {of} LIMIT 100000"), &mine, Want::Run)?;
             if did["changes"].as_u64().unwrap_or(0) < 100_000 {
                 break;
             }
         }
-        let (rows, _) = self.run("SELECT id, run, CONCAT(DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s'), ' UTC') AS at FROM _hc_commits WHERE run IS NOT NULL AND at < CURRENT_TIMESTAMP - INTERVAL 1 MINUTE AND (id LIKE ? OR id NOT LIKE '%.%') ORDER BY at LIMIT 1000", &mine, Want::All)?;
+        let (rows, _) = self.run(&format!("SELECT id, run, CONCAT(DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s'), ' UTC') AS at FROM _hc_commits WHERE run IS NOT NULL AND at < CURRENT_TIMESTAMP - INTERVAL 1 MINUTE AND {of} ORDER BY at LIMIT 1000"), &mine, Want::All)?;
         Ok(rows.as_array().cloned().unwrap_or_default())
     }
 
