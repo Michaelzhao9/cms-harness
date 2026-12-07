@@ -1178,6 +1178,8 @@ pub struct Odbc {
     jobs: Option<mpsc::Sender<Job>>,
     running: Slot,
     deadline: Option<Instant>,
+    /// The next call changes a table's shape, builds an index or is a migration: `silent` does not cut it.
+    shaping: bool,
     dbms: Dbms,
     /// The kind as a person reads it (`named`).
     kind: &'static str,
@@ -1386,6 +1388,7 @@ impl Odbc {
             jobs: Some(jobs),
             running,
             deadline: Some(until),
+            shaping: false,
             dbms: Dbms::of(&dbms_name),
             kind,
             session,
@@ -1409,6 +1412,7 @@ impl Odbc {
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is cancelled.
     fn call<R: Send + 'static>(&mut self, f: impl FnOnce(&mut Link) -> R + Send + 'static) -> Result<R, Fail> {
+        let shaping = std::mem::take(&mut self.shaping);
         let (answer, heard) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |link| drop(answer.send(f(link))));
         match self.jobs.as_ref().filter(|_| !self.broken).map(|jobs| jobs.send(job)) {
@@ -1416,12 +1420,18 @@ impl Odbc {
             _ => return Err(self.lost()),
         }
         self.late = false;
-        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone.
+        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone, unless it changes
+        // a table's shape, builds an index or is a migration (`shapes`): those have no limit.
         let (deadline, quiet) = match self.deadline {
-            Some(at) => (at, false),
-            None => (Instant::now() + super::silent(), true),
+            Some(at) => (Some(at), false),
+            None if shaping => (None, false),
+            None => (Some(Instant::now() + super::silent()), true),
         };
-        match heard.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let waited = match deadline {
+            Some(at) => heard.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => heard.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match waited {
             Ok(r) => return Ok(r),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1548,10 +1558,12 @@ impl Odbc {
     }
 
     fn simple(&mut self, text: &str) -> Result<(), Fail> {
+        let shaping = std::mem::take(&mut self.shaping) || super::shapes(text);
         let text = savepoint(text, self.dbms).unwrap_or_else(|| names(text, self.dbms));
         if text.is_empty() {
             return Ok(());
         }
+        self.shaping = shaping;
         let one_by_one = matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb);
         let done = self.call(move |link| match one_by_one {
             true => statements(&text).into_iter().try_for_each(|s| link.batch(s)),
@@ -1931,6 +1943,7 @@ impl Driver for Odbc {
         if ["begin", "start", "commit", "rollback", "end", "use", "set", "save"].contains(&word.as_str()) {
             return Err(Fail::statement(format!("迁移不能自己开始、结束事务或者改连接的设置（{}）", word.to_ascii_uppercase())));
         }
+        self.shaping = true;
         if !matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb) {
             self.ran = None;
             return self.simple(text).map_err(|e| Fail { said: e.said.trim_end_matches("。在 Postgres 上一条 sql 出错，这次运行的改动就全部撤回。").to_string(), ..e });

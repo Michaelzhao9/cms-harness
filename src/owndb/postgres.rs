@@ -33,6 +33,8 @@ pub struct Postgres {
     /// The system's, for counting its threads (`Live`).
     name: String,
     deadline: Option<Instant>,
+    /// The next call changes a table's shape, builds an index or is a migration: `silent` does not cut it.
+    shaping: bool,
     /// A transaction is open, as far as what was sent says.
     open: bool,
     /// The connection is of no more use: the server went, or a statement would not stop.
@@ -134,23 +136,30 @@ impl Postgres {
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(failed("服务器没有回应")),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failed("连接的线程意外结束了")),
         };
-        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, name: name.to_string(), deadline: None, open: false, broken: false, named: None, dead: None, line })
+        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, name: name.to_string(), deadline: None, shaping: false, open: false, broken: false, named: None, dead: None, line })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is cancelled.
     fn call<R: Send + 'static>(&mut self, f: impl FnOnce(&mut postgres::Client) -> R + Send + 'static) -> Result<R, Fail> {
+        let shaping = std::mem::take(&mut self.shaping);
         let (answer, heard) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |pg| drop(answer.send(f(pg))));
         match self.jobs.as_ref().filter(|_| !self.broken).map(|jobs| jobs.send(job)) {
             Some(Ok(())) => {}
             _ => return Err(self.lost()),
         }
-        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone.
+        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone, unless it changes
+        // a table's shape, builds an index or is a migration (`shapes`): those have no limit.
         let (deadline, quiet) = match self.deadline {
-            Some(at) => (at, false),
-            None => (Instant::now() + super::silent(), true),
+            Some(at) => (Some(at), false),
+            None if shaping => (None, false),
+            None => (Some(Instant::now() + super::silent()), true),
         };
-        match heard.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let waited = match deadline {
+            Some(at) => heard.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => heard.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match waited {
             Ok(r) => return Ok(r),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -211,6 +220,7 @@ impl Postgres {
 
     /// Statements without values, by the simple protocol: the transaction's own, and migrations.
     fn simple(&mut self, text: &str) -> Result<(), Fail> {
+        self.shaping |= super::shapes(text);
         let text = text.to_string();
         let done = self.call(move |pg| pg.batch_execute(&text))?;
         done.map_err(|e| self.fail(e))
@@ -735,6 +745,7 @@ impl Driver for Postgres {
         if let Some(word) = refused(text) {
             return Err(Fail::statement(format!("里面有 {}：迁移在 harness 的事务里做，不能自己开始、结束事务或者改连接的设置", word.to_ascii_uppercase())));
         }
+        self.shaping = true;
         self.simple(text).map_err(|e| Fail { said: e.said.trim_end_matches("。在 Postgres 上一条 sql 出错，这次运行的改动就全部撤回。").to_string(), ..e })
     }
 

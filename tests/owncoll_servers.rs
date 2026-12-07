@@ -2244,6 +2244,45 @@ fn a_statement_there_that_gets_no_answer_past_the_silence_gives_its_connection_u
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+/// Work there that changes a table's shape or builds an index, and a migration, may go long without a word from the
+/// server: the silence that gives a connection up does not cut it. A plain statement that silent still is.
+#[test]
+fn a_table_change_an_index_build_and_a_migration_silent_past_the_silence_are_waited_for_and_a_plain_statement_is_not() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "shaped");
+        // Each silent about 3 s; the silence set to 1.5 s.
+        let (shaped, plain): (&[&str], &str) = match kind {
+            Kind::Postgres => (
+                &[
+                    "CREATE TABLE made_slowly AS SELECT 1 AS n FROM pg_sleep(3)",
+                    "CREATE FUNCTION slow_key(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(3); RETURN $1; END $$",
+                    "CREATE INDEX made_slowly_key ON made_slowly (slow_key(n))",
+                ],
+                "SELECT pg_sleep(3)",
+            ),
+            _ => (&["CREATE TABLE made_slowly AS SELECT SLEEP(3) AS n", "ALTER TABLE made_slowly ADD COLUMN m INT"], "DO SLEEP(3)"),
+        };
+        let migration = match kind {
+            Kind::Postgres => "UPDATE made_slowly SET n = n + 1 WHERE pg_sleep(3) IS NOT NULL",
+            _ => "UPDATE made_slowly SET n = n + 1 WHERE SLEEP(3) = 0",
+        };
+        let silent = Silent::after(std::time::Duration::from_millis(1500));
+        m.h.stop_at(None);
+        for sql in shaped {
+            m.h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        m.h.begin(owndb::Begin::Write).unwrap_or_else(|e| panic!("{kind:?}: {}", e.said));
+        m.h.migrate(migration).unwrap_or_else(|e| panic!("{kind:?}: {migration}: {}", e.said));
+        m.h.commit().unwrap_or_else(|e| panic!("{kind:?}: {}", e.said));
+        let began = std::time::Instant::now();
+        let cut = m.h.batch(plain);
+        let took = began.elapsed();
+        drop(silent);
+        assert!(cut.as_ref().is_err_and(|e| e.said.contains("没有回答")) && took < std::time::Duration::from_millis(2900), "{kind:?}: {took:?} {:?}", cut.map_err(|e| e.said));
+        m.gone();
+    }
+}
 
 #[test]
 fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept_on_a_server() {
@@ -2363,6 +2402,7 @@ fn bench_a_function_run_of_many_statements_on_a_server() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
 
 fn server_version(m: &mut Moved, kind: Kind) -> String {
     rows(&mut *m.h, if kind == Kind::Postgres { "SELECT current_setting('server_version') AS v" } else { "SELECT VERSION() AS v" })[0]["v"].as_str().unwrap_or_default().to_string()
