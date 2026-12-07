@@ -1153,6 +1153,20 @@ fn apart(mark: &Value, own: &std::path::Path) -> bool {
     now.is_none() || now != mark["files"][0].as_u64()
 }
 
+/// The 端 of a move whose mark names system `name`, on either side: not put right yet (`settle_one`).
+pub(super) fn marked_with(app: &App, name: &str) -> Option<String> {
+    app.ledger()
+        .read()
+        .query_row(
+            "SELECT substr(key, 10) FROM site_settings WHERE key LIKE 'end\\_move:%' ESCAPE '\\' AND ?1 IN (json_extract(value, '$.from'), json_extract(value, '$.to'))",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+}
+
 fn witness(data: &Connection, end: &str, token: &str) -> Result<(), String> {
     data.execute("INSERT INTO site_settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", crate::db::params![witness_key(end), token]).map(drop).map_err(db)
 }

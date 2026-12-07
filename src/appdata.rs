@@ -146,8 +146,9 @@ pub fn connect_until(home: &Path, name: &str, until: Option<std::time::Instant>)
 
 /// The systems (data folder, name) whose own databases a move left out of their places, its mark standing (changed
 /// places, or one moved as a file: `systems::moving::hold`): `connect` opens none of them, so none takes anything from a database that is not its
-/// own, nor writes there, until the move is put right. Every way to a system's own database from its data.db goes
-/// through `connect`: a catch-up, a request's look, a write, a release, a run.
+/// own, nor writes there, nor is it copied (`copy`: a backup, a restore's backup of what it replaces, a take-out),
+/// until the move is put right. Every way to a system's own database from its data.db goes through `connect`: a
+/// catch-up, a request's look, a write, a release, a run.
 // ponytail: one list for the process, by data folder (a test holds several environments at once).
 static HELD: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
@@ -211,6 +212,9 @@ pub fn utc_now() -> String {
 /// connection of the harness's own: the system's connection is confined to its file and may not write another.
 /// Nothing when the system has none yet. One on a server is not copied, and says so.
 pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
+    // The file at its path is not its own while a stopped move holds it: copied, it would be filed under the wrong
+    // system (a backup, a take-out).
+    held(home, name)?;
     let Some(from) = file(home, name) else {
         return Err(not_here(name, "它不能复制成一个文件，这里没有带上它；要连数据一起搬走或者备份，用那个数据库自己的工具"));
     };
