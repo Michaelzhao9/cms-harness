@@ -1727,6 +1727,8 @@ pub struct Own<'a> {
     lock_first: bool,
     /// Its commit's own name, in the database and in the harness's data (`Driver::ticket`, `settle`).
     id: String,
+    /// Its transaction there began with the write lock taken (`Begin::Write`).
+    locked: bool,
 }
 
 static FAIL_LOG_READ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1757,13 +1759,8 @@ impl<'a> Own<'a> {
     /// `draft`: a chain of trials' copy, the one the run before this one wrote to. `lock_first`: the run is not run
     /// again if what it read is changed under it.
     pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>, lock_first: bool) -> Own<'a> {
-        // Begun with the environment's name: another environment's look leaves it alone (`settle`). Thirty-two
-        // characters, as MySQL's table has held since before names (`VARCHAR(32)`): eight, a dot, 92 random bits.
-        let id = match sys.harness.get().filter(|h| !h.is_empty()) {
-            Some(named) => format!("{named}.{:023x}", rand::random::<u128>() >> 36),
-            None => format!("{:032x}", rand::random::<u128>()),
-        };
-        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id }
+        let id = commit_name(sys.harness.get().map_or("", String::as_str));
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ahead: false, watch: false, top: None, given: None, ended: None, stale: false, lock_first, id, locked: false }
     }
 
     /// From now on the run cannot be run again (it called an outside service): what it reads next it reads with
@@ -1792,9 +1789,20 @@ impl<'a> Own<'a> {
         app.stop_at(None);
         match written {
             Some(false) => {
-                let (pool, app) = self.lent.take().expect("lent");
+                let (pool, mut app) = self.lent.take().expect("lent");
+                // The numbers data.db gave while it held the write lock there (`owncoll::moved::handed`) are set aside
+                // before the lock goes: their records go there after the run. It wrote nothing else to commit.
+                if let Some(top) = self.locked.then(|| crate::owncoll::moved::handed(&self.sys.home, &self.sys.name)).flatten() {
+                    app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
+                    let set = crate::owncoll::moved::level(&mut *app, top).and_then(|()| app.commit().map_err(|e| e.said));
+                    app.stop_at(None);
+                    if let Err(e) = set {
+                        self.ended = Some(format!("这次运行的记录编号没能在系统自己的数据库里留出来（{e}），这次运行的改动全部撤回了：请再试一次。"));
+                    }
+                }
                 pool.give(app);
-                (self.top, self.given) = (None, None);
+                (self.top, self.given, self.locked) = (None, None, false);
+                crate::owncoll::moved::own_committed(&self.sys.home, &self.sys.name);
                 false
             }
             Some(true) => {
@@ -1906,6 +1914,7 @@ impl<'a> Own<'a> {
                 pool.give(app);
                 return Err(e);
             }
+            self.locked = how == Begin::Write;
             self.lent = Some((pool, app));
         }
         Ok(&mut *self.lent.as_mut().expect("just taken").1)
@@ -2003,9 +2012,13 @@ impl<'a> Own<'a> {
         let Some((pool, mut app)) = self.lent.take() else { return (Ok(false), None) };
         // Not waited for past `SETTLE`.
         app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
+        // Holding the write lock there, it is the one to set aside the numbers data.db gave meanwhile past those set
+        // aside (`owncoll::moved::handed`): their records go there after its commit.
+        // Not kept, it leaves them for the next holder that is (another run's may be among them).
+        let handed = (keep && (self.locked || self.wrote)).then(|| crate::owncoll::moved::handed(&self.sys.home, &self.sys.name)).flatten();
         let done = if !keep {
             Ok(false)
-        } else if let Err(e) = self.given.map_or(Ok(()), |mark| crate::owncoll::moved::level(&mut *app, mark)) {
+        } else if let Err(e) = self.given.max(handed).map_or(Ok(()), |mark| crate::owncoll::moved::level(&mut *app, mark)) {
             // The record numbers its statements were handed set aside again, pass or no pass: else another
             // program's next row there takes the number data.db gives next.
             Err(NotKept::Refused(e))
@@ -2029,10 +2042,37 @@ impl<'a> Own<'a> {
                 },
             }
         };
+        if keep && done.is_ok() {
+            crate::owncoll::moved::own_committed(&self.sys.home, &self.sys.name);
+        }
         self.sys.own_learn(self.func, self.wrote || self.stale);
         pool.give(app);
         (done, None)
     }
+}
+
+/// A new name for a commit in a system's own database (`Driver::ticket`), begun with the environment's name
+/// `harness`: another environment's look leaves it alone (`settle`). Thirty-two characters, as MySQL's table has held
+/// since before names (`VARCHAR(32)`): eight, a dot, 92 random bits.
+pub(crate) fn commit_name(harness: &str) -> String {
+    match harness.is_empty() {
+        false => format!("{harness}.{:023x}", rand::random::<u128>() >> 36),
+        true => format!("{:032x}", rand::random::<u128>()),
+    }
+}
+
+/// Each environment's own name (`App::harness_id`) by its data folder: for a write that has only data.db in hand
+/// (`owncoll::moved::push`). Several environments may run in one process (the tests).
+static NAMES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The environment whose data folder is `home` is named `harness` (`App::new`).
+pub(crate) fn named(home: &Path, harness: &str) {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(home.to_path_buf(), harness.to_string());
+}
+
+/// The name of the environment whose data folder is `home`; empty when none said.
+pub(crate) fn name_of(home: &Path) -> String {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(home).cloned().unwrap_or_default()
 }
 
 /// Whether the transaction `ticket` names was kept, asked on a new connection (`Driver::committed`) until the
@@ -2041,13 +2081,19 @@ pub(crate) fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
     // The connection that went likely went with the others idle beside it (a restart): a new one.
     let mut c = pool.renew(Some(until)).ok()?;
+    let said = asked_on(&mut *c, ticket, until);
+    pool.give(c);
+    said
+}
+
+/// `asked`, on connection `c`, until `until`.
+pub(crate) fn asked_on(c: &mut dyn Driver, ticket: &str, until: std::time::Instant) -> Option<bool> {
     c.stop_at(Some(until));
     let mut said = c.committed(ticket);
     while said.is_none() && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(100));
         said = c.committed(ticket);
     }
-    pool.give(c);
     said
 }
 

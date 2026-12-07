@@ -170,11 +170,13 @@ fn names(app: &mut dyn Driver) -> Result<Vec<String>, String> {
 
 /// Why a write was not kept: a conflict with the system's database (`changed`), or it could not take it. `settle`:
 /// what it changed meanwhile is to be copied in, so that a try again is not refused for the same change (not for a
-/// record whose row there is held, which a try again finds held still).
+/// record whose row there is held, which a try again finds held still). `unknown`: its commit there got no answer,
+/// and asking after it found nothing out: it may be kept there, and is not to be done again (`ended`).
 #[derive(Debug)]
 pub struct NotPushed {
     pub changed: bool,
     pub settle: bool,
+    pub unknown: bool,
     pub said: String,
 }
 
@@ -185,7 +187,7 @@ impl From<NotPushed> for String {
 }
 
 fn failed(said: impl Into<String>) -> NotPushed {
-    NotPushed { changed: false, settle: false, said: said.into() }
+    NotPushed { changed: false, settle: false, unknown: false, said: said.into() }
 }
 
 fn db(e: crate::db::Error) -> String {
@@ -194,6 +196,57 @@ fn db(e: crate::db::Error) -> String {
 
 fn said(e: crate::owndb::Fail) -> String {
     e.said
+}
+
+/// For a test: the next commit there (`push`, `There::commit` in turn) keeps what it commits and is said to have
+/// got no answer; `ask`: whether asking after it then finds out. Debug builds only; once.
+static LOSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[doc(hidden)]
+pub fn lose_next_answer_for_test(ask: bool) {
+    if cfg!(debug_assertions) {
+        LOSE.store(if ask { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The ticket of the transaction of `app` there, which has written all it is to write (on Postgres the ticket names
+/// it by the id its writes gave it): what its commit is asked after by should it get no answer (`ended`). Its name
+/// is begun with the environment's, whose look sweeps it (`appdata::settle`). None on SQLite: its commit answers.
+fn ticket(data: &Connection, home: &std::path::Path, app: &mut dyn Driver) -> Option<String> {
+    if app.kind() == "SQLite" {
+        return None;
+    }
+    let home = data.system().map_or_else(|| home.to_path_buf(), |(home, _)| home);
+    app.ticket(&crate::appdata::commit_name(&crate::appdata::name_of(&home)), None)
+}
+
+/// How a commit there ended (`done`). One whose answer was lost (`Ends::Unknown`) is found out by its `ticket`,
+/// asked after on a new connection (`ask`): kept, it is as if answered; undone, refused with why. Not found out, it
+/// is refused in words that say it may be kept there and is not to be done again: what it kept there the catch-up
+/// copies in (`settle`), as another program's.
+fn ended(done: Result<(), crate::owndb::Fail>, ticket: Option<&str>, ask: impl FnOnce(&str) -> Option<bool>) -> Result<(), NotPushed> {
+    let lose = match cfg!(debug_assertions) && done.is_ok() {
+        true => LOSE.swap(0, std::sync::atomic::Ordering::Relaxed),
+        false => 0,
+    };
+    let e = match done {
+        Ok(()) if lose == 0 => return Ok(()),
+        Ok(()) => crate::owndb::Fail { said: "（测试）提交发出去以后没有等到回答".into(), ends: crate::owndb::Ends::Unknown },
+        Err(e) => e,
+    };
+    if e.ends != crate::owndb::Ends::Unknown {
+        return Err(failed(e.said));
+    }
+    match ticket.filter(|_| lose != 2).and_then(ask) {
+        Some(true) => Ok(()),
+        Some(false) => Err(failed(e.said)),
+        None => Err(NotPushed {
+            changed: false,
+            settle: true,
+            unknown: true,
+            said: format!("这次的改动提交给了系统自己的数据库，{}，也问不出那边存没存下：存下了的话，harness 跟上那边以后这里就有，不用再做一次。", e.said.trim_end_matches('。')),
+        }),
+    }
 }
 
 /// The log triggers of `def`'s table, and the one that raises `_version` when another program changes what the record
@@ -388,7 +441,12 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
         app.rollback();
         return Err(e);
     }
-    app.commit().map_err(|e| failed(said(e)))?;
+    let ticket = ticket(data, &home, &mut *app);
+    ended(app.commit(), ticket.as_deref(), |t| {
+        let until = Instant::now() + crate::owndb::SETTLE;
+        let mut c = crate::appdata::connect_until(&home, &name, Some(until)).ok()?;
+        crate::appdata::asked_on(&mut *c, t, until)
+    })?;
     // The test of a crash between the two commits: the system's database has it, data.db does not.
     if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "between") {
         std::process::abort();
@@ -576,7 +634,7 @@ impl There {
         }
         let committing = Instant::now();
         timing::spent(timing::MARK, marking, committing);
-        let There { app, pool, .. } = self;
+        let There { app, pool, reserved, .. } = self;
         // Back from its thread by now (`join`), or the batch is run again (`again`, above).
         let Some(mut app) = app else {
             undo_here(data);
@@ -588,7 +646,9 @@ impl There {
         let crash = std::env::var("HC_TEST_OWNCOLL_CRASH").ok().filter(|_| cfg!(debug_assertions)).unwrap_or_default();
         let done = match together {
             false => {
-                let there = app.commit().map_err(said);
+                let ticket = ticket(data, &PathBuf::new(), &mut *app);
+                let there = ended(app.commit(), ticket.as_deref(), |t| crate::appdata::asked(&pool, t)).map_err(|e| e.said);
+                server::lock_wait_out(&mut *app);
                 pool.give(app);
                 match there {
                     Err(e) => {
@@ -640,6 +700,7 @@ impl There {
                     timing::spent(timing::HERE, at, Instant::now());
                     (there.join().unwrap_or_else(|_| Err("系统自己的数据库提交时出错了".into())), done)
                 });
+                server::lock_wait_out(&mut *app);
                 pool.give(app);
                 match (there, here) {
                     (Ok(()), here) => here.map(|()| Kept::AtOnce),
@@ -656,6 +717,13 @@ impl There {
                             Ok(()) => Kept::AtOnce,
                             Err(r) => {
                                 eprintln!("{} 这一批运行的改动这里存下了，系统自己的数据库没有存下（{}），再写过去也没有成功（{r}）：下次看那边时再写过去。", crate::appdata::utc_now(), e.trim_end_matches('。'));
+                                // What the batch set aside there was undone there: no more is set aside than the
+                                // numbers committed there when it began, past which its records here all are. SQLite
+                                // alone comes here: on a server `reserved` is 0, and data.db's top (which never goes
+                                // down) is past 0 once any record was, so a batch there commits in turn.
+                                if let Err(e) = set(data, RESERVED, &reserved.to_string()) {
+                                    eprintln!("{} 这一批运行留下的编号记录没能改回（{e}）。", crate::appdata::utc_now());
+                                }
                                 Kept::Behind
                             }
                         })
@@ -684,7 +752,8 @@ impl There {
     /// Undone there (the pool ends what a connection comes back with).
     pub fn undo(mut self) {
         self.take_back();
-        if let Some(app) = self.app.take() {
+        if let Some(mut app) = self.app.take() {
+            server::lock_wait_out(&mut *app);
             self.pool.give(app);
         }
     }
@@ -694,10 +763,12 @@ impl There {
     fn undo_run(&mut self) {
         self.run.clear();
         self.known.next = 0;
+        // Whatever the run did here is undone with it, the first look's `resolve` too (`Known::ready`): the next
+        // run's pass is a whole one, which resolves again (`exchange`).
+        self.known.clean = false;
         if self.pending.take().is_some() || !std::mem::take(&mut self.savepoint) {
             return;
         }
-        self.known.clean = false;
         let Some(app) = self.app.as_mut() else { return };
         let undone = app.batch("ROLLBACK TO SAVEPOINT hc_run; RELEASE SAVEPOINT hc_run").map_err(said);
         if self.broken.is_none() && (undone.is_err() || !app.in_transaction()) {
@@ -888,7 +959,8 @@ fn write_pass(app: &mut dyn Driver, names: &dyn Fn(&str) -> bool, found: &mut Fo
         return;
     }
     let at = Instant::now();
-    app.stop_at(Some(at + WAIT));
+    // Under the batch's lock there: no limit (`push_run`).
+    app.stop_at(None);
     let wrote = job
         .outs
         .iter()
@@ -1047,11 +1119,15 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
         let beginning = Instant::now();
         let pool = sys.own_conns().map_err(failed)?;
         let mut app = pool.take(Some(Instant::now() + WAIT)).map_err(busy)?;
+        // As `push`: the wait for the lock there (SQLite's, at the start; a server's, at each row another holds) and
+        // the server's first answers have `WAIT`, the batch's work after it none (`owndb::SILENT` on a server).
         app.stop_at(Some(Instant::now() + WAIT));
-        if let Err(e) = app.begin(writes(kind)) {
+        if let Err(e) = app.begin(writes(kind)).and_then(|()| server::lock_wait_in(&mut *app, kind, WAIT).map_err(crate::owndb::Fail::run)) {
+            server::lock_wait_out(&mut *app);
             pool.give(app);
             return Err(busy(said(e)));
         }
+        app.stop_at(None);
         // Under the write lock there: the token past both sides' last, the log's last line, the numbers set aside.
         // None on a server, where a batch commits there first (`reserved` 0: `There::commit` in turn) and takes no
         // token, and its passes are whole ones (`server::exchange`).
@@ -1103,10 +1179,7 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
                 t.join();
                 let There { app, known, .. } = &mut *t;
                 match app.as_deref_mut() {
-                    Some(app) => {
-                        app.stop_at(Some(Instant::now() + WAIT));
-                        known.ready(data, app).map_err(failed)?
-                    }
+                    Some(app) => known.ready(data, app).map_err(failed)?,
                     None => false,
                 }
             }
@@ -1120,7 +1193,8 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
             t.join();
             let There { app, known, again, savepoint, .. } = &mut *t;
             let Some(app) = app.as_deref_mut().filter(|_| again.is_none()) else { return Ok(Some(Pushed { sys, kept: false })) };
-            app.stop_at(Some(sql.map_or(Instant::now() + WAIT, |until| until.max(Instant::now() + WAIT))));
+            // A run that wrote there by `sql` keeps its own time, as in `push`.
+            app.stop_at(sql.map(|until| until.max(Instant::now() + WAIT)));
             app.batch("SAVEPOINT hc_run").map_err(|e| failed(said(e)))?;
             *savepoint = true;
             exchange(data, app, Both::Refuse, sql.is_some(), Some(known))
@@ -1439,12 +1513,38 @@ pub fn new_ids(data: &Connection, n: usize) -> Result<Option<Vec<i64>>, String> 
     }
 }
 
+/// For a test: what another program writes there right after the next commit of a run's own transaction there
+/// (`appdata::Own::finish`), or its giving that transaction back before a wait (`appdata::Own::pause`), of system
+/// `name` in `home`, on a connection of its own. Debug builds only; once.
+static AFTER_OWN: std::sync::Mutex<BTreeMap<PathBuf, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+#[doc(hidden)]
+pub fn after_own_commit_for_test(home: &std::path::Path, name: &str, sql: &str) {
+    if cfg!(debug_assertions) {
+        AFTER_OWN.lock().unwrap_or_else(|e| e.into_inner()).insert(home.join(name), sql.to_string());
+    }
+}
+
+/// `after_own_commit_for_test`'s write, at that commit or giving back.
+pub(crate) fn own_committed(home: &std::path::Path, name: &str) {
+    let Some(sql) = AFTER_OWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&home.join(name)).filter(|_| cfg!(debug_assertions)) else { return };
+    if let Err(e) = crate::appdata::connect_until(home, name, Some(Instant::now() + WAIT)).and_then(|mut c| c.batch(&sql).map_err(said)) {
+        eprintln!("（测试）提交以后别的程序的写没有写成：{e}");
+    }
+}
+
 /// `new_ids` on SQLite: none while data.db's next `n` numbers are all among those set aside there (`RESERVED`), which
 /// no other program's row takes. Past them (a run that makes more records than are left), another program's row may
 /// already have one, or take one before the run commits, so:
 /// - this process holds the write lock there (a batch's transaction there, a run's own: `Driver::held_here`): no
-///   other program writes there until that transaction commits, these records with it. They are numbered past every
-///   number committed there, and data.db's next with them; nothing is waited for.
+///   other program writes there until that transaction ends: a batch's writes these records there; a run's own
+///   takes them in before it commits when it wrote there (`take_in`, which sets more aside past them), and else sets
+///   their numbers aside (`handed`) before it commits or gives its transaction back (`Own::finish`, `Own::pause`),
+///   the records going there after (`push`). They are numbered past every number committed there, and data.db's
+///   next with them; nothing is waited for. A holder that is another run's transaction and ends without a commit
+///   (the first try of a function not yet seen to only read, on the harness's reader, run again on its writer)
+///   leaves them to the next holder that commits: another program's row there may take one of the numbers before
+///   they go there, and they are refused then (`push`), not written over.
 /// - else, as `new_id` does, under the write lock there, waited for `WAIT` at most (another program writing), then
 ///   refused: data.db's next raised past every number there, and the tables' next numbers to `RESERVE` past the last
 ///   of them.
@@ -1480,12 +1580,41 @@ fn past_set_aside(data: &Connection, home: &std::path::Path, name: &str, n: usiz
     })();
     match (done, here) {
         (Ok(ids), false) => app.commit().map(|()| Some(ids)).map_err(said),
-        (Ok(ids), true) => Ok(Some(ids)),
+        (Ok(ids), true) => {
+            let last = ids.last().copied().unwrap_or(0);
+            let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+            let at = handed.entry(system_key(home, name)).or_default();
+            *at = (*at).max(last);
+            Ok(Some(ids))
+        }
         (Err(e), _) => {
             app.rollback();
             Err(e)
         }
     }
+}
+
+/// Up to which number data.db numbered records past those set aside while this process held the write lock there
+/// (`past_set_aside`), by system (its home and name): for the run whose transaction there holds it to set them aside
+/// before it commits (`handed`).
+static HANDED: std::sync::Mutex<BTreeMap<PathBuf, i64>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// What `past_set_aside` numbered on system `name` at `home` while this process held the write lock there, taken: for
+/// a run whose transaction there holds that lock to set aside before it commits or gives the transaction back
+/// (`level`). The records go there after (`push`), unless its own write took them in first (`take_in`), and another
+/// program's row there must not take one of their numbers meanwhile.
+pub(crate) fn handed(home: &std::path::Path, name: &str) -> Option<i64> {
+    let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    match handed.is_empty() {
+        true => None,
+        false => handed.remove(&system_key(home, name)),
+    }
+}
+
+/// A system, as one path whichever way its data folder `home` was named (data.db's own path is the real one, a link
+/// resolved).
+fn system_key(home: &std::path::Path, name: &str) -> PathBuf {
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()).join(name)
 }
 
 /// Before a function run's `sql` statement writes there, at the harness's writer (`data`, its transaction; `app`,
@@ -1746,7 +1875,7 @@ fn changed_there(id: i64, tbl: &str, sql: bool) -> NotPushed {
         true => format!("记录 {id}（集合 {tbl}）在系统自己的数据库里刚被改过（这次运行用 sql 改的，或者别的程序改的），这次运行又用 db 写了它，这次的改动没有存下：一次运行里，一条记录只用一种写法，sql 或者 db。"),
         false => format!("记录 {id} 刚刚在系统自己的数据库里被别的程序改过（集合 {tbl}），这次的改动没有存下：请重新读一遍再改。"),
     };
-    NotPushed { changed: true, settle: true, said }
+    NotPushed { changed: true, settle: true, unknown: false, said }
 }
 
 /// What to do with a record data.db changed (it is in the outbox) that the system's database changed too, since
@@ -1905,6 +2034,7 @@ fn held_again(data: &Connection, app: &mut dyn Driver, both: Both, named: Vec<(S
                 return Err(NotPushed {
                     changed: true,
                     settle: false,
+                    unknown: false,
                     said: format!("记录 {id}（集合 {tbl}）的改动没有存下，免得写掉别的程序在系统自己数据库里对它的改动：那一行放不到网站上（{why}）。先在那边把它改好，它上了网站以后再改这条记录。"),
                 });
             }

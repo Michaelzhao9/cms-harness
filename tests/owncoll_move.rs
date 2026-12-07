@@ -780,6 +780,89 @@ fn with_lots(app: &Shared) {
     with_fn(app, "lots", "export default function (req) { const end = Date.now() + Number(req.query.w || 0); while (Date.now() < end) {} return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'm' + (req.query.i || '') + '.' + i, stars: 1 }))) }");
 }
 
+/// A run whose `sql` statement takes the write lock there and changes no row, then makes more records than were set
+/// aside: its own transaction there holds the lock as data.db numbers them, and takes them in before it commits
+/// (`take_in`). Another program's row added right after that commit takes none of their numbers: the run is kept
+/// whole, and the row too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_sql_took_the_lock_there_and_makes_more_records_than_set_aside_keeps_them_from_a_row_added_after_its_commit() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 5000}}"#, "note": "t"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/sqlmany.js", "content": "export default function (req) { sql.run('UPDATE notes SET stars = 1 WHERE id = -1'); return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'h' + i, stars: 1 }))).length }", "note": "t"}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    moved::after_own_commit_for_test(&dir, "site", "INSERT INTO notes(title, stars) VALUES ('提交以后别的程序的', 1)");
+    let (status, body) = ask(&app, "/_fn/sqlmany?n=1100").await;
+    assert_eq!((status.as_u16(), &body), (200, &json!(1100)), "{}", cms_harness::func::log(&app.conn(), Some("/_fn/sqlmany"), 3).unwrap());
+    moved::catch_up(&sys).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let there = app_db(&dir);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title LIKE 'h%'"), 1100);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title = '提交以后别的程序的'"), 1);
+    drop(there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same when a run of a function whose `sql` wrote before only reads this time: its transaction there begins
+/// with the lock taken, as for one that writes, but writes nothing there, so takes nothing in; the records it made
+/// are set aside there before it commits (`Own::finish`), and go there after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_sql_wrote_before_and_only_reads_now_and_makes_more_records_than_set_aside_keeps_them_from_a_row_added_after_its_commit() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 5000}}"#, "note": "t"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/sqlmany.js", "content": "export default function (req) { if (req.query.w) sql.run('UPDATE notes SET stars = 1 WHERE id = -1'); else sql.one('SELECT 1 AS x'); return db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'h' + req.query.n + '.' + i, stars: 1 }))).length }", "note": "t"}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let (status, _) = ask(&app, "/_fn/sqlmany?n=1&w=1").await;
+    assert_eq!(status.as_u16(), 200);
+    moved::after_own_commit_for_test(&dir, "site", "INSERT INTO notes(title, stars) VALUES ('提交以后别的程序的', 1)");
+    let (status, body) = ask(&app, "/_fn/sqlmany?n=1100").await;
+    assert_eq!((status.as_u16(), &body), (200, &json!(1100)), "{}", cms_harness::func::log(&app.conn(), Some("/_fn/sqlmany"), 3).unwrap());
+    moved::catch_up(&sys).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let there = app_db(&dir);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title LIKE 'h%'"), 1101);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title = '提交以后别的程序的'"), 1);
+    drop(there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same when such a run then calls an outside service, refused after a write and caught: the wait for it
+/// gives back its transaction there, which wrote nothing, and the lock with it (`Own::pause`); the numbers are set
+/// aside there first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_sql_only_read_and_that_made_more_records_than_set_aside_before_a_service_call_keeps_them_from_a_row_added_after_the_lock_went() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/server.json", "content": r#"{"run": {"time_ms": 5000}}"#, "note": "t"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/sqlmany.js", "content": "export default function (req) { if (req.query.w) sql.run('UPDATE notes SET stars = 1 WHERE id = -1'); else sql.one('SELECT 1 AS x'); const n = db.create('notes', Array.from({ length: Number(req.query.n) }, (_, i) => ({ title: 'h' + req.query.n + '.' + i, stars: 1 }))).length; try { services.call('out', '/fast') } catch (e) {} return n }", "note": "t"}));
+    publish_all(&app);
+    let sys = app.system("site").unwrap();
+    moved::move_in(&sys).unwrap();
+    let (status, _) = ask(&app, "/_fn/sqlmany?n=1&w=1").await;
+    assert_eq!(status.as_u16(), 200);
+    moved::after_own_commit_for_test(&dir, "site", "INSERT INTO notes(title, stars) VALUES ('提交以后别的程序的', 1)");
+    let (status, body) = ask(&app, "/_fn/sqlmany?n=1100").await;
+    assert_eq!((status.as_u16(), &body), (200, &json!(1100)), "{}", cms_harness::func::log(&app.conn(), Some("/_fn/sqlmany"), 3).unwrap());
+    moved::catch_up(&sys).unwrap();
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let there = app_db(&dir);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title LIKE 'h%'"), 1101);
+    assert_eq!(count(&there, "SELECT count(*) FROM notes WHERE title = '提交以后别的程序的'"), 1);
+    drop(there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// data.db's next record number.
 fn next_here(app: &Shared) -> i64 {
     count(&app.conn(), "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1")
@@ -1029,6 +1112,25 @@ async fn a_run_whose_read_of_the_log_failed_once_still_copies_in_what_its_next_s
     cms_harness::appdata::fail_next_log_read_for_test(&app.conn());
     let (status, body) = ask(&app, "/_fn/twice").await;
     assert_eq!((status.as_u16(), body.clone()), (200, json!(["甲", "乙"])), "{body}");
+    let (here, there) = alike_soon(&app, &dir).await;
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After review: a batched run whose records' writes there take longer than the wait for the lock there (2 s;
+/// another program's trigger there makes each new row slow) is kept, alike on both sides: past the lock, a batch's
+/// writes there have no limit, as a release's. Before, its pass was stopped at 2 s, and the run again alone too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batched_run_whose_writes_there_take_longer_than_the_wait_is_kept() {
+    let dir = dir();
+    let app = batched_site(&dir);
+    with_fn(&app, "many", "export default function (req) { return db.create('notes', Array.from({ length: 100 }, (_, i) => ({ title: req.query.n + i, stars: 1 }))).length }");
+    app_db(&dir).execute_batch("CREATE TRIGGER slow_notes AFTER INSERT ON notes BEGIN SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT x FROM c); END;").unwrap();
+    let began = std::time::Instant::now();
+    let (status, body) = ask(&app, "/_fn/many?n=慢").await;
+    let took = began.elapsed();
+    assert_eq!((status.as_u16(), body.clone()), (200, json!(100)), "after {took:?}: {body}\n{}", cms_harness::func::log(&app.conn(), Some("/_fn/many"), 5).unwrap());
+    assert!(took > std::time::Duration::from_secs(2), "the writes there took {took:?}: not past the wait");
     let (here, there) = alike_soon(&app, &dir).await;
     assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);

@@ -194,7 +194,9 @@ pub fn take_in(app: &mut dyn Driver, data: &Connection, names: &[String], held: 
     // as they come, are none.
     let mine = "SELECT EXISTS (SELECT 1 FROM own_held WHERE id = ?1 AND tbl NOT IN (SELECT value FROM json_each(?2))) \
                 OR EXISTS (SELECT 1 FROM records WHERE id = ?1 AND collection NOT IN (SELECT value FROM json_each(?2)))";
-    let top = top(data)?;
+    // Every collection table's next number, the new ones' too, past the ids that come and the numbers set aside
+    // (`RESERVED`), which data.db gives without asking there.
+    let top = top(data)?.max(setting(data, super::RESERVED)?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0));
     app.batch(DEFS_OPEN).map_err(said)?;
     for def in &defs {
         let name = &def.name;

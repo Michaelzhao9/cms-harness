@@ -157,34 +157,41 @@ impl Mysql {
             Some(Ok(())) => {}
             _ => return Err(self.lost()),
         }
-        let got = match self.deadline {
-            None => heard.recv().map_err(|_| self.lost())?,
-            Some(at) => match heard.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                Ok(got) => got,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Asked on a connection and a thread of their own, given a few seconds: a server that does not
-                    // answer this one may not answer that one either.
-                    // Counted with the connections (`Live`); past the most, not asked: the connection is given up
-                    // all the same.
-                    let (opts, id, mark) = (self.opts.clone(), self.id, format!("%{}%", self.mark.trim()));
-                    if let Ok(live) = super::Live::new(&self.name) {
-                        std::thread::spawn(move || {
-                            let _live = live;
-                            let short = Some(Duration::from_secs(5));
-                            if let Ok(mut c) = mysql::Conn::new(mysql::OptsBuilder::from_opts(opts).read_timeout(short).write_timeout(short)) {
-                                if let Ok(Some(1u8)) = c.exec_first("SELECT 1 FROM information_schema.processlist WHERE id = ? AND info LIKE ?", (id, mark)) {
-                                    let _ = c.query_drop(format!("KILL QUERY {id}"));
-                                }
+        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone.
+        let (at, quiet) = match self.deadline {
+            Some(at) => (at, false),
+            None => (Instant::now() + super::silent(), true),
+        };
+        let got = match heard.recv_timeout(at.saturating_duration_since(Instant::now())) {
+            Ok(got) => got,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Asked on a connection and a thread of their own, given a few seconds: a server that does not
+                // answer this one may not answer that one either.
+                // Counted with the connections (`Live`); past the most, not asked: the connection is given up
+                // all the same. One silent that long is ended there with its transaction, which frees what it holds.
+                let kill = if quiet { "KILL" } else { "KILL QUERY" };
+                let (opts, id, mark) = (self.opts.clone(), self.id, format!("%{}%", self.mark.trim()));
+                if let Ok(live) = super::Live::new(&self.name) {
+                    std::thread::spawn(move || {
+                        let _live = live;
+                        let short = Some(Duration::from_secs(5));
+                        if let Ok(mut c) = mysql::Conn::new(mysql::OptsBuilder::from_opts(opts).read_timeout(short).write_timeout(short)) {
+                            if let Ok(Some(1u8)) = c.exec_first("SELECT 1 FROM information_schema.processlist WHERE id = ? AND info LIKE ?", (id, mark)) {
+                                let _ = c.query_drop(format!("{kill} {id}"));
                             }
-                        });
-                    }
-                    // A stop that reaches the server after the statement ended stops whatever runs next here:
-                    // nothing more does.
-                    self.spent = true;
-                    heard.recv_timeout(GRACE).map_err(|_| Fail::run("这次运行的时间用完了，正在做的那条 sql 停不下来，连接放弃了；这次运行的改动全部撤回了。"))?
+                        }
+                    });
                 }
-            },
+                // A stop that reaches the server after the statement ended stops whatever runs next here:
+                // nothing more does.
+                self.spent = true;
+                let answer = heard.recv_timeout(GRACE);
+                if quiet {
+                    return Err(Fail::run(super::SILENT_SAID));
+                }
+                answer.map_err(|_| Fail::run("这次运行的时间用完了，正在做的那条 sql 停不下来，连接放弃了；这次运行的改动全部撤回了。"))?
+            }
         };
         let (out, state) = got;
         if state.is_some() {

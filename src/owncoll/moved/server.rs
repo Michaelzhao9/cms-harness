@@ -586,6 +586,26 @@ pub(super) fn lock_wait(db: &mut dyn Driver, kind: Kind, wait: std::time::Durati
     .map_err(super::said)
 }
 
+/// A batch's wait for another's lock there (`push_run`), in its transaction just begun: on Postgres for that
+/// transaction alone; on MySQL for the connection, which the pool lends to runs too: set back to the server's own by
+/// `lock_wait_out` before it goes back.
+pub(super) fn lock_wait_in(db: &mut dyn Driver, kind: Kind, wait: std::time::Duration) -> Result<(), String> {
+    match kind {
+        Kind::Sqlite => Ok(()),
+        Kind::Postgres => db.batch(&format!("SET LOCAL lock_timeout = '{}ms'", wait.as_millis().max(1))).map_err(super::said),
+        Kind::Mysql => lock_wait(db, kind, wait),
+    }
+}
+
+/// MySQL's waits for another's lock set back to the server's own (`lock_wait_in`); the answer waited for `WAIT` at
+/// most. Nothing elsewhere.
+pub(super) fn lock_wait_out(db: &mut dyn Driver) {
+    if db.kind() == "MySQL" {
+        db.stop_at(Some(std::time::Instant::now() + super::WAIT));
+        let _ = db.batch("SET SESSION lock_wait_timeout = DEFAULT; SET SESSION innodb_lock_wait_timeout = DEFAULT");
+    }
+}
+
 /// Every writer of `tables` held off until the end, readers not: Postgres, in the transaction open, before its first
 /// read (which fixes what it sees); MySQL, `LOCK TABLES`, under which no transaction may begin (one lets the locks go).
 fn lock(db: &mut dyn Driver, kind: Kind, tables: &[String], what: &str) -> Result<(), String> {
