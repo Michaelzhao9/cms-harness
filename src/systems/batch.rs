@@ -60,6 +60,8 @@ pub(super) struct Batches {
     quick: AtomicUsize,
     /// Its own database has shown a log line a pass of its did not write (`owncoll::moved::There::foreign`).
     foreign: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Its thread that writes a batch's quick passes there, kept between batches (`owncoll::moved::Threads`).
+    away: std::sync::Arc<crate::owncoll::moved::Threads>,
 }
 
 #[derive(Default)]
@@ -230,6 +232,17 @@ impl System {
 
     pub(crate) fn foreign_lines(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.batches.foreign.clone()
+    }
+
+    /// Its thread that writes a batch's quick passes there, kept between batches (`owncoll::moved::Threads`).
+    pub(crate) fn away_thread(&self) -> std::sync::Arc<crate::owncoll::moved::Threads> {
+        self.batches.away.clone()
+    }
+
+    /// How many threads that write a batch's quick passes there it started, and how many times a batch lent one its
+    /// connection there (`owncoll::moved::Threads`).
+    pub fn away_threads(&self) -> (usize, usize) {
+        (self.batches.away.started.load(Ordering::Relaxed), self.batches.away.lent.load(Ordering::Relaxed))
     }
 
     /// A run is waiting for the writer to join the open batch (`join`).

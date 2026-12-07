@@ -17,8 +17,8 @@
 //! each side for the batch, both at once when every record number it gave was set aside there (`RESERVE`), else
 //! there first. A crash between two commits at once may leave data.db ahead instead: it lists the batch's records
 //! (`own_sent`), and the next look there writes them (`resolve`). A run's quick pass, which reads nothing there, is
-//! written there once the run is kept, on a thread of the batch's own while the runs after it go on
-//! (`There::hand_on`); one that fails there has the batch undone and its runs run again alone.
+//! written there once the run is kept, on the system's own thread (kept between its batches) while the runs after it
+//! go on (`There::hand_on`); one that fails there has the batch undone and its runs run again alone.
 //! ponytail: any other push (a release, the admin, a visitor's submit) opens a connection of its own there; one that
 //! writes often would take one from `System::own_conns` too.
 
@@ -32,6 +32,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub mod ends;
+pub mod server;
 
 /// data.db's `site_settings`: the system whose content lives in its own database, while it does.
 const HOME: &str = "content_home";
@@ -360,10 +361,12 @@ pub fn outbox(data: &Connection) -> Result<bool, String> {
 /// one the system's database had already set aside (`RESERVE`), else there first. One commit on each side for the
 /// whole batch.
 pub struct There {
-    /// The connection there, on this thread; or lent, while a thread of its own writes what the kept runs' quick
+    /// The connection there, on this thread; or lent to the system's thread that writes what the kept runs' quick
     /// passes handed on (`away`), and back with it there once a pass or the commit needs it (`join`).
     app: Option<Box<dyn Driver>>,
-    away: Option<(std::sync::mpsc::Sender<Pass>, std::thread::JoinHandle<Back>)>,
+    away: Option<Away>,
+    /// Where the system keeps that thread between its batches (`System::away_thread`).
+    thread: std::sync::Arc<Threads>,
     /// The run under way's quick pass (`quick`): its records, handed on once the run is kept here (`Pushed::keep`),
     /// dropped if it is not; nothing of it is there before.
     pending: Option<Pass>,
@@ -649,7 +652,7 @@ impl There {
     }
 
     /// What the kept runs' quick passes found as they were written there (`write_pass`) is what the batch knows.
-    fn found(&mut self, away: Away) {
+    fn found(&mut self, away: Found) {
         timing::add(timing::AWAY, away.spent);
         if !away.clean {
             self.foreign.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -663,17 +666,19 @@ impl There {
         self.known.clean &= away.clean;
     }
 
-    /// The thread ended and its connection back, with what it found; `None` when there was none.
-    fn take_back(&mut self) -> Option<Away> {
-        let (hand, thread) = self.away.take()?;
-        drop(hand);
-        let (app, away) = thread.join().unwrap_or_else(|_| (None, Away { failed: Some("写系统自己数据库的线程出错了".into()), ..Away::default() }));
-        self.app = app;
+    /// The connection back from the thread, with what the thread found; `None` when it was not lent. A thread that
+    /// gives it back is kept for the system's next batch; one that does not (it stopped) is not.
+    fn take_back(&mut self) -> Option<Found> {
+        let thread = self.away.take()?;
+        let back = thread.jobs.send(Lent::Back).ok().and_then(|()| thread.back.recv().ok());
+        let Some((app, away)) = back else { return Some(Found { failed: Some("写系统自己数据库的线程出错了".into()), ..Found::default() }) };
+        *self.thread.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+        self.app = Some(app);
         Some(away)
     }
 
-    /// A kept run's quick pass (`pending`) handed to the thread that writes there, which is started with the
-    /// connection when there is none: the runs after it go on here meanwhile. With no run waiting to join the batch
+    /// A kept run's quick pass (`pending`) handed to the system's thread that writes there, lent the connection when
+    /// it does not have it: the runs after it go on here meanwhile. With no run waiting to join the batch
     /// (`joining`), its commit is next, and on a system that has shown another row's line (`foreign`) the next run
     /// is to know of it: the pass is written here, now, as the thread would.
     fn hand_on(&mut self, pass: Pass, joining: bool) {
@@ -681,7 +686,7 @@ impl There {
             let There { app, known, .. } = &mut *self;
             let Some(app) = app.as_deref_mut() else { return };
             let defs = known.defs.as_ref();
-            let mut found = Away { last: known.last, clean: true, ..Away::default() };
+            let mut found = Found { last: known.last, clean: true, ..Found::default() };
             write_pass(app, &|t| defs.is_some_and(|d| d.contains_key(t)), &mut found, pass);
             self.found(found);
             return;
@@ -689,18 +694,35 @@ impl There {
         if self.away.is_none() {
             let Some(app) = self.app.take() else { return };
             let names: HashSet<String> = self.known.defs.as_ref().map(|d| d.keys().cloned().collect()).unwrap_or_default();
-            let (hand, jobs) = std::sync::mpsc::channel();
-            let last = self.known.last;
-            match std::thread::Builder::new().name("hc-own-away".into()).spawn(move || away(app, names, last, jobs)) {
-                Ok(thread) => self.away = Some((hand, thread)),
-                Err(e) => {
-                    self.again.get_or_insert(format!("没能开一个线程去写系统自己的数据库（{e}）"));
-                    return;
+            let mut lent = Some(Lent::Batch(app, names, self.known.last));
+            // The system's thread, or a new one when it has none or the one it had has stopped.
+            let kept = self.thread.kept.lock().unwrap_or_else(|e| e.into_inner()).take();
+            for thread in [kept, None] {
+                let Some(job) = lent.take() else { break };
+                let thread = match thread.map_or_else(|| self.thread.start(), Ok) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        lent = Some(job);
+                        self.again.get_or_insert(e);
+                        break;
+                    }
+                };
+                match thread.jobs.send(job) {
+                    Ok(()) => {
+                        self.thread.lent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.away = Some(thread);
+                    }
+                    Err(std::sync::mpsc::SendError(job)) => lent = Some(job),
                 }
             }
+            if let Some(Lent::Batch(app, ..)) = lent {
+                self.app = Some(app);
+                self.again.get_or_insert("写系统自己数据库的线程已经停了".into());
+                return;
+            }
         }
-        if let Some((hand, _)) = &self.away {
-            if hand.send(pass).is_err() {
+        if let Some(thread) = &self.away {
+            if thread.jobs.send(Lent::Pass(pass)).is_err() {
                 self.again.get_or_insert("写系统自己数据库的线程已经停了".into());
             }
         }
@@ -710,8 +732,47 @@ impl There {
 /// What a quick pass hands on to be written there (`There::hand_on`): the records it wrote, and each one's write.
 type Pass = (Vec<i64>, Job);
 
-/// What the thread that writes there gives back (`away`): the connection, and what it found.
-type Back = (Option<Box<dyn Driver>>, Away);
+/// What the thread that writes there gives back (`lent`): the connection, and what it found.
+type Back = (Box<dyn Driver>, Found);
+
+/// What the batch sends the thread that writes there (`Away`): the connection, the collections' tables and the log's
+/// last line; each kept run's quick pass; then a word to give the connection back.
+enum Lent {
+    Batch(Box<dyn Driver>, HashSet<String>, i64),
+    Pass(Pass),
+    Back,
+}
+
+/// A system's thread that writes its batches' quick passes there (`There::hand_on`), kept for the system's life
+/// (`Threads`), so that a batch neither starts one nor waits for one to end: lent the batch's connection, and giving
+/// it back when asked (`There::take_back`). It ends with the system (its `jobs` dropped).
+struct Away {
+    jobs: std::sync::mpsc::Sender<Lent>,
+    back: std::sync::mpsc::Receiver<Back>,
+}
+
+/// Where a system keeps its thread that writes there (`Away`) between its batches (`System::away_thread`); and, for
+/// whoever measures them, how many it started and how many times a batch lent one its connection (`System::away_threads`).
+#[derive(Default)]
+pub struct Threads {
+    kept: std::sync::Mutex<Option<Away>>,
+    pub started: std::sync::atomic::AtomicUsize,
+    pub lent: std::sync::atomic::AtomicUsize,
+}
+
+impl Threads {
+    fn start(&self) -> Result<Away, String> {
+        let (jobs, lent) = std::sync::mpsc::channel();
+        let (give, back) = std::sync::mpsc::channel();
+        match std::thread::Builder::new().name("hc-own-away".into()).spawn(move || lent_to(&lent, &give)) {
+            Ok(_) => {
+                self.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Away { jobs, back })
+            }
+            Err(e) => Err(format!("没能开一个线程去写系统自己的数据库（{e}）")),
+        }
+    }
+}
 
 /// The writes there of a quick pass: each record's (`out_of`), then the record numbers set aside (`reserve`).
 struct Job {
@@ -719,32 +780,42 @@ struct Job {
     level: Option<i64>,
 }
 
-/// What the thread that writes a batch's quick passes there found (`away`): the log's last line they made, whether
+/// What the thread that writes a batch's quick passes there found (`lent_to`): the log's last line they made, whether
 /// that is the log's end (no line the batch did not write), why one failed, and the time it spent writing.
 #[derive(Default)]
-struct Away {
+struct Found {
     last: i64,
     clean: bool,
     failed: Option<String>,
     spent: Duration,
 }
 
-/// The thread that writes a batch's quick passes there, in the order the runs were kept, on the batch's connection
-/// (`app`), until the batch takes it back: each pass as a quick pass on this thread would, `own_seen` moved on past
-/// its lines (`past_own`). After one that fails, or that found a line the batch did not write (the runs after it took
-/// no look there), it writes nothing more, and the batch is run again (`There::again`).
-fn away(mut app: Box<dyn Driver>, names: HashSet<String>, last: i64, jobs: std::sync::mpsc::Receiver<Pass>) -> Back {
-    let mut found = Away { last, clean: true, ..Away::default() };
-    for pass in jobs {
-        write_pass(&mut *app, &|t| names.contains(t), &mut found, pass);
+/// The thread that writes a system's batches' quick passes there (`Away`): for each batch, in the order the runs
+/// were kept, on the batch's connection, until the batch takes it back: each pass as a quick pass on this thread
+/// would, `own_seen` moved on past its lines (`past_own`). After one that fails, or that found a line the batch did not
+/// write (the runs after it took no look there), it writes nothing more, and the batch is run again (`There::again`).
+/// A batch gone without taking its connection back ends it, the connection with it (the pool ends what one comes
+/// back with; this one does not come back).
+fn lent_to(lent: &std::sync::mpsc::Receiver<Lent>, give: &std::sync::mpsc::Sender<Back>) {
+    while let Ok(Lent::Batch(mut app, names, last)) = lent.recv() {
+        let mut found = Found { last, clean: true, ..Found::default() };
+        loop {
+            match lent.recv() {
+                Ok(Lent::Pass(pass)) => write_pass(&mut *app, &|t| names.contains(t), &mut found, pass),
+                Ok(Lent::Back) => break,
+                _ => return,
+            }
+        }
+        if give.send((app, found)).is_err() {
+            return;
+        }
     }
-    (Some(app), found)
 }
 
-/// A kept run's quick pass written there (`away`, or `There::hand_on` at once): its records (`write_away`; a quick
+/// A kept run's quick pass written there (`lent_to`, or `There::hand_on` at once): its records (`write_away`; a quick
 /// pass holds no row back), the numbers set aside, and the log's last line past its own (`past_own`). Nothing after
 /// one that failed, or that found a line the batch did not write: the runs after it took no look there.
-fn write_pass(app: &mut dyn Driver, names: &dyn Fn(&str) -> bool, found: &mut Away, (ids, job): Pass) {
+fn write_pass(app: &mut dyn Driver, names: &dyn Fn(&str) -> bool, found: &mut Found, (ids, job): Pass) {
     if found.failed.is_some() {
         return;
     }
@@ -916,18 +987,18 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
             pool.give(app);
             return Err(busy(said(e)));
         }
-        // Under the write lock there: the token past both sides' last, the log's last line, the numbers set aside.
+        // Under the write lock there: the token past both sides' last, the log's last line, the numbers set aside; one
+        // read there, its batch table made first on a system moved before it had one.
         let began = (|| {
-            let theirs = match batch_token(&mut *app)? {
-                0 => {
-                    app.batch(BATCH_TABLE).map_err(said)?;
-                    0
-                }
-                t => t,
-            };
+            app.batch(BATCH_TABLE).map_err(said)?;
+            let row = few(
+                &mut *app,
+                "SELECT (SELECT coalesce(max(token), 0) FROM _hc_batch) AS t, (SELECT coalesce(max(n), 0) FROM _hc_changes) AS n, \
+                 (SELECT coalesce(min(seq), 0) FROM sqlite_sequence WHERE name IN (SELECT name FROM _collections)) AS r",
+                &[],
+            )?;
+            let [theirs, base, reserved] = ["t", "n", "r"].map(|k| row.first().and_then(|r| r[k].as_i64()).unwrap_or(0));
             let mine = setting(data, BATCH)?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-            let base = logged(&mut *app)?;
-            let reserved = few(&mut *app, "SELECT coalesce(min(seq), 0) AS r FROM sqlite_sequence WHERE name IN (SELECT name FROM _collections)", &[])?.first().and_then(|r| r["r"].as_i64()).unwrap_or(0);
             Ok::<_, String>((mine.max(theirs) + 1, base, reserved, theirs))
         })();
         let (token, base, reserved, theirs) = match began {
@@ -939,7 +1010,7 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
         };
         timing::spent(timing::BEGIN, beginning, Instant::now());
         let known = Known { token: theirs, next: reserved, base, ..Known::default() };
-        *there = Some(There { app: Some(app), away: None, pending: None, savepoint: false, again: None, foreign: sys.foreign_lines(), pool, broken: None, token, base, reserved, known, sent: vec![], run: vec![] });
+        *there = Some(There { app: Some(app), away: None, thread: sys.away_thread(), pending: None, savepoint: false, again: None, foreign: sys.foreign_lines(), pool, broken: None, token, base, reserved, known, sent: vec![], run: vec![] });
     }
     let t = there.as_mut().expect("begun above");
     if let Some(why) = &t.broken {
@@ -950,7 +1021,7 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
         return Ok(Some(Pushed { sys, kept: false }));
     }
     let (exchanging, quicks) = (Instant::now(), t.known.quick);
-    // A quick pass reads nothing there: its records go there once the run is kept here, on the batch's own thread
+    // A quick pass reads nothing there: its records go there once the run is kept here, on the system's own thread
     // (`There::hand_on`), while the runs after it go on here. Any other look there is made here, the connection
     // back first (`There::join`), in a savepoint of the run's own.
     let fast = sql.is_none()
