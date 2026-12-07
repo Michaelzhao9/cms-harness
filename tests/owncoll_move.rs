@@ -1405,6 +1405,30 @@ async fn a_trial_on_a_moved_system_writes_nothing_there_and_a_run_refused_there_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A release of many records whose writes there take longer than the wait for the lock there (2 s): once the lock
+/// is held nothing after it has a limit, and the release is kept, alike on both sides. Another program's trigger
+/// there makes each new row slow (a whole table read for it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_of_many_records_whose_writes_there_take_longer_than_the_wait_is_kept() {
+    let dir = dir();
+    let (app, _) = site(&dir);
+    moved::move_in(&app.system("site").unwrap()).unwrap();
+    app_db(&dir).execute_batch("CREATE TABLE slow(x INTEGER); WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 300000) INSERT INTO slow SELECT i FROM k;
+        CREATE TRIGGER slow_notes AFTER INSERT ON notes BEGIN SELECT count(*) FROM slow WHERE x = -new.id; END;").unwrap();
+    for i in 0..1000 {
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": format!("多{i}"), "stars": 1}, "note": "x"}));
+    }
+    let began = std::time::Instant::now();
+    let out = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "多"}));
+    let took = began.elapsed();
+    assert!(out.is_ok(), "after {took:?}: {out:?}");
+    assert!(took > std::time::Duration::from_secs(2), "the writes there took {took:?}: not past the wait");
+    assert_eq!(count(&app_db(&dir), "SELECT count(*) FROM notes WHERE title LIKE '多%'"), 1000);
+    let (here, there) = both(&app, &dir);
+    assert_eq!(here, there);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A release on a moved system: its records go to the system's database first. A release refused inside the
 /// publish (here a unique title repeated, as two writers racing leave it) changes neither side; one refused because
 /// another program changed a record it puts live changes neither side's live content beyond what that program did,

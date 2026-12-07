@@ -356,20 +356,19 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
     // The content API's words for a busy file (503, CONTENT-API.md section 9): the driver's speak of a function run.
     let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY)));
     let mut app = open(&home, &name, WAIT).map_err(busy)?;
+    // The wait for the lock there has its limit (`WAIT`), the writes after it none: a big release takes what it
+    // takes, the writer here held meanwhile. On a server each wait for a row's lock has `WAIT` (the server's own lock
+    // timeout), the statements none, from the start; on SQLite, once the transaction has the file's write lock.
+    if kind != Kind::Sqlite {
+        server::limits(&mut *app, kind, WAIT).map_err(busy)?;
+    }
     // MySQL keeps each table change as it is made: a release's, before its transaction (`server::prepare`).
     if defs && kind == Kind::Mysql {
-        app.stop_at(Some(Instant::now() + LONG));
         server::prepare(&mut *app, release)?;
-        app.stop_at(Some(Instant::now() + WAIT));
     }
     app.begin(writes(kind)).map_err(|e| busy(said(e)))?;
-    if let Some(until) = sql {
-        app.stop_at(Some(until.max(Instant::now() + WAIT)));
-    }
-    // A table changed goes through every row of it: `LONG` for that.
-    if defs {
-        app.stop_at(Some(Instant::now() + LONG));
-    }
+    // A run that wrote there by `sql` keeps its own time.
+    app.stop_at(sql.map(|until| until.max(Instant::now() + WAIT)));
     let done = follow(data, &mut *app, release).and_then(|()| exchange(data, &mut *app, Both::Refuse, sql.is_some(), None).map(drop)).and_then(|()| note_release(data, &mut *app, release));
     if let Err(e) = done {
         app.rollback();
@@ -1207,7 +1206,7 @@ pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Relea
 /// the system's database, so that the records the release converts are what that database holds. A catch-up that
 /// fails stops the release.
 pub fn before_release(data: &Connection) -> Result<(), String> {
-    caught_up(data, WAIT, Some(LONG)).map_err(|e| format!("发布被拦下，什么都没有上线：系统自己数据库里的改动没能先抄过来（{e}），稍后再发布。"))
+    caught_up(data, WAIT).map_err(|e| format!("发布被拦下，什么都没有上线：系统自己数据库里的改动没能先抄过来（{e}），稍后再发布。"))
 }
 
 /// The definitions the system's database's tables follow (`_collections`), which a moved system's release converts its
@@ -1595,7 +1594,7 @@ pub fn catch_up(sys: &crate::System) -> Result<(), String> {
 
 /// `catch_up` on `data`, the system's writer already held (a take-out, which copies both databases after it).
 pub fn catch_up_on(data: &Connection) -> Result<(), String> {
-    caught_up(data, LONG, None)
+    caught_up(data, LONG)
 }
 
 /// A write here refused for a conflict (`push`), once it is undone: caught up as at start, so that a try again
@@ -1603,7 +1602,7 @@ pub fn catch_up_on(data: &Connection) -> Result<(), String> {
 /// (a writer that did not push) do not refuse every write after them.
 pub fn settle(data: &Connection) {
     if !data.in_transaction() {
-        if let Err(e) = caught_up(data, WAIT, Some(LONG)) {
+        if let Err(e) = caught_up(data, WAIT) {
             eprintln!("{} {e}", crate::appdata::utc_now());
         }
     }
@@ -1613,7 +1612,7 @@ pub fn settle(data: &Connection) {
 /// Whether data.db caught up. Not when another program holds that lock: then it is tried again later, and only
 /// another failure is said in the log.
 pub fn settle_soon(data: &Connection) -> bool {
-    match caught_up(data, SHORT, None) {
+    match caught_up(data, SHORT) {
         Ok(()) => true,
         Err(e) => {
             if !e.contains("占着写") {
@@ -1625,8 +1624,8 @@ pub fn settle_soon(data: &Connection) -> bool {
 }
 
 /// data.db caught up with the system's database, whose write lock is waited for `wait` at most; the copy itself has
-/// `copy`, none for the harness's own (a start, the background one): as long as the log is.
-fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Result<(), String> {
+/// no limit: as long as the log is (a release's, a write's settle, as a start's).
+fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
     let Some((home, name, kind)) = place(data)? else { return Ok(()) };
     if kind != Kind::Sqlite {
         return caught_up_there(data, &home, &name, wait);
@@ -1635,7 +1634,7 @@ fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Resul
         let mut app = open(&home, &name, wait)?;
         let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
         app.begin(Begin::Write).map_err(said)?;
-        app.stop_at(copy.map(|copy| Instant::now() + copy));
+        app.stop_at(None);
         if let Err(e) = exchange(data, &mut *app, Both::Theirs, false, None) {
             app.rollback();
             return Err(e.said);
@@ -1669,7 +1668,7 @@ fn caught_up_there(data: &Connection, home: &std::path::Path, name: &str, wait: 
             None => open(home, name, WAIT)?,
         };
         app.stop_at(Some(Instant::now() + wait.max(WAIT)));
-        server::caught_up(data, &mut *app)?;
+        server::caught_up(data, &mut *app, wait.max(WAIT))?;
         app.stop_at(None);
         KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app);
         Ok::<(), String>(())

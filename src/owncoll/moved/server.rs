@@ -565,14 +565,14 @@ pub(super) fn defs_there(db: &mut dyn Driver) -> Result<BTreeMap<String, Collect
     }
 }
 
-/// The command's own limits there: no time limit on a statement (a big collection takes what it takes), and the
-/// move's (`long`) on a wait for another's lock.
-fn limits(db: &mut dyn Driver, kind: Kind) -> Result<(), String> {
+/// No time limit on a statement there (a big collection, a big release, takes what it takes), and `wait` on each
+/// wait for another's lock (the server's own lock timeout: whole seconds on MySQL, one at least). The settings stay
+/// with the session: a connection kept for the next look has them set again at each.
+pub(super) fn limits(db: &mut dyn Driver, kind: Kind, wait: std::time::Duration) -> Result<(), String> {
     db.stop_at(None);
-    let long = super::long();
     db.batch(&match kind {
-        Kind::Postgres => format!("SET lock_timeout = '{}ms'", long.as_millis().max(1)),
-        _ => format!("SET SESSION lock_wait_timeout = {0}; SET SESSION innodb_lock_wait_timeout = {0}", long.as_secs().max(1)),
+        Kind::Postgres => format!("SET lock_timeout = '{}ms'", wait.as_millis().max(1)),
+        _ => format!("SET SESSION lock_wait_timeout = {0}; SET SESSION innodb_lock_wait_timeout = {0}", wait.as_secs().max(1)),
     })
     .map_err(super::said)
 }
@@ -678,7 +678,7 @@ fn leftovers(data: &Connection, db: &mut dyn Driver, kind: Kind) -> Result<(), S
 pub fn move_in(data: &Connection, db: &mut dyn Driver, name: &str) -> Result<(usize, usize), String> {
     let kind = kind_of(db)?;
     triggers_allowed(db)?;
-    limits(db, kind)?;
+    limits(db, kind, super::long())?;
     let already = || format!("系统“{name}”的内容已经在它自己的数据库里了。");
     let place = {
         let tx = data.savepoint("hc_own_place").map_err(super::db)?;
@@ -886,7 +886,7 @@ fn page(db: &mut dyn Driver, kind: Kind, def: &CollectionDef, after: Option<i64>
 /// move, which takes them away while the log is as it was (`own_left`).
 pub fn move_back(data: &Connection, db: &mut dyn Driver) -> Result<i64, String> {
     let kind = kind_of(db)?;
-    limits(db, kind)?;
+    limits(db, kind, super::long())?;
     let tx = data.savepoint("hc_own_back").map_err(super::db)?;
     if !super::is_moved(data)? {
         return Err("系统的内容本来就在 harness 这里。".into());
@@ -1526,13 +1526,13 @@ pub(super) fn release_line(kind: Kind) -> &'static str {
 /// data.db's write lock; with nothing to copy, nothing to write and nothing held back, nothing more. Else data.db's
 /// write lock, then a transaction there (`exchange`, the system's version kept in a conflict), committed there and
 /// then in data.db. Then the lines copied are swept away there, a failure of that said in the log only.
-pub(super) fn caught_up(data: &Connection, db: &mut dyn Driver) -> Result<(), String> {
+pub(super) fn caught_up(data: &Connection, db: &mut dyn Driver, wait: std::time::Duration) -> Result<(), String> {
     let kind = kind_of(db)?;
     // Its first answer within the caller's wait (`caught_up_there`: the background look's `WAIT`): a server that does
-    // not answer, or a log another program holds, holds the system's writer that long at most. Once it answers, a
-    // move's wait: a long log is read whole.
+    // not answer, or a log another program holds, holds the system's writer that long at most. Once it answers, no
+    // limit: a long log is read whole, and copied whole; each wait for a row's lock there has `wait`.
     super::few(db, "SELECT 1 AS one FROM _hc_changes LIMIT 1", &[])?;
-    db.stop_at(Some(std::time::Instant::now() + super::LONG));
+    limits(db, kind, wait)?;
     let copied = copied(data)?;
     let due = due_lines(db, &copied).map_err(super::said)?;
     if !due.is_empty() || super::outbox(data)? || super::holds(data)? {

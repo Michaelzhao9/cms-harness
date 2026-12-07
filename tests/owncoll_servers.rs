@@ -1824,3 +1824,51 @@ fn child_moves_content() {
     .unwrap();
     println!("took {:.2} s", started.elapsed().as_secs_f64());
 }
+
+/// A release of many records whose writes there take longer than the wait for a lock there (2 s): the statements
+/// there have no limit, and the release is kept, alike on both sides. Another program's trigger there makes each
+/// new row slow.
+#[test]
+fn a_release_of_many_records_whose_writes_there_take_longer_than_the_wait_is_kept() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "slow");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let slow: &[&str] = match kind {
+            Kind::Postgres => &[
+                "CREATE FUNCTION slow_notes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.004); RETURN NULL; END $$",
+                "CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW EXECUTE PROCEDURE slow_notes()",
+            ],
+            _ => &["CREATE TRIGGER slow_notes AFTER INSERT ON notes FOR EACH ROW SET @slow = SLEEP(0.004)"],
+        };
+        for sql in slow {
+            m.h.batch(sql).unwrap_or_else(|e| panic!("{kind:?}: {sql}: {}", e.said));
+        }
+        for i in 0..1000 {
+            ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": format!("多{i}"), "stars": 1}, "note": "x"}));
+        }
+        let began = std::time::Instant::now();
+        let out = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "多"}));
+        let took = began.elapsed();
+        assert!(out.is_ok(), "{kind:?}: after {took:?}: {out:?}");
+        assert!(took > std::time::Duration::from_secs(2), "{kind:?}: the writes there took {took:?}: not past the wait");
+        // There in pages: a read through the driver gives a run's most rows (1,000) and one.
+        let (here, _) = alike(&app, &mut m);
+        let mut there: Notes = vec![];
+        loop {
+            let last = there.last().map_or(0, |n| n.0);
+            let page = rows(&mut *m.h, &format!("SELECT id, title, stars FROM notes WHERE id > {last} ORDER BY id LIMIT 500"));
+            if page.is_empty() {
+                break;
+            }
+            there.extend(page.iter().map(|r| (int(&r["id"]), r["title"].as_str().unwrap().to_string(), r["stars"].as_f64())));
+        }
+        assert_eq!((here.len(), there.len()), (1002, 1002), "{kind:?}");
+        assert_eq!(here.iter().zip(&there).find(|(a, b)| a != b), None, "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
