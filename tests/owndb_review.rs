@@ -94,6 +94,39 @@ async fn the_review_page_tries_a_migration_on_a_held_table_no_longer_than_its_li
     }
 }
 
+/// F6. A migration that could not be tried is not one that takes nothing. MySQL tries none; on Postgres one whose
+/// table another session holds is not tried in the try's time. What a publish agreed to beforehand asks after
+/// (`changes::would_lose`) says so, and that a server's data is not copied aside: a person is asked each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_could_not_be_tried_is_a_persons_to_agree_to() {
+    let would_lose = |app: &cms_harness::Shared| {
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let sys = a.site();
+            let conn = sys.conn();
+            cms_harness::changes::would_lose(&conn, &["file:_server/migrations/002-c.sql".to_string()])
+        })
+    };
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        draft_change(&app);
+        let mut holder = (kind.name == "Postgres").then(|| hold(&kind));
+        let lost = would_lose(&app).await.unwrap();
+        if let Some(h) = holder.as_mut() {
+            h.rollback();
+        }
+        assert_eq!(lost.len(), 2, "{}: {lost:?}", kind.name);
+        assert!(lost[0].contains("做之前看不出它会改掉什么"), "{}: {lost:?}", kind.name);
+        assert!(lost[1].contains("harness 不备份它"), "{}: {lost:?}", kind.name);
+        assert!(!changed(&kind), "{}: nothing was changed by the look", kind.name);
+        // Tried, and it only adds a column: nothing to ask a person about.
+        if kind.name == "Postgres" {
+            assert_eq!(would_lose(&app).await.unwrap(), Vec::<String>::new(), "{}", kind.name);
+        }
+    }
+}
+
 /// E8. A publish waits for its migrations, and the counts and the record around them, `MIGRATING` at most: with
 /// another session holding the table, it is stopped then, said so, and nothing goes live. Once the other session
 /// lets go, the same publish keeps it.

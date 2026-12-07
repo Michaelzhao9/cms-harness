@@ -585,7 +585,8 @@ async fn a_migration_that_deletes_data_waits_for_a_person_whatever_was_agreed() 
     // One that deletes is asked about, the same conversation's agreement notwithstanding, and says what would go.
     let (c, results) = turn_at(&app, &u, "留言表不要了", None, vec![migration("003-drop.sql", "DROP TABLE notes;"), publish(&file("003-drop.sql"))]).await;
     let Card::Request { id: rid, lost, outside, others, .. } = last_card(&c) else { panic!("{:?}", c.cards) };
-    assert_eq!(lost, &["删掉表 notes，里面的 1 行数据一起没了".to_string()]);
+    // Last on the card: a SQLite file is copied aside first (a server's is its owner's to copy: `owndb_review`).
+    assert_eq!(lost, &["删掉表 notes，里面的 1 行数据一起没了".to_string(), "发布时先把现在的数据备份一份，放在数据文件夹的 backups 里".to_string()]);
     assert!(outside.is_empty() && !others, "held back for the data alone");
     let told = &results.last().unwrap().0;
     assert!(told.contains("会删掉数据") && told.contains("删掉表 notes") && told.contains(&format!("#{rid}")), "{told}");

@@ -830,6 +830,18 @@ pub struct Change {
     pub did: Vec<String>,
     /// Those of the sentences that say data went: a table or a column that held rows, rows of a table that stays.
     pub lost: Vec<String>,
+    /// It could not be tried (MySQL undoes no change to a table; elsewhere the try did not end in its time): `did`
+    /// says only that, and what it would take cannot be seen before it is done.
+    pub untried: bool,
+}
+
+/// Said to whoever is about to agree to a migration that takes data, or that could not be tried: whether the data
+/// as it is now is copied aside first (a SQLite file: `Before`), or is its owner's to copy (a server's).
+pub fn aside(home: &Path, name: &str) -> &'static str {
+    match file(home, name) {
+        Some(_) => "发布时先把现在的数据备份一份，放在数据文件夹的 backups 里",
+        None => "这个数据库在服务器上，harness 不备份它：要留一份，同意之前自己先备份",
+    }
 }
 
 /// A system's own tables as they are: each with its columns, in order, and how many rows it holds.
@@ -994,7 +1006,7 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
             return Err(format!("迁移 {name} 改了集合的表 {t}：这个系统的内容在它自己的数据库里，集合的表只跟着集合的定义变，迁移不能改它；没有做"));
         }
         let (did, lost) = told(text, &before, &after);
-        out.push(Change { name: name.clone(), did, lost });
+        out.push(Change { name: name.clone(), did, lost, untried: false });
         before = after;
     }
     Ok(out)
@@ -1357,7 +1369,7 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     // MySQL changes a table outside any transaction: nothing can be tried and undone, so the release applies them
     // when it is kept, and says what each did then.
     if !app.transactional_ddl() {
-        let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![] }).collect();
+        let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![], untried: true }).collect();
         // Applied at `keep`, within `MIGRATING`.
         return Ok(Some(Staged { app, did, later: pending, before: None, moved, mine_after: None }));
     }
@@ -1401,7 +1413,7 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
                 AROUND.as_secs(),
                 MIGRATING.as_secs()
             );
-            staged.did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![untried.clone()], lost: vec![] }).collect();
+            staged.did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![untried.clone()], lost: vec![], untried: true }).collect();
             return Ok(Some(staged));
         }
         Err(e) => {

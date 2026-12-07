@@ -91,8 +91,8 @@ pub enum Card {
     /// A request waiting for a person (`requests::create`). When the admin had agreed beforehand and it asks all
     /// the same, why: `outside` names the text from outside this conversation holds (`Conversation::outside`),
     /// `others` says that something to publish is not this conversation's own change (`Conversation::mine`), and
-    /// `lost` is what its migrations would delete from the system's own data (`changes::would_lose`): said on
-    /// every request that has any, and never agreed to beforehand.
+    /// `lost` is what its migrations would delete from the system's own data, or that one of them could not be
+    /// tried (`changes::would_lose`): said on every request that has any, and never agreed to beforehand.
     Request { id: i64, targets: Vec<String>, note: String, outside: Vec<String>, others: bool, lost: Vec<String> },
     /// Published at once because the admin agreed beforehand, and on what grounds. `undone`: the admin took it
     /// back from the card (`undone`), and what was left as it is because it had been changed again since.
@@ -1760,7 +1760,7 @@ async fn publish_step(turn: &Turn<'_>, origin: &str, preset: Option<&Approval>, 
                 Card::Connect { .. } | Card::System { .. } | Card::People { .. } => String::new(),
                 Card::Request { id, outside, others, lost, .. } => {
                     let why = if !lost.is_empty() {
-                        format!("这次发布里的迁移会删掉数据（{}），这样的发布每次都要管理员自己点头，卡片上写着会丢什么；", lost.join("、"))
+                        format!("这次发布里的迁移会删掉数据，或者没能先试、看不出会删什么（{}），这样的发布每次都要管理员自己点头，卡片上都写着；", lost.join("；"))
                     } else if !outside.is_empty() {
                         format!("这次对话读过外面来的内容（{}），所以这次没有直接发布；", outside.join("、"))
                     } else if *others {

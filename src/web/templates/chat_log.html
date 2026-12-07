@@ -63,7 +63,7 @@
 {% if card.kind == "request" %}
 <div class="consent">
 <p class="q">{{ "助手申请发布"|t }} #{{ card.id }}{{ "："|t }}{{ card.note }}</p>
-{% if card.lost %}<p class="small loses">{{ "这次发布会删掉数据，同意之前请看清楚。发布时会先把现在的数据备份一份。"|t }}</p>
+{% if card.lost %}<p class="small loses">{{ "这次发布里的迁移会删掉数据，或者没能先试、看不出会删什么。同意之前请看清楚。"|t }}</p>
 <ul class="went loses">{% for s in card.lost %}<li>{{ s|t }}</li>{% endfor %}</ul>
 {% endif %}
 {% if card.outside %}<p class="small">{{ "这次对话读过外面来的内容（"|t }}{% for s in card.outside %}{% if not loop.first %}{{ "、"|t }}{% endif %}{{ s|t }}{% endfor %}{{ "），所以这次发布请你点一下同意。"|t }}</p>

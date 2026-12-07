@@ -379,7 +379,7 @@ fn outcome(before: (usize, usize, usize), c: &chat::Conversation) -> Vec<Outgoin
         match card {
             Card::Request { id, targets, note, outside, others, lost } => {
                 let why = if !lost.is_empty() {
-                    format!("\n这次发布会删掉数据：{}。发布时会先把现在的数据备份一份。", lost.join("；"))
+                    format!("\n这次发布里的迁移会删掉数据，或者没能先试、看不出会删什么：{}。", lost.join("；"))
                 } else if !outside.is_empty() {
                     format!("\n这次对话读过外面来的内容（{}），所以这次发布请你点一下同意。", outside.join("、"))
                 } else if *others {
