@@ -87,6 +87,14 @@ pub(crate) fn silent() -> Duration {
     Duration::from_millis(SILENT_MS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Whether a statement of `text` changes a table's shape or builds an index (`CREATE`, `ALTER`, `DROP`, `RENAME`,
+/// `TRUNCATE`, `REINDEX`): work a server may do for a long time without a word, which `silent` does not cut, nor a
+/// migration's (`Driver::migrate`). Plain writes, a wait for a lock and a commit keep it. Read roughly: a `;` in a
+/// string may be taken for a statement's end.
+pub(crate) fn shapes(text: &str) -> bool {
+    text.split(';').any(|s| matches!(mysql::first_word(s).as_str(), "create" | "alter" | "drop" | "rename" | "truncate" | "reindex"))
+}
+
 /// What a statement that went unanswered that long is told as.
 pub(crate) const SILENT_SAID: &str = "服务器连着，但 5 分钟没有回答这条 sql：当它断了，连接放弃了，这次运行的改动全部撤回了。";
 

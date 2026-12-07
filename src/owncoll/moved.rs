@@ -180,6 +180,12 @@ pub struct NotPushed {
     pub said: String,
 }
 
+impl From<String> for NotPushed {
+    fn from(said: String) -> NotPushed {
+        failed(said)
+    }
+}
+
 impl From<NotPushed> for String {
     fn from(n: NotPushed) -> String {
         n.said
@@ -247,6 +253,18 @@ fn ended(done: Result<(), crate::owndb::Fail>, ticket: Option<&str>, ask: impl F
             said: format!("这次的改动提交给了系统自己的数据库，{}，也问不出那边存没存下：存下了的话，harness 跟上那边以后这里就有，不用再做一次。", e.said.trim_end_matches('。')),
         }),
     }
+}
+
+/// The commit of `app`'s transaction there, system `name`'s at `home`, which has written all it is to write: one
+/// whose answer was lost is asked after by its ticket on a new connection (`ended`). A release's (`push`), and one
+/// with migrations (`appdata::Staged::keep`).
+pub fn commit_asked(data: &Connection, home: &std::path::Path, name: &str, app: &mut dyn Driver) -> Result<(), NotPushed> {
+    let ticket = ticket(data, home, app);
+    ended(app.commit(), ticket.as_deref(), |t| {
+        let until = Instant::now() + crate::owndb::SETTLE;
+        let mut c = crate::appdata::connect_until(home, name, Some(until)).ok()?;
+        crate::appdata::asked_on(&mut *c, t, until)
+    })
 }
 
 /// The log triggers of `def`'s table, and the one that raises `_version` when another program changes what the record
@@ -441,12 +459,7 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
         app.rollback();
         return Err(e);
     }
-    let ticket = ticket(data, &home, &mut *app);
-    ended(app.commit(), ticket.as_deref(), |t| {
-        let until = Instant::now() + crate::owndb::SETTLE;
-        let mut c = crate::appdata::connect_until(&home, &name, Some(until)).ok()?;
-        crate::appdata::asked_on(&mut *c, t, until)
-    })?;
+    commit_asked(data, &home, &name, &mut *app)?;
     // The test of a crash between the two commits: the system's database has it, data.db does not.
     if cfg!(debug_assertions) && std::env::var("HC_TEST_OWNCOLL_CRASH").is_ok_and(|v| v == "between") {
         std::process::abort();
@@ -2235,6 +2248,22 @@ fn few(app: &mut dyn Driver, sql: &str, args: &[Value]) -> Result<Vec<Value>, St
 /// The last change the system's log holds.
 pub fn logged(app: &mut dyn Driver) -> Result<i64, String> {
     Ok(few(app, "SELECT coalesce(max(n), 0) AS n FROM _hc_changes", &[])?.first().and_then(|r| r["n"].as_i64()).unwrap_or(0))
+}
+
+/// `logged`, in the same query, with whether a statement that reads there may write: through a function of the
+/// database's own that may change data (Postgres: a volatile one that is no trigger's, in any schema but the
+/// system's; MySQL: a stored function the connection's user can see, and so call). With none, a read changes no row,
+/// and a run there reads the log after its statements that write only (`appdata::Own::sql`), asked with the log
+/// after its first that reads. Any other kind of server: always.
+pub fn logged_reads(app: &mut dyn Driver) -> Result<(i64, bool), String> {
+    let fns = match app.kind() {
+        "Postgres" => "EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname NOT IN ('pg_catalog', 'information_schema') AND p.provolatile = 'v' AND p.prorettype NOT IN ('trigger'::regtype, 'event_trigger'::regtype))",
+        "MySQL" => "EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION' AND ROUTINE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema'))",
+        _ => return logged(app).map(|n| (n, true)),
+    };
+    let row = few(app, &format!("SELECT coalesce((SELECT max(n) FROM _hc_changes), 0) AS n, {fns} AS fns"), &[])?;
+    let row = row.first().cloned().unwrap_or_default();
+    Ok((row["n"].as_i64().unwrap_or(0), row["fns"].as_bool().or_else(|| row["fns"].as_i64().map(|n| n != 0)).unwrap_or(true)))
 }
 
 /// Row `id` of `def`'s table there, in `columns` order; `None` when there is none.

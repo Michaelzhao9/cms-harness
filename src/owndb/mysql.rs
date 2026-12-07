@@ -43,6 +43,8 @@ pub struct Mysql {
     /// running, never another session that has the same id (a server restarted, another one behind the address).
     mark: String,
     deadline: Option<Instant>,
+    /// The next call changes a table's shape, builds an index or is a migration: `silent` does not cut it.
+    shaping: bool,
     open: bool,
     /// What the server said last of the open transaction (`written`).
     state: Option<String>,
@@ -143,11 +145,12 @@ impl Mysql {
             }
             Err(_) => return Err(failed("服务器没有回应")),
         };
-        Ok(Mysql { jobs: Some(jobs), opts, id, since, name: name.to_string(), mark: format!("/* hc {:016x} */ ", rand::random::<u64>()), deadline: None, open: false, state: None, spent: false, ran: None, dead: None })
+        Ok(Mysql { jobs: Some(jobs), opts, id, since, name: name.to_string(), mark: format!("/* hc {:016x} */ ", rand::random::<u64>()), deadline: None, shaping: false, open: false, state: None, spent: false, ran: None, dead: None })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is stopped.
     fn call<R: Send + 'static>(&mut self, f: impl FnOnce(&mut mysql::Conn) -> R + Send + 'static) -> Result<R, Fail> {
+        let shaping = std::mem::take(&mut self.shaping);
         let (answer, heard) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |c| {
             let out = f(c);
@@ -157,12 +160,18 @@ impl Mysql {
             Some(Ok(())) => {}
             _ => return Err(self.lost()),
         }
-        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone.
+        // No deadline: no limit while the server answers; none in `silent` and it is taken as gone, unless it changes
+        // a table's shape, builds an index or is a migration (`shapes`): those have no limit.
         let (at, quiet) = match self.deadline {
-            Some(at) => (at, false),
-            None => (Instant::now() + super::silent(), true),
+            Some(at) => (Some(at), false),
+            None if shaping => (None, false),
+            None => (Some(Instant::now() + super::silent()), true),
         };
-        let got = match heard.recv_timeout(at.saturating_duration_since(Instant::now())) {
+        let waited = match at {
+            Some(at) => heard.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => heard.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let got = match waited {
             Ok(got) => got,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -229,6 +238,7 @@ impl Mysql {
 
     /// Statements without values: the transaction's own, migrations, bookkeeping.
     fn simple(&mut self, text: &str) -> Result<(), Fail> {
+        self.shaping |= super::shapes(text);
         let text = format!("{}{text}", self.mark);
         self.ran = None;
         let (ran, done) = self.call(move |c| each(c, &text))?;
@@ -264,7 +274,7 @@ fn each(c: &mut mysql::Conn, text: &str) -> (usize, Result<(), mysql::Error>) {
 }
 
 /// The first word of `text`, in lower case, after any comments.
-fn first_word(text: &str) -> String {
+pub(super) fn first_word(text: &str) -> String {
     let mut rest = text.trim_start();
     loop {
         if let Some(after) = rest.strip_prefix("/*") {
@@ -551,6 +561,7 @@ impl Driver for Mysql {
         if ["start", "begin", "commit", "rollback", "use", "set"].contains(&word.as_str()) {
             return Err(Fail::statement(format!("迁移不能自己开始、结束事务或者改连接的设置（{}）", word.to_ascii_uppercase())));
         }
+        self.shaping = true;
         self.batch(text)
     }
 
