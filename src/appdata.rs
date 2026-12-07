@@ -2000,20 +2000,31 @@ pub(crate) fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
 /// kept by their own database alone, and whether anything was left for the next look (its time ran out, a ticket had no
 /// answer yet). The server does this (`System::settle_when_due`). Not for a SQLite file: its commit gets an answer,
 /// and the window a stop of the harness between the two commits leaves on it is not looked for (the README says so).
+/// A run is said not to be known when it has been asked after for over an hour and the looks have had no answer
+/// for an hour (`System::unanswered`): a database that never comes back, or is no longer the system's, ends there
+/// too, and one look that lost its connection ends nothing.
 pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     if kind(&sys.name) == "SQLite" {
+        // Runs still asked after from when the system's database was a server's: no ticket can be asked of a file.
+        let asking = unasked(sys);
         // Rows a server of 0.6 in development noted for SQLite too, where nothing reads them: taken away, a hundred
         // thousand at a look, the next a minute later while any are left.
         let gone = sys.conn().execute("DELETE FROM own_commits WHERE rowid IN (SELECT rowid FROM own_commits LIMIT 100000)", []).map_err(|e| e.to_string())?;
-        return Ok((0, gone == 100_000));
+        return Ok((0, gone == 100_000 || asking));
     }
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
-    let mut app = connect_until(&sys.home, &sys.name, Some(until))?;
+    let mut app = match connect_until(&sys.home, &sys.name, Some(until)) {
+        Ok(app) => app,
+        Err(e) => {
+            unasked(sys);
+            return Err(e);
+        }
+    };
     app.stop_at(Some(until));
     // First the commits that got no answer, asked after by their tickets, and before `unsettled`: on MySQL it takes
     // away the rows those tickets are, and one asked after then would be said undone. While one has no answer the
-    // rest waits for the next look; after an hour without one it is said not to be known. Read on a reader, and
-    // asked with no lock held here: the system's writes do not wait for the database.
+    // rest waits for the next look; after an hour of looks without one it is said not to be known. Read on a
+    // reader, and asked with no lock held here: the system's writes do not wait for the database.
     let asking: Vec<(String, String, bool)> = {
         let conn = sys.read();
         let fail = |e: crate::db::Error| e.to_string();
@@ -2022,18 +2033,31 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
     };
     // A full thousand: more may wait unasked, whose rows the sweep below would take. Not swept by this look.
     let (mut found, mut waiting) = (0, asking.len() == 1000);
+    // Whether an ask in the look's time got no answer, and whether one came past it.
+    let (mut silent, mut late) = (false, false);
     for (id, ticket, old) in asking {
         let state = match app.committed(&ticket) {
             Some(true) => "kept",
             Some(false) => "undone",
-            // Past the look's own time every ask answers nothing at once: not a reason to give up on the run.
-            None if old && std::time::Instant::now() < until => "unknown",
-            None => {
-                waiting = true;
+            // Past the look's own time every ask answers nothing at once: not a reason to give up on the run, and
+            // no sign of the database.
+            None if std::time::Instant::now() >= until => {
+                (waiting, late) = (true, true);
                 continue;
+            }
+            None => {
+                silent = true;
+                if !(an_hour_unanswered(sys) && old) {
+                    waiting = true;
+                    continue;
+                }
+                "unknown"
             }
         };
         found += usize::from(noted(&sys.conn(), &sys.name, &id, state, None) == Ok(true) && state == "kept");
+    }
+    if !silent && !late {
+        *sys.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if waiting {
         return Ok((found, true));
@@ -2078,6 +2102,32 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
             return Ok((found, false));
         }
     }
+}
+
+/// Notes that a look got no answer from the system's own database, and whether its looks have had none for an hour.
+fn an_hour_unanswered(sys: &crate::System) -> bool {
+    let mut since = sys.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+    since.get_or_insert_with(std::time::SystemTime::now).elapsed().is_ok_and(|d| d >= std::time::Duration::from_secs(3600))
+}
+
+/// A look that could ask nothing (no connection to the system's own database, or the database is a SQLite file
+/// now): the runs asked after for over an hour are said not to be known once the looks have had no answer for an
+/// hour. Whether any is still asked after.
+fn unasked(sys: &crate::System) -> bool {
+    let conn = sys.conn();
+    let asking: Vec<(String, bool)> = conn
+        .prepare("SELECT id, at < datetime('now', '-1 hour') FROM runs_to_check WHERE state = 'asking' ORDER BY at LIMIT 1000")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .unwrap_or_default();
+    if asking.is_empty() {
+        return false;
+    }
+    let given_up = an_hour_unanswered(sys);
+    let mut left = asking.len() == 1000;
+    for (id, old) in asking {
+        left |= !(given_up && old && noted(&conn, &sys.name, &id, "unknown", None).is_ok());
+    }
+    left
 }
 
 /// What became of run `id`, said once: kept in `runs_to_check` until a person has seen it on the operations page

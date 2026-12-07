@@ -488,7 +488,7 @@ async fn a_look_out_of_time_does_not_give_up_on_the_runs_it_did_not_ask() {
     for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
         let _one = ONE.lock().await;
         let app = on(&kind);
-        let ids: Vec<String> = (0..4).map(|i| format!("{}.e9-{i}", app.harness_id)).collect();
+        let ids: Vec<String> = (0..7).map(|i| format!("{}.e9-{i}", app.harness_id)).collect();
         let mut db = owndb::connect(&kind.url, "site").unwrap();
         let rows: Vec<String> = ids.iter().map(|id| format!("('{id}', NULL)")).collect();
         db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES {}", rows.join(", "))).unwrap();
@@ -502,17 +502,70 @@ async fn a_look_out_of_time_does_not_give_up_on_the_runs_it_did_not_ask() {
                 )
                 .unwrap();
         }
-        // Another session holds the first three rows: each ask waits for them, past the look's time.
+        // Another session holds the first six rows: each ask waits a second for them, six in all, past the look's
+        // five.
         let mut holder = owndb::connect(&kind.url, "site").unwrap();
         holder.begin(Begin::Write).unwrap();
-        holder.run(&format!("SELECT id FROM _hc_commits WHERE id IN ('{}', '{}', '{}') FOR UPDATE", ids[0], ids[1], ids[2]), &[], Want::All).unwrap();
+        let held: Vec<String> = ids[..6].iter().map(|id| format!("'{id}'")).collect();
+        holder.run(&format!("SELECT id FROM _hc_commits WHERE id IN ({}) FOR UPDATE", held.join(", ")), &[], Want::All).unwrap();
         // Its connection given up once its time is past, the look itself may fail: what it said stands.
         let _ = cms_harness::appdata::settle(&site);
         holder.rollback();
         let state = |id: &str| site.read().query_row("SELECT state FROM runs_to_check WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
-        assert_eq!(state(&ids[3]), "asking", "{}: not asked, and not given up on", kind.name);
+        assert_eq!(state(&ids[6]), "asking", "{}: not asked, and not given up on", kind.name);
+        // F12. Nor on the ones it asked and got no answer for: one look without an answer is not an hour of them.
+        for id in &ids[..6] {
+            assert_eq!(state(id), "asking", "{}: asked once without an answer, {id}", kind.name);
+        }
         cms_harness::appdata::settle(&site).unwrap();
-        assert_eq!(state(&ids[3]), "kept", "{}", kind.name);
+        for id in &ids {
+            assert_eq!(state(id), "kept", "{}: {id}", kind.name);
+        }
+    }
+}
+
+/// F11. A run that can no longer be asked after does not stay "asking" for good: its database never comes back, or
+/// the system's database is a SQLite file now. Asked after for over an hour, with an hour of looks that got no
+/// answer, it is said not to be known, and a person can take it off the list. One look that could not connect ends
+/// nothing (F12): the run may have aged while the harness was stopped. No server is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_can_never_be_asked_after_is_said_unknown_after_an_hour_of_looks() {
+    let _one = ONE.lock().await;
+    std::env::remove_var("HC_SYSTEM_DB_SITE");
+    let app = app();
+    let builder = admin_session(&app, "builder").await;
+    let site = app.site();
+    let state = |id: &str| site.read().query_row("SELECT state FROM runs_to_check WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+    let an_hour_of_looks = || *site.unanswered.lock().unwrap() = Some(std::time::SystemTime::now() - Duration::from_secs(2 * 3600));
+    for (id, address) in [("gone", Some("postgres://u:p@127.0.0.1:1/x")), ("file", None)] {
+        site.conn()
+            .execute("INSERT INTO runs_to_check(id, at, method, path, ticket, state) VALUES (?1, datetime('now', '-2 hours'), 'POST', '/api/order', '1:1', 'asking')", [id])
+            .unwrap();
+        // A fresh one beside it: not an hour old, it is asked after still.
+        let fresh = format!("{id}-fresh");
+        site.conn().execute("INSERT INTO runs_to_check(id, method, path, ticket, state) VALUES (?1, 'POST', '/api/order', '1:2', 'asking')", [&fresh]).unwrap();
+        *site.unanswered.lock().unwrap() = None;
+        match address {
+            // Nothing listens there: refused at once.
+            Some(url) => std::env::set_var("HC_SYSTEM_DB_SITE", url),
+            None => std::env::remove_var("HC_SYSTEM_DB_SITE"),
+        }
+        let looked = cms_harness::appdata::settle(&site);
+        assert_eq!(looked.is_err(), address.is_some(), "{id}: {looked:?}");
+        assert_eq!(state(id), "asking", "{id}: one look without an answer");
+        assert!(site.unanswered.lock().unwrap().is_some(), "{id}: the look is noted as one without an answer");
+        an_hour_of_looks();
+        let looked = cms_harness::appdata::settle(&site);
+        match address {
+            Some(_) => assert!(looked.is_err(), "{id}: the look still says it did not get through: {looked:?}"),
+            None => assert_eq!(looked, Ok((0, true)), "{id}: the fresh one is asked after still"),
+        }
+        assert_eq!(state(id), "unknown", "{id}");
+        assert_eq!(state(&fresh), "asking", "{id}");
+        std::env::remove_var("HC_SYSTEM_DB_SITE");
+        let (_, _, page) = get_with(&app, "/admin/ops", Some(&builder.0)).await;
+        assert!(page.contains("/admin/ops/checked"), "{id}: a person can say it is seen: {page}");
+        site.conn().execute("DELETE FROM runs_to_check", []).unwrap();
     }
 }
 
