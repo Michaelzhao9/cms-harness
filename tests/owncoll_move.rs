@@ -654,7 +654,8 @@ async fn a_row_a_trigger_there_changes_on_each_write_of_a_batch_on_a_moved_syste
     }
     let quick = app.system("site").unwrap().quick_passes();
     let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 500).unwrap();
-    let alone = log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("单独重跑")).count();
+    // Run again because its batch was undone (`calls::UNDONE`), not because it was cut from a batch too old.
+    let alone = log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("所在的一批整个撤回")).count();
     println!("{quick} quick passes, {alone} runs run again alone");
     assert!(quick > 0, "no quick pass");
     // A quick pass handed on that finds such a line undoes its batch's later runs (they took no look there): once
@@ -675,9 +676,10 @@ async fn a_quick_pass_a_moved_systems_database_refuses_after_its_run_was_kept_ha
     let dir = dir();
     let app = batched_site(&dir);
     app_db(&dir).execute_batch("CREATE TRIGGER no_boom BEFORE INSERT ON notes WHEN new.title LIKE 'boom%' BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;").unwrap();
+    // Run again because its batch was undone (`calls::UNDONE`), not because it was cut from a batch too old.
     let alone = |app: &Shared| -> usize {
         let log = cms_harness::func::log(&app.conn(), Some("/_fn/one"), 200).unwrap();
-        log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("单独重跑")).count()
+        log.as_array().into_iter().flatten().filter(|l| l["logs"].to_string().contains("所在的一批整个撤回")).count()
     };
     let mut again = 0;
     for round in 0..4 {

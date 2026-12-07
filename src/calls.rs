@@ -292,8 +292,9 @@ const QUICK: std::time::Duration = std::time::Duration::from_millis(5);
 /// What a run in a batch whose commit failed is told (the error itself goes to the function log).
 pub const NOT_KEPT: &str = "这次的改动没有存下：和它一起提交的一批没能写进数据库。请再试一次。";
 
-/// What a run whose batch a later run's statement undid says before it is run again alone.
-const UNDONE: &str = "这次运行所在的一批被后面一个运行出错的语句整个撤回了，单独重跑。";
+/// What a run whose batch a later run's statement undid, or whose batch's writes to the system's own database did not
+/// all go in (`owncoll::moved::Unkept::Again`), says before it is run again alone.
+const UNDONE: &str = "这次运行所在的一批整个撤回了（后面一个运行出错的语句，或者写进系统自己的数据库时没有成功），单独重跑。";
 
 /// A live run on a reader, answered; `None` when it asked to write and is to run again at the writer (its address
 /// is then remembered as one that writes). With `at_once` it is not run again: it moves to the writer itself when
