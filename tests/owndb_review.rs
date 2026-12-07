@@ -351,6 +351,29 @@ fn what_cannot_be_read_of_an_address_is_said_without_it() {
     assert!(e.contains("sslrootcert") && !e.contains("zzroot") && !e.contains("nowhere"), "{e}");
 }
 
+/// F8. MySQL: the rows that are tickets alone are taken away once an hour old, however many an hour there were:
+/// more than one statement takes at a time are not left to pile up until the look an hour later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tickets_older_than_an_hour_are_all_taken_away_by_one_look_on_mysql() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let ten = "(SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+        db.batch(&format!(
+            "INSERT INTO _hc_commits(id, run, at) SELECT CONCAT('{}.z', a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000), NULL, CURRENT_TIMESTAMP - INTERVAL 2 HOUR \
+             FROM {ten} a, {ten} b, {ten} c, {ten} d, {ten} e, {ten} f WHERE a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000 < 100500",
+            app.harness_id
+        ))
+        .unwrap();
+        let left = |db: &mut Box<dyn Driver>| db.run("SELECT count(*) AS n FROM _hc_commits", &[], Want::One).unwrap().0[0]["n"].as_i64();
+        assert_eq!(left(&mut db), Some(100_500));
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || cms_harness::appdata::settle(&a.site())).await.unwrap().unwrap();
+        assert_eq!(left(&mut db), Some(0), "{}", kind.name);
+    }
+}
+
 /// E14. MySQL: a lost commit asked after with its row held ends the connection its ticket names only on the server
 /// run the ticket was given in. After a restart that number is another session's (and nothing of the transaction
 /// is open): it is left alone, and the answer is "not known" until the row is free.
