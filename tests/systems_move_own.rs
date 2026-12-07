@@ -1413,3 +1413,36 @@ async fn everything_of_a_systems_own_database_goes_as_its_file_into_a_system_mad
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// An 端 of a system whose own database is on a server does not move out of it this round, nor into it with a back
+/// end of its own: refused, naming the variable that holds the address and not the address, nothing of it on either
+/// side. One without a back end of its own goes in, its content in that system's `data.db`.
+#[tokio::test]
+async fn a_system_whose_database_is_on_a_server_lets_no_end_out_and_no_back_end_in() {
+    // Nothing listens there: the refusal must not need it.
+    std::env::set_var("HC_SYSTEM_DB_REMOTE", "postgres://far-user:far-secret@127.0.0.1:1/far-db");
+    let dir = dir();
+    let app = open(&dir);
+    two_ends(&app);
+    shop(&app, None);
+    ok(&app, &builder(), "create_system", json!({"name": "remote", "title": "远处", "note": "x"}));
+    app.system("remote").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+    ok(&app, &builder(), "set_end", json!({"system": "remote", "name": "far", "title": "远处", "note": "x"}));
+    ok(&app, &builder(), "write_site_file", json!({"system": "remote", "path": "far/index.html", "content": "<h1>远处</h1>", "note": "x"}));
+    ok(&app, &builder(), "publish", json!({"system": "remote", "note": "x"}));
+    let before = state(&app, &dir);
+    for args in [
+        json!({"name": "far", "to": "site", "confirm": "far", "note": "x"}),
+        json!({"name": "far", "to": "lab", "new_title": "实验", "confirm": "far", "note": "x"}),
+        json!({"name": "x", "to": "remote", "confirm": "x", "note": "x"}),
+    ] {
+        let said = err(&app, &builder(), "move_end", args.clone());
+        assert!(said.contains("HC_SYSTEM_DB_REMOTE") && said.contains("不能跟着搬到别的系统") && !said.contains("far-secret"), "{args}: {said}");
+        assert_eq!(state(&app, &dir), before, "{args}");
+    }
+    assert!(marks(&app).is_empty());
+    ok(&app, &builder(), "move_end", json!({"name": "b", "to": "remote", "confirm": "b", "note": "x"}));
+    assert_eq!(titles(&app, "remote", "tasks"), ["乙的任务"]);
+    assert!(!moved::is_moved(&app.system("remote").unwrap().read()).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
