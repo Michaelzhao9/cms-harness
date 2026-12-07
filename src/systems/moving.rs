@@ -1128,6 +1128,10 @@ fn unmark(app: &App, end: &str) {
 /// back), until the move is put right and its mark gone. Looked at as the systems open (`open_all`), when a way back
 /// was tried, and when a mark goes.
 pub(super) fn hold(app: &App) {
+    // The marks read and the set made as one: two moves ending at once could otherwise leave the set of the one that
+    // read first, a mark the other took away since still in it.
+    static HOLDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(marks) = column::<String>(&app.ledger().read(), "SELECT value FROM site_settings WHERE key LIKE 'end\\_move:%' ESCAPE '\\'", vec![]) else { return };
     let away = |m: &Value| {
         let own = crate::appdata::path(&app.data_dir, m["from"].as_str().unwrap_or_default());
