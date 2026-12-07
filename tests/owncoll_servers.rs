@@ -517,7 +517,13 @@ impl Moved {
         drop(self.h);
         let tag = &self.tag;
         let out: Vec<String> = match self.kind {
-            Kind::Postgres => vec![format!("DROP DATABASE hc_{tag}"), format!("DROP ROLE hc_o_{tag}"), format!("DROP ROLE hc_h_{tag}")],
+            // A site's connections there (its pool, its catch-up's) may outlive it in this process.
+            Kind::Postgres => vec![
+                format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'hc_{tag}' AND pid <> pg_backend_pid()"),
+                format!("DROP DATABASE hc_{tag}"),
+                format!("DROP ROLE hc_o_{tag}"),
+                format!("DROP ROLE hc_h_{tag}"),
+            ],
             _ => vec![format!("DROP DATABASE hc_{tag}"), format!("DROP USER 'hc_o_{tag}'@'%'"), format!("DROP USER 'hc_h_{tag}'@'%'")],
         };
         for sql in out {
@@ -1036,5 +1042,432 @@ fn bench_a_look_at_the_log_on_a_server() {
         }
         drop(look);
         m.gone();
+    }
+}
+
+/// `HC_SYSTEM_DB_SITE` names `m`'s database, as the harness's role, while it lives: system `site`'s own database is
+/// that server's. Only under `TRIGGERS`, which every test here that opens a site holds.
+struct OnServer;
+
+impl OnServer {
+    fn new(m: &Moved) -> OnServer {
+        std::env::set_var("HC_SYSTEM_DB_SITE", url_as(&m.url, &format!("hc_h_{}", m.tag), &format!("hc_{}", m.tag)));
+        OnServer
+    }
+}
+
+impl Drop for OnServer {
+    fn drop(&mut self) {
+        std::env::remove_var("HC_SYSTEM_DB_SITE");
+    }
+}
+
+/// The environment in `dir` as a server opens it (a new folder: its site moved to its own database at the start).
+fn open_site(dir: &std::path::Path) -> cms_harness::Shared {
+    let env = cms_harness::store::open_environment(dir, &dir.join("harness.db")).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.to_path_buf(), "http://127.0.0.1:4200".into(), "测试站".into());
+    cms_harness::systems::open_all(&app).unwrap();
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    app
+}
+
+/// A site in a new folder whose own database is a server's (`OnServer`): moved there at its start, then a live
+/// collection `notes` (a unique title, a number) with records 一 and 二, made in the admin and published.
+fn server_site(dir: &std::path::Path) -> cms_harness::Shared {
+    let app = open_site(dir);
+    ok(&app, &builder(), "create_collection", json!({"name": "notes", "title": "留言", "read": "public", "note": "x", "fields": [
+        {"name": "title", "title": "标题", "type": "text", "unique": true}, {"name": "stars", "title": "评分", "type": "number"}]}));
+    for (title, stars) in [("一", 1), ("二", 2)] {
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": title, "stars": stars}, "note": "x"}));
+    }
+    publish_all(&app);
+    app
+}
+
+/// `notes` as data.db has it live, and as the table there has it: `(id, title, stars)` by id.
+type Notes = Vec<(i64, String, Option<f64>)>;
+fn alike(app: &cms_harness::Shared, m: &mut Moved) -> (Notes, Notes) {
+    let here: Notes = {
+        let c = app.conn();
+        let mut st = c.prepare("SELECT id, json_extract(published, '$.title'), json_extract(published, '$.stars') FROM records WHERE collection = 'notes' AND published IS NOT NULL ORDER BY id").unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    let there = rows(&mut *m.h, "SELECT id, title, stars FROM notes ORDER BY id").iter().map(|r| (int(&r["id"]), r["title"].as_str().unwrap().to_string(), r["stars"].as_f64())).collect();
+    (here, there)
+}
+
+/// Record `title` of `notes` in data.db: its id, live stars and draft stars.
+fn note(app: &cms_harness::Shared, title: &str) -> (i64, Option<f64>, Option<f64>) {
+    let sql = "SELECT id, json_extract(published, '$.stars'), json_extract(draft, '$.stars') FROM records WHERE collection = 'notes' AND coalesce(json_extract(published, '$.title'), json_extract(draft, '$.title')) = ?1";
+    app.conn().query_row(sql, [title], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+}
+
+async fn ask(app: &cms_harness::Shared, path: &str) -> (axum::http::StatusCode, Value) {
+    use tower::ServiceExt;
+    static PEER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let peer: std::net::SocketAddr = format!("10.9.{}.{}:4000", n / 250 % 250, 1 + n % 250).parse().unwrap();
+    let req = axum::http::Request::get(path)
+        .header(axum::http::header::USER_AGENT, "Mozilla/5.0 Chrome/130.0 Safari/537.36")
+        .extension(axum::extract::ConnectInfo(peer))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// `paths` asked at once while the test holds the writer, then let go: the runs share batches.
+async fn at_once(app: &cms_harness::Shared, paths: Vec<String>) -> Vec<(axum::http::StatusCode, Value)> {
+    let held = app.conn();
+    let tasks: Vec<_> = paths.into_iter().map(|p| {
+        let app = app.clone();
+        tokio::spawn(async move { ask(&app, &p).await })
+    }).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(held);
+    let mut out = vec![];
+    for t in tasks {
+        out.push(t.await.unwrap());
+    }
+    out
+}
+
+/// Function `one`, which makes a note titled `n`, published, its runs batched.
+fn with_one(app: &cms_harness::Shared) {
+    ok(app, &builder(), "write_site_file", json!({"path": "_fn/one.js", "content": "export default function (req) { return db.create('notes', { title: req.query.n, stars: 1 }) }", "note": "t"}));
+    publish_all(app);
+    batched(app);
+}
+
+fn batched(app: &cms_harness::Shared) {
+    app.site().fn_writes.lock().unwrap().insert("/_fn/one".to_string());
+    app.site().fn_quick.lock().unwrap().insert("/_fn/one".to_string());
+}
+
+/// 5c: a site whose own database is a server's is moved there at its start, and every write goes there first: a
+/// release that makes a collection (its table follows), records made in the admin (numbered by the counter there),
+/// another program's row (copied in), a change both made (refused, settled: the server's live, data.db's its draft),
+/// a field added (the table changed in place), a function's runs in batches, and a record whose unique title is
+/// another program's row's not yet copied in: refused, that row never written over (MySQL's `ON DUPLICATE KEY` would).
+#[test]
+fn a_site_on_a_server_is_moved_there_at_its_start_and_every_write_goes_there_first() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "writes");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        assert_eq!(setting(&app.conn(), "content_home").as_deref(), Some("site"), "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (2, &there), "{kind:?}");
+
+        m.grant("notes");
+        let mut o = m.outside();
+        exec(&mut *o, kind, "INSERT INTO notes(title, stars) VALUES ('外面', 3)");
+        let sys = app.system("site").unwrap();
+        moved::catch_up(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (3, &there), "{kind:?}");
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "三", "stars": 3}, "note": "x"}));
+        publish_all(&app);
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        assert!(note(&app, "三").0 > note(&app, "外面").0, "{kind:?}: {here:?}");
+
+        // Both changed 一: refused, then the server's is live and data.db's its draft.
+        let one = note(&app, "一").0;
+        exec(&mut *o, kind, "UPDATE notes SET stars = 9 WHERE title = '一'");
+        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"stars": 7}, "note": "x"}));
+        let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+        assert!(e.contains("别的程序改过"), "{kind:?}: {e}");
+        assert_eq!(note(&app, "一"), (one, Some(9.0), Some(7.0)), "{kind:?}");
+        ok(&app, &builder(), "discard_draft", json!({"targets": [format!("record:{one}")], "note": "留网站上的"}));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+
+        // A field added: the table there changed in place, its rows kept.
+        ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "加字段", "add_fields": [{"name": "memo", "title": "备注", "type": "text"}]}));
+        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"memo": "记"}, "note": "x"}));
+        publish_all(&app);
+        assert_eq!(rows(&mut *m.h, &format!("SELECT memo FROM notes WHERE id = {one}"))[0]["memo"], json!("记"), "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+
+        // A function's runs, sharing batches.
+        with_one(&app);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        for (status, body) in runtime.block_on(at_once(&app, (0..6).map(|i| format!("/_fn/one?n=f{i}")).collect())) {
+            assert_eq!(status, axum::http::StatusCode::OK, "{kind:?}: {body}");
+        }
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        assert_eq!(here.iter().filter(|n| n.1.starts_with('f')).count(), 6, "{kind:?}");
+
+        // Another program's row with a title, not copied in yet, and a new record with the same: refused.
+        exec(&mut *o, kind, "INSERT INTO notes(title, stars) VALUES ('撞', 2)");
+        let theirs = rows(&mut *o, "SELECT id, stars FROM notes WHERE title = '撞'");
+        ok(&app, &builder(), "create_record", json!({"collection": "notes", "data": {"title": "撞", "stars": 5}, "note": "x"}));
+        let e = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"})).unwrap_err();
+        eprintln!("{kind:?}: {e}");
+        assert_eq!(rows(&mut *o, "SELECT id, stars FROM notes WHERE title = '撞'"), theirs, "{kind:?}: written over");
+        drop((o, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 5c: a read on a system whose content is on a server never waits for a look there (the look is the catch-up's, on
+/// its own thread): five reads while another program holds the log so that a look there waits; and another
+/// program's write is seen within the bound the documents state (`FRESH`, then one pass).
+#[test]
+fn a_read_on_a_server_never_waits_for_a_look_there_and_another_programs_write_is_seen_soon() {
+    use std::time::{Duration, Instant};
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "fresh");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        let mut holder = m.harness();
+        holder.batch(if kind == Kind::Postgres { "BEGIN; LOCK TABLE _hc_changes IN ACCESS EXCLUSIVE MODE" } else { "LOCK TABLES _hc_changes WRITE" }).unwrap();
+        let mut slowest = Duration::ZERO;
+        for _ in 0..5 {
+            std::thread::sleep(cms_harness::cache::FRESH + Duration::from_millis(20));
+            let at = Instant::now();
+            drop(sys.read());
+            slowest = slowest.max(at.elapsed());
+        }
+        holder.batch(if kind == Kind::Postgres { "COMMIT" } else { "UNLOCK TABLES" }).unwrap();
+        assert!(slowest < Duration::from_millis(50), "{kind:?}: a read waited {slowest:?}");
+
+        m.grant("notes");
+        let mut o = m.outside();
+        exec(&mut *o, kind, "UPDATE notes SET stars = 8 WHERE title = '二'");
+        let at = Instant::now();
+        while note(&app, "二").1 != Some(8.0) {
+            assert!(at.elapsed() < Duration::from_secs(10), "{kind:?}: never seen");
+            drop(sys.read());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("{kind:?}: another program's write seen after {:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_secs(2), "{kind:?}: seen after {:?}", at.elapsed());
+        drop((holder, o, sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 5c: `move-content` to a server and back runs on a connection of its own: the system's pooled connections have
+/// none of its limits on them afterwards.
+#[test]
+fn the_move_to_a_server_and_back_leaves_no_limit_on_the_systems_pooled_connections() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "pooled");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let sys = app.system("site").unwrap();
+        let limits = || {
+            let pool = sys.own_conns().unwrap();
+            let mut c = pool.take(Some(std::time::Instant::now() + std::time::Duration::from_secs(5))).unwrap();
+            let got = rows(&mut *c, match kind {
+                Kind::Postgres => "SELECT current_setting('lock_timeout') AS a, current_setting('statement_timeout') AS b",
+                _ => "SELECT @@SESSION.lock_wait_timeout AS a, @@SESSION.innodb_lock_wait_timeout AS b",
+            });
+            pool.give(c);
+            got
+        };
+        let before = limits();
+        moved::move_out(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(limits(), before, "{kind:?}: after the move back");
+        moved::move_in(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(limits(), before, "{kind:?}: after the move");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!((here.len(), &here), (2, &there), "{kind:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The child of `stops_between_the_two_commits_on_a_server_are_caught_up_at_start`: in folder `HC_TEST_OWNCOLL_DIR`
+/// (its site's own database the server `HC_SYSTEM_DB_SITE` names, as its parent's), does `HC_TEST_OWNCOLL_DO`, stopped
+/// by `HC_TEST_OWNCOLL_CRASH` between its two commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn child_on_a_server() {
+    use cms_harness::owncoll::moved;
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let app = open_site(std::path::Path::new(&dir));
+    match std::env::var("HC_TEST_OWNCOLL_DO").unwrap_or_default().as_str() {
+        "write" => {
+            ok(&app, &builder(), "update_record", json!({"id": note(&app, "二").0, "data": {"stars": 6}, "note": "x"}));
+            let _ = cms_harness::tools::call(&app, &builder(), "publish", json!({"note": "x"}));
+        }
+        "batch" => {
+            batched(&app);
+            let _ = at_once(&app, (0..6).map(|i| format!("/_fn/one?n=c{i}")).collect()).await;
+        }
+        "move" => drop(moved::move_in(&app.system("site").unwrap())),
+        "back" => drop(moved::move_out(&app.system("site").unwrap())),
+        _ => return,
+    }
+    unreachable!("stopped between the two commits");
+}
+
+/// `child_on_a_server` in a process of its own, doing `what`, stopped at `crash`.
+fn stopped(dir: &std::path::Path, what: &str, crash: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_on_a_server", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", dir)
+        .env("HC_TEST_OWNCOLL_DO", what)
+        .env("HC_TEST_OWNCOLL_CRASH", crash)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{what}: the child was to stop: {said}");
+    assert!(!said.contains("unreachable") && !said.contains("panicked"), "{what}: it did not stop where it was to: {said}");
+}
+
+/// 5c: real stops (a child process aborted at the hook, as on SQLite) between the two commits on a server, each
+/// followed by a start and the checks the SQLite stop tests make. A release's write and a batch of function runs:
+/// committed there, not in data.db; the start copies them in, nothing left in the outbox. The other way round cannot
+/// come from a stop on a server (a write commits there first, always), only from a program that wrote data.db alone:
+/// the start writes it there. The move back, stopped after data.db took the content back: the tables there stay until
+/// the next move takes them away. The move, stopped after the server committed: data.db as it was, and the next move
+/// takes what is there away and moves again.
+#[test]
+fn stops_between_the_two_commits_on_a_server_are_caught_up_at_start() {
+    use cms_harness::owncoll::moved;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "stops");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        with_one(&app);
+        drop(app);
+        let out_empty = |app: &cms_harness::Shared| app.conn().query_row("SELECT count(*) FROM own_out", [], |r| r.get::<_, i64>(0)).unwrap() == 0;
+
+        stopped(&dir, "write", "between");
+        assert_eq!(rows(&mut *m.h, "SELECT stars FROM notes WHERE title = '二'")[0]["stars"].as_f64(), Some(6.0), "{kind:?}");
+        let app = open_site(&dir);
+        assert_eq!(note(&app, "二").1, Some(2.0), "{kind:?}");
+        cms_harness::systems::starting(&app);
+        assert_eq!(note(&app, "二").1, Some(6.0), "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        assert!(out_empty(&app), "{kind:?}");
+        drop(app);
+
+        stopped(&dir, "batch", "between");
+        let n = int(&rows(&mut *m.h, "SELECT count(*) AS n FROM notes WHERE title LIKE 'c%'")[0]["n"]);
+        assert!(n >= 1, "{kind:?}: the first batch is there");
+        let app = open_site(&dir);
+        assert_eq!(alike(&app, &mut m).0.iter().filter(|x| x.1.starts_with('c')).count(), 0, "{kind:?}");
+        cms_harness::systems::starting(&app);
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        assert_eq!(here.iter().filter(|x| x.1.starts_with('c')).count() as i64, n, "{kind:?}");
+        assert!(out_empty(&app), "{kind:?}");
+
+        // data.db written alone (by a program before this one): its outbox goes there at the start.
+        app.conn().execute("UPDATE records SET published = json_set(published, '$.stars', 5) WHERE json_extract(published, '$.title') = '一'", []).unwrap();
+        drop(app);
+        let app = open_site(&dir);
+        cms_harness::systems::starting(&app);
+        assert_eq!(rows(&mut *m.h, "SELECT stars FROM notes WHERE title = '一'")[0]["stars"].as_f64(), Some(5.0), "{kind:?}");
+        assert!(out_empty(&app), "{kind:?}");
+        let objects = m.objects();
+        drop(app);
+
+        stopped(&dir, "back", "back");
+        let app = open_site(&dir);
+        assert_eq!(setting(&app.conn(), "content_home"), None, "{kind:?}");
+        assert!(setting(&app.conn(), "own_left").is_some(), "{kind:?}");
+        assert_eq!(m.objects(), objects, "{kind:?}: the tables there stay");
+        cms_harness::systems::starting(&app);
+        let sys = app.system("site").unwrap();
+        moved::move_in(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        moved::move_out(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        drop((sys, app));
+
+        stopped(&dir, "move", "move-between");
+        let app = open_site(&dir);
+        assert_eq!(setting(&app.conn(), "content_home"), None, "{kind:?}");
+        assert!(m.objects() > 0, "{kind:?}: the move's tables there");
+        let sys = app.system("site").unwrap();
+        moved::move_in(&sys).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((sys, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 5c: another program's change to a record committed after a write's pass there read the log and the rows, before
+/// it writes the record: refused as a conflict (the row locked as it is now and its line looked at: Postgres refuses
+/// it by itself, a serialization failure), the other program's change kept, never written over.
+#[test]
+fn a_change_another_program_commits_between_a_writes_pass_and_its_write_on_a_server_is_a_conflict() {
+    use cms_harness::owncoll::moved::server;
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "between");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let one = note(&app, "一").0;
+        m.grant("notes");
+        let (mut o, mut h) = (m.outside(), m.harness());
+        {
+            let data = app.conn();
+            let data: &cms_harness::db::Connection = &data;
+            let tx = data.savepoint("hc_test").unwrap();
+            data.execute("UPDATE records SET published = json_set(published, '$.stars', 4) WHERE id = ?1", [one]).unwrap();
+            let e = server::push_between(data, &mut *h, &mut || exec(&mut *o, kind, "UPDATE notes SET stars = 8 WHERE title = '一'")).unwrap_err();
+            assert!(e.contains("别的程序改过"), "{kind:?}: {e}");
+            drop(tx);
+        }
+        assert_eq!(rows(&mut *m.h, "SELECT stars FROM notes WHERE title = '一'")[0]["stars"].as_f64(), Some(8.0), "{kind:?}: written over");
+        drop((o, h, app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 5c: a field taken away keeps its column on MySQL (no table change in the release's transaction there); brought back
+/// with another type, its column takes that type, and the records' values of the new field are written there as such.
+#[test]
+fn a_field_taken_away_and_brought_back_with_another_type_on_a_server_takes_its_new_type_there() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "back_type");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "memo", "title": "备注", "type": "text"}]}));
+        publish_all(&app);
+        ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "remove_fields": ["memo"]}));
+        publish_all(&app);
+        ok(&app, &builder(), "update_collection", json!({"name": "notes", "note": "x", "add_fields": [{"name": "memo", "title": "备注", "type": "number"}]}));
+        let (one, _, _) = note(&app, "一");
+        ok(&app, &builder(), "update_record", json!({"id": one, "data": {"memo": 5}, "note": "x"}));
+        publish_all(&app);
+        let there = rows(&mut *m.h, &format!("SELECT memo FROM notes WHERE id = {one}"));
+        assert_eq!(there[0]["memo"].as_f64(), Some(5.0), "{kind:?}: {there:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -150,6 +150,9 @@ pub fn collection_tables(app: &mut dyn Driver, tables: &[String], moved: bool) -
 
 /// The collections `_collections` names, every one (`every`).
 fn names(app: &mut dyn Driver) -> Result<Vec<String>, String> {
+    if app.kind() != "SQLite" {
+        return Ok(server::defs_there(app)?.into_keys().collect());
+    }
     let rows = every(app, "SELECT rowid AS k, name FROM _collections WHERE rowid >= ? ORDER BY rowid", "k", i64::MIN)?;
     Ok(rows.iter().filter_map(|r| r["name"].as_str().map(String::from)).collect())
 }
@@ -265,18 +268,48 @@ pub fn is_moved(data: &Connection) -> Result<bool, String> {
     Ok(setting(data, HOME)?.is_some())
 }
 
-/// Where the system data.db `data` belongs to keeps its content, when that is its own database: its data folder and
-/// name. A data.db that says so and is not where that system's data.db is (a copy elsewhere), or a system whose own
-/// database is no longer a SQLite file, is an error: its writes would go to the wrong database.
-fn located(data: &Connection) -> Result<Option<(PathBuf, String)>, String> {
+/// Where the system data.db `data` belongs to keeps its content, when that is its own database: its data folder,
+/// name and kind. A data.db that says so and is not where that system's data.db is (a copy elsewhere), or a system
+/// whose own database is of a kind content does not move to, is an error: its writes would go to the wrong database.
+fn place(data: &Connection) -> Result<Option<(PathBuf, String, Kind)>, String> {
     let Some(name) = setting(data, HOME)? else { return Ok(None) };
     let path = PathBuf::from(data.path().unwrap_or_default());
     let home = path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(PathBuf::from).unwrap_or_default();
     if !path.ends_with(std::path::Path::new("systems").join(&name).join("data.db")) {
         return Err(format!("这份数据（{}）记着系统“{name}”的内容在它自己的数据库里，可它不在这个系统的位置上：没有写。", path.display()));
     }
-    sqlite_only(&name)?;
-    Ok(Some((home, name)))
+    let kind = kind_named(&name)?;
+    Ok(Some((home, name, kind)))
+}
+
+/// `place`, for what is done on a SQLite file alone (an end's move, `ends`): a system whose own database is on a
+/// server is an error.
+fn located(data: &Connection) -> Result<Option<(PathBuf, String)>, String> {
+    match place(data)? {
+        None => Ok(None),
+        Some((home, name, Kind::Sqlite)) => Ok(Some((home, name))),
+        Some((_, name, _)) => sqlite_only(&name).map(|()| None),
+    }
+}
+
+/// The kind of system `name`'s own database, as its address says it, when content moves there.
+fn kind_named(name: &str) -> Result<Kind, String> {
+    match crate::appdata::kind(name) {
+        "SQLite" => Ok(Kind::Sqlite),
+        "Postgres" => Ok(Kind::Postgres),
+        "MySQL" => Ok(Kind::Mysql),
+        kind => Err(format!("系统“{name}”自己的数据库现在是 {kind}：内容搬进它自己的数据库，目前只做 SQLite、Postgres 和 MySQL。")),
+    }
+}
+
+/// How a write's transaction begins in a system's own database of `kind`: SQLite's with its one write lock taken
+/// now; a server's at REPEATABLE READ (`Begin::Write` is MySQL's SERIALIZABLE, whose reads would lock every line of
+/// the log they read), each row it writes locked as it comes to it (`server::exchange`).
+fn writes(kind: Kind) -> Begin {
+    match kind {
+        Kind::Sqlite => Begin::Write,
+        _ => Begin::Trial,
+    }
 }
 
 /// `words` for the driver's when the write lock there did not come in time (`e`).
@@ -309,7 +342,7 @@ fn open(home: &std::path::Path, name: &str, wait: Duration) -> Result<Box<dyn Dr
 /// program's: it copies them in whatever their number (`CARRY` is not asked), until the run's own deadline given here
 /// (`WAIT` at least).
 pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) -> Result<(), NotPushed> {
-    let Some((home, name)) = located(data).map_err(failed)? else { return Ok(()) };
+    let Some((home, name, kind)) = place(data).map_err(failed)? else { return Ok(()) };
     let defs = release.is_some_and(|r| !r.defs.is_empty());
     if !defs && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
@@ -317,7 +350,13 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
     // The content API's words for a busy file (503, CONTENT-API.md section 9): the driver's speak of a function run.
     let busy = |e: String| failed(busy(e, format!("{}。", crate::db::BUSY)));
     let mut app = open(&home, &name, WAIT).map_err(busy)?;
-    app.begin(Begin::Write).map_err(|e| busy(said(e)))?;
+    // MySQL keeps each table change as it is made: a release's, before its transaction (`server::prepare`).
+    if defs && kind == Kind::Mysql {
+        app.stop_at(Some(Instant::now() + LONG));
+        server::prepare(&mut *app, release)?;
+        app.stop_at(Some(Instant::now() + WAIT));
+    }
+    app.begin(writes(kind)).map_err(|e| busy(said(e)))?;
     if let Some(until) = sql {
         app.stop_at(Some(until.max(Instant::now() + WAIT)));
     }
@@ -344,7 +383,7 @@ pub fn push(data: &Connection, release: Option<&Release>, sql: Option<Instant>) 
 /// new records past them, and before that transaction commits (`appdata::Own::finish`). Refused as `push` is: then
 /// nothing of the run is to be kept. Nothing for a system whose content is in data.db.
 pub fn take_in(data: &Connection, app: &mut dyn Driver, until: Instant) -> Result<(), NotPushed> {
-    if located(data).map_err(failed)?.is_none() {
+    if place(data).map_err(failed)?.is_none() {
         return Ok(());
     }
     let until = until.max(Instant::now() + WAIT);
@@ -641,7 +680,7 @@ impl There {
         }
         self.known.clean = false;
         let Some(app) = self.app.as_mut() else { return };
-        let undone = app.batch("ROLLBACK TO hc_run; RELEASE hc_run").map_err(said);
+        let undone = app.batch("ROLLBACK TO SAVEPOINT hc_run; RELEASE SAVEPOINT hc_run").map_err(said);
         if self.broken.is_none() && (undone.is_err() || !app.in_transaction()) {
             let why = undone.err().unwrap_or_else(|| "那边的事务中途结束了".into());
             self.broken = Some(format!("系统自己的数据库里没能只撤回一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", why.trim_end_matches('。')));
@@ -976,9 +1015,10 @@ pub(crate) mod timing {
 /// write there that fails refuses it, with why.
 pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Instant>, alone: bool) -> Result<Option<Pushed<'a>>, NotPushed> {
     // data.db's transaction ended by a statement of the run: what it wrote is gone, and the batch with it.
-    if !data.in_transaction() || located(data).map_err(failed)?.is_none() {
-        return Ok(None);
-    }
+    let kind = match place(data).map_err(failed)? {
+        Some((.., kind)) if data.in_transaction() => kind,
+        _ => return Ok(None),
+    };
     if !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(None);
     }
@@ -989,12 +1029,17 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
         let pool = sys.own_conns().map_err(failed)?;
         let mut app = pool.take(Some(Instant::now() + WAIT)).map_err(busy)?;
         app.stop_at(Some(Instant::now() + WAIT));
-        if let Err(e) = app.begin(Begin::Write) {
+        if let Err(e) = app.begin(writes(kind)) {
             pool.give(app);
             return Err(busy(said(e)));
         }
         // Under the write lock there: the token past both sides' last, the log's last line, the numbers set aside.
+        // None on a server, where a batch commits there first (`reserved` 0: `There::commit` in turn) and takes no
+        // token, and its passes are whole ones (`server::exchange`).
         let began = (|| {
+            if kind != Kind::Sqlite {
+                return Ok((0, 0, 0, 0));
+            }
             let theirs = match batch_token(&mut *app)? {
                 0 => {
                     app.batch(BATCH_TABLE).map_err(said)?;
@@ -1032,6 +1077,7 @@ pub fn push_run<'a>(sys: &'a crate::System, data: &Connection, sql: Option<Insta
     // back first (`There::join`), in a savepoint of the run's own.
     let fast = sql.is_none()
         && !alone
+        && kind == Kind::Sqlite
         && match t.known.looked {
             true => t.known.clean && t.known.defs.is_some(),
             false => {
@@ -1098,7 +1144,7 @@ impl Pushed<'_> {
                 return;
             }
             let Some(app) = t.app.as_mut() else { return };
-            match app.batch("RELEASE hc_run") {
+            match app.batch("RELEASE SAVEPOINT hc_run") {
                 Ok(()) => t.sent.append(&mut run),
                 Err(e) => drop(t.broken.get_or_insert(format!("系统自己的数据库里没能留下一次运行的改动（{}），这一批运行的改动都没有存下：请再试一次。", said(e).trim_end_matches('。')))),
             }
@@ -1125,8 +1171,12 @@ impl Drop for Pushed<'_> {
 /// words; in place of the catching-up ones, never to try again later, which a schedule would do for ever).
 pub fn push_into(data: &Connection, app: &mut dyn Driver, release: Option<&Release>, mine_after: Option<i64>) -> Result<(), NotPushed> {
     let defs = release.is_some_and(|r| !r.defs.is_empty());
-    if located(data).map_err(failed)?.is_none() || !defs && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
+    if place(data).map_err(failed)?.is_none() || !defs && !data.query_row("SELECT EXISTS (SELECT 1 FROM own_out)", [], |r| r.get::<_, bool>(0)).map_err(|e| failed(db(e)))? {
         return Ok(());
+    }
+    // MySQL changes a table outside any transaction, and would commit the migrations' with it (`server::prepare`).
+    if app.kind() == "MySQL" && server::changes_defs(app, release).map_err(failed)? {
+        return Err(failed("系统自己的数据库是 MySQL：带迁移的发布不能同时改集合的定义（MySQL 改表时会把迁移先提交掉）。先单独发布定义的改动，再发布迁移。".to_string()));
     }
     follow(data, app, release)?;
     if let Err(mut e) = exchange(data, app, Both::Refuse, false, None) {
@@ -1159,7 +1209,7 @@ pub fn before_release(data: &Connection) -> Result<(), String> {
 /// commits (`replay`), whose are there already and whose converted rows the catch-up copied in. None for a system
 /// whose content is in data.db.
 pub fn followed(data: &Connection) -> Result<BTreeMap<String, CollectionDef>, String> {
-    let Some((home, name)) = located(data)? else { return Ok(BTreeMap::new()) };
+    let Some((home, name, _)) = place(data)? else { return Ok(BTreeMap::new()) };
     moved_defs(&mut *open(&home, &name, WAIT)?)
 }
 
@@ -1171,6 +1221,9 @@ pub fn followed(data: &Connection) -> Result<BTreeMap<String, CollectionDef>, St
 /// held, the release does not write over it. Nothing goes in the log: a table's triggers are made after its rows, so
 /// that `exchange` does not take the release's own rows for another program's.
 fn follow(data: &Connection, app: &mut dyn Driver, release: Option<&Release>) -> Result<(), NotPushed> {
+    if app.kind() != "SQLite" {
+        return server::follow(data, app, release);
+    }
     let Some(release) = release else { return Ok(()) };
     let fail = |e: String| failed(e);
     let wrote = |e: crate::owndb::Fail| failed(said(e));
@@ -1302,10 +1355,14 @@ fn top(data: &Connection) -> Result<i64, String> {
 /// rollback of data.db's transaction after that leaves a gap in the ids, nothing more. For a system not moved:
 /// `insert` alone.
 pub fn new_id(data: &Connection, insert: impl FnOnce() -> Result<i64, String>) -> Result<i64, String> {
-    let Some((home, name)) = located(data)? else { return insert() };
+    let Some((home, name, kind)) = place(data)? else { return insert() };
     // Words of its own: the driver's speak of a function run.
     let busy = |e: String| busy(e, format!("系统自己的数据库正被别的程序占着写，等了 {} 秒也没轮到，这条记录没有建：请稍后再试。", WAIT.as_secs()));
     let mut app = open(&home, &name, WAIT).map_err(busy)?;
+    // A server: its counter's next number, asked under data.db's write lock (`WAIT` at most, then refused).
+    if kind != Kind::Sqlite {
+        return server::new_id(data, &mut *app, insert);
+    }
     app.begin(Begin::Write).map_err(|e| busy(said(e)))?;
     let done = (|| {
         let q = |n: &str| Kind::Sqlite.quote(n);
@@ -1366,7 +1423,12 @@ fn note_release(data: &Connection, app: &mut dyn Driver, release: Option<&Releas
     set(data, RELEASE, &token).map_err(failed)?;
     let targets = json!(r.targets).to_string();
     let args = [json!(r.harness), json!(token), json!(r.actor), json!(r.note), json!(targets), json!(r.fingerprint)];
-    app.run("INSERT OR REPLACE INTO _hc_releases(harness, token, actor, note, targets, fingerprint) VALUES (?, ?, ?, ?, ?, ?)", &args, Want::Run)
+    let line = match app.kind() {
+        "Postgres" => server::release_line(Kind::Postgres),
+        "MySQL" => server::release_line(Kind::Mysql),
+        _ => "INSERT OR REPLACE INTO _hc_releases(harness, token, actor, note, targets, fingerprint) VALUES (?, ?, ?, ?, ?, ?)",
+    };
+    app.run(line, &args, Want::Run)
         .map(drop)
         .map_err(|e| failed(said(e)))
 }
@@ -1384,7 +1446,7 @@ pub fn catch_up_and_replay(app: &crate::App, sys: &crate::System) {
 /// were. Otherwise it is said here, and what it held besides the records waits on the publish page. Looked at once.
 pub fn replay(app: &crate::App, sys: &crate::System) -> Result<(), String> {
     let data = sys.conn();
-    let Some((home, name)) = located(&data)? else { return Ok(()) };
+    let Some((home, name, _)) = place(&data)? else { return Ok(()) };
     let Some(harness) = sys.harness.get().filter(|h| !h.is_empty()) else { return Ok(()) };
     let rows = few(&mut *open(&home, &name, LONG)?, "SELECT token, actor, note, targets, fingerprint FROM _hc_releases WHERE harness = ?", &[json!(harness)])?;
     let Some(r) = rows.first() else { return Ok(()) };
@@ -1414,7 +1476,11 @@ pub fn replay(app: &crate::App, sys: &crate::System) -> Result<(), String> {
 /// one look to the next (opened when there is none, dropped when it fails): false when the content is in data.db,
 /// and when it cannot tell.
 pub fn behind(data: &Connection, kept: &mut Option<Box<dyn Driver>>) -> bool {
-    let Ok(Some((home, name))) = located(data) else { return false };
+    let Ok(Some((home, name, kind))) = place(data) else { return false };
+    // A server is never asked on a reader's own thread: each look is the catch-up's, on its thread (`caught_up`).
+    if kind != Kind::Sqlite {
+        return true;
+    }
     let seen: i64 = setting(data, SEEN).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
     if kept.is_none() {
         *kept = open(&home, &name, crate::cache::FRESH).ok();
@@ -1471,7 +1537,10 @@ pub fn settle_soon(data: &Connection) -> bool {
 /// data.db caught up with the system's database, whose write lock is waited for `wait` at most; the copy itself has
 /// `copy`, none for the harness's own (a start, the background one): as long as the log is.
 fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Result<(), String> {
-    let Some((home, name)) = located(data)? else { return Ok(()) };
+    let Some((home, name, kind)) = place(data)? else { return Ok(()) };
+    if kind != Kind::Sqlite {
+        return caught_up_there(data, &home, &name);
+    }
     let tried = (|| {
         let mut app = open(&home, &name, wait)?;
         let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
@@ -1493,6 +1562,33 @@ fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Resul
     tried
 }
 
+/// `caught_up` on a server (`server::caught_up`), on a connection kept from one catch-up to the next, a system's
+/// each (one at a time: dropped when it fails, opened when there is none). The connection, its first answer and
+/// each statement wait `WAIT`, `LONG` at most. A failure but data.db's write lock (`SHORT`) is kept for the
+/// publish page, as on SQLite.
+fn caught_up_there(data: &Connection, home: &std::path::Path, name: &str) -> Result<(), String> {
+    static KEPT: std::sync::Mutex<BTreeMap<PathBuf, Box<dyn Driver>>> = std::sync::Mutex::new(BTreeMap::new());
+    let key = PathBuf::from(data.path().unwrap_or_default());
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    let tried = (|| {
+        let mut app = match kept {
+            Some(app) => app,
+            None => open(home, name, WAIT)?,
+        };
+        app.stop_at(Some(Instant::now() + LONG));
+        server::caught_up(data, &mut *app)?;
+        app.stop_at(None);
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app);
+        Ok::<(), String>(())
+    })();
+    if let Err(e) = &tried {
+        if !e.contains("占着写") && !e.contains(crate::db::BUSY) {
+            let _ = set(data, FAILED, &format!("{} {e}", crate::appdata::utc_now()));
+        }
+    }
+    tried
+}
+
 /// Why the last catch-up failed, with when (`own_failed`), while no pass has copied since: for the publish page.
 /// Nothing for a system whose content is in data.db: a catch-up that began before the command moved it back and
 /// failed after, waiting for its lock, writes its failure after the command cleared it, and none runs to clear it.
@@ -1501,6 +1597,16 @@ pub fn stuck(data: &Connection) -> Result<Option<String>, String> {
         return Ok(None);
     }
     setting(data, FAILED)
+}
+
+/// A write refused for record `id` of collection `tbl`, which the system's database changed since data.db last looked
+/// (`sql`: see `push`).
+fn changed_there(id: i64, tbl: &str, sql: bool) -> NotPushed {
+    let said = match sql {
+        true => format!("记录 {id}（集合 {tbl}）在系统自己的数据库里刚被改过（这次运行用 sql 改的，或者别的程序改的），这次运行又用 db 写了它，这次的改动没有存下：一次运行里，一条记录只用一种写法，sql 或者 db。"),
+        false => format!("记录 {id} 刚刚在系统自己的数据库里被别的程序改过（集合 {tbl}），这次的改动没有存下：请重新读一遍再改。"),
+    };
+    NotPushed { changed: true, settle: true, said }
 }
 
 /// What to do with a record data.db changed (it is in the outbox) that the system's database changed too, since
@@ -1519,6 +1625,9 @@ enum Both {
 /// past `own_seen` counts, whoever wrote it, a release's own migrations included (`push_into`). `sql`: see `push`.
 /// The records it wrote there. A batch committed here and maybe not there is looked at first (`resolve`).
 fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut known: Option<&mut Known>) -> Result<Vec<i64>, NotPushed> {
+    if app.kind() != "SQLite" {
+        return server::exchange(data, app, both, sql);
+    }
     let fail = |e: String| failed(e);
     resolve(data, app, known.as_ref().map(|k| k.token)).map_err(fail)?;
     let seen = seen(data).map_err(fail)?.max(known.as_ref().map_or(0, |k| k.floor));
@@ -1553,13 +1662,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut 
     let ours: HashSet<i64> = out.iter().copied().collect();
     for (tbl, id) in theirs.iter().filter(|(_, id)| ours.contains(id)) {
         match both {
-            Both::Refuse => {
-                let said = match sql {
-                    true => format!("记录 {id}（集合 {tbl}）在系统自己的数据库里刚被改过（这次运行用 sql 改的，或者别的程序改的），这次运行又用 db 写了它，这次的改动没有存下：一次运行里，一条记录只用一种写法，sql 或者 db。"),
-                    false => format!("记录 {id} 刚刚在系统自己的数据库里被别的程序改过（集合 {tbl}），这次的改动没有存下：请重新读一遍再改。"),
-                };
-                return Err(NotPushed { changed: true, settle: true, said });
-            }
+            Both::Refuse => return Err(changed_there(*id, tbl, sql)),
             Both::Theirs => {
                 // What data.db had live waits as the record's draft, unless a draft is there already.
                 data.execute("UPDATE records SET draft = published WHERE id = ?1 AND draft IS NULL AND draft_deleted = 0 AND published IS NOT NULL", [id]).map_err(|e| failed(db(e)))?;
@@ -1584,6 +1687,34 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut 
             out.push(*id);
         }
     }
+    held_again(data, app, both, copied.into_iter().collect(), &mut out, &defs)?;
+    for id in &out {
+        write_out(data, app, &defs, *id)?;
+    }
+    let (top, due) = reserve(data, sql, known.as_deref_mut()).map_err(fail)?;
+    if let Some(next) = due {
+        level(app, next).map_err(fail)?;
+    }
+    // What was written there, and what was copied here (its outbox rows are not to go back there).
+    exec(data, "DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
+    // own_seen: the last change copied above, then on past this pass's own writes there (`write_out`, the log's
+    // triggers). Never past a change this pass did not copy: the next one copies it.
+    let (last, all) = past_own(app, last, &out).map_err(fail)?;
+    set(data, SEEN, &last.to_string()).map_err(fail)?;
+    unset(data, FAILED).map_err(fail)?;
+    if let Some(k) = known {
+        k.looked = true;
+        k.clean = all && !holds(data).map_err(fail)?;
+        (k.last, k.fresh, k.defs) = (last, top, Some(defs));
+    }
+    Ok(out)
+}
+
+/// After a pass copied in what the log named (`named`): rows held back looked at again, and the records data.db is
+/// to write there (`out`) whose row there is held taken out of it, or the write refused, as `both` says (`exchange`,
+/// on SQLite or on a server, `server::exchange`).
+fn held_again(data: &Connection, app: &mut dyn Driver, both: Both, named: Vec<(String, i64)>, out: &mut Vec<i64>, defs: &BTreeMap<String, CollectionDef>) -> Result<(), NotPushed> {
+    let fail = |e: String| failed(e);
     // Rows held back are looked at again, those just held too: one put right there since, or whose relation names a
     // record that is live now (one copied above, after it), goes live; one gone there is held no longer. Not one
     // this write changes (below). A write looks again only at those the log named; a start, the background catch-up
@@ -1592,7 +1723,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut 
     // there for every held row.
     let held: Vec<(String, i64)> = match both {
         Both::Refuse => {
-            let mut named: Vec<(String, i64)> = copied.into_iter().collect();
+            let mut named = named;
             named.sort();
             let mut held = vec![];
             for (tbl, id) in named {
@@ -1622,7 +1753,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut 
     // of the record, or a row that took a draft's id. A write is refused, and says why; at a start or a move back it
     // stays as it is, and held.
     let mut taken = vec![];
-    for id in &out {
+    for id in out.iter() {
         let row: Option<(String, String, bool)> = data
             .query_row("SELECT h.tbl, h.why, h.draft FROM own_held h JOIN records r ON r.id = h.id AND r.collection = h.tbl WHERE h.id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
@@ -1647,26 +1778,7 @@ fn exchange(data: &Connection, app: &mut dyn Driver, both: Both, sql: bool, mut 
         }
     }
     out.retain(|id| !taken.contains(id));
-    for id in &out {
-        write_out(data, app, &defs, *id)?;
-    }
-    let (top, due) = reserve(data, sql, known.as_deref_mut()).map_err(fail)?;
-    if let Some(next) = due {
-        level(app, next).map_err(fail)?;
-    }
-    // What was written there, and what was copied here (its outbox rows are not to go back there).
-    exec(data, "DELETE FROM own_out", []).map_err(|e| failed(db(e)))?;
-    // own_seen: the last change copied above, then on past this pass's own writes there (`write_out`, the log's
-    // triggers). Never past a change this pass did not copy: the next one copies it.
-    let (last, all) = past_own(app, last, &out).map_err(fail)?;
-    set(data, SEEN, &last.to_string()).map_err(fail)?;
-    unset(data, FAILED).map_err(fail)?;
-    if let Some(k) = known {
-        k.looked = true;
-        k.clean = all && !holds(data).map_err(fail)?;
-        (k.last, k.fresh, k.defs) = (last, top, Some(defs));
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// A run's pass in its batch while the log there has nothing past `own_seen` the batch has not accounted for
@@ -1852,12 +1964,16 @@ pub fn logged(app: &mut dyn Driver) -> Result<i64, String> {
 
 /// Row `id` of `def`'s table there, in `columns` order; `None` when there is none.
 fn row_of(app: &mut dyn Driver, def: &CollectionDef, id: i64) -> Result<Option<Vec<Value>>, NotPushed> {
-    let rows = few(app, &format!("SELECT * FROM {} WHERE id = ?", Kind::Sqlite.quote(&def.name)), &[json!(id)]).map_err(failed)?;
+    let sql = format!("SELECT * FROM {} WHERE id = ?", app.quote(&def.name));
+    let rows = few(app, &sql, &[json!(id)]).map_err(failed)?;
     Ok(rows.first().map(|r| columns(def).iter().map(|c| r[*c].clone()).collect()))
 }
 
 /// The definitions of the collections the system's database holds, by name.
 fn moved_defs(app: &mut dyn Driver) -> Result<BTreeMap<String, CollectionDef>, String> {
+    if app.kind() != "SQLite" {
+        return server::defs_there(app);
+    }
     every(app, "SELECT rowid AS k, name, definition FROM _collections WHERE rowid >= ? ORDER BY rowid", "k", i64::MIN)?
         .iter()
         .map(|r| {
@@ -2171,9 +2287,7 @@ pub fn held(data: &Connection) -> Result<(Vec<Value>, i64), String> {
 /// holds a collection or a record already, nothing either: it was there before (a folder whose ledger is gone), and
 /// is not converted.
 pub fn start(data: &Connection, home: &std::path::Path, name: &str) -> Result<bool, String> {
-    if sqlite_only(name).is_err() {
-        return Ok(false);
-    }
+    let Ok(kind) = kind_named(name) else { return Ok(false) };
     if is_moved(data)? {
         return Ok(true);
     }
@@ -2181,14 +2295,19 @@ pub fn start(data: &Connection, home: &std::path::Path, name: &str) -> Result<bo
     if held {
         return Ok(false);
     }
-    fill(data, &mut *open(home, name, LONG)?, name)?;
+    // A server's: the move there (`server::move_in`) on a connection of its own, its limits gone with it.
+    let mut app = open(home, name, LONG)?;
+    match kind {
+        Kind::Sqlite => fill(data, &mut *app, name)?,
+        _ => server::move_in(data, &mut *app, name)?,
+    };
     Ok(true)
 }
 
 /// `cms-harness move-content <system>`: the system's live collections go into tables of its own database, which is
 /// what is live from then on. Rehearsed first on copies of both databases in a folder of its own; then done.
 pub fn move_in(sys: &crate::System) -> Result<String, String> {
-    sqlite_only(&sys.name)?;
+    let kind = kind_named(&sys.name)?;
     sweep(&sys.home);
     let data = sys.conn();
     let place = crate::store::system_file(&sys.home, &sys.name);
@@ -2198,6 +2317,12 @@ pub fn move_in(sys: &crate::System) -> Result<String, String> {
     }
     if is_moved(&data)? {
         return Err(format!("系统“{}”的内容已经在它自己的数据库里了。", sys.name));
+    }
+    // A server: no rehearsal (there is no copy of its database to try on), on a connection of its own, never one of
+    // the system's pool, whose next run would find the move's limits on it (`server::limits`).
+    if kind != Kind::Sqlite {
+        let (collections, records) = server::move_in(&data, &mut *open(&sys.home, &sys.name, LONG)?, &sys.name)?;
+        return Ok(format!("系统“{}”的 {collections} 个集合、{records} 条线上记录搬进了它自己的数据库（{}，在服务器上：没有副本可以先试，没搬成时什么都不留下）：从现在起那里的表是线上的内容。", sys.name, crate::appdata::kind(&sys.name)));
     }
     let dir = sys.home.join(format!(".move-content-{:08x}", rand::random::<u32>()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("建不了试搬用的文件夹：{e}"))?;
@@ -2374,7 +2499,12 @@ fn drop_all(app: &mut dyn Driver) -> Result<(), String> {
 pub fn move_out(sys: &crate::System) -> Result<String, String> {
     sweep(&sys.home);
     let data = sys.conn();
-    let Some((home, name)) = located(&data)? else { return Err(format!("系统“{}”的内容本来就在 harness 这里。", sys.name)) };
+    let Some((home, name, kind)) = place(&data)? else { return Err(format!("系统“{}”的内容本来就在 harness 这里。", sys.name)) };
+    // A server: no rehearsal, on a connection of its own, as the move there (`move_in`).
+    if kind != Kind::Sqlite {
+        let count = server::move_back(&data, &mut *open(&home, &name, LONG)?)?;
+        return Ok(format!("系统“{}”的内容（{count} 条线上记录）搬回了 harness（{}，在服务器上：没有副本可以先试）：系统自己数据库里的集合表已经拿掉。", sys.name, crate::appdata::kind(&sys.name)));
+    }
     let dir = sys.home.join(format!(".move-content-{:08x}", rand::random::<u32>()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("建不了试搬用的文件夹：{e}"))?;
     let tried = (|| {

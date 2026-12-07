@@ -41,7 +41,7 @@ const USAGE: &str = "用法：
   cms-harness restore <文件.zip> [系统]                用备份替换整个环境；写了系统就只恢复它（先停掉正在运行的服务）
   cms-harness export <目录> [系统]                     把一个系统（不写是 site）的线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）
   cms-harness take-out <系统> [目录]                   把一个系统整个拿出去，独立运行：前端、数据、人员、接口说明，不带 harness 的任何东西
-  cms-harness move-content <系统> [--back]             把一个系统的线上内容搬进它自己的数据库（只做 SQLite），--back 搬回 harness；搬的时候网站上的写要等它，挑没人用的时候跑
+  cms-harness move-content <系统> [--back]             把一个系统的线上内容搬进它自己的数据库（SQLite、Postgres 或 MySQL），--back 搬回 harness；搬的时候网站上的写要等它，挑没人用的时候跑
   cms-harness version                                  打印在这里运行的版本";
 
 fn env(name: &str, default: &str) -> String {
