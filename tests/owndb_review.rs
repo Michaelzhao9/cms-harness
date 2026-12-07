@@ -361,16 +361,17 @@ fn a_refusal_for_want_of_rights_names_no_user() {
     root.batch(kind.reset).unwrap();
     root.batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
     root.batch("DROP USER IF EXISTS 'hczzuser'@'%'").unwrap();
-    root.batch("CREATE USER 'hczzuser'@'%' IDENTIFIED BY 'hc-test-only'").unwrap();
-    // On the database the address names (through ODBC too: `UID=root`).
+    // With the password the address has for root: the limited user connects, and it is its statement that is refused
+    // (a refused connection would be said without the user too, and nothing of a statement tested).
+    let pw = kind.url.split_once("root:").and_then(|(_, rest)| rest.split_once('@')).map(|(pw, _)| pw.replace('\'', "''")).expect("an address of the form mysql://root:password@host");
+    root.batch(&format!("CREATE USER 'hczzuser'@'%' IDENTIFIED BY '{pw}'")).unwrap();
     root.batch("GRANT SELECT ON t TO 'hczzuser'@'%'").unwrap();
-    let url = kind.url.replacen("root:", "hczzuser:", 1).replacen("UID=root;", "UID=hczzuser;", 1);
-    let said = match owndb::connect(&url, "site") {
-        Err(e) => e,
-        Ok(mut limited) => limited.run("INSERT INTO t VALUES (1)", &[], Want::Run).err().map(|e| e.said).unwrap_or_default(),
-    };
+    let limited = owndb::connect(&kind.url.replacen("root:", "hczzuser:", 1), "site");
+    let said = limited.map(|mut db| db.run("INSERT INTO t VALUES (1)", &[], Want::Run).err().map(|e| e.said).unwrap_or_default());
     root.batch("DROP USER 'hczzuser'@'%'").unwrap();
-    assert!(!said.is_empty() && !said.contains("hczzuser"), "{said}");
+    let said = said.unwrap_or_else(|e| panic!("the limited user did not connect: {e}"));
+    assert!(said.contains("没有权限") || said.contains("denied") || said.contains("权限"), "a refusal for want of rights: {said}");
+    assert!(!said.contains("hczzuser"), "{said}");
 }
 
 /// E17. SQLite's words for a file it cannot open name the file, which a `sqlite:` address names: said without it.
