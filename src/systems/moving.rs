@@ -28,7 +28,7 @@ use crate::ends::{self, End};
 use crate::reach;
 use crate::App;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -122,8 +122,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     }
     // The bytes its files are stored by go into the target before either writer is taken: linking or copying and
     // flushing them holds no write of either system. What is named after this goes under the writers (`copy_uploads`).
-    let early = blobs_of(&from.read(), &early)?;
-    put_blobs(from, target, &early).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"))?;
+    each_blob(from, target, &from.read(), &early).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"))?;
     // Both writers, always in the order everything takes them (`App::systems`: `site` first, then by name): two
     // moves the other way round, or a move and a whole restore, never wait for each other.
     let order = |s: &crate::System| (s.name != crate::systems::SITE, s.name.clone());
@@ -172,7 +171,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, made: bool) 
     // small whatever is copied). A move undone at the next start takes them out of the target again (`unmade`).
     let name = format!("moving-{token}.uploads");
     let list = target.dir.join(&name);
-    let copied = remark(app, &plan.end, "uploads", json!(name)).and_then(|()| copy_uploads(from, target, &s, &plan, &early, &list));
+    let copied = remark(app, &plan.end, "uploads", json!(name)).and_then(|()| copy_uploads(from, target, &s, &plan, &list));
     // Whether a commit was made: refused before, nothing is left to put right.
     let begun = std::cell::Cell::new(false);
     let done = copied.as_ref().map_err(String::clone).and_then(|_| carry(app, &s, &t, from, target, &plan, &token, &begun));
@@ -447,23 +446,34 @@ fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &st
     }
 
     // The collections its files use. One also used by another 端 (or the site) would be split: refused, with who.
+    // The site's texts a piece at a time (`backend::each_row`), each looked at as it comes (`reach::site_uses`): which
+    // surfaces use which collection is all that is kept, never the texts.
     let all = reach::surfaces(s);
-    let mut texts: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (path, text) in reach::site_texts(s) {
-        let surface = reach::surface_of(&all, &path);
-        texts.entry(surface.to_string()).or_default().push((reach::inside(surface, &path).to_string(), text));
-    }
     let names: Vec<String> = column(s, "SELECT name FROM collections WHERE deleted = 0 OR draft IS NOT NULL ORDER BY name", vec![])?;
+    let mut used: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    backend::each_row(s, "site_files", "path, coalesce(draft, published)", "draft_deleted = 0", &[], &mut |_, row| {
+        if let [Cell::Text(path), text] = row.as_slice() {
+            if !crate::site::is_binary(path) {
+                let text = match text {
+                    Cell::Text(j) => serde_json::from_str::<String>(j).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let surface = reach::surface_of(&all, path);
+                let one = [(reach::inside(surface, path).to_string(), text)];
+                for name in names.iter().filter(|n| reach::site_uses(&one, n)) {
+                    used.entry(name).or_default().insert(surface.to_string());
+                }
+            }
+        }
+        Ok(())
+    })?;
     let mut collections = vec![];
     let mut shared = vec![];
-    for name in names {
-        let users: Vec<&String> = texts.iter().filter(|(_, t)| reach::site_uses(t, &name)).map(|(s, _)| s).collect();
-        if !users.iter().any(|u| *u == end) {
-            continue;
-        }
+    for name in &names {
+        let Some(users) = used.get(name.as_str()).filter(|u| u.contains(end)) else { continue };
         let others: Vec<String> = users.iter().filter(|u| **u != end).map(|u| if u.is_empty() { "网站本身".to_string() } else { format!("端 {u}") }).collect();
         if others.is_empty() {
-            collections.push(name);
+            collections.push(name.clone());
         } else {
             shared.push(format!("{name}（还有 {} 在用）", others.join("、")));
         }
@@ -713,28 +723,28 @@ fn carry(env: &App, s: &Connection, t: &Connection, from: &System, target: &Syst
     };
     let mut counts = Counts { records: 0, members: 0, owners_cleared: 0, left: false };
     for (table, cond, args, keep_id) in &tables {
-        let n = copy_rows(&ss, &ts, table, cond, args.clone(), *keep_id, &|cols, row| rebased(cols, row, &["published", "draft", "draft_base"]))?;
+        let n = copy_rows(&ss, &ts, table, cond, args.clone(), *keep_id, &mut |cols, row| {
+            rebased(cols, row, &["published", "draft", "draft_base"]);
+            Ok(())
+        })?;
         match *table {
             "records" => counts.records = n,
             "members" => counts.members = n,
             _ => {}
         }
     }
-    // The history: each release the moved versions were in is made again there, under a number of its own.
-    let releases: Vec<i64> = column(&ss, &format!("SELECT DISTINCT release_id FROM versions WHERE {versions}"), vargs.clone())?;
-    let mut renumbered: HashMap<i64, i64> = HashMap::new();
-    for id in releases {
-        let (actor, note, at): (String, String, String) = ss.query_row("SELECT actor, note, created_at FROM releases WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?;
-        let new_id: i64 = ts.query_row("INSERT INTO releases(actor, note, created_at) VALUES (?1, ?2, ?3) RETURNING id", crate::db::params![actor, note, at], |r| r.get(0)).map_err(db)?;
-        renumbered.insert(id, new_id);
-    }
-    copy_rows(&ss, &ts, "versions", &versions, vargs.clone(), false, &|cols, row| {
+    // The history: each release the moved versions were in is made again there, under a number of its own, when a
+    // version first names it. Which number each got is kept in a database of the move's own on the disk (SQLite's
+    // private temporary one, gone when it is closed): never all in memory.
+    let renumbered = Connection::open("").and_then(|m| m.execute_batch("CREATE TABLE m(old INTEGER PRIMARY KEY, new INTEGER NOT NULL)").map(|()| m)).map_err(db)?;
+    copy_rows(&ss, &ts, "versions", &versions, vargs.clone(), false, &mut |cols, row| {
         rebased(cols, row, &["doc", "prev"]);
         if let Some(i) = cols.iter().position(|c| c == "release_id") {
             if let Cell::Integer(id) = row[i] {
-                row[i] = Cell::Integer(renumbered.get(&id).copied().unwrap_or(id));
+                row[i] = Cell::Integer(renumber(&ss, &ts, &renumbered, id)?);
             }
         }
+        Ok(())
     })?;
     // A record handed in by someone who is not one of the moved accounts is nobody's there: the same number may be
     // somebody else's in the system it goes to.
@@ -1211,9 +1221,12 @@ fn same_dropped(sys: &System, other: &System, copied: Option<&str>, history: Opt
     tx.commit().map_err(db)
 }
 
+/// What `copy_rows` passes each row through: the columns, and the row's cells to change.
+type Fix<'a> = dyn FnMut(&[String], &mut [Cell]) -> Result<(), String> + 'a;
+
 /// The rows of `table` in `from` that `cond` picks, written into `to` in the columns both have (without `id` but
-/// for `keep_id`), each passed through `fix` first. Returns how many.
-fn copy_rows(from: &Connection, to: &Connection, table: &str, cond: &str, args: Vec<Cell>, keep_id: bool, fix: &dyn Fn(&[String], &mut [Cell])) -> Result<usize, String> {
+/// for `keep_id`), each passed through `fix` first (its failure, the copy's). Returns how many.
+fn copy_rows(from: &Connection, to: &Connection, table: &str, cond: &str, args: Vec<Cell>, keep_id: bool, fix: &mut Fix) -> Result<usize, String> {
     let theirs = from.columns(table).map_err(db)?;
     let cols: Vec<String> = to.columns(table).map_err(db)?.into_iter().filter(|c| c != "rowid" && (keep_id || c != "id") && theirs.contains(c)).collect();
     let names = cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
@@ -1222,7 +1235,7 @@ fn copy_rows(from: &Connection, to: &Connection, table: &str, cond: &str, args: 
     // A piece at a time (`backend::each_row`): an 端's rows are never in memory whole.
     let mut n = 0;
     backend::each_row(from, table, &names, cond, &args, &mut |_, mut row| {
-        fix(&cols, &mut row);
+        fix(&cols, &mut row)?;
         n += 1;
         insert.execute(row).map(drop).map_err(|e| format!("写入 {table} 失败：{e}"))
     })
@@ -1230,6 +1243,18 @@ fn copy_rows(from: &Connection, to: &Connection, table: &str, cond: &str, args: 
         true => e,
         false => format!("读取 {table} 失败：{e}"),
     })?;
+    Ok(n)
+}
+
+/// The number release `id` of `from` has in `to`: made there as it was (who, why, when) the first time a moved version
+/// names it, and kept in `renumbered` (its table `m`: the number there of each one made).
+fn renumber(from: &Connection, to: &Connection, renumbered: &Connection, id: i64) -> Result<i64, String> {
+    if let Some(n) = renumbered.query_row("SELECT new FROM m WHERE old = ?1", [id], |r| r.get(0)).optional().map_err(db)? {
+        return Ok(n);
+    }
+    let (actor, note, at): (String, String, String) = from.query_row("SELECT actor, note, created_at FROM releases WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?;
+    let n: i64 = to.query_row("INSERT INTO releases(actor, note, created_at) VALUES (?1, ?2, ?3) RETURNING id", crate::db::params![actor, note, at], |r| r.get(0)).map_err(db)?;
+    renumbered.execute("INSERT INTO m(old, new) VALUES (?1, ?2)", [id, n]).map_err(db)?;
     Ok(n)
 }
 
@@ -1246,11 +1271,39 @@ fn rebase(text: &str, old: &str, new: &str) -> String {
     out
 }
 
-/// The bytes the site files that go are stored by, in any of their versions too: what names them (`blobs::namers`).
-fn blobs_of(s: &Connection, plan: &Plan) -> Result<BTreeMap<crate::site::BlobHash, u64>, String> {
+/// The bytes the site files that go are stored by, in any of their versions and hand edits too (what names them,
+/// as `blobs::NAMERS` reads it), put into `target` (`put_blobs`): read a piece at a time (`backend::each_row`) and
+/// put `MOST` at a time, never all named at once. One named twice is put twice; the second finds it there whole.
+fn each_blob(from: &System, target: &System, s: &Connection, plan: &Plan) -> Result<(), String> {
+    const MOST: usize = 4096;
+    let mut batch: BTreeMap<crate::site::BlobHash, u64> = BTreeMap::new();
+    let mut take = |_: &[Cell], row: Vec<Cell>| -> Result<(), String> {
+        for cell in row {
+            if let Cell::Text(t) = cell {
+                let found: Vec<String> = if t.starts_with('[') { serde_json::from_str(&t).unwrap_or_default() } else { vec![t] };
+                for b in found.iter().filter_map(|j| serde_json::from_str::<crate::site::Blob>(j).ok()) {
+                    batch.insert(b.blob, b.size);
+                }
+            }
+        }
+        if batch.len() >= MOST {
+            put_blobs(from, target, &std::mem::take(&mut batch))?;
+        }
+        Ok(())
+    };
+    let named = |c: &str| format!("CASE WHEN octet_length({c}) < 4096 AND {c} LIKE '{{%' THEN {c} END");
     let mut fargs = vec![];
-    let moved: std::collections::HashSet<String> = rows(s, &format!("SELECT path FROM site_files WHERE {}", in_folders(&plan.folders, &mut fargs)), fargs, |r| r.get::<_, String>(0))?.into_iter().collect();
-    Ok(crate::blobs::namers(s)?.into_iter().filter(|n| moved.contains(&n.path)).map(|n| (n.blob.blob, n.blob.size)).collect())
+    let files = in_folders(&plan.folders, &mut fargs);
+    backend::each_row(s, "site_files", &format!("{}, {}", named("published"), named("draft")), &files, &fargs, &mut take)?;
+    backend::each_row(s, "versions", &format!("{}, {}", named("doc"), named("prev")), &format!("target IN (SELECT 'file:' || path FROM site_files WHERE {files})"), &fargs, &mut take)?;
+    let edits = format!(
+        "(SELECT json_group_array(d.value) FROM json_each(CASE WHEN json_valid(states) THEN states ELSE '[]' END) s,
+           json_each(json_array(s.value ->> '$.draft', s.value ->> '$.left[0]')) d
+         WHERE s.value ->> '$.target' LIKE 'file:%' AND octet_length(d.value) < 4096 AND d.value LIKE '{{%'
+           AND substr(s.value ->> '$.target', 6) IN (SELECT path FROM site_files WHERE {files}))"
+    );
+    backend::each_row(s, "hand_edits", &edits, "1", &fargs, &mut take)?;
+    put_blobs(from, target, &batch)
 }
 
 /// Puts `blobs` of system `from` into `target`, each a new name there (`blobs::adopt`). A move that then fails
@@ -1284,9 +1337,10 @@ fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobH
 }
 
 /// The uploads the moved records and pages show and the moved accounts' own files, copied into the new system's
-/// folder, and the bytes moved site files are stored by (`site-files`, `put_blobs`) that were not put in before.
+/// folder, and the bytes moved site files are stored by (`site-files`, `each_blob`) again: those named since they
+/// were put in before the writers, and the rest found there whole (only made new).
 /// Returns how many uploads it copied, each named in `list` first (taken out again by `unmade` if the move fails).
-fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put: &BTreeMap<crate::site::BlobHash, u64>, list: &Path) -> Result<usize, String> {
+fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, list: &Path) -> Result<usize, String> {
     let old = from.upload_url();
     let mut out = std::fs::File::create(list).map_err(|e| format!("复制的文件的清单写不了：{e}"))?;
     let mut copied = 0;
@@ -1324,7 +1378,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
         }
         Ok(())
     })?;
-    // The site files' texts and their history's the same way. A binary file's bytes are not text (`blobs_of`).
+    // The site files' texts and their history's the same way. A binary file's bytes are not text (`each_blob`).
     let mut text_of = |_: &[Cell], row: Vec<Cell>| {
         if let [Cell::Text(path), texts @ ..] = row.as_slice() {
             for t in texts.iter().filter(|_| !crate::site::is_binary(path)) {
@@ -1345,8 +1399,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
         _ => Ok(()),
     })?;
     // Named since they were put in before the writers (`carry_over`).
-    let blobs: BTreeMap<crate::site::BlobHash, u64> = blobs_of(s, plan)?.into_iter().filter(|(h, size)| put.get(h) != Some(size)).collect();
-    put_blobs(from, target, &blobs)?;
+    each_blob(from, target, s, plan)?;
     Ok(copied)
 }
 
