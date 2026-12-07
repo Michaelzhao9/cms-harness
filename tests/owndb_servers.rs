@@ -453,8 +453,10 @@ async fn a_trial_writes_nothing_live() {
 }
 
 /// A server gone silent at the end of a trial, or at the commit of a publish's migrations, holds neither (nor the
-/// system's writer) until its connection dies: the trial ends at its five seconds, and the publish at its ten, the
-/// builder told its outcome is not known. MySQL changes tables outside a transaction: it has no such commit.
+/// system's writer) until its connection dies: the trial ends at its five seconds, and the publish at its ten. The
+/// publish's commit is then asked after by its ticket, as one without migrations (`moved::commit_asked`): it never
+/// reached the server, whose transaction is ended, so the builder is told nothing went live, the table not made.
+/// MySQL changes tables outside a transaction: it has no such commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_silent_at_a_trial_s_end_or_a_publish_s_commit_holds_neither_without_end() {
     for kind in kinds() {
@@ -485,7 +487,10 @@ async fn a_server_silent_at_a_trial_s_end_or_a_publish_s_commit_holds_neither_wi
             proxy.set(Cut::Hold(b"COMMIT"));
             let (a, bb) = (app.clone(), b.clone());
             let said = within(Box::new(move || err(&a, &bb, "publish", json!({ "note": "t" }))));
-            assert!(said.contains("不知道"), "{said}");
+            assert!(said.contains("什么都没有上线") && !said.contains("不知道"), "{said}");
+            std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+            let tables = ok(&app, &b, "app_data", json!({}))["tables"].to_string();
+            assert!(!tables.contains("\"more\""), "{}: {tables}", kind.name);
         }
         std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
     }
