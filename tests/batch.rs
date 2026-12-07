@@ -51,6 +51,8 @@ const THENABLE: &str = "export default function (req) { return Promise.resolve({
 const REFUSE: &str = "export default function (req) { return new Promise((resolve) => resolve(steps(req))).catch(() => reply(400, 'swallowed')); }";
 /// Writes, then signs in (what a batch may not do: `func::ALONE`); what stops it there is caught and answered.
 const LOGIN: &str = "export default function (req) { db.create('posts', { title: 'a ' + req.query.n }); try { members.login('nobody-' + req.query.n, 'wrong password') } catch (e) { return reply(400, e.message) } return 'signed in' }";
+/// Writes nothing: logs a line, which is all of it that goes to the writer.
+const SEEN: &str = "export default function (req) { console.log('seen n' + req.query.n + '.'); return 'done' }";
 /// Signals, then writes.
 const SIG: &str = "export default function (req) { signal('ping', { n: req.query.n }); return db.create('posts', { title: req.query.n }) }";
 
@@ -69,6 +71,7 @@ fn system(app: Shared) -> Shared {
     }
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/login.js", "content": LOGIN, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/sig.js", "content": SIG, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/seen.js", "content": SEEN, "note": "t" }));
     publish_all(&app);
     app.conn()
         .execute_batch(
@@ -158,6 +161,41 @@ async fn a_batch_of_64_with_one_failing_run_keeps_the_others_and_undoes_the_one(
     let commits = logged(&db).1;
     println!("64 runs at once, one of them failing: {commits} commits");
     assert!(commits < 63, "64 runs, {commits} commits: none shared one");
+}
+
+/// A run that only reads runs on a reader, and what it logged is written at the writer after: the lines of runs that
+/// come there together go in one batch, as the writes of runs at the writer do, and each run's answer still waits for
+/// the commit its line is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_log_lines_of_runs_that_only_read_share_a_commit_and_each_is_there_when_its_run_is_answered() {
+    let app = system(pooled_app());
+    let db = app.conn().path().unwrap().to_string();
+    app.conn().execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    assert_eq!(logged(&db), (0, 0));
+    // The writer held while the 64 run on readers, so that they come to it with their lines together.
+    let held = app.conn();
+    let tasks: Vec<_> = (0..64)
+        .map(|n| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let (status, body) = ask(&app, &format!("/_fn/seen?n={n}")).await;
+                // On a reader, which sees what is committed and nothing else: asked of the writer, the line of an
+                // open batch would be committed by the asking.
+                let there: i64 = app.site().read().query_row("SELECT count(*) FROM fn_log WHERE path = '/_fn/seen' AND instr(logs, ?1) > 0", [format!("seen n{n}.")], |r| r.get(0)).unwrap();
+                (n, status, body, there)
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(held);
+    for t in tasks {
+        let (n, status, body, there) = t.await.unwrap();
+        assert_eq!((status.as_u16(), &body, there), (200, &json!("done"), 1), "run {n}: answered, with its line in the log");
+    }
+    assert_eq!(log_of(&app, "/_fn/seen").len(), 64);
+    let commits = logged(&db).1;
+    println!("64 runs on readers at once, each logging a line: {commits} commits");
+    assert!(commits < 64, "64 lines, {commits} commits: none shared one");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

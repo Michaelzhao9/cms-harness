@@ -330,7 +330,7 @@ fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said
         Ran::Answered(resp, logged) => {
             // The log is written at the writer, once the reader is given back.
             if let Some((call, out)) = logged.map(|b| *b).filter(|(_, out)| out.unrecorded()) {
-                func::record(&app.conn(), &call, &out);
+                log_at_writer(app, &call, &out);
             }
             Some(resp)
         }
@@ -340,6 +340,21 @@ fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said
         }
         _ => Some(said(500, func::FAILED)),
     }
+}
+
+/// The line of a run on a reader, written to the function log before the run is answered. It goes in a batch
+/// (`System::join`), as a run at the writer does: lines that come while the writer is busy share its one flush, and
+/// with nothing else waiting the line is committed at once, as it always was. A batch that was not kept took the
+/// line with it: written again, alone. So is the line of a run whose outcome is not known, which waits for nobody.
+fn log_at_writer(app: &System, call: &Call, out: &func::Outcome) {
+    if out.unsure.is_none() {
+        let conn = app.join(true);
+        func::record(&conn, call, out);
+        if conn.finish(true, vec![]) == End::Kept {
+            return;
+        }
+    }
+    func::record(&app.conn(), call, out);
 }
 
 /// What a call is answered when its system holds its share of the server's threads already (`Room`).
