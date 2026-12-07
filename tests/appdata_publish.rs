@@ -189,6 +189,23 @@ fn a_migration_cannot_keep_half_of_itself() {
     assert_eq!(count(&app, "SELECT count(*) FROM log"), 1);
 }
 
+/// An applied migration whose text was edited is a problem of its own. The migrations that still wait are tried and
+/// said on the page all the same, the one that deletes with its warning.
+#[tokio::test]
+async fn a_review_still_says_what_waits_when_an_applied_migration_was_edited() {
+    let app = app();
+    migration(&app, "001-products.sql", &format!("{PRODUCTS} CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);"));
+    publish_all(&app);
+    on_app(&app, "INSERT INTO notes(body) VALUES ('一');");
+    migration(&app, "001-products.sql", &format!("{PRODUCTS} CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT, more TEXT);"));
+    migration(&app, "002-drop.sql", "DROP TABLE notes;");
+    let s = admin_session(&app, "builder").await;
+    let (status, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert_eq!(status.as_u16(), 200);
+    assert!(page.contains("已经在这个系统的数据上做过了"), "the edited one is said: {page}");
+    assert!(page.contains("删掉表 notes，里面的 1 行数据一起没了") && page.contains("这一步会删掉数据"), "and what the waiting one takes: {page}");
+}
+
 #[tokio::test]
 async fn a_review_says_in_words_what_a_migration_does_and_what_it_loses() {
     let app = app();

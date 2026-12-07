@@ -1439,13 +1439,13 @@ pub fn foresee(conn: &Connection, home: &Path, name: &str) -> Vec<Change> {
 }
 
 /// `foresee`, for whoever must tell "they do nothing" from "it could not be seen what they do": an error when the
-/// system's data could not be looked at (busy, its server not answering) or a migration cannot be applied.
+/// system's data could not be looked at (busy, its server not answering) or a migration cannot be applied. What
+/// was tried is said whatever else is wrong (an applied migration whose text was edited).
 pub fn foreseen(conn: &Connection, home: &Path, name: &str) -> Result<Vec<Change>, String> {
     let mut problems = vec![];
-    let staged = stage(conn, home, name, crate::site::Mode::Preview, false, &mut problems)?;
-    match problems.into_iter().next() {
-        Some(e) => Err(e),
-        None => Ok(staged.map(|s| s.did.clone()).unwrap_or_default()),
+    match stage(conn, home, name, crate::site::Mode::Preview, false, &mut problems)? {
+        Some(staged) => Ok(staged.did.clone()),
+        None => problems.into_iter().next().map_or(Ok(vec![]), Err),
     }
 }
 
