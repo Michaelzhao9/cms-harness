@@ -2035,3 +2035,39 @@ fn a_write_waits_two_seconds_for_a_row_another_program_holds_there_and_says_so()
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// After review: a collection's row a function run changes on a server through a function of the database's own,
+/// called in a statement that reads (`SELECT bump(…)`), is copied in by the run as one it changes by `sql`: data.db
+/// has it once the run is done, before any look there, with no `db` call after it or with one, whose `db.get` reads
+/// the change.
+#[test]
+fn a_row_a_run_changes_on_a_server_through_a_function_in_a_select_is_read_by_its_db_get_and_copied_in_at_its_commit() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let mut m = Moved::empty(kind, &url, "viafn");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        let app = server_site(&dir);
+        let migration = match kind {
+            Kind::Postgres => "CREATE FUNCTION bump(s integer) RETURNS integer LANGUAGE sql AS $$ UPDATE notes SET stars = s WHERE title = '一' RETURNING 1 $$;",
+            _ => "CREATE FUNCTION bump(s INT) RETURNS INT MODIFIES SQL DATA BEGIN UPDATE notes SET stars = s WHERE title = '一'; RETURN 1; END",
+        };
+        ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-bump.sql", "content": migration, "note": "t"}));
+        let bump = "export default function (req) { sql('SELECT bump(?) AS b', [Number(req.query.s)]); return req.query.id ? db.get('notes', Number(req.query.id)).stars : 'done' }";
+        ok(&app, &builder(), "write_site_file", json!({"path": "_fn/bump.js", "content": bump, "note": "t"}));
+        publish_all(&app);
+        let one = note(&app, "一").0;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+        let (status, body) = runtime.block_on(ask(&app, "/_fn/bump?s=8"));
+        assert_eq!((status.as_u16(), body.clone()), (200, json!("done")), "{kind:?}");
+        assert_eq!(note(&app, "一"), (one, Some(8.0), None), "{kind:?}: with no db call after it");
+        let (status, body) = runtime.block_on(ask(&app, &format!("/_fn/bump?s=9&id={one}")));
+        assert_eq!((status.as_u16(), body.as_f64()), (200, Some(9.0)), "{kind:?}: {body}");
+        assert_eq!(note(&app, "一"), (one, Some(9.0), None), "{kind:?}");
+        let (here, there) = alike(&app, &mut m);
+        assert_eq!(here, there, "{kind:?}");
+        drop((app, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
