@@ -1872,3 +1872,85 @@ fn a_release_of_many_records_whose_writes_there_take_longer_than_the_wait_is_kep
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// Looks at a server that keep failing (the log renamed there) are said once, in the server's log and in
+/// `own_failed` alike, then at most once a minute (here 300 ms) while they keep failing, and once when one goes
+/// through: never at every look. In a child process, whose log this reads; data.db counts each write of
+/// `own_failed`.
+#[test]
+fn looks_at_a_server_that_keep_failing_are_said_once_then_once_a_minute_then_once_one_goes_through() {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, url) in servers() {
+        let m = Moved::empty(kind, &url, "stuck");
+        let on = OnServer::new(&m);
+        let dir = scratch::dir();
+        drop(server_site(&dir));
+        let data_path = dir.join("systems/site/data.db");
+        cms_harness::db::Connection::open(&data_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE said(n INTEGER);
+                 CREATE TRIGGER said_i AFTER INSERT ON site_settings WHEN new.key = 'own_failed' BEGIN INSERT INTO said VALUES (1); END;
+                 CREATE TRIGGER said_u AFTER UPDATE ON site_settings WHEN new.key = 'own_failed' BEGIN INSERT INTO said VALUES (1); END;",
+            )
+            .unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_looks_at_a_server_that_keep_failing", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HC_TEST_STUCK_DIR", &dir)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{kind:?}: {log}");
+        let e = log.lines().find_map(|l| l.strip_prefix("first: ")).unwrap_or_else(|| panic!("{kind:?}: {log}")).to_string();
+        let (looks, ms): (usize, u128) = log
+            .lines()
+            .find_map(|l| {
+                let (n, ms) = l.strip_prefix("looks: ")?.split_once(" in ")?;
+                Some((n.parse().ok()?, ms.trim_end_matches(" ms").parse().ok()?))
+            })
+            .unwrap_or_else(|| panic!("{kind:?}: {log}"));
+        let said = log.lines().filter(|l| !l.starts_with("first: ") && l.contains(e.as_str())).count();
+        let back = log.lines().filter(|l| l.contains("又追上了")).count();
+        assert!(looks >= 50, "{kind:?}: {looks} looks: {log}");
+        assert!((2..=2 + usize::try_from(ms / 300).unwrap()).contains(&said), "{kind:?}: said {said} times in {looks} looks over {ms} ms: {log}");
+        assert_eq!(back, 1, "{kind:?}: {log}");
+        let data = cms_harness::db::Connection::open(&data_path).unwrap();
+        let n = |sql: &str| data.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(usize::try_from(n("SELECT count(*) FROM said")).unwrap(), said, "{kind:?}: {log}");
+        assert_eq!(n("SELECT count(*) FROM site_settings WHERE key = 'own_failed'"), 0, "{kind:?}");
+        eprintln!("{kind:?}: {looks} looks over {ms} ms, said {said} times and once back:\n{}", log.lines().filter(|l| l.contains(e.as_str()) || l.contains("又追上了")).collect::<Vec<_>>().join("\n"));
+        drop((data, on));
+        m.gone();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The child of `looks_at_a_server_that_keep_failing_are_said_once_then_once_a_minute_then_once_one_goes_through`:
+/// the log renamed there, looks that fail for a second at least, 50 at least, then the log back and two that go
+/// through.
+#[test]
+#[ignore]
+fn child_looks_at_a_server_that_keep_failing() {
+    use cms_harness::owncoll::moved;
+    use std::time::{Duration, Instant};
+    let Ok(dir) = std::env::var("HC_TEST_STUCK_DIR") else { return };
+    let app = open_site(std::path::Path::new(&dir));
+    let mut h = owndb::connect(&std::env::var("HC_SYSTEM_DB_SITE").unwrap(), "own").unwrap();
+    h.batch("ALTER TABLE _hc_changes RENAME TO _hc_changes_away").unwrap();
+    let sys = app.system("site").unwrap();
+    moved::say_every_for_test(Duration::from_millis(300));
+    let e = moved::catch_up(&sys).unwrap_err();
+    eprintln!("first: {e}");
+    let began = Instant::now();
+    let mut looks = 1;
+    while began.elapsed() < Duration::from_secs(1) || looks < 50 {
+        assert!(!moved::settle_soon(&app.conn()));
+        looks += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let took = began.elapsed();
+    h.batch("ALTER TABLE _hc_changes_away RENAME TO _hc_changes").unwrap();
+    assert!(moved::settle_soon(&app.conn()));
+    assert!(moved::settle_soon(&app.conn()));
+    eprintln!("looks: {looks} in {} ms", took.as_millis());
+}

@@ -59,6 +59,17 @@ const RESERVED: &str = "own_reserved";
 /// pass copies again, so that the owner sees why writes are told to try again.
 const FAILED: &str = "own_failed";
 
+/// How long a catch-up that keeps failing goes unsaid between two sayings (`said_of`): a minute; a test may set it.
+static SAY_EVERY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For a test: `said_of`'s minute as `every`. Debug builds only.
+#[doc(hidden)]
+pub fn say_every_for_test(every: Duration) {
+    if cfg!(debug_assertions) {
+        SAY_EVERY_MS.store(u64::try_from(every.as_millis()).unwrap_or(u64::MAX).max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The highest id a row of the system's database is taken in with, and that levels the next ids: 2^52, half of what a
 /// script (a function, a page) holds exactly (2^53 − 1). One row there at the top then leaves the other half for the
 /// ids after it, which a script still holds; above the top a row is held, and the next ids go on from below it.
@@ -1602,53 +1613,93 @@ pub fn catch_up_on(data: &Connection) -> Result<(), String> {
 /// (a writer that did not push) do not refuse every write after them.
 pub fn settle(data: &Connection) {
     if !data.in_transaction() {
-        if let Err(e) = caught_up(data, WAIT) {
-            eprintln!("{} {e}", crate::appdata::utc_now());
-        }
+        let _ = caught_up(data, WAIT);
     }
 }
 
 /// `settle` on a thread of its own (`System::catch_up_soon`): the system's write lock waited for `SHORT` at most.
-/// Whether data.db caught up. Not when another program holds that lock: then it is tried again later, and only
-/// another failure is said in the log.
+/// Whether data.db caught up. Not when another program holds that lock: then it is tried again later.
 pub fn settle_soon(data: &Connection) -> bool {
-    match caught_up(data, SHORT) {
-        Ok(()) => true,
-        Err(e) => {
-            if !e.contains("占着写") {
-                eprintln!("{} {e}", crate::appdata::utc_now());
+    caught_up(data, SHORT).is_ok()
+}
+
+/// data.db caught up with the system's database, whose write lock is waited for `wait` at most; the copy itself has
+/// no limit: as long as the log is (a release's, a write's settle, as a start's). How it went is said (`said_of`).
+fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
+    let Some((home, name, kind)) = place(data)? else { return Ok(()) };
+    let tried = match kind {
+        Kind::Sqlite => caught_up_here(data, &home, &name, wait),
+        _ => caught_up_there(data, &home, &name, wait),
+    };
+    // A wait for a lock is no failure: tried again later. On a server, data.db's own write lock (`SHORT`) too.
+    said_of(data, &name, &tried, |e| e.contains("占着写") || (kind != Kind::Sqlite && e.contains(crate::db::BUSY)));
+    tried
+}
+
+/// A system's catch-ups failing since `since`, said last at `said`, `n` failures since.
+struct Failing {
+    since: String,
+    said: Instant,
+    n: u64,
+}
+
+/// A catch-up's outcome said in the server's log and in `own_failed` (for the publish page) alike, so that a server
+/// that is stuck writes neither at every look: the first failure; then, while they keep failing, one a minute at
+/// most, with how many since; then the first that goes through, which takes `own_failed` away. The first that goes
+/// through in this process takes away one left from before it, unsaid. A failure `quiet` names is said nowhere.
+fn said_of(data: &Connection, name: &str, tried: &Result<(), String>, quiet: impl Fn(&str) -> bool) {
+    static LOOKS: std::sync::Mutex<BTreeMap<PathBuf, Option<Failing>>> = std::sync::Mutex::new(BTreeMap::new());
+    let key = PathBuf::from(data.path().unwrap_or_default());
+    let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::appdata::utc_now();
+    match tried {
+        Ok(()) => match looks.insert(key, None) {
+            Some(None) => {}
+            Some(Some(f)) => {
+                eprintln!("{now} 系统“{name}”自己的数据库又追上了（从 {} 起没追上 {} 次）。", f.since, f.n);
+                let _ = unset(data, FAILED);
             }
-            false
+            None => {
+                let _ = unset(data, FAILED);
+            }
+        },
+        Err(e) if quiet(e) => {}
+        Err(e) => {
+            let every = match SAY_EVERY_MS.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => Duration::from_secs(60),
+                ms => Duration::from_millis(ms),
+            };
+            match looks.get_mut(&key) {
+                Some(Some(f)) => {
+                    f.n += 1;
+                    if f.said.elapsed() < every {
+                        return;
+                    }
+                    eprintln!("{now} 系统“{name}”自己的数据库还是追不上（从 {} 起 {} 次）：{e}", f.since, f.n);
+                    f.said = Instant::now();
+                }
+                _ => {
+                    eprintln!("{now} 系统“{name}”自己的数据库追不上了（之后还追不上，每分钟最多说一次）：{e}");
+                    looks.insert(key, Some(Failing { since: now.clone(), said: Instant::now(), n: 1 }));
+                }
+            }
+            let _ = set(data, FAILED, &format!("{now} {e}"));
         }
     }
 }
 
-/// data.db caught up with the system's database, whose write lock is waited for `wait` at most; the copy itself has
-/// no limit: as long as the log is (a release's, a write's settle, as a start's).
-fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
-    let Some((home, name, kind)) = place(data)? else { return Ok(()) };
-    if kind != Kind::Sqlite {
-        return caught_up_there(data, &home, &name, wait);
+/// `caught_up` on a SQLite file.
+fn caught_up_here(data: &Connection, home: &std::path::Path, name: &str, wait: Duration) -> Result<(), String> {
+    let mut app = open(home, name, wait)?;
+    let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
+    app.begin(Begin::Write).map_err(said)?;
+    app.stop_at(None);
+    if let Err(e) = exchange(data, &mut *app, Both::Theirs, false, None) {
+        app.rollback();
+        return Err(e.said);
     }
-    let tried = (|| {
-        let mut app = open(&home, &name, wait)?;
-        let tx = data.savepoint("hc_own_catch_up").map_err(db)?;
-        app.begin(Begin::Write).map_err(said)?;
-        app.stop_at(None);
-        if let Err(e) = exchange(data, &mut *app, Both::Theirs, false, None) {
-            app.rollback();
-            return Err(e.said);
-        }
-        app.commit().map_err(said)?;
-        tx.release().map_err(db)
-    })();
-    // Undone by now (the savepoint dropped): kept for the publish page, but not a wait for the lock there.
-    if let Err(e) = &tried {
-        if !e.contains("占着写") {
-            let _ = set(data, FAILED, &format!("{} {e}", crate::appdata::utc_now()));
-        }
-    }
-    tried
+    app.commit().map_err(said)?;
+    tx.release().map_err(db)
 }
 
 /// `caught_up` on a server (`server::caught_up`), on a connection kept from one catch-up to the next, a system's
@@ -1656,29 +1707,20 @@ fn caught_up(data: &Connection, wait: Duration) -> Result<(), String> {
 /// first answer `wait`, `WAIT` at least: the system's writer is held meanwhile, so for the background look (`SHORT`,
 /// and a write's `settle`) a server that does not answer, or a log another program holds, holds a write here about
 /// `WAIT`, not `LONG`, while a catch-up that must happen (a start's, a take-out's, a backup's: `LONG`) waits for it.
-/// After that answer, `LONG`: a long log is read whole. A failure but data.db's write lock (`SHORT`) is kept for
-/// the publish page, as on SQLite.
+/// After that answer, no limit: a long log is read and copied whole.
 fn caught_up_there(data: &Connection, home: &std::path::Path, name: &str, wait: Duration) -> Result<(), String> {
     static KEPT: std::sync::Mutex<BTreeMap<PathBuf, Box<dyn Driver>>> = std::sync::Mutex::new(BTreeMap::new());
     let key = PathBuf::from(data.path().unwrap_or_default());
     let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-    let tried = (|| {
-        let mut app = match kept {
-            Some(app) => app,
-            None => open(home, name, WAIT)?,
-        };
-        app.stop_at(Some(Instant::now() + wait.max(WAIT)));
-        server::caught_up(data, &mut *app, wait.max(WAIT))?;
-        app.stop_at(None);
-        KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app);
-        Ok::<(), String>(())
-    })();
-    if let Err(e) = &tried {
-        if !e.contains("占着写") && !e.contains(crate::db::BUSY) {
-            let _ = set(data, FAILED, &format!("{} {e}", crate::appdata::utc_now()));
-        }
-    }
-    tried
+    let mut app = match kept {
+        Some(app) => app,
+        None => open(home, name, WAIT)?,
+    };
+    app.stop_at(Some(Instant::now() + wait.max(WAIT)));
+    server::caught_up(data, &mut *app, wait.max(WAIT))?;
+    app.stop_at(None);
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app);
+    Ok(())
 }
 
 /// Why the last catch-up failed, with when (`own_failed`), while no pass has copied since: for the publish page.

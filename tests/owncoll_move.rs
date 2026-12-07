@@ -3852,3 +3852,76 @@ fn a_change_another_program_made_there_just_before_a_definition_release_is_conve
     assert_eq!(here, there);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A catch-up that keeps failing (a collection's table renamed there) is said once, in the server's log and in
+/// `own_failed` alike, then at most once a minute (here 300 ms) while it keeps failing, and once when it goes
+/// through: never at every look. In a child process, whose log this reads; data.db counts each write of
+/// `own_failed`.
+#[test]
+fn a_catch_up_that_keeps_failing_is_said_once_then_once_a_minute_then_once_it_goes_through() {
+    let dir = dir();
+    {
+        let (app, _) = site(&dir);
+        moved::move_in(&app.system("site").unwrap()).unwrap();
+        app.conn()
+            .execute_batch(
+                "CREATE TABLE said(n INTEGER);
+                 CREATE TRIGGER said_i AFTER INSERT ON site_settings WHEN new.key = 'own_failed' BEGIN INSERT INTO said VALUES (1); END;
+                 CREATE TRIGGER said_u AFTER UPDATE ON site_settings WHEN new.key = 'own_failed' BEGIN INSERT INTO said VALUES (1); END;",
+            )
+            .unwrap();
+    }
+    app_db(&dir).execute_batch("INSERT INTO notes(title, stars) VALUES ('外面', 1); ALTER TABLE notes RENAME TO notes_away").unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_looks_that_keep_failing", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("HC_TEST_OWNCOLL_DIR", &dir)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{log}");
+    let e = log.lines().find_map(|l| l.strip_prefix("first: ")).unwrap_or_else(|| panic!("{log}")).to_string();
+    let (looks, ms): (usize, u128) = log
+        .lines()
+        .find_map(|l| {
+            let (n, ms) = l.strip_prefix("looks: ")?.split_once(" in ")?;
+            Some((n.parse().ok()?, ms.trim_end_matches(" ms").parse().ok()?))
+        })
+        .unwrap_or_else(|| panic!("{log}"));
+    let said = log.lines().filter(|l| !l.starts_with("first: ") && l.contains(e.as_str())).count();
+    let back = log.lines().filter(|l| l.contains("又追上了")).count();
+    assert!(looks >= 50, "{looks} looks: {log}");
+    assert!((2..=2 + usize::try_from(ms / 300).unwrap()).contains(&said), "said {said} times in {looks} looks over {ms} ms: {log}");
+    assert_eq!(back, 1, "{log}");
+    let data = Connection::open(dir.join("systems/site/data.db")).unwrap();
+    assert_eq!(usize::try_from(count(&data, "SELECT count(*) FROM said")).unwrap(), said, "{log}");
+    assert_eq!(count(&data, "SELECT count(*) FROM site_settings WHERE key = 'own_failed'"), 0);
+    eprintln!("{looks} looks over {ms} ms, said {said} times and once back:\n{}", log.lines().filter(|l| l.contains(e.as_str()) || l.contains("又追上了")).collect::<Vec<_>>().join("\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child of `a_catch_up_that_keeps_failing_is_said_once_then_once_a_minute_then_once_it_goes_through`: looks
+/// that fail for a second at least, 50 at least, then the table back and two that go through.
+#[test]
+#[ignore]
+fn child_looks_that_keep_failing() {
+    use std::time::{Duration, Instant};
+    let Ok(dir) = std::env::var("HC_TEST_OWNCOLL_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    let app = open(&dir);
+    let sys = app.system("site").unwrap();
+    moved::say_every_for_test(Duration::from_millis(300));
+    let e = moved::catch_up(&sys).unwrap_err();
+    eprintln!("first: {e}");
+    let began = Instant::now();
+    let mut looks = 1;
+    while began.elapsed() < Duration::from_secs(1) || looks < 50 {
+        assert!(!moved::settle_soon(&app.conn()));
+        looks += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let took = began.elapsed();
+    app_db(&dir).execute_batch("ALTER TABLE notes_away RENAME TO notes").unwrap();
+    assert!(moved::settle_soon(&app.conn()));
+    assert!(moved::settle_soon(&app.conn()));
+    eprintln!("looks: {looks} in {} ms", took.as_millis());
+}
