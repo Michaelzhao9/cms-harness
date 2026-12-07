@@ -409,6 +409,21 @@ impl Statement<'_> {
         f(&row)
     }
 
+    /// Each row through `f` as it is read, none kept: `f` says whether to go on (an `Err` of its own stops it too).
+    /// The database's failures are said as `fail` says them.
+    pub fn each<P: Params, E>(&mut self, params: P, fail: impl Fn(Error) -> E, mut f: impl FnMut(&Row) -> std::result::Result<bool, E>) -> std::result::Result<(), E> {
+        self.clock.begin().map_err(&fail)?;
+        let s = &mut self.inner;
+        let names = names(s);
+        let mut rows = s.query(bind(params)).map_err(|e| fail(wrap(e)))?;
+        while let Some(row) = rows.next().map_err(|e| fail(wrap(e)))? {
+            if !f(&Row::read(row, &names))? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Every row through `f`, read before this returns.
     pub fn query_map<T, P: Params, F: FnMut(&Row) -> Result<T>>(&mut self, params: P, mut f: F) -> Result<std::vec::IntoIter<Result<T>>> {
         self.clock.begin()?;
@@ -446,6 +461,28 @@ pub struct Connection {
     /// Whose database this is, when its holder said (`belongs_to`): the environment's data folder, and the name of
     /// the system.
     system: std::cell::RefCell<Option<(std::path::PathBuf, String)>>,
+}
+
+/// The names in folder `dir` that `keep` takes, in order, to `each` a piece at a time: listed through a table in a
+/// database of its own on the disk (SQLite's private temporary one, gone when it is closed), so a folder of any size
+/// is never in memory whole. A folder that cannot be read has none.
+pub fn each_name_in(dir: &std::path::Path, keep: &dyn Fn(&str) -> bool, each: &mut dyn FnMut(String) -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+    let fail = |e: Error| format!("列出 {} 里的文件失败：{e}", dir.display());
+    let names = Connection::open("").and_then(|n| n.execute_batch("CREATE TABLE n(name TEXT PRIMARY KEY) WITHOUT ROWID; BEGIN").map(|()| n)).map_err(fail)?;
+    for name in entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| keep(n)) {
+        names.execute("INSERT INTO n(name) VALUES (?1)", [&name]).map_err(fail)?;
+    }
+    names.execute_batch("COMMIT").map_err(fail)?;
+    let mut after = String::new();
+    loop {
+        let piece: Vec<String> = names.prepare("SELECT name FROM n WHERE name > ?1 ORDER BY name LIMIT 4096").and_then(|mut s| s.query_map([&after], |r| r.get(0))?.collect()).map_err(fail)?;
+        let Some(last) = piece.last() else { return Ok(()) };
+        after = last.clone();
+        for name in piece {
+            each(name)?;
+        }
+    }
 }
 
 /// Opens one more connection to a database, for reading only (`Connection::readers`).

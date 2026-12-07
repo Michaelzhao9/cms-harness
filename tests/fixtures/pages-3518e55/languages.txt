@@ -1,0 +1,84 @@
+== sitemap.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url><loc>http://127.0.0.1:4200/about-us</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/about-us"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/about-us"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/about-us"/></url>
+  <url><loc>http://127.0.0.1:4200/en/about-us</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/about-us"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/about-us"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/about-us"/></url>
+  <url><loc>http://example.jp/about-us</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/about-us"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/about-us"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/about-us"/></url>
+  <url><loc>http://127.0.0.1:4200/about</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/about"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/about"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/about"/></url>
+  <url><loc>http://127.0.0.1:4200/en/about</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/about"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/about"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/about"/></url>
+  <url><loc>http://example.jp/about</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/about"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/about"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/about"/></url>
+  <url><loc>http://127.0.0.1:4200/blog/</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/blog/"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/blog/"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/blog/"/></url>
+  <url><loc>http://127.0.0.1:4200/en/blog/</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/blog/"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/blog/"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/blog/"/></url>
+  <url><loc>http://example.jp/blog/</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/blog/"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/blog/"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/blog/"/></url>
+  <url><loc>http://127.0.0.1:4200/contact</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/contact"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/contact"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/contact"/></url>
+  <url><loc>http://127.0.0.1:4200/en/contact</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/contact"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/contact"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/contact"/></url>
+  <url><loc>http://example.jp/contact</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/contact"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/contact"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/contact"/></url>
+  <url><loc>http://127.0.0.1:4200/</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/"/></url>
+  <url><loc>http://127.0.0.1:4200/en/</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/"/></url>
+  <url><loc>http://example.jp/</loc><lastmod>2026-02-15</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/"/></url>
+  <url><loc>http://127.0.0.1:4200/events/paris/fair</loc><lastmod>2026-03-05</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/events/paris/fair"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/events/paris/fair"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/events/paris/fair"/></url>
+  <url><loc>http://127.0.0.1:4200/en/events/paris/fair</loc><lastmod>2026-03-05</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/events/paris/fair"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/events/paris/fair"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/events/paris/fair"/></url>
+  <url><loc>http://example.jp/events/paris/fair</loc><lastmod>2026-03-05</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/events/paris/fair"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/events/paris/fair"/><xhtml:link rel="alternate" hreflang="ja" href="http://example.jp/events/paris/fair"/></url>
+  <url><loc>http://127.0.0.1:4200/news/a</loc><lastmod>2026-03-02</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/news/a"/></url>
+  <url><loc>http://127.0.0.1:4200/news/%E9%BC%93%E6%89%8B%E5%A4%A7%E8%B5%9B</loc><lastmod>2026-03-03</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/news/%E9%BC%93%E6%89%8B%E5%A4%A7%E8%B5%9B"/></url>
+  <url><loc>http://127.0.0.1:4200/news/c</loc><lastmod>2026-03-04</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/news/c"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/news/c-in-english"/></url>
+  <url><loc>http://127.0.0.1:4200/en/news/c-in-english</loc><lastmod>2026-03-04</lastmod><xhtml:link rel="alternate" hreflang="zh" href="http://127.0.0.1:4200/news/c"/><xhtml:link rel="alternate" hreflang="en" href="http://127.0.0.1:4200/en/news/c-in-english"/></url>
+</urlset>
+
+== llms.txt
+# 测试站
+
+> http://127.0.0.1:4200
+
+## Pages
+
+- [/about-us](http://127.0.0.1:4200/about-us): 2026-02-15
+- [/about](http://127.0.0.1:4200/about): 2026-02-15
+- [/blog/](http://127.0.0.1:4200/blog/): 2026-02-15
+- [/contact](http://127.0.0.1:4200/contact): 2026-02-15
+- [/](http://127.0.0.1:4200/): 2026-02-15
+- [/news/a](http://127.0.0.1:4200/news/a): 2026-02-15
+- [/events/paris/fair](http://127.0.0.1:4200/events/paris/fair): 2026-03-05
+- [/news/a](http://127.0.0.1:4200/news/a): 2026-03-02
+- [/news/鼓手大赛](http://127.0.0.1:4200/news/%E9%BC%93%E6%89%8B%E5%A4%A7%E8%B5%9B): 2026-03-03
+- [/news/c](http://127.0.0.1:4200/news/c): 2026-03-04
+
+## More
+
+- [Sitemap](http://127.0.0.1:4200/sitemap.xml)
+
+== export
+pages 22 files 3
+need_server ["/contact", "/en/contact", "/example.jp/contact"]
+skipped []
+domains ["example.jp"]
+404.html
+about-us.html
+about.html
+blog/index.html
+contact.html
+en/about-us.html
+en/about.html
+en/blog/index.html
+en/contact.html
+en/events/paris/fair.html
+en/index.html
+en/news/c-in-english.html
+events/paris/fair.html
+example.jp/404.html
+example.jp/about-us.html
+example.jp/about.html
+example.jp/blog/index.html
+example.jp/contact.html
+example.jp/events/paris/fair.html
+example.jp/index.html
+example.jp/robots.txt
+example.jp/sitemap.xml
+example.jp/style.css
+index.html
+news/a.html
+news/c.html
+news/鼓手大赛.html
+robots.txt
+sitemap.xml
+style.css

@@ -1,0 +1,54 @@
+== sitemap.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>http://127.0.0.1:4200/</loc></url>
+  <url><loc>http://127.0.0.1:4200/about-us</loc><lastmod>2026-02-15</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/about</loc><lastmod>2026-02-15</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/blog/</loc><lastmod>2026-02-15</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/contact</loc><lastmod>2026-02-15</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/news/a</loc><lastmod>2026-02-15</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/events/paris/fair</loc><lastmod>2026-03-05</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/news/a</loc><lastmod>2026-03-02</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/news/%E9%BC%93%E6%89%8B%E5%A4%A7%E8%B5%9B</loc><lastmod>2026-03-03</lastmod></url>
+  <url><loc>http://127.0.0.1:4200/news/c</loc><lastmod>2026-03-04</lastmod></url>
+</urlset>
+
+== llms.txt
+# 测试站
+
+> http://127.0.0.1:4200
+
+## Pages
+
+- [/](http://127.0.0.1:4200/)
+- [/about-us](http://127.0.0.1:4200/about-us): 2026-02-15
+- [/about](http://127.0.0.1:4200/about): 2026-02-15
+- [/blog/](http://127.0.0.1:4200/blog/): 2026-02-15
+- [/contact](http://127.0.0.1:4200/contact): 2026-02-15
+- [/news/a](http://127.0.0.1:4200/news/a): 2026-02-15
+- [/events/paris/fair](http://127.0.0.1:4200/events/paris/fair): 2026-03-05
+- [/news/a](http://127.0.0.1:4200/news/a): 2026-03-02
+- [/news/鼓手大赛](http://127.0.0.1:4200/news/%E9%BC%93%E6%89%8B%E5%A4%A7%E8%B5%9B): 2026-03-03
+- [/news/c](http://127.0.0.1:4200/news/c): 2026-03-04
+
+## More
+
+- [Sitemap](http://127.0.0.1:4200/sitemap.xml)
+
+== export
+pages 9 files 3
+need_server ["/contact"]
+skipped []
+domains []
+404.html
+about-us.html
+about.html
+blog/index.html
+contact.html
+events/paris/fair.html
+news/a.html
+news/c.html
+news/鼓手大赛.html
+robots.txt
+sitemap.xml
+style.css

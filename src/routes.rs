@@ -707,31 +707,74 @@ pub fn routable_public(conn: &Connection) -> Vec<(CollectionDef, String)> {
     routable(conn, Mode::Live).into_iter().filter(|(d, _)| d.access.is_public()).collect()
 }
 
-/// Every live record page a visitor may read without signing in: (path, last change).
-pub fn public_pages(conn: &Connection) -> Vec<(String, Option<String>)> {
-    public_pages_in(conn, None)
-}
+/// One live record's page (`public_pages_in`): its address in each language asked, None where it has none in that
+/// language, and the day it last changed.
+pub type PageOf = (Vec<Option<String>>, Option<String>);
 
-/// `public_pages` in a language (its prefix and slugs; records not in that language left out).
-pub fn public_pages_in(conn: &Connection, lang: Option<&crate::langs::Current>) -> Vec<(String, Option<String>)> {
-    let mut out = vec![];
-    for (def, _) in routable(conn, Mode::Live) {
-        if !def.access.is_public() {
-            continue;
-        }
-        let rows: Vec<(i64, String, Option<String>)> = conn
-            .prepare("SELECT id, published, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id")
-            .and_then(|mut s| s.query_map([&def.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
-            .unwrap_or_default();
-        let docs: Vec<Value> = rows.iter().map(|(_, doc, _)| serde_json::from_str(doc).unwrap_or(Value::Null)).collect();
-        let urls = urls_for_in(conn, Mode::Live, &def, &rows.iter().zip(&docs).map(|((id, _, _), doc)| (*id, doc)).collect::<Vec<_>>(), lang);
-        for ((_, _, at), url) in rows.into_iter().zip(urls) {
-            if let Some(url) = url {
-                out.push((url, at.map(|d| d.chars().take(10).collect())));
-            }
+/// The live records of collection `?1` after record `?2` by id, `?3` at most: none past the one their published text
+/// passes 4 MB with. Their sizes are summed with `octet_length`, which SQLite answers without reading the text, so
+/// only the records kept are read (with `length(CAST(… AS BLOB))` every text of the `?3` was).
+const LIVE_PIECE: &str = "SELECT id, published, updated_at FROM records WHERE id IN (
+    SELECT id FROM (SELECT id, sum(size) OVER (ORDER BY id) - size AS before
+    FROM (SELECT id, octet_length(published) AS size FROM records WHERE published IS NOT NULL AND collection = ?1 AND id > ?2 ORDER BY id LIMIT ?3))
+    WHERE before < 4194304) ORDER BY id";
+
+/// The live record pages of collection `def` a visitor may read without signing in, a piece at a time: the records
+/// after record `after`, by id, `most` at most and none past the one their published text passes 4 MB with, so a
+/// collection is never read whole. Each record's address in each of `langs` (None: the default language's, with
+/// no prefix) and the day it last changed, with the id of the piece's last record to go on after; None once there
+/// are no more.
+pub fn public_pages_in(conn: &Connection, def: &CollectionDef, after: i64, most: usize, langs: &[Option<&crate::langs::Current>]) -> Result<Option<(i64, Vec<PageOf>)>, String> {
+    let rows: Vec<(i64, String, Option<String>)> = conn
+        .prepare(LIVE_PIECE)
+        .and_then(|mut s| s.query_map(params![def.name, after, most as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+        .map_err(|e| format!("读取记录失败：{e}"))?;
+    let Some(last) = rows.last().map(|r| r.0) else { return Ok(None) };
+    let mut days = vec![];
+    let docs: Vec<(i64, Value)> = rows
+        .into_iter()
+        .map(|(id, doc, at)| {
+            days.push(at.map(|d| d.chars().take(10).collect()));
+            (id, serde_json::from_str(&doc).unwrap_or(Value::Null))
+        })
+        .collect();
+    let records: Vec<(i64, &Value)> = docs.iter().map(|(id, doc)| (*id, doc)).collect();
+    let mut urls: Vec<Vec<Option<String>>> = vec![vec![]; records.len()];
+    for lang in langs {
+        for (at, url) in urls.iter_mut().zip(urls_for_in(conn, Mode::Live, def, &records, *lang)) {
+            at.push(url);
         }
     }
-    out
+    Ok(Some((last, urls.into_iter().zip(days).collect())))
+}
+
+/// Whether `path` is the default language's address of a live record of one of `defs` (`public_pages_in`): only
+/// the records whose slug or number it names are read.
+pub fn is_record_page(conn: &Connection, defs: &[CollectionDef], path: &str) -> bool {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    defs.iter().any(|def| {
+        let pattern = pattern(def);
+        let pat: Vec<&str> = pattern.trim_matches('/').split('/').collect();
+        if pat.len() != segments.len() {
+            return false;
+        }
+        let mut key = None;
+        for (p, s) in pat.iter().zip(&segments) {
+            match p.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+                Some(k @ ("slug" | "id")) => key = Some((k, *s)),
+                Some(_) => {}
+                None if p == s => {}
+                None => return false,
+            }
+        }
+        let Some((kind, value)) = key else { return false };
+        let sql = match kind {
+            "id" => "SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL AND id = ?2",
+            _ => "SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL AND slug = ?2",
+        };
+        let found: Vec<(i64, String)> = conn.prepare(sql).and_then(|mut s| s.query_map(params![def.name, value], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).unwrap_or_default();
+        found.into_iter().any(|(id, doc)| url_for_in(conn, Mode::Live, def, id, &serde_json::from_str(&doc).unwrap_or(Value::Null), None).as_deref() == Some(path))
+    })
 }
 
 #[cfg(test)]
