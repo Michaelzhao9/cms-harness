@@ -1607,13 +1607,13 @@ pub fn settle(data: &Connection) {
 }
 
 /// `settle` on a thread of its own (`System::catch_up_soon`): the system's write lock waited for `SHORT` at most.
-/// Whether data.db caught up. Not when another program holds that lock: then it is tried again later, and only
-/// another failure is said in the log.
+/// Whether data.db caught up. Not when another program holds that lock, nor while a move holds the system
+/// (`appdata::hold`, said at the start): then it is tried again later, and only another failure is said in the log.
 pub fn settle_soon(data: &Connection) -> bool {
     match caught_up(data, SHORT, None) {
         Ok(()) => true,
         Err(e) => {
-            if !e.contains("占着写") {
+            if !e.contains("占着写") && !e.contains(crate::appdata::HELD_WORDS) {
                 eprintln!("{} {e}", crate::appdata::utc_now());
             }
             false
@@ -1642,7 +1642,7 @@ fn caught_up(data: &Connection, wait: Duration, copy: Option<Duration>) -> Resul
     })();
     // Undone by now (the savepoint dropped): kept for the publish page, but not a wait for the lock there.
     if let Err(e) = &tried {
-        if !e.contains("占着写") {
+        if !e.contains("占着写") && !e.contains(crate::appdata::HELD_WORDS) {
             let _ = set(data, FAILED, &format!("{} {e}", crate::appdata::utc_now()));
         }
     }

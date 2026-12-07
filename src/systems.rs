@@ -814,6 +814,9 @@ pub fn open_all(app: &App) -> Result<(), String> {
             Err(e) => eprintln!("系统“{name}”没有打开：{e}"),
         }
     }
+    // A move left two systems' own databases changed places: neither is read from or written to until it is put
+    // right (`moving::hold`), here too, where no start puts it right (a command, a second server).
+    moving::hold(app);
     Ok(())
 }
 

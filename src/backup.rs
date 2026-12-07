@@ -734,6 +734,12 @@ fn put(conn: &mut Connection, from: &Path, saved: &Path, ledger: bool) -> Result
     swapped
 }
 
+/// System `name`'s own data file with no other program on it (`appdata::unheld`), the harness's own connections
+/// closed: asked before a restore changes anything, as `put_app` moves the file from under whoever has it open.
+fn own_unheld(home: &Path, name: &str) -> Result<(), String> {
+    crate::appdata::file(home, name).map_or(Ok(()), |f| crate::appdata::unheld(&f)).map_err(|e| format!("没有恢复，什么都没有改：{e}。"))
+}
+
 /// System `name`'s own data as the archive has it (`from`), with no connection open on it: what is there now is set
 /// aside as `app.db.before-restore-<time>` beside it (never deleted), then the archive's is moved in. An archive
 /// without one (an older one, or of a system that had none) leaves none there: the data and the back end restored
@@ -887,6 +893,11 @@ pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<Path
             return Err(e);
         }
     };
+    // Another program on a restored system's own data: nothing changes (`own_unheld`).
+    if let Err(e) = systems.iter().filter(|s| restored(s)).try_for_each(|s| own_unheld(&s.home, &s.name)) {
+        unpacked.remove();
+        return Err(e);
+    }
     let mut ledger = app.ledger().conn();
     let went_to: Vec<Vec<(String, String)>> = held.iter().map(|c| crate::services::hosts(c)).collect();
     let pairs: Vec<(&crate::System, &Connection)> = systems.iter().zip(&held).map(|(s, c)| (&**s, &**c)).collect();
@@ -1002,8 +1013,8 @@ pub fn restore_system_live<R: Read + Seek>(app: &crate::App, name: &str, archive
         }
         let unpacked = unpack(archive, &app.data_dir, Some(name))?;
         let (_, title, file) = &unpacked.systems[0];
-        let opened = unpacked
-            .keep_out_older(&app.data_dir)
+        let opened = own_unheld(&app.data_dir, name)
+            .and_then(|()| unpacked.keep_out_older(&app.data_dir))
             .and_then(|()| swap_file(file, &at))
             .and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)))
             .and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")));
@@ -1040,6 +1051,10 @@ pub fn restore_system_live<R: Read + Seek>(app: &crate::App, name: &str, archive
             return Err(e);
         }
     };
+    if let Err(e) = own_unheld(&sys.home, name) {
+        unpacked.remove();
+        return Err(e);
+    }
     let went_to = crate::services::hosts(&conn);
     let saved = match before.finish(app, &titles, None, &[(&sys, &conn)]) {
         Ok(p) => p,

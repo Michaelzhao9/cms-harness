@@ -319,7 +319,7 @@ fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<bool, String> {
     // ponytail: another program may still open one between this look and the rename (milliseconds); a lock the
     // other program honours would close that, and SQLite offers none across processes but its own.
     for p in [a, b] {
-        if !alone(p)? {
+        if !crate::appdata::alone(p)? {
             return Ok(false);
         }
     }
@@ -329,25 +329,6 @@ fn exchange(a: &std::path::Path, b: &std::path::Path) -> Result<bool, String> {
         }
     }
     swap_files(a, b).map_err(|e| format!("{} 和 {} 换不了位置：{e}", a.display(), b.display()))
-}
-
-/// Whether no connection but the one this opens has database `file` open: SQLite lets a database in WAL mode leave
-/// it only then (asked without waiting). Left in the mode it was in.
-fn alone(file: &std::path::Path) -> Result<bool, String> {
-    if !file.exists() {
-        return Ok(true);
-    }
-    let c = Connection::open(file).map_err(|e| format!("系统自己的数据打不开：{e}"))?;
-    c.execute_batch("PRAGMA busy_timeout = 0").map_err(db)?;
-    let mode = |set: &str| c.query_row(&format!("PRAGMA journal_mode{set}"), [], |r| r.get::<_, String>(0)).map(|m| m.to_lowercase());
-    if mode("").map_err(db)? != "wal" {
-        return Ok(true);
-    }
-    if mode(" = DELETE").ok().as_deref() != Some("delete") {
-        return Ok(false);
-    }
-    mode(" = WAL").map_err(db)?;
-    Ok(true)
 }
 
 /// The two databases a move made change places (`exchange`) back where they were.
@@ -1136,6 +1117,29 @@ fn unmark(app: &App, end: &str) {
     if let Err(e) = app.ledger().conn().execute("DELETE FROM site_settings WHERE key = ?1", [mark_key(end)]) {
         eprintln!("挪端“{end}”做完了，它在总账里的记号没能去掉（下次启动会再看一遍，什么都不会改）：{e}");
     }
+    hold(app);
+}
+
+/// The systems a move's mark says changed own databases with another, and whose files are not back where they were
+/// (`apart`), held (`appdata::hold`): neither takes anything from the database at its path, nor writes there, until
+/// the move is put right and its mark gone. Looked at as the systems open (`open_all`), when a way back was tried,
+/// and when a mark goes.
+pub(super) fn hold(app: &App) {
+    let Ok(marks) = column::<String>(&app.ledger().read(), "SELECT value FROM site_settings WHERE key LIKE 'end\\_move:%' ESCAPE '\\'", vec![]) else { return };
+    let names = marks
+        .iter()
+        .filter_map(|v| serde_json::from_str::<Value>(v).ok())
+        .filter(|m| m["swapped"].as_bool() == Some(true) && apart(m, &crate::appdata::path(&app.data_dir, m["from"].as_str().unwrap_or_default())))
+        .flat_map(|m| ["from", "to"].map(|k| m[k].as_str().unwrap_or_default().to_string()))
+        .collect();
+    crate::appdata::hold(&app.data_dir, names);
+}
+
+/// Whether the file at the source's place `own` is not the one that was there as move `mark` began (`file_id`): the
+/// two changed places, or which is which is not known.
+fn apart(mark: &Value, own: &std::path::Path) -> bool {
+    let now = file_id(own);
+    now.is_none() || now != mark["files"][0].as_u64()
 }
 
 fn witness(data: &Connection, end: &str, token: &str) -> Result<(), String> {
@@ -1219,7 +1223,7 @@ fn settle_one(app: &App, end: &str, start: bool) {
             let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&to.home, &to.name));
             let was = |i: usize| mark["files"][i].as_u64();
             let now = (file_id(&own), file_id(&theirs));
-            if now.0.is_none() || now.0 != was(0) {
+            if apart(&mark, &own) {
                 let back = match (start, now.0.is_some() && now == (was(1), was(0))) {
                     (true, true) => swapped_back(&theirs, &own),
                     (false, true) => Err("两个系统自己的数据库还换着位置，下次启动换回来".to_string()),
@@ -1230,6 +1234,8 @@ fn settle_one(app: &App, end: &str, start: bool) {
                         own.display()
                     )),
                 };
+                // Back: what is left of putting it right takes nothing from either. Not: both held.
+                hold(app);
                 if let Err(e) = back {
                     failed(&from.name, e);
                     return;

@@ -296,7 +296,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 ### Manage it and run it
 
-- 💾 **Backup and restore.** The whole environment (the ledger, every system's databases and uploads) as one zip, or one system alone, from **Settings → Backup** or `cms-harness backup`. A restore checks the archive and keeps what it replaces first. In the back office, backing up and restoring are the top account's alone.
+- 💾 **Backup and restore.** The whole environment (the ledger, every system's databases and uploads) as one zip, or one system alone, from **Settings → Backup** or `cms-harness backup`. A restore checks the archive and keeps what it replaces first; while another program holds a system's own database (`app.db`) open, it is refused and nothing changes. In the back office, backing up and restoring are the top account's alone.
 - ⬆️ **Upgrades by one press.** A newer version is tried first on a copy of your data, then switched to; the version before stays, to switch back.
 - 🗄️ **SQLite.** Plain files, no database server to run: the ledger, and for each system its database and its own data.
 - 🈶 **Chinese and English.** The admin switches in Settings, and the chat replies in the admin's language.

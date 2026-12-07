@@ -126,6 +126,43 @@ fn a_deleted_system_comes_back_with_its_own_data() {
     assert_eq!(names(&app, "shop"), ["鼓"]);
 }
 
+/// A restore while another program holds a system's own data open, idle: refused before anything changes, in so many
+/// words, whole or of the one system: that program would go on with the file set aside and its own index of the
+/// file's log, beside the one the harness makes for the file put in its place.
+#[test]
+fn a_restore_while_another_program_holds_a_system_s_own_data_open_changes_nothing() {
+    let (app, dir) = server();
+    on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('鼓');");
+    let mut whole = Cursor::new(Vec::new());
+    backup::export_live(&app, &mut whole).unwrap();
+    let mut one = Cursor::new(Vec::new());
+    backup::export_system(&app, &app.system("shop").unwrap(), &mut one).unwrap();
+    on_app(&app, "shop", "INSERT INTO p(name) VALUES ('备份之后');");
+    let other = cms_harness::db::Connection::open(dir.join("systems/shop/app.db")).unwrap();
+    let seen = |c: &cms_harness::db::Connection| c.query_row("SELECT count(*) FROM p", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(seen(&other), 2);
+    let mut wrong = vec![];
+    for what in ["whole", "one"] {
+        let done = match what {
+            "whole" => backup::restore_live(&app, Cursor::new(whole.get_ref())),
+            _ => backup::restore_system_live(&app, "shop", Cursor::new(one.get_ref())),
+        };
+        if !done.as_ref().err().is_some_and(|e| e.contains("另一个程序还开着")) {
+            wrong.push(format!("{what}: {done:?}"));
+        }
+        if names(&app, "shop") != ["鼓", "备份之后"] || !aside(&dir, "shop").is_empty() || seen(&other) != 2 {
+            wrong.push(format!("{what}: {:?}, set aside {:?}, the other program sees {}", names(&app, "shop"), aside(&dir, "shop"), seen(&other)));
+        }
+    }
+    let ok: String = other.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ok, "ok");
+    drop(other);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Once it lets go, the restore goes through.
+    backup::restore_system_live(&app, "shop", Cursor::new(one.get_ref())).unwrap();
+    assert_eq!(names(&app, "shop"), ["鼓"]);
+}
+
 #[test]
 fn the_only_end_of_a_system_takes_its_own_data_and_back_end_along() {
     let (app, dir) = server();

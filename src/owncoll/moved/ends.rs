@@ -3,7 +3,7 @@
 //! (`take_in`), with their rows, the rows the harness holds back too. The tables of the collections that stay are
 //! not touched, nor what the system's own back end put on them.
 
-use super::{cells, columns, create, db, every, few, live, located, log_triggers, moved_defs, open, repeats, said, setting, top, upsert, Kind, DEFS_FIXED, LONG, SEEN};
+use super::{cells, columns, create, db, every, few, live, located, log_triggers, moved_defs, repeats, said, setting, top, upsert, Kind, DEFS_FIXED, LONG, SEEN};
 use crate::db::{params, Connection, OptionalExtension};
 use crate::owndb::{Begin, Driver, Sqlite, Want};
 use crate::schema::CollectionDef;
@@ -264,10 +264,9 @@ pub fn settle(data: &Connection, names: &[String]) -> Result<(Vec<String>, Vec<S
     let Some((home, name)) = located(data)? else { return Ok((vec![], vec![])) };
     // data.db's write lock first, as everywhere.
     let tx = data.savepoint("hc_end_settle").map_err(db)?;
-    let mut app = open(&home, &name, LONG)?;
-    app.begin(Begin::Write).map_err(said)?;
-    // No time limit once it has the lock (`writing`): a table taken out of a big database takes what it takes.
-    app.stop_at(None);
+    // Opened as the move opens it (`writing`): putting a move right is not held while the move holds the system
+    // (`appdata::hold`). No time limit once it has the lock: a table taken out of a big database takes what it takes.
+    let mut app: Box<dyn Driver> = Box::new(writing(&home, &name)?);
     let done = (|| {
         let seen: i64 = setting(data, SEEN)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         let there = moved_defs(&mut *app)?;

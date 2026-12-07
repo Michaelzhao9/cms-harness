@@ -1221,6 +1221,79 @@ async fn a_swap_stopped_half_way_is_known_from_the_mark_whatever_another_program
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What data.db of system `sys` holds of its content and its own database, read off its file: every record as it
+/// is, what it keeps of its own database (its `own_` settings and `content_home`), and what waits to go there.
+fn data_of(dir: &Path, sys: &str) -> Vec<String> {
+    let c = Connection::open(dir.join(format!("systems/{sys}/data.db"))).unwrap();
+    let mut out = strings(&c, "SELECT concat_ws('|', id, collection, coalesce(published, '-'), coalesce(draft, '-'), draft_deleted) FROM records ORDER BY id");
+    out.extend(strings(&c, "SELECT key || '=' || value FROM site_settings WHERE key LIKE 'own\\_%' ESCAPE '\\' OR key = 'content_home' ORDER BY key"));
+    for t in strings(&c, "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('own_out', 'own_held', 'own_sent') ORDER BY name") {
+        out.push(format!("{t} {}", count(&c, &format!("SELECT count(*) FROM {t}"))));
+    }
+    out
+}
+
+/// A move into a system made for it, stopped with the two own databases changed places; then another program at
+/// both files, holding them open, so the start cannot change them back: it writes a row into the source's collection
+/// (in the source's file, now at the new system's path) and a table of its own into the file now at the source's
+/// path. While the move's mark stands, neither system takes anything from the database at its path, which is not its
+/// own: not at the start, not when a request reads, not when it is asked to catch up; both data.db stay as the move
+/// left them. Once that program lets go, the next start puts the files back and takes the new system out, and the
+/// source takes the row.
+#[tokio::test]
+async fn while_two_own_databases_a_stopped_move_left_changed_places_neither_system_takes_from_the_one_at_its_path() {
+    let mut wrong = vec![];
+    for made in BOTH {
+        let w = &mut wrong;
+        let v = format!("{made:?}");
+        let dir = dir();
+        {
+            let app = open(&dir);
+            cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+            shop(&app, Some(made));
+        }
+        let file = inode(&dir, "shop");
+        stopped_moving(&dir, "end_target", json!({"name": "x", "to": "lab", "new_title": "实验", "confirm": "x", "note": "x"}));
+        assert_eq!(inode(&dir, "lab"), file, "{v}: stopped with the files changed places");
+        let theirs = app_db(&dir, "lab");
+        theirs.execute_batch("INSERT INTO items(title) VALUES ('别的程序')").unwrap();
+        let at_source = app_db(&dir, "shop");
+        at_source.execute_batch("CREATE TABLE theirs(x); INSERT INTO theirs VALUES (1);").unwrap();
+        let before = (data_of(&dir, "shop"), data_of(&dir, "lab"));
+        {
+            let app = open(&dir);
+            systems::starting(&app);
+            same(w, marks(&app).len(), 1, &format!("{v}: the mark stands"));
+            same(w, get_text(&app, "/x/").await.contains("别的程序"), false, &format!("{v}: the source's page"));
+            for sys in ["shop", "lab"] {
+                let Some(s) = app.system(sys) else {
+                    w.push(format!("{v}: {sys} is not there"));
+                    continue;
+                };
+                drop(s.read());
+                for _ in 0..500 {
+                    if !s.catching_up() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let asked = moved::catch_up(&s);
+                same(w, asked.as_ref().err().is_some_and(|e| e.contains("换着位置")), true, &format!("{v}: {sys} asked to catch up ({asked:?})"));
+            }
+            same(w, (data_of(&dir, "shop"), data_of(&dir, "lab")), before.clone(), &format!("{v}: both data.db as the move left them"));
+        }
+        drop((theirs, at_source));
+        let app = open(&dir);
+        systems::starting(&app);
+        same(w, marks(&app).len(), 0, &format!("{v}: marks after it let go"));
+        same(w, app.system("lab").is_none() && !dir.join("systems/lab").exists(), true, &format!("{v}: the system made for it taken out"));
+        same(w, inode(&dir, "shop"), file, &format!("{v}: its own database back in its place"));
+        same(w, titles(&app, "shop", "items"), vec!["鼓".to_string(), "别的程序".to_string()], &format!("{v}: the source took the row"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Another program holds the source's own database open (idle, having read it): the two files do not change places,
 /// as that program would keep its own index of the file's log beside the harness's; the back end's tables are copied
 /// into the system made for it instead, and that program's connection reads a whole file after.
@@ -1330,6 +1403,36 @@ async fn a_back_end_whose_log_another_program_holds_is_not_moved_as_a_file() {
     assert!(ends_of(&app, "lab").is_empty());
     assert_eq!(state(&app, &dir), before);
     assert!(marks(&app).is_empty());
+    assert!(get_text(&app, "/x/").await.contains("鼓"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A back end that goes as a file while another program holds it open, idle: refused in so many words (that program
+/// would go on with its own index of the file's log, beside the one the harness makes at the new path: two of one
+/// database, which corrupt it once both write), nothing of the move made, and that program's file whole.
+#[tokio::test]
+async fn a_back_end_another_program_holds_open_is_not_moved_as_a_file() {
+    let dir = dir();
+    let app = open(&dir);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    shop(&app, None);
+    ok(&app, &builder(), "create_system", json!({"name": "lab", "title": "实验", "note": "x"}));
+    as_before(&app, "lab");
+    let other = app_db(&dir, "shop");
+    assert_eq!(count(&other, "SELECT count(*) FROM stock"), 1);
+    let (before, file) = (state(&app, &dir), inode(&dir, "shop"));
+    let said = match cms_harness::tools::call(&app, &builder(), "move_end", json!({"name": "x", "to": "lab", "confirm": "x", "note": "x"})) {
+        Ok(v) => format!("moved: {v}"),
+        Err(e) => e,
+    };
+    assert!(said.contains("另一个程序还开着"), "{said}");
+    assert_eq!(inode(&dir, "shop"), file);
+    assert_eq!(state(&app, &dir), before);
+    assert!(marks(&app).is_empty());
+    assert!(ends_of(&app, "lab").is_empty());
+    assert_eq!(strings(&other, "PRAGMA integrity_check"), ["ok"]);
+    assert_eq!(count(&other, "SELECT count(*) FROM stock"), 1);
+    drop(other);
     assert!(get_text(&app, "/x/").await.contains("鼓"));
     let _ = std::fs::remove_dir_all(dir);
 }

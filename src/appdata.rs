@@ -131,6 +131,7 @@ pub fn connect(home: &Path, name: &str) -> Result<Box<dyn Driver>, String> {
 /// `connect`, given up at `until` (and after `owndb::CONNECTING` in any case) when a server does not answer: its
 /// first statement included.
 pub fn connect_until(home: &Path, name: &str, until: Option<std::time::Instant>) -> Result<Box<dyn Driver>, String> {
+    held(home, name)?;
     let until = until.unwrap_or_else(|| std::time::Instant::now() + crate::owndb::CONNECTING).min(std::time::Instant::now() + crate::owndb::CONNECTING);
     let mut conn = match outside(name) {
         None => Box::new(crate::owndb::Sqlite::new(open(home, name)?)) as Box<dyn Driver>,
@@ -141,6 +142,37 @@ pub fn connect_until(home: &Path, name: &str, until: Option<std::time::Instant>)
     conn.record_table().map_err(|e| format!("系统 {name} 的数据没法准备好：{}", e.said))?;
     conn.stop_at(None);
     Ok(conn)
+}
+
+/// The systems (data folder, name) whose own databases a move left changed places, its mark standing
+/// (`systems::moving::hold`): `connect` opens none of them, so none takes anything from a database that is not its
+/// own, nor writes there, until the move is put right. Every way to a system's own database from its data.db goes
+/// through `connect`: a catch-up, a request's look, a write, a release, a run.
+// ponytail: one list for the process, by data folder (a test holds several environments at once).
+static HELD: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The words a held system's database is refused in (`held`): a catch-up refused in them is no failure to keep.
+pub const HELD_WORDS: &str = "还换着位置";
+
+/// Systems `names` of the environment in `home` held (`HELD`), in place of those held there before.
+pub(crate) fn hold(home: &Path, names: Vec<String>) {
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(h, _)| *h != home);
+    held.extend(names.into_iter().map(|n| (home.clone(), n)));
+}
+
+/// Why system `name`'s own database is not opened now (`hold`).
+fn held(home: &Path, name: &str) -> Result<(), String> {
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_empty() {
+        return Ok(());
+    }
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    match held.contains(&(home, name.to_string())) {
+        false => Ok(()),
+        true => Err(format!("系统“{name}”自己的数据库和另一个系统的{HELD_WORDS}（挪端停在了一半）：换回来以前，不从里面抄，也不往里写，下次启动再理")),
+    }
 }
 
 /// The table that remembers which migrations a system's own data has had, each with a mark of its text (`mark`;
@@ -345,9 +377,41 @@ pub fn has_own_tables(home: &Path, name: &str, content: bool) -> Result<bool, St
     Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_") && !(content && (t == "_collections" || collections.contains(t)))))
 }
 
+/// Whether no connection but the one this opens has database `file` open: SQLite lets a database in WAL mode leave
+/// it only then (asked without waiting). Left in the mode it was in.
+pub(crate) fn alone(file: &Path) -> Result<bool, String> {
+    if !file.exists() {
+        return Ok(true);
+    }
+    let c = Connection::open(file).map_err(|e| format!("系统自己的数据打不开：{e}"))?;
+    c.execute_batch("PRAGMA busy_timeout = 0").map_err(|e| e.to_string())?;
+    let mode = |set: &str| c.query_row(&format!("PRAGMA journal_mode{set}"), [], |r| r.get::<_, String>(0)).map(|m| m.to_lowercase());
+    if mode("").map_err(|e| e.to_string())? != "wal" {
+        return Ok(true);
+    }
+    if mode(" = DELETE").ok().as_deref() != Some("delete") {
+        return Ok(false);
+    }
+    mode(" = WAL").map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// `file` with no connection on it (`alone`; the harness's own closed first), or why it is not moved now: another
+/// program would go on with the file where it went and its own index of the file's log (`-shm`), beside the one the
+/// harness makes at the path: two of one database, which corrupt it once both write.
+pub(crate) fn unheld(file: &Path) -> Result<(), String> {
+    match alone(file)? {
+        true => Ok(()),
+        false => Err(format!("另一个程序还开着 {}：这时把它挪走或换掉，那个程序会接着用它自己那份日志的索引（-shm），和 harness 新开的那份各记各的，数据库会坏。先关掉那个程序再试", file.display())),
+    }
+}
+
 /// Moves an `app.db` that no connection has open from `from` to `to`, with its log if one was left; whatever log was
-/// at `to` goes first, so it is never read into the file moved in.
+/// at `to` goes first, so it is never read into the file moved in. Refused, nothing moved, while another program has
+/// either open (`unheld`).
 pub fn relocate(from: &Path, to: &Path) -> Result<(), String> {
+    unheld(from)?;
+    unheld(to)?;
     let side = |p: &Path, s: &str| PathBuf::from(format!("{}{s}", p.display()));
     for s in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(side(to, s));
