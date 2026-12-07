@@ -168,12 +168,27 @@ async fn migrations_found_undone_at_first_use_wait_for_a_held_table_a_minute_at_
         owndb::connect(&kind.url, "site").unwrap().batch("ALTER TABLE t DROP COLUMN c; DELETE FROM _hc_migrations WHERE name = '002-c.sql'").unwrap();
         let mut holder = hold(&kind);
         let started = Instant::now();
-        let run = tokio::time::timeout(MIGRATING + Duration::from_secs(30), get(&app, "/api/n", None)).await;
+        // Three runs at once (F7): the two that wait behind the first are past their own limit when it ends, and do
+        // not each try the migration for a minute of their own, one after another.
+        let runs: Vec<_> = (0..3).map(|_| tokio::spawn({
+            let app = app.clone();
+            async move { get(&app, "/api/n", None).await }
+        })).collect();
+        let all = tokio::time::timeout(MIGRATING + Duration::from_secs(30), async {
+            let mut out = vec![];
+            for run in runs {
+                out.push(run.await.unwrap());
+            }
+            out
+        })
+        .await;
         let took = started.elapsed();
         holder.rollback();
-        let (status, _, body) = run.unwrap_or_else(|_| panic!("{}: the run still waited after {took:?}", kind.name));
-        println!("{}: run with an undone migration on a held table: {took:?}: {status} {body}", kind.name);
-        assert_ne!(status.as_u16(), 200, "{}: {body}", kind.name);
+        let all = all.unwrap_or_else(|_| panic!("{}: the runs still waited after {took:?}", kind.name));
+        for (status, _, body) in all {
+            println!("{}: run with an undone migration on a held table: {took:?}: {status} {body}", kind.name);
+            assert_ne!(status.as_u16(), 200, "{}: {body}", kind.name);
+        }
         assert!(took < MIGRATING + Duration::from_secs(15), "{}: {took:?}", kind.name);
         assert!(!changed(&kind), "{}", kind.name);
         // Asked again with nothing in the way, it is done.
