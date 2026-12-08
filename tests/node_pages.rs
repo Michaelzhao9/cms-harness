@@ -334,6 +334,34 @@ fn what_the_harness_answers_itself_and_a_closed_door_never_reach_the_project_s_s
 }
 
 #[test]
+fn a_surface_s_server_goes_with_it_when_it_moves_and_when_it_is_deleted() {
+    data(|app| {
+        // Who may move a surface between systems: the first admin. A system whose surfaces have their own people.
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        ok(app, &builder(), "create_system", json!({ "name": "shop", "title": "店", "note": "x" }));
+        app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+        ok(app, &builder(), "wrap_project", json!({ "system": "shop", "end": "game", "title": "对局", "zip_base64": zip_of(&project(true)), "note": "端" }));
+        for end in ["arena", "court"] {
+            ok(app, &builder(), "wrap_project", json!({ "end": end, "title": end, "zip_base64": zip_of(&project(true)), "note": "端" }));
+        }
+        ok(app, &builder(), "publish", json!({ "system": "shop", "note": "上线" }));
+        publish_all(app);
+        let files = |system: &str| ok(app, &common::reader(), "list_site_files", json!({ "system": system }))["items"].to_string();
+        assert!(files("shop").contains("_server/next/game.zip"), "{}", files("shop"));
+        ok(app, &builder(), "move_end", json!({ "name": "game", "to": "games", "new_title": "对局", "confirm": "game", "note": "挪走" }));
+        assert!(!files("shop").contains("_server/next/game.zip"), "{}", files("shop"));
+        assert!(files("games").contains("_server/next/game.zip"), "{}", files("games"));
+        // From a system whose content is in the harness: of its back end, only the surface's server goes along.
+        let out = ok(app, &builder(), "move_end", json!({ "name": "arena", "to": "fields", "new_title": "场地", "confirm": "arena", "note": "挪走" }));
+        assert_eq!(out["app_data"], false, "{out}");
+        assert!(!files("site").contains("_server/next/arena.zip") && files("fields").contains("_server/next/arena.zip"), "{}", files("fields"));
+        ok(app, &builder(), "delete_end", json!({ "name": "court", "note": "删掉" }));
+        publish_all(app);
+        assert!(!files("site").contains("_server/next/court.zip"), "a later surface of that name would run it: {}", files("site"));
+    });
+}
+
+#[test]
 fn a_server_that_is_only_drafted_never_runs_and_the_preview_says_it_waits_for_publishing() {
     if no_node("a_server_that_is_only_drafted_never_runs_and_the_preview_says_it_waits_for_publishing") {
         return;
