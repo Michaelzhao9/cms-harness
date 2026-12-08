@@ -10,6 +10,7 @@
 //!   members.set(req.member.id, { buyer: true });   // an attribute rules, doors and pages read
 //!   members.create({ email, password, name });     // an account handed out (a staff screen); also setPassword, setStatus
 //!   signal("orders", { id });              // to the system's streams (`appdata`), once the run is kept
+//!   socket.join(req.body.room);            // on a Socket.IO connection (`web::socketio`): rooms, emit; rooms.size
 //!   return { id };                          // or reply(403, { error: "…" }), reply(200, text, { headers })
 //! }
 //! ```
@@ -451,6 +452,9 @@ pub struct Call {
     pub batch: Option<Batch>,
     /// Why this is a second run of the same request, said first in its log (`calls::run_live`).
     pub second: Option<&'static str>,
+    /// An event on a Socket.IO connection (`web::socketio`): `{event, args, socket: {id, rooms}}`, which the script
+    /// reads as `req.event`, `req.args` and `req.socket`, and `socket.join` acts for. Never read from a request.
+    pub socket: Option<Value>,
 }
 
 /// A run's batch (`Call::batch`): when the batch began, and whether runs before this one are in it. Such a run is
@@ -621,7 +625,7 @@ pub(crate) const MAX_SIGNAL_BYTES: usize = 16 * 1024;
 
 /// Where the signals of `sys` are sent and heard: those of kept runs, or (`preview`) those of the trial runs an
 /// admin's preview frame asks for, which are a place of their own that no visitor's connection listens at.
-fn signals_of(sys: &crate::System, preview: bool) -> std::path::PathBuf {
+pub(crate) fn signals_of(sys: &crate::System, preview: bool) -> std::path::PathBuf {
     let live = crate::appdata::path(&sys.home, &sys.name);
     if preview { live.join("preview") } else { live }
 }
@@ -640,9 +644,70 @@ fn listen_at(key: std::path::PathBuf) -> tokio::sync::broadcast::Receiver<Signal
     SIGNALS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| tokio::sync::broadcast::channel(256).0).subscribe()
 }
 
+/// The name of what a run did for its Socket.IO connection (`socket.join`, `leave`, `emit`): sent with its signals,
+/// so it is done only if the run is kept, and in its place among them. No signal a script sends is called so.
+pub(crate) const IO: &str = "#io";
+
+/// The Socket.IO connections open on each system (live, or a preview's: `signals_of`), by their id, each with the
+/// rooms it is in.
+type Rooms = std::collections::HashMap<std::path::PathBuf, std::collections::HashMap<String, std::collections::BTreeSet<String>>>;
+static ROOMS: std::sync::LazyLock<std::sync::Mutex<Rooms>> = std::sync::LazyLock::new(Default::default);
+
+fn rooms<T>(sys: &crate::System, preview: bool, f: impl FnOnce(&mut std::collections::HashMap<String, std::collections::BTreeSet<String>>) -> T) -> T {
+    let key = signals_of(sys, preview);
+    let mut all = ROOMS.lock().unwrap_or_else(|e| e.into_inner());
+    let open = all.entry(key.clone()).or_default();
+    let out = f(open);
+    if open.is_empty() {
+        all.remove(&key);
+    }
+    out
+}
+
+/// A Socket.IO connection of `sys` is connected, in no room yet.
+pub(crate) fn socket_open(sys: &crate::System, preview: bool, id: &str) {
+    rooms(sys, preview, |open| drop(open.insert(id.to_string(), Default::default())));
+}
+
+/// A Socket.IO connection of `sys` is gone: the rooms it was in.
+pub(crate) fn socket_close(sys: &crate::System, preview: bool, id: &str) -> Vec<String> {
+    rooms(sys, preview, |open| open.remove(id).unwrap_or_default().into_iter().collect())
+}
+
+/// The rooms a Socket.IO connection of `sys` is in.
+pub(crate) fn socket_rooms(sys: &crate::System, preview: bool, id: &str) -> Vec<String> {
+    rooms(sys, preview, |open| open.get(id).map(|r| r.iter().cloned().collect()).unwrap_or_default())
+}
+
+/// Whether a Socket.IO connection of `sys` is in `room`.
+pub(crate) fn socket_in(sys: &crate::System, preview: bool, id: &str, room: &str) -> bool {
+    rooms(sys, preview, |open| open.get(id).is_some_and(|r| r.contains(room)))
+}
+
+/// How many Socket.IO connections of `sys` are in `room`.
+// ponytail: counts every open connection of the system; an index by room if a system holds thousands at once.
+fn room_size(sys: &crate::System, preview: bool, room: &str) -> usize {
+    rooms(sys, preview, |open| open.values().filter(|r| r.contains(room)).count())
+}
+
 /// Sends what a kept run signalled to whoever listens to `sys`; or, of a trial run asked from a preview's frame
-/// (`preview`), to the previews of `sys`.
+/// (`preview`), to the previews of `sys`. What it did for its Socket.IO connection is done first, in its order: a
+/// room it joined hears what it signalled after.
 pub(crate) fn send_signals(sys: &crate::System, sent: Vec<Signal>, preview: bool) {
+    if sent.iter().any(|s| s.name == IO) {
+        rooms(sys, preview, |open| {
+            for s in sent.iter().filter(|s| s.name == IO) {
+                let (Some(id), Some(room)) = (s.data["socket"].as_str(), s.data["room"].as_str()) else { continue };
+                // One that is gone by now joins nothing.
+                let Some(its) = open.get_mut(id) else { continue };
+                match s.data["op"].as_str() {
+                    Some("join") => drop(its.insert(room.to_string())),
+                    Some("leave") => drop(its.remove(room)),
+                    _ => {}
+                }
+            }
+        });
+    }
     let key = signals_of(sys, preview);
     let mut all = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(to) = all.get(&key) {
@@ -1121,6 +1186,12 @@ globalThis.members = Object.freeze({
   list: (options) => __call('member_list', [options ?? {}]),
 });
 globalThis.signal = (name, data, options) => __call('signal', [String(name), data === undefined ? null : data, options ?? null]);
+globalThis.socket = Object.freeze({
+  join: (room) => __call('socket', ['join', String(room)]),
+  leave: (room) => __call('socket', ['leave', String(room)]),
+  emit: (event, ...args) => __call('socket', ['emit', String(event), args]),
+});
+globalThis.rooms = Object.freeze({ size: (room) => __call('rooms', [String(room)]) });
 globalThis.files = Object.freeze({
   text: (file) => __call('file', ['text', file?.handle ?? file]),
   save: (file) => __call('file', ['save', file?.handle ?? file]),
@@ -1859,7 +1930,13 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // Writing the request out for the script is not the script running either (`engine` reads it in likewise).
     let writing = Instant::now();
     let files: Vec<Value> = call.files.iter().enumerate().map(|(i, f)| json!({ "field": f.field, "name": f.name, "type": f.kind, "size": f.bytes.len(), "handle": i })).collect();
-    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "cookies": call.cookies, "files": files, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant, "params": call.params, "wait": call.wait, "turn": call.turn }).to_string();
+    let mut req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "cookies": call.cookies, "files": files, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant, "params": call.params, "wait": call.wait, "turn": call.turn });
+    if let Some(on) = &call.socket {
+        for key in ["event", "args", "socket"] {
+            req[key] = on[key].clone();
+        }
+    }
+    let req = req.to_string();
     clock.wait(writing.elapsed());
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
@@ -2025,6 +2102,39 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             signals.push(Signal { name, data: a[1].clone(), event: word("event"), id: word("id"), to });
                             Ok(Value::Null)
                         }
+                    } else if op == "socket" {
+                        let a: Value = serde_json::from_str(&args).unwrap_or_default();
+                        let (what, name) = (a[0].as_str().unwrap_or_default(), a[1].as_str().unwrap_or_default());
+                        match call.socket.as_ref().and_then(|on| on["socket"]["id"].as_str()) {
+                            None => Err("socket.join、socket.leave、socket.emit 只能用在 socketio 路由的函数里：它们是对这次运行所在的 Socket.IO 连接做的。".to_string()),
+                            Some(_) if signals.len() >= MAX_SIGNALS => Err(format!("一次运行最多发 {MAX_SIGNALS} 个 signal（socket.join、leave、emit 也算）。")),
+                            Some(_) if what != "emit" && !crate::appdata::signal_name(name) => Err("房间的名字只用字母、数字和 - _ . :，最长 64 个字符：signal(房间, …) 用这个名字发给房间里的人。".to_string()),
+                            Some(_) if what == "emit" && (name.is_empty() || name.len() > 200) => Err("socket.emit 的第一个参数是事件名。".to_string()),
+                            Some(_) if a[2].to_string().len() > MAX_SIGNAL_BYTES => Err(format!("socket.emit 带的内容最多 {} KB。", MAX_SIGNAL_BYTES / 1024)),
+                            Some(id) => {
+                                if trial && logs.len() < MAX_LOG_LINES {
+                                    logs.push(format!("socket.{what} {name}（试运行）"));
+                                }
+                                let data = match what {
+                                    "emit" => json!({ "op": what, "socket": id, "event": name, "args": a[2] }),
+                                    _ => json!({ "op": what, "socket": id, "room": name }),
+                                };
+                                signals.push(Signal { name: IO.into(), data, event: None, id: None, to: None });
+                                Ok(Value::Null)
+                            }
+                        }
+                    } else if op == "rooms" {
+                        let a: Value = serde_json::from_str(&args).unwrap_or_default();
+                        let room = a[0].as_str().unwrap_or_default();
+                        let mut n = room_size(sys, trial, room);
+                        // This run's own connection is counted as this run left it, though that is done only once it is kept.
+                        if let Some(me) = call.socket.as_ref().and_then(|on| on["socket"]["id"].as_str()) {
+                            let was = socket_in(sys, trial, me, room);
+                            let mine = |s: &&Signal| s.name == IO && s.data["socket"] == me && s.data["room"] == room;
+                            let now = signals.iter().rev().find(mine).map_or(was, |s| s.data["op"] == "join");
+                            n = n + usize::from(now) - usize::from(was);
+                        }
+                        Ok(json!(n))
                     } else if op == "request_bytes" {
                         use base64::Engine;
                         Ok(json!(base64::engine::general_purpose::STANDARD.encode(&call.bytes)))
@@ -2566,8 +2676,14 @@ pub(crate) struct RunFunction {
     /// The address as a visitor asks for it: a route of _server/routes.json ("/api/notes/5", with "?a=1" if it
     /// has a query), or a function's own address ("/_fn/add" for the file _fn/add.js).
     pub(crate) path: String,
-    /// GET (default), POST, …; MESSAGE for a message arriving on a socket route.
+    /// GET (default), POST, …; MESSAGE for a message arriving on a socket route, or an event on a socketio route
+    /// (with `event` and `args`).
     pub(crate) method: Option<String>,
+    /// With MESSAGE on a socketio route: the event's name, as the front end's `socket.emit(event, …args)` sends it
+    /// (req.event); "connect" and "disconnect" as the connection opens and ends.
+    pub(crate) event: Option<String>,
+    /// With MESSAGE on a socketio route: the event's arguments (req.args; req.body is the first).
+    pub(crate) args: Option<Vec<Value>>,
     /// The query string as an object: {"page": "2"}.
     pub(crate) query: Option<Value>,
     /// The request body, as the function gets it in req.body.
@@ -2617,20 +2733,34 @@ struct Asked {
     params: serde_json::Map<String, Value>,
     time: Option<Duration>,
     route: Option<String>,
+    /// The route is a Socket.IO server: what it is called.
+    socketio: Option<String>,
 }
 
 /// Where a trial request goes, as it would live: a route of the drafted `_server/routes.json` first (by method
 /// and address; an address written with one of the system's `hosts` is that address here), else a function's own
 /// address. `Err` with the answer to give when nothing is run: no such address, or a route that is a stream or
 /// a socket and is not asked the way it runs.
-fn asked(conn: &Connection, method: &str, path: &str, timer: bool) -> Result<Asked, Value> {
+fn asked(conn: &Connection, method: &str, path: &str, eio: bool, timer: bool) -> Result<Asked, Value> {
     let stop = |status: u16, why: String| json!({ "path": path, "status": status, "dry_run": true, "error": why });
     let routes = crate::appdata::routes(conn, false).ok().flatten().unwrap_or_default();
     if !timer {
-        // A socket's messages are tried with MESSAGE; any method finds the route to say so.
+        // A socket's messages are tried with MESSAGE; any method finds the route to say so. A socketio route is found
+        // by its path (Engine.IO's requests are at it or under it), with MESSAGE, or with `EIO=` in the address.
+        let socketio = routes.iter().filter(|r| r.socketio.is_some()).find(|r| crate::appdata::socketio_at(r, path)).map(|r| (r, Default::default()));
         let found = crate::appdata::find(&routes, method, path).or_else(|| if method == "MESSAGE" { crate::appdata::find(&routes, "GET", path) } else { None });
+        // A WebSocket route at the address is what a MESSAGE is for, though a socketio route at `/` takes every path.
+        let websocket = found.as_ref().is_some_and(|(r, _)| r.socket.is_some());
+        let found = match (method == "MESSAGE" && !websocket) || eio { true => socketio.or(found), false => found };
         if let Some((route, params)) = found {
             let written = format!("{} {}", route.method, route.path);
+            if let Some(name) = route.socketio.as_ref().filter(|_| method != "MESSAGE") {
+                let does = match route.func.is_empty() {
+                    true => "它没有函数：只把 signal 发给连着的人和房间。".to_string(),
+                    false => format!("用 method: \"MESSAGE\"、event 写事件名、args 写参数（req.body 是第一个）来试它的函数（{}）收到这个事件时做什么；event 写 \"connect\"、\"disconnect\" 试连上和断开。", route.func),
+                };
+                return Err(json!({ "path": path, "route": format!("{} (socketio)", route.path), "status": 200, "dry_run": true, "socketio": name, "note": format!("这是一个 Socket.IO 服务（Engine.IO 4）：{does}") }));
+            }
             if let Some(signal) = &route.stream {
                 return Err(json!({ "path": path, "route": written, "status": 200, "dry_run": true, "stream": signal,
                     "note": format!("这是一个事件流：线上连着它的人会收到函数里 signal(\"{signal}\", …) 发的每一条。试运行不连它；要看它会发什么，试运行那个发信号的函数，记录（logs）里会写出每一条 signal。") }));
@@ -2646,13 +2776,13 @@ fn asked(conn: &Connection, method: &str, path: &str, timer: bool) -> Result<Ask
                 return Err(stop(404, format!("路由 {written} 没有写函数（fn）。")));
             };
             return match find(conn, Mode::Preview, &func, true) {
-                Some((name, source)) => Ok(Asked { name, source, params, time: route.time, route: Some(written) }),
+                Some((name, source)) => Ok(Asked { name, source, params, time: route.time, route: Some(written), socketio: route.socketio.clone() }),
                 None => Err(stop(404, format!("路由 {written} 指的函数 {} 还不在草稿里：用 write_site_file 写出 {}.js。", route.func, func.trim_start_matches('/')))),
             };
         }
     }
     if let Some((name, source)) = find(conn, Mode::Preview, path, timer) {
-        return Ok(Asked { name, source, params: Default::default(), time: None, route: None });
+        return Ok(Asked { name, source, params: Default::default(), time: None, route: None, socketio: None });
     }
     let rel = path.trim_matches('/');
     let last = rel.rsplit('/').next().unwrap_or_default();
@@ -2697,7 +2827,7 @@ fn shown(path: &str, asked: &Asked, out: Outcome) -> Value {
 
 /// One trial request made ready and run: `chain` when it is one of several.
 fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&Chain>) -> Result<Value, String> {
-    let RunFunction { path, method, query, body, member_id, member: as_member, headers, cookies, raw, timer, params, files } = a;
+    let RunFunction { path, method, event, args, query, body, member_id, member: as_member, headers, cookies, raw, timer, params, files } = a;
     let timer = timer.unwrap_or(false);
     // An address written whole, with one of the servers the system answers for, is that address here.
     let hosts = crate::appdata::hosts(conn, false);
@@ -2712,7 +2842,8 @@ fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&
     };
     let path = path.as_str();
     let method = method.as_deref().unwrap_or("GET").to_ascii_uppercase();
-    let found = match asked(conn, &method, path, timer) {
+    let eio = in_address.iter().any(|(k, _)| k == "EIO");
+    let found = match asked(conn, &method, path, eio, timer) {
         Ok(found) => found,
         Err(answer) => return Ok(answer),
     };
@@ -2722,7 +2853,7 @@ fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&
         if member_id.is_some() || as_member.is_some() {
             return Err("timer: true 是环境自己在调用，没有会员：不要再给 member 或 member_id。".into());
         }
-        let sent: Vec<&str> = [("method", method != "GET"), ("query", query.is_some()), ("body", body.is_some()), ("headers", headers.is_some()), ("cookies", cookies.is_some()), ("raw", raw.is_some()), ("params", params.is_some()), ("files", files.is_some())].iter().filter(|(_, given)| *given).map(|(n, _)| *n).collect();
+        let sent: Vec<&str> = [("method", method != "GET"), ("query", query.is_some()), ("body", body.is_some()), ("headers", headers.is_some()), ("cookies", cookies.is_some()), ("raw", raw.is_some()), ("params", params.is_some()), ("files", files.is_some()), ("event", event.is_some()), ("args", args.is_some())].iter().filter(|(_, given)| *given).map(|(n, _)| *n).collect();
         if !sent.is_empty() {
             return Err(format!("timer: true 是环境自己在调用，没有请求，函数只会收到 req.timer：不要再给 {}。", sent.join("、")));
         }
@@ -2783,7 +2914,23 @@ fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&
     // A form with files has no text of its own, as when live.
     let raw = if uploads.is_empty() { raw } else { String::new() };
     let bytes = raw.as_bytes().into();
-    let call = Call { time: found.time, method, path: path.to_string(), query, body, member, headers, cookies, raw, bytes, files: uploads, params, ip: "127.0.0.1".into(), ..Default::default() };
+    // An event on a Socket.IO connection, as `web::socketio` makes it: its arguments, the first as the body.
+    let socket = match (&found.socketio, method.as_str()) {
+        (Some(_), "MESSAGE") => {
+            let Some(event) = event.filter(|e| !e.is_empty()) else {
+                return Err("试 socketio 路由的函数要写 event：前端 socket.emit 的事件名（连上时是 \"connect\"，断开时是 \"disconnect\"）。".into());
+            };
+            let args = args.unwrap_or_else(|| if body.is_null() { vec![] } else { vec![body.clone()] });
+            Some(json!({ "event": event, "args": args, "socket": { "id": "trial", "rooms": [] } }))
+        }
+        _ if event.is_some() || args.is_some() => return Err("event 和 args 只用在 socketio 路由上，method 写 MESSAGE。".into()),
+        _ => None,
+    };
+    let body = match &socket {
+        Some(on) => on["args"][0].clone(),
+        None => body,
+    };
+    let call = Call { time: found.time, method, path: path.to_string(), query, body, member, headers, cookies, raw, bytes, files: uploads, params, ip: "127.0.0.1".into(), socket, ..Default::default() };
     Ok(shown(path, &found, run_it(&call)))
 }
 

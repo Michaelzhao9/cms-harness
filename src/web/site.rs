@@ -34,9 +34,9 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     // One of the system's routes: the address its front end calls, answered by the function the route names.
     // On an 端's own address the route is matched as its front end asked it (`/orders`), not as the folder it was put
     // under (`/bend/orders`).
-    let asked = req.extensions().get::<super::address::Moved>().map_or_else(|| path.clone(), |m| m.0.split(['?', '#']).next().unwrap_or("/").to_string());
+    let (asked, query) = super::asked(&req);
     let sys = super::Sys::of(&app, req.extensions());
-    match super::route_of(sys, req.method().as_str().to_string(), asked).await {
+    match super::route_of(sys, req.method().as_str().to_string(), asked, query).await {
         Ok(Some((func, params))) => return super::func::routed(app, req, func, params).await,
         Err(busy) => return busy.into_response(),
         Ok(None) => {}
@@ -193,15 +193,17 @@ async fn drafts(app: Shared, req: Request) -> Response {
         // Without the slash the frame's relative links would resolve one level up.
         return if rest.is_empty() { gone() } else { Redirect::to(&format!("/_hc/preview/{rest}/")).into_response() };
     };
-    // A stream or a socket the page in the frame opens (`new EventSource`, `new WebSocket`), at a drafted route.
+    // A stream or a socket the page in the frame opens (`new EventSource`, `new WebSocket`), at a drafted route; or
+    // a request of its Socket.IO client's (`EIO=` in the query), which polls as well.
     let live_wanted = req.method() == Method::GET
         && (req.headers().contains_key(header::UPGRADE) || req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream")));
-    let req = if live_wanted {
+    let engine_io = super::address::param(req.uri().query(), "EIO").is_some();
+    let req = if live_wanted || engine_io {
         let (mut parts, body) = req.into_parts();
-        if let Some(resp) = preview_open(&app, &mut parts, &token, &path).await {
-            return resp;
+        match preview_open(&app, &mut parts, body, &token, &path).await {
+            Ok(resp) => return resp,
+            Err(body) => Request::from_parts(parts, body),
         }
-        Request::from_parts(parts, body)
     } else {
         req
     };
@@ -357,16 +359,18 @@ async fn drafts(app: Shared, req: Request) -> Response {
 }
 
 /// A stream or a socket route of the drafts, opened from the preview's frame: what the page's `EventSource` or
-/// `WebSocket` connects to there, so its live updates are tried with the rest of it. The events are those the
-/// preview's own trial runs signal (`func::listen_preview`); a message on the socket is a trial run. `None` when
-/// the token is no preview's, or the address is no such route: the request is then answered as any other.
-async fn preview_open(app: &Shared, parts: &mut axum::http::request::Parts, token: &str, path: &str) -> Option<Response> {
+/// `WebSocket` (or its Socket.IO client) connects to there, so its live updates are tried with the rest of it. The
+/// events are those the preview's own trial runs signal (`func::listen_preview`); a message on the socket is a trial
+/// run. The body back when the token is no preview's, or the address is no such route: the request is then
+/// answered as any other.
+async fn preview_open(app: &Shared, parts: &mut axum::http::request::Parts, body: axum::body::Body, token: &str, path: &str) -> Result<Response, axum::body::Body> {
     enum Open {
         Stream(String),
         Socket(String, Option<String>, serde_json::Map<String, serde_json::Value>),
+        SocketIo(String, Option<String>),
     }
-    let (a, token, path) = (app.clone(), token.to_string(), path.to_string());
-    let (site, open, member) = tokio::task::spawn_blocking(move || {
+    let (a, token, path, query) = (app.clone(), token.to_string(), path.to_string(), parts.uri.query().map(String::from));
+    let found = tokio::task::spawn_blocking(move || {
         session::preview_live(&a.ledger().read(), &token)?;
         let (actor, system) = {
             let ledger = a.ledger().read();
@@ -383,12 +387,13 @@ async fn preview_open(app: &Shared, parts: &mut axum::http::request::Parts, toke
                     return None;
                 }
                 let routes = crate::appdata::routes(&conn, false).ok().flatten()?;
-                let (route, params) = crate::appdata::find(&routes, "GET", &path)?;
+                let (route, params) = crate::appdata::find_asked(&routes, "GET", &path, query.as_deref())?;
                 let to = crate::appdata::func_path(route);
-                match (crate::appdata::stream_of(&to), crate::appdata::socket_of(&to)) {
-                    (Some(name), _) => Open::Stream(name.to_string()),
-                    (None, Some((name, func))) => Open::Socket(name.to_string(), func, params),
-                    (None, None) => return None,
+                match (crate::appdata::stream_of(&to), crate::appdata::socket_of(&to), crate::appdata::socketio_of(&to)) {
+                    (Some(name), _, _) => Open::Stream(name.to_string()),
+                    (None, Some((name, func)), _) => Open::Socket(name.to_string(), func, params),
+                    (None, None, Some((name, func))) => Open::SocketIo(name.to_string(), func),
+                    _ => return None,
                 }
             };
             // Whom the preview stands in as, unless its frame signed out.
@@ -400,12 +405,14 @@ async fn preview_open(app: &Shared, parts: &mut axum::http::request::Parts, toke
     })
     .await
     .ok()
-    .flatten()?;
+    .flatten();
+    let Some((site, open, member)) = found else { return Err(body) };
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let client = super::client_key(&parts.headers, peer, super::trust_proxy());
-    Some(match open {
+    Ok(match open {
         Open::Stream(name) => super::func::preview_stream(&site, client, name, member.as_ref().and_then(|m| m["id"].as_i64())),
         Open::Socket(name, func, params) => super::func::preview_socket(site, parts, client, name, func, params, member).await,
+        Open::SocketIo(name, func) => super::socketio::preview(site, parts, body, client, name, func, member).await,
     })
 }
 

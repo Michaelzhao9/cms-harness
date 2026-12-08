@@ -16,7 +16,7 @@ fn answer(status: u16, body: &Value) -> Response {
     (status, headers, body.to_string()).into_response()
 }
 
-fn refuse(status: StatusCode, why: &str) -> Response {
+pub(super) fn refuse(status: StatusCode, why: &str) -> Response {
     answer(status.as_u16(), &json!({ "error": why }))
 }
 
@@ -101,8 +101,11 @@ pub async fn live(app: Shared, req: Request) -> Response {
 }
 
 /// A live request to one of the system's routes (`appdata`): the route's function runs, with what its pattern took
-/// as `req.params`; or, for a stream route, the stream opens.
+/// as `req.params`; or, for a stream, a socket or a Socket.IO route, the connection opens.
 pub async fn routed(app: Shared, req: Request, func_path: String, params: serde_json::Map<String, Value>) -> Response {
+    if let Some((name, func)) = crate::appdata::socketio_of(&func_path) {
+        return super::socketio::live(app, req, name.to_string(), func).await;
+    }
     if let Some(name) = crate::appdata::stream_of(&func_path) {
         return stream(&app, req, name.to_string());
     }
@@ -118,7 +121,7 @@ pub(crate) const MESSAGES_A_SECOND: u32 = 20;
 
 /// The request's headers and cookies as a script sees them (`func::hidden_header`, `func::cookie_header`): a header
 /// sent twice as one value.
-fn seen(sent: &HeaderMap) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+pub(super) fn seen(sent: &HeaderMap) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
     let mut headers = serde_json::Map::new();
     for (name, value) in sent.iter() {
         let value = String::from_utf8_lossy(value.as_bytes());

@@ -12,7 +12,8 @@
 //!   function like any other). `[{ "method": "GET", "path": "/api/products/:id", "fn": "products" }]`: a segment
 //!   `:name` is a parameter (`req.params.name`), a last segment `*` takes the rest (`req.params["*"]`).
 //!   `{ "path": "/api/live", "stream": "orders" }` is a stream instead: server-sent events, one each time a run of
-//!   the system's functions sends `signal("orders", …)` and is kept.
+//!   the system's functions sends `signal("orders", …)` and is kept. `"socket"` is a plain WebSocket, `"socketio"`
+//!   a Socket.IO server (`web::socketio`) at the client's `path`.
 //!   A route may take any address but the harness's own (`reserved`): `/api/v1/…`, `/account/…` and `/uploads/…`
 //!   too, when the front end was written for those; the harness's own answer there stays at `/_hc/api/v1/…` etc.
 //! - `_server/migrations/<NNN>-<what>.sql`: the shape of the database, in the order of their names, each in that
@@ -637,6 +638,10 @@ pub struct Route {
     /// The signal it carries over a WebSocket (`signal(name)` goes to everyone connected), with `func`, when it
     /// names one, run for each message that comes in.
     pub socket: Option<String>,
+    /// A Socket.IO server at `path` (the client's `path` option), for Engine.IO's own requests there (`engine_io`):
+    /// `signal(name)` goes to all its connections, `signal(room)` to those in the room; `func`, when it names one,
+    /// runs for each event.
+    pub socketio: Option<String>,
     /// How long its function may run, when the route gives it more than a function's usual half second (`time_ms`,
     /// at most `MAX_TIME_MS`): a report, an import.
     pub time: Option<std::time::Duration>,
@@ -649,6 +654,8 @@ pub const MAX_TIME_MS: u64 = 30_000;
 const STREAMS: &str = "/_server/_stream/";
 /// Where a socket route points (`func_path`): the signal's name, then `?` and its function when it has one.
 const SOCKETS: &str = "/_server/_socket/";
+/// Where a socketio route points (`func_path`), as a socket route does.
+const SOCKETIOS: &str = "/_server/_socketio/";
 
 /// Whether `name` may name a signal: what a script passes to `signal(…)` and a route streams.
 pub fn signal_name(name: &str) -> bool {
@@ -663,7 +670,16 @@ pub fn stream_of(func_path: &str) -> Option<&str> {
 /// The signal a route's address (`func_path`) carries over a socket, when it is one, and the address of the
 /// function run for each message that comes in, when the route names one.
 pub fn socket_of(func_path: &str) -> Option<(&str, Option<String>)> {
-    let rest = func_path.strip_prefix(SOCKETS)?;
+    carried(func_path, SOCKETS)
+}
+
+/// The name a route's address (`func_path`) gives its Socket.IO server, when it is one, and its function's address.
+pub fn socketio_of(func_path: &str) -> Option<(&str, Option<String>)> {
+    carried(func_path, SOCKETIOS)
+}
+
+fn carried<'a>(func_path: &'a str, at: &str) -> Option<(&'a str, Option<String>)> {
+    let rest = func_path.strip_prefix(at)?;
     Some(match rest.split_once('?') {
         Some((name, func)) => (name, Some(format!("/{SERVER}/{}/{func}", crate::func::DIR))),
         None => (rest, None),
@@ -684,8 +700,26 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
         let func = r["fn"].as_str().unwrap_or_default().trim().trim_end_matches(".js").to_string();
         let stream = r["stream"].as_str().map(|s| s.trim().to_string());
         let socket = r["socket"].as_str().map(|s| s.trim().to_string());
+        let socketio = r["socketio"].as_str().map(|s| s.trim().to_string());
+        if [&stream, &socket, &socketio].iter().filter(|k| k.is_some()).count() > 1 {
+            return Err(format!("{ROUTES} 第 {} 条：stream、socket、socketio 只写一个。", i + 1));
+        }
+        if let Some(name) = &socketio {
+            if method != "GET" {
+                return Err(format!("{ROUTES} 第 {} 条：socketio 的路由不写 method：{{\"path\": \"/socket.io/\", \"socketio\": \"名字\", \"fn\": \"收到事件时运行的函数\"}}，fn 可以不写。", i + 1));
+            }
+            if !signal_name(name) {
+                return Err(format!("{ROUTES} 第 {} 条：socketio 的名字只用字母、数字和 - _ . :，最长 64 个字符。", i + 1));
+            }
+            if path.split('/').any(|seg| seg == "*" || seg.starts_with(':')) {
+                return Err(format!("{ROUTES} 第 {} 条：socketio 的 path 是前端 Socket.IO 客户端的 path 选项（不写时是 /socket.io/），原样写，不带 :参数 或 *。", i + 1));
+            }
+        }
+        if (socket.is_some() || socketio.is_some()) && (func.contains("..") || func.starts_with('/') || func.contains('?')) {
+            return Err(format!("{ROUTES} 第 {} 条：fn 写函数的名字，就是 {SERVER}/{}/ 下面的文件名（不带 .js）。", i + 1, crate::func::DIR));
+        }
         if let Some(name) = &stream {
-            if !func.is_empty() || method != "GET" || socket.is_some() {
+            if !func.is_empty() || method != "GET" {
                 return Err(format!("{ROUTES} 第 {} 条：stream 的路由只接 GET，也不写 fn：{{\"path\": \"/api/live\", \"stream\": \"名字\"}}。", i + 1));
             }
             if !signal_name(name) {
@@ -699,9 +733,6 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
             if !signal_name(name) {
                 return Err(format!("{ROUTES} 第 {} 条：socket 的名字只用字母、数字和 - _ . :，最长 64 个字符。", i + 1));
             }
-            if func.contains("..") || func.starts_with('/') || func.contains('?') {
-                return Err(format!("{ROUTES} 第 {} 条：fn 写函数的名字，就是 {SERVER}/{}/ 下面的文件名（不带 .js）。", i + 1, crate::func::DIR));
-            }
         }
         if !["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "*"].contains(&method.as_str()) {
             return Err(format!("{ROUTES} 第 {} 条：method 只能是 GET、POST、PUT、PATCH、DELETE、OPTIONS、HEAD 或 *。", i + 1));
@@ -712,7 +743,7 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
         if reserved(&path) {
             return Err(format!("{ROUTES} 第 {} 条：{path} 是 harness 自己的地址，不能拿来用。", i + 1));
         }
-        if stream.is_none() && socket.is_none() && (func.is_empty() || func.contains("..") || func.starts_with('/')) {
+        if stream.is_none() && socket.is_none() && socketio.is_none() && (func.is_empty() || func.contains("..") || func.starts_with('/')) {
             return Err(format!("{ROUTES} 第 {} 条：fn 写函数的名字，就是 {SERVER}/{}/ 下面的文件名（不带 .js）。", i + 1, crate::func::DIR));
         }
         let time = match &r["time_ms"] {
@@ -722,7 +753,7 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
                 None => return Err(format!("{ROUTES} 第 {} 条：time_ms 是这条路由的函数最多能运行多少毫秒，1 到 {MAX_TIME_MS} 之间的整数；不写是 {}。", i + 1, crate::func::TIME.as_millis())),
             },
         };
-        out.push(Route { method, path, func, stream, socket, time });
+        out.push(Route { method, path, func, stream, socket, socketio, time });
     }
     Ok(out)
 }
@@ -735,14 +766,16 @@ pub fn reserved(path: &str) -> bool {
     ["admin", "_hc", "mcp", SERVER].contains(&first)
 }
 
-/// The route that answers `method` on `path`, with the parameters its pattern took.
+/// The route that answers `method` on `path`, with the parameters its pattern took. A socketio route is never
+/// one: it takes only Engine.IO's own requests, which `find_asked` knows by their query.
 pub fn find<'a>(routes: &'a [Route], method: &str, path: &str) -> Option<(&'a Route, Map<String, Value>)> {
     // The harness's own addresses are never a system's, whatever a pattern (`/*`, `/:a/:b`) would take.
     if reserved(path) {
         return None;
     }
     let asked: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    routes.iter().filter(|r| r.method == "*" || r.method == method || (method == "HEAD" && r.method == "GET")).find_map(|r| {
+    let answers = |r: &&Route| r.socketio.is_none() && (r.method == "*" || r.method == method || (method == "HEAD" && r.method == "GET"));
+    routes.iter().filter(answers).find_map(|r| {
         let pattern: Vec<&str> = r.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
         let mut params = Map::new();
         for (i, seg) in pattern.iter().enumerate() {
@@ -759,6 +792,31 @@ pub fn find<'a>(routes: &'a [Route], method: &str, path: &str) -> Option<(&'a Ro
         }
         (pattern.len() == asked.len()).then_some((r, params))
     })
+}
+
+/// The route that answers a request as it was asked, its query too: Engine.IO's own request (`engine_io`), else
+/// `find`'s.
+pub fn find_asked<'a>(routes: &'a [Route], method: &str, path: &str, query: Option<&str>) -> Option<(&'a Route, Map<String, Value>)> {
+    match engine_io(routes, path, query) {
+        Some(r) => Some((r, Map::new())),
+        None => find(routes, method, path),
+    }
+}
+
+/// The socketio route a request of Engine.IO's is for: `EIO=` in its query, and its path the route's or under it,
+/// as Engine.IO's server matches its own (with the trailing slash or without). Any other request at that address
+/// is the site's: a client at `path: "/"` leaves the home page where it was.
+pub fn engine_io<'a>(routes: &'a [Route], path: &str, query: Option<&str>) -> Option<&'a Route> {
+    if reserved(path) || !query.is_some_and(|q| q.split('&').any(|p| p.starts_with("EIO="))) {
+        return None;
+    }
+    routes.iter().filter(|r| r.socketio.is_some()).find(|r| socketio_at(r, path))
+}
+
+/// Whether `path` is at socketio route `r`'s path or under it.
+pub fn socketio_at(r: &Route, path: &str) -> bool {
+    let at = r.path.trim_end_matches('/');
+    path == at || path.strip_prefix(at).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -830,6 +888,12 @@ pub fn host_origin(text: &str) -> bool {
 
 /// The function address a route runs; for a stream, where its signal is (`stream_of`).
 pub fn func_path(route: &Route) -> String {
+    if let Some(name) = &route.socketio {
+        return match route.func.is_empty() {
+            true => format!("{SOCKETIOS}{name}"),
+            false => format!("{SOCKETIOS}{name}?{}", route.func),
+        };
+    }
     match (&route.stream, &route.socket) {
         (Some(name), _) => format!("{STREAMS}{name}"),
         (None, Some(name)) if route.func.is_empty() => format!("{SOCKETS}{name}"),
