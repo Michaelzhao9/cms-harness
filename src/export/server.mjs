@@ -56,7 +56,8 @@
 //   hashes, which Node 22 cannot check without a package. Members' own files (`data/member-files/`) are not served.
 // - The content API (`/api/v1/…`: lists, records, changes, search, writes, uploads) stayed with the harness:
 //   `CONTENT-API.md` says what to answer. Here its addresses are pages that are not there (a write: 405).
-// - `signal` is dropped (there are no event streams or sockets here: their routes answer 501), `notify` is logged.
+// - `signal` is dropped (there are no event streams, sockets or Socket.IO here: their routes answer 501; a
+//   Socket.IO route's is a request with `EIO` in its query at its path, as in the harness), `notify` is logged.
 // - `files.*`, `waits.*`, `ai.*`, `secrets.*`, `services.*`, `qr.svg`: the services and secrets stayed with the
 //   harness (`system.json` names them).
 // - Timers and routines do not run. Data-call limits are not enforced. The rest of the harness's shield (limits per
@@ -544,6 +545,8 @@ function prelude(host, bytes, clock, origin) {
     secrets: Object.freeze({ get: no('secrets.get'), set: no('secrets.set') }),
     services: Object.freeze({ call: no('services.call'), hmac: no('services.hmac'), sign: no('services.sign'), verify: no('services.verify') }),
     qr: Object.freeze({ svg: no('qr.svg') }),
+    socket: Object.freeze({ join: no('socket.join'), leave: no('socket.leave'), emit: no('socket.emit') }),
+    rooms: Object.freeze({ size: no('rooms.size') }),
     crypto: Object.freeze({
       randomUUID: () => call('crypto', 'uuid'),
       random: (n) => call('crypto', 'random', n),
@@ -689,6 +692,8 @@ const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; 
 function route(method, address) {
   const asked = address.split('/').filter(Boolean);
   for (const r of routes) {
+    // A Socket.IO route is found by its own rule (`socketio`, below).
+    if (r.socketio) continue;
     const m = r.method;
     if (!(m === '*' || m === method || (method === 'HEAD' && m === 'GET'))) continue;
     const pattern = r.path.split('/').filter(Boolean), found = {};
@@ -702,6 +707,11 @@ function route(method, address) {
     if (ok && pattern.length === asked.length) return { route: r, params: found };
   }
   return null;
+}
+// The Socket.IO route a request is for: one with `EIO` in its query, at the route's path or below it.
+function socketio(address, query) {
+  if (!query.has('EIO') || ['admin', '_hc', 'mcp', '_server'].includes(address.split('/').filter(Boolean)[0])) return null;
+  return routes.find((r) => r.socketio && (address === r.path.replace(/\/+$/, '') || address.startsWith(r.path.replace(/\/+$/, '') + '/'))) ?? null;
 }
 // The function file at an address, as the harness found it (`func::find`): the file at the address, else the
 // nearest above it (eight at most), never above `_fn`, never a module; never in the back end's folder.
@@ -1393,6 +1403,7 @@ async function answer(req, res, end) {
   const url = new URL(req.url, 'http://localhost');
   const segs = url.pathname.split('/').filter(Boolean);
   // A route takes the parts of its address as data, decoded, as the harness does (`/api/x/a%2Fb` gives `a/b`).
+  if (socketio(url.pathname, url.searchParams)) return send(res, 501, { error: 'standalone/server.mjs 不提供 Socket.IO：见这个文件的开头和 HOST-API.md 第 4.4 节。' });
   const routed = route(req.method, url.pathname);
   // Elsewhere each part is what the function lookup sees. One that does not decode, holds a slash, a backslash or a
   // NUL, or is `.` or `..`, would step out of its rules: never looked up (the files go by the address as it came).

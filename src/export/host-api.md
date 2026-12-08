@@ -60,6 +60,7 @@
 | `time_ms` | 可选：这条路由的函数一次最多跑多少毫秒，1 到 {{appdata::MAX_TIME_MS}} 的整数（第 3.2 节）。 |
 | `stream` | 写了它就是事件流路由，见第 4.1 节。 |
 | `socket` | 写了它就是 WebSocket 路由，见第 4.2 节。 |
+| `socketio` | 写了它就是 Socket.IO 路由，见第 4.4 节。 |
 
 **匹配的办法**：
 
@@ -85,7 +86,7 @@
 
 | 字段 | 内容 |
 |---|---|
-| `req.method` | 大写的 HTTP 方法。环境自己调用时是 `"TIMER"`（定时任务）、`"WAIT"`（等待有了回答）、`"ASSISTANT"`（AI 助理说完了）；WebSocket 收到消息时是 `"MESSAGE"`。 |
+| `req.method` | 大写的 HTTP 方法。环境自己调用时是 `"TIMER"`（定时任务）、`"WAIT"`（等待有了回答）、`"ASSISTANT"`（AI 助理说完了）；WebSocket 收到消息、Socket.IO 收到事件时是 `"MESSAGE"`。 |
 | `req.path` | 经函数自己的网址调用时，是请求的地址（路径部分）。**经路由调用时，是函数的地址 `/_server/_fn/<fn>`，不是请求的地址**；请求地址里的参数在 `req.params`。环境自己调用时，是被调用的函数的地址。 |
 | `req.query` | 网址参数 `{ 名字: 文字 }`，已解码；同名的取最后一个。 |
 | `req.params` | 路由模式从地址里取出的参数（第 1.2 节）。不是经路由调用时是 `{}`。 |
@@ -97,6 +98,7 @@
 | `req.cookies` | `{ 名字: 值 }`，值去掉两边的引号。harness 自己的 cookie 不给：名字以 `hc_` 或 `hc-` 开头的（不分大小写，带 `__Host-`、`__Secure-` 前缀的也算）。 |
 | `req.ip` | 访客的地址：IPv4 是地址本身；IPv6 是它所在的 /64 网段的第一个地址。服务器设了信任反向代理、或者请求来自本机时，用 `X-Forwarded-For` 里的最后一个地址。 |
 | `req.member` | 登录的会员，没有时是 `null`。见下面。 |
+| `req.event`、`req.args`、`req.socket` | Socket.IO 路由的函数才有，见第 4.4 节。 |
 | `req.timer` | 定时任务调用时是 `{ name, due }`：`name` 是定时任务的名字，`due` 是这次该跑的时间（UTC，`YYYY-MM-DDTHH:MM:SSZ`）。否则 `null`。 |
 | `req.wait` | 等待有了回答时，见第 2.10 节。否则 `null`。 |
 | `req.turn` | AI 助理说完了时，见第 2.11 节。否则 `null`。 |
@@ -139,6 +141,7 @@
 - 系统自己的数据表：`sql`、`sql.one`、`sql.run`、`sql.many`
 - 账号：`members.get`、`members.list`、`members.create`、`members.set`、`members.setPassword`、`members.setStatus`、`members.delete`、`members.login`、`members.logout`、`members.session`、`members.stamp`
 - 回答和通知：`reply`、`signal`、`notify`
+- Socket.IO 连接（第 4.4 节）：`socket.join`、`socket.leave`、`socket.emit`、`rooms.size`
 - 上传的文件：`files.text`、`files.save`
 - 小工具：`crypto.randomUUID`、`crypto.random`、`crypto.sha256`、`crypto.hmac`、`crypto.equal`、`qr.svg`
 - 外部服务：`services.call`、`services.hmac`、`services.sign`、`services.verify`
@@ -268,7 +271,7 @@
 
 `signal(name, data, options)` → `null`。
 
-- 把 `data` 发给连着事件流或 WebSocket 路由、名字是 `name` 的那些连接（第 4 节）。
+- 把 `data` 发给连着事件流或 WebSocket 路由、名字是 `name` 的那些连接（第 4 节）；Socket.IO 路由的连接，名字是路由的 `socketio`、或者连接进了名字是 `name` 的房间的，也收到（第 4.4 节）。
 - **只在这次运行被保留（提交）以后才发**。运行失败、回答 400 以上、被撤回、要重跑、试运行，都不发。
 - `name`：1 到 64 个字符，只用字母、数字和 `-`、`_`、`.`、`:`，否则抛错。会先变成文字（`String(name)`）。
 - `data`：任何 JSON 值，写成 JSON 以后最多 {{func::MAX_SIGNAL_BYTES}} 字节，多了抛错（带上编号，让前端自己再来取）。不给是 `null`。
@@ -535,15 +538,15 @@ harness 里，搭建系统的人可以**试运行**草稿里的函数，会员�
 
 - 试运行读的是草稿：集合的定义和记录是发布以后的样子；系统自己的数据表是一份副本（草稿里的迁移也执行过）。预演读的是线上的函数和线上的数据。
 - 两者写下的一切最后都撤回（包括系统自己的数据表、等待、交给助理的事、机密），不管函数回答什么。
-- 不往外发：`services.call` 不发，返回第 2.8 节说的试运行结果；`services.hmac`、`services.sign` 返回 `"trial-run-not-signed"`；`files.save` 不存，返回 `{ path: null }`；`notify` 和 `signal` 不发，只写进日志（从后台预览框里试运行的 signal，只发给这个系统的后台预览里开着的事件流和 WebSocket，访客收不到）；错误密码不计数。
+- 不往外发：`services.call` 不发，返回第 2.8 节说的试运行结果；`services.hmac`、`services.sign` 返回 `"trial-run-not-signed"`；`files.save` 不存，返回 `{ path: null }`；`notify` 和 `signal` 不发，只写进日志（从后台预览框里试运行的 signal，只发给这个系统的后台预览里开着的事件流、WebSocket 和 Socket.IO 连接，访客收不到；`socket.*` 也一样只对预览里的连接生效）；错误密码不计数。
 - 搭建的人可以把最多 {{func::MAX_CHAIN}} 个试运行请求连着跑：后一个读得到前一个写下的，前一个回答设的 cookie 带给后一个，最后全部撤回。
 - 试运行一条路由时，`req.path` 是请求的地址；线上经路由调用时，`req.path` 是函数的地址（第 1.3 节）。
 
 ---
 
-## 4. 事件流和 WebSocket 路由
+## 4. 事件流、WebSocket 和 Socket.IO 路由
 
-这两种路由不运行函数来回答请求，而是开着一条连接，把这个系统的函数发的 `signal` 送给前端。地址就是路由的 `path`（同样按第 1.2 节匹配）。
+这三种路由不运行函数来回答请求，而是开着一条连接，把这个系统的函数发的 `signal` 送给前端。地址就是路由的 `path`（事件流和 WebSocket 按第 1.2 节匹配，Socket.IO 见第 4.4 节）。
 
 ### 4.1 事件流（`stream`）
 
@@ -582,8 +585,55 @@ harness 里，搭建系统的人可以**试运行**草稿里的函数，会员�
 - 没有 `fn` 时，收到的消息不处理（照样计数）。
 - 连了 {{api::STREAM_LIFE}} 毫秒，服务器断开。
 
-### 4.3 两种连接共同的
+### 4.3 三种连接共同的
 
 - **这条连接是谁的**（给 `signal` 的 `to` 用）：打开连接时定下来，之后不变。依次看：harness 的会话 token（cookie `hc_member`，或 `Authorization: Bearer`）、请求带的别的 cookie 的值（harness 自己的 cookie 除外）、网址参数 `token` 和 `access_token`；长度 16 到 200 字节、是一个有效会话（账号没停用）的第一个，它的会员就是这条连接的主人，不看账号属于哪个端。都不是，这条连接没有主人，只收得到没写 `to` 的 signal。
 - **连接数**：同一个访客地址最多同时开 {{api::MAX_STREAMS_EACH}} 条，整个服务器最多 {{api::MAX_STREAMS}} 条（和 harness 自己的内容事件流合起来算）。超过的回答 429 `{"error":"现在开着的实时连接太多了，过一会儿再连。"}`，带 `Retry-After: 30`。
 - 只有这个系统的函数、并且被保留下来的运行发的 signal 才会送到；试运行发的不会。
+- Socket.IO 的连接也算在这里：一条连接（不管是长轮询、WebSocket，还是先轮询再升级）算一条；它的主人在握手时定下来。
+
+### 4.4 Socket.IO（`socketio`）
+
+```json
+{ "path": "/socket.io/", "socketio": "game", "fn": "game" }
+```
+
+为 Socket.IO 服务器写的前端（socket.io-client 3.x、4.x，说的是 Engine.IO 4 和 Socket.IO 5）不用改一个字，连这条路由就行。换环境时，用任何一个 Socket.IO 4 服务器（比如 Node 的 `socket.io` 包）在同一个 `path` 上照下面做。
+
+- `method` 不写（或写 `GET`）。`socketio` 是名字，规矩同 `signal` 的 `name`。`fn` 可以不写；写的话同普通路由的 `fn`，不能有 `?`。`path` 里不能有 `:名字` 和 `*` 的段。
+- **哪些请求归它**：地址是 `path`（结尾的 `/` 不算数）、或者在它下面，**并且**网址参数里有 `EIO`。没有 `EIO` 的请求不归它，照常找别的路由、页面和文件，所以 `path` 写 `/` 也行（`GET /` 照样是首页）。前端是 `io()`（默认 `path: "/socket.io/"`），或者 `io("/", { path: "/" })` 这样指定的。
+- 只说 Engine.IO 4：`EIO=4`。别的版本（socket.io-client 2.x 是 `EIO=3`）回答 400 `{"code":5,"message":"Unsupported protocol version"}`，和 Socket.IO 服务器一样。
+- 长轮询（`transport=polling`）和 WebSocket（`transport=websocket`）都接，先轮询再升级到 WebSocket 也行。握手说 `pingInterval` 25000、`pingTimeout` 20000、`maxPayload` {{web::func::MAX_MESSAGE}}；轮询握手的 `upgrades` 是 `["websocket"]`。请求带了 `Origin` 头、又不是这个网站自己的地址，回答 403 `{"code":4,"message":"Forbidden"}`。
+- 只有命名空间 `/`。连别的命名空间，回答 `44/<它>,{"message":"Invalid namespace"}`。
+- **不收二进制**：Socket.IO 的二进制包（类型 5、6）、Engine.IO 的二进制帧和轮询里的 `b…` 包，回答 `44{"message":"binary packets are not supported here"}`，然后断开。前端发的事件只能带 JSON。
+- 前端发来的包，一秒钟之内超过 {{web::func::MESSAGES_A_SECOND}} 个，服务器断开（同第 4.2 节）。读不懂的包也断开。
+
+**事件运行函数**（有 `fn` 时）。每一个前端发来的事件运行一次 `_server/_fn/<fn>`，规矩和一次普通的运行一样（事务、时限、上限、signal），一条连接上的一个接一个地运行：
+
+- `req.method` 是 `"MESSAGE"`，`req.path` 是 `/_server/_fn/<fn>`；
+- `req.event` 是事件名，`req.args` 是事件带的参数的列表（不含最后那个回调），`req.body` 是 `req.args[0]`（没有时是 `null`），`req.raw` 是 `req.args` 的 JSON 文字；
+- `req.socket` 是 `{ id, rooms }`：`id` 是这条连接的 Socket.IO id（`socket.id`），`rooms` 是它现在在的房间的列表（不含它自己的 id）；
+- `req.query`、`req.headers`、`req.cookies`、`req.ip` 是握手那个请求的；`req.member` 是握手时带的会话的会员（同第 4.2 节），每个事件重新查一次。
+
+不是事件的函数也没有这三个字段：`req.event`、`req.args`、`req.socket` 只在 Socket.IO 路由的函数里有。
+
+- **连上**：前端连 `/`（`40`）时，函数先运行一次，`req.event` 是 `"connect"`，`req.body` 是前端的 `auth`（没有是 `null`）。回答 400 以上（包括 `reply(…)` 给的状态、运行失败），连接被拒：前端收到 `connect_error`，`message` 是回答的 `error`（或 `message`，或回答本身的文字）。否则连上，前端收到它的 `socket.id`。没有 `fn` 时谁都连得上。握手以后 45 秒还没连上的，服务器断开。
+- **断开**：连上的连接断了，函数运行一次，`req.event` 是 `"disconnect"`，`req.body` 是原因：`"client namespace disconnect"`（前端 `socket.disconnect()`）、`"transport close"`、`"ping timeout"`、`"parse error"`、`"forced server close"`、`"server shutting down"`。这时它已经离开了所有房间，`req.socket.rooms` 是它原来在的房间。
+- **回执**：前端 `socket.emit("ask", 7, (answer) => …)` 要回执时，函数的结果就是回执：普通的值原样；`reply(…)` 的回答体当 JSON 读，读不了是文字；运行失败是 `{"error":"这个功能出错了，请稍后再试。"}`。不要回执时，结果不发。回执在这次运行发给这条连接的东西之后。
+- 前端发 `connect`、`disconnect` 这类 Socket.IO 自己的事件名，当读不懂的包。
+
+**对这条连接做的事**（只能用在 Socket.IO 路由的函数里，别处调用抛错）：
+
+- `socket.join(room)`、`socket.leave(room)`：进、出一个房间。`room` 的规矩同 `signal` 的 `name`。
+- `socket.emit(event, ...args)`：只发给这条连接，前端收到 `event` 事件。`event` 1 到 200 字节。
+- 这三个和 `signal` 一样**只在这次运行被保留以后才做**，按调用的顺序，和 `signal` 排在一起：先 `socket.join("g1")` 再 `signal("g1", …)`，它自己也收得到。它们和 `signal` 合起来一次运行最多 {{func::MAX_SIGNALS}} 个。
+- `rooms.size(room)` → 现在在这个房间里的连接数（这次运行自己的连接按它进出以后算）。算一次数据调用。
+
+**`signal` 怎么送到**（第 2.4 节）：保留下来的 `signal(name, data, options)`，发给这个系统的 Socket.IO 连接里
+
+- 路由的 `socketio` 就是 `name` 的所有连接（Socket.IO 服务器的 `io.emit`），以及
+- 进了名字是 `name` 的房间的连接（`io.to(name).emit`），
+
+`options.to` 放过的那些（第 4.3 节）。前端收到的事件名是 `options.event`，没给是 `name`；`data` 是事件的参数，是 `null` 时事件不带参数。
+
+**换到别的 Socket.IO 服务器**：事件 `"connect"` 对应 `io.use` 或 `connection` 里的检查，`"disconnect"` 对应 `socket.on("disconnect")`，别的事件对应 `socket.on(event, (...args, ack) => …)`，用函数的结果调用 `ack`；`socket.join/leave/emit` 照名字对应；`signal(name, data, { event })` 对应 `io.to(name).emit(event ?? name, data)`（`name` 是路由的 `socketio` 时是 `io.emit`）；`rooms.size(room)` 对应 `io.sockets.adapter.rooms.get(room)?.size ?? 0`。
