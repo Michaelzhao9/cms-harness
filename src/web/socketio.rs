@@ -61,6 +61,8 @@ enum In {
 struct Session {
     /// Whose connections it is among: its system's (`func::signals_of`), live or a preview's.
     of: (std::path::PathBuf, bool),
+    /// Its system's name (`system_of`).
+    system: String,
     to: mpsc::Sender<In>,
     /// What is queued for the client: a poll takes it, or the WebSocket once the session is carried by one. Closed
     /// when the session ends.
@@ -73,6 +75,12 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> = LazyLock::new(
 
 fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Session>>> {
     SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The system whose session `sid` is: what its upgrade to a WebSocket is for, which a browser sends with no Referer
+/// to tell which 端's page asked (`address::system_for`).
+pub(crate) fn system_of(sid: &str) -> Option<String> {
+    sessions().get(sid).map(|s| s.system.clone())
 }
 
 /// What an id of Engine.IO's or Socket.IO's looks like: twenty letters and digits.
@@ -197,7 +205,7 @@ async fn open(parts: &mut Parts, of: (std::path::PathBuf, bool), websocket: bool
     let sid = new_id();
     let ((to, from), (queue, out)) = (mpsc::channel(64), mpsc::channel(QUEUE));
     let preview = of.1;
-    let session = Arc::new(Session { of, to, out: tokio::sync::Mutex::new(out), websocket: AtomicBool::new(websocket) });
+    let session = Arc::new(Session { of, system: ctx.sys.name.clone(), to, out: tokio::sync::Mutex::new(out), websocket: AtomicBool::new(websocket) });
     sessions().insert(sid.clone(), session.clone());
     let (every, wait) = pings();
     let upgrades = if websocket { "[]" } else { r#"["websocket"]"# };

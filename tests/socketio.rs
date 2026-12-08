@@ -393,3 +393,56 @@ async fn in_the_preview_a_drafted_socketio_route_runs_trials_and_hears_the_previ
     assert_eq!(next(&mut visitor).await.as_deref(), Some(r#"42["presence",{"count":1}]"#));
     assert_eq!(next(&mut ws).await, None, "a visitor's join is no preview's");
 }
+
+/// Another system's 端 in its folder (`/bend/`, subdomains off) whose page's client asks at the default `/socket.io/`,
+/// an address no 端 names: the page it was sent from says whose route it is, and the upgrade to a WebSocket, which
+/// a browser sends with no Referer, goes to the system whose session it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socketio_client_on_another_system_s_end_in_its_folder_reaches_that_system() {
+    let app = app_at("https://example.com");
+    // The environment's first admin may make systems.
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "b", "title": "B", "note": "x" }));
+    ok(&app, &builder(), "set_end", json!({ "system": "b", "name": "bend", "title": "B 端", "note": "x" }));
+    for (path, content) in [
+        ("bend/index.html", "<p>B</p>"),
+        ("_server/_fn/game.js", "export default (req) => req.event === 'ask' ? { got: req.body, system: 'b' } : null;"),
+        ("_server/routes.json", r#"[{"path": "/socket.io/", "socketio": "game", "fn": "game"}]"#),
+        ("_server/interface.md", "- GET /socket.io/\n"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({ "system": "b", "path": path, "content": content, "note": "x" }));
+    }
+    write(&app, "index.html", "<p>the site</p>");
+    for sys in ["site", "b"] {
+        ok(&app, &builder(), "publish", json!({ "system": sys, "note": "x" }));
+    }
+    let port = serve(&app).await;
+    let from_b = |r: axum::http::request::Builder| r.header(header::HOST, "example.com").header(header::REFERER, "https://example.com/bend/");
+    // Asked by nobody's page: the site's, which has no such route.
+    let (status, _, said) = http(&app, Request::get("/socket.io/?EIO=4&transport=polling").header(header::HOST, "example.com"), "").await;
+    assert!(!said.starts_with("0{"), "{status} {said}");
+    let (status, _, hello) = http(&app, from_b(Request::get("/socket.io/?EIO=4&transport=polling")), "").await;
+    assert_eq!(status, StatusCode::OK, "{hello}");
+    let hs: Value = serde_json::from_str(hello.strip_prefix('0').expect("the open packet")).unwrap();
+    let polled = format!("/socket.io/?EIO=4&transport=polling&sid={}", hs["sid"].as_str().unwrap());
+    let (_, _, posted) = http(&app, from_b(Request::post(&polled)), "40\x1e420[\"ask\",3]").await;
+    assert_eq!(posted, "ok");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (_, _, got) = http(&app, from_b(Request::get(&polled)), "").await;
+    assert!(got.starts_with("40{\"sid\":") && got.ends_with("\x1e430[{\"got\":3,\"system\":\"b\"}]"), "{got}");
+    // The upgrade: no Referer, only the session's id.
+    let mut req = format!("ws://127.0.0.1:{port}/socket.io/?EIO=4&transport=websocket&sid={}", hs["sid"].as_str().unwrap()).into_client_request().unwrap();
+    req.headers_mut().insert(header::HOST, "example.com".parse().unwrap());
+    req.headers_mut().insert(header::ORIGIN, "https://example.com".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.expect("the upgrade reaches B's session");
+    say(&mut ws, "2probe").await;
+    assert_eq!(next(&mut ws).await.as_deref(), Some("3probe"));
+    say(&mut ws, "5").await;
+    say(&mut ws, r#"421["ask",4]"#).await;
+    // The noop meant for a poll comes first when no poll was waiting; a client takes it as nothing.
+    let got = match next(&mut ws).await {
+        Some(noop) if noop == "6" => next(&mut ws).await,
+        other => other,
+    };
+    assert_eq!(got.as_deref(), Some(r#"431[{"got":4,"system":"b"}]"#));
+}
