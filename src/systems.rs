@@ -949,6 +949,7 @@ fn take_out(app: &App, name: &str, system: Arc<System>) -> Result<(), String> {
         app.add_system(system);
         return Err(format!("从系统列表里去掉“{name}”失败：{e}"));
     }
+    crate::node::stop_system(&app.data_dir, name);
     let dir = system.dir.clone();
     // ponytail: a request still holding the system finishes on it; its SQLite file is removed from under it (Unix
     // keeps it open until then). On Windows the folder stays until a restart; remove it there if that matters.

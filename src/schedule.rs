@@ -191,6 +191,8 @@ fn chores(app: &crate::App, sys: &crate::systems::System) {
     if let Err(e) = crate::blobs::sweep(sys) {
         eprintln!("系统“{}”清理站点文件出错：{e}", sys.name);
     }
+    // A wrapped Next.js project's server of a release no longer live, or no longer turned on, stops.
+    crate::node::tidy(sys, &sys.read());
     // Changes older than a week are forgotten.
     if let Err(e) = crate::feed::prune(&sys.conn()) {
         eprintln!("系统“{}”清理变化记录出错：{e}", sys.name);

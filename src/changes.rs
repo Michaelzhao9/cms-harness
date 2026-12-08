@@ -1320,6 +1320,7 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
     // Whoever starts it (the publish page, a schedule, an approved request, a publish with no list), a front end's
     // page that came in as it was goes live with the setting that says so, or the release is refused whole.
     crate::site::as_is_along(conn, &chosen)?;
+    crate::node::along(conn, &chosen)?;
     // A definition that goes live on a system whose content lives in its own database converts the records as that
     // database has them (`owncoll::moved`): what another program wrote there is copied in first.
     let structure = chosen.iter().any(|t| matches!(t, Target::Collection(_)));

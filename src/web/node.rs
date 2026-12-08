@@ -1,0 +1,153 @@
+//! What a wrapped Next.js project's own server answers (`crate::node`), on the live site only: its pages made on
+//! each request, the requests its router makes for them, and its server actions (`Next-Action`). Asked after the
+//! system's routes and functions and before a page is looked for; a file at the address is sent instead. Never
+//! through the kept pages (`pages`): the server's answer goes as it comes, piece by piece.
+
+use super::address::Moved;
+use crate::site::{Blob, Mode};
+use crate::Shared;
+use axum::extract::Request;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use std::sync::Arc;
+
+/// The header Next's server actions are posted with.
+const ACTION: &str = "next-action";
+/// How a message is framed on one connection: never handed on.
+const HOP: [&str; 9] = ["connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-connection", "proxy-authenticate", "proxy-authorization"];
+/// The most of a server action's body held to be sent on (Next's own limit is 1 MB unless the project raises it).
+const MAX_ACTION: usize = 16 << 20;
+/// The first part of an address that is the harness's own, never the project's server's.
+const NEVER: [&str; 7] = ["api", "admin", "_hc", "mcp", "uploads", "_server", "_fn"];
+
+/// The request answered by the project's server, or handed back when it is not that server's.
+pub async fn page(app: &Shared, req: Request) -> Result<Response, Box<Request>> {
+    let sys = super::Sys::of(app, req.extensions());
+    if !crate::node::on(&sys.name) {
+        return Err(Box::new(req));
+    }
+    let action = req.method() == Method::POST && req.headers().contains_key(ACTION);
+    if !action && !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return Err(Box::new(req));
+    }
+    let stored = req.uri().path().to_string();
+    // On a surface's own address, the address as its front end asked it, and the surface. Under a folder of the
+    // site's address, the server's pages would ask for their files from the root, where they are not: not sent.
+    let (end, asked) = match req.extensions().get::<Moved>() {
+        Some(Moved(from)) => (stored.trim_start_matches('/').split('/').next().unwrap_or_default().to_string(), from.split(['?', '#']).next().unwrap_or("/").to_string()),
+        None => (String::new(), stored.clone()),
+    };
+    let first = asked.trim_start_matches('/').split('/').next().unwrap_or_default();
+    if NEVER.contains(&first) || crate::func::is_fn_path(asked.trim_start_matches('/')) || asked.starts_with("/_next/static/") || asked.starts_with("/_next/image") {
+        return Err(Box::new(req));
+    }
+    let (e, a) = (end.clone(), asked.clone());
+    let found = super::reading(sys.clone(), move |s, conn| {
+        let (blob, meta) = crate::node::bundle(conn, Mode::Live, &s.site_files(), &e)?;
+        if action {
+            return Some((blob, meta));
+        }
+        let rel = stored.trim_start_matches('/');
+        let page = meta.pages.iter().any(|p| crate::node::matches(p, &a)) && !crate::pages::candidates(rel).iter().any(|c| crate::site::exists(conn, Mode::Live, c));
+        page.then_some((blob, meta))
+    })
+    .await;
+    let Ok(Some((blob, meta))) = found else { return Err(Box::new(req)) };
+    Ok(forward(app, &sys, &end, &blob, &meta, &asked, req).await)
+}
+
+/// The request sent to the server and its answer sent back as it comes: its status, its headers (but a cookie of
+/// the harness's own, `func::harness_cookie`), its redirects. What it is sent of the request: what a function is
+/// shown of it (`func::hidden_header`, `func::cookie_header`), with the visitor's `Host` (Next checks a server
+/// action's `Origin` against it).
+async fn forward(app: &Shared, sys: &Arc<crate::System>, end: &str, blob: &Blob, meta: &crate::node::Meta, asked: &str, req: Request) -> Response {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            // Node closes a connection it has had nothing on for 5 s: each request on a new one.
+            .pool_max_idle_per_host(0)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("http client")
+    });
+    let port = match crate::node::port(app, sys, end, blob, meta).await {
+        Ok(p) => p,
+        // Why is in the log already (`node::port`), once, not for every request that waits.
+        Err(_) => return down(StatusCode::SERVICE_UNAVAILABLE, None),
+    };
+    let (parts, body) = req.into_parts();
+    let query = parts.uri.query().map_or_else(String::new, |q| format!("?{q}"));
+    let mut headers = HeaderMap::new();
+    for (name, value) in &parts.headers {
+        let n = name.as_str();
+        if HOP.contains(&n) || n == "content-length" || value.to_str().is_ok_and(|v| crate::func::hidden_header(n, v)) {
+            continue;
+        }
+        if name == header::COOKIE {
+            let kept = crate::func::cookie_header(value.to_str().unwrap_or_default());
+            if let (false, Ok(v)) = (kept.is_empty(), HeaderValue::from_str(&kept)) {
+                headers.append(header::COOKIE, v);
+            }
+            continue;
+        }
+        headers.append(name.clone(), value.clone());
+    }
+    let mut ask = CLIENT.request(parts.method.clone(), format!("http://127.0.0.1:{port}{asked}{query}")).headers(headers);
+    if parts.method == Method::POST {
+        match axum::body::to_bytes(body, MAX_ACTION).await {
+            Ok(bytes) => ask = ask.body(bytes),
+            Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, format!("提交的内容太大：最多 {} MB。", MAX_ACTION >> 20)).into_response(),
+        }
+    }
+    let answer = match ask.send().await {
+        Ok(a) => a,
+        Err(e) => return down(StatusCode::BAD_GATEWAY, Some(&e.to_string())),
+    };
+    let mut out = Response::builder().status(answer.status());
+    for (name, value) in answer.headers() {
+        let cookie_of_ours = name == header::SET_COOKIE && value.to_str().is_ok_and(|v| crate::func::harness_cookie(v.split('=').next().unwrap_or_default()));
+        if !HOP.contains(&name.as_str()) && !cookie_of_ours {
+            out = out.header(HeaderName::from(name), value.clone());
+        }
+    }
+    let pieces = futures_util::stream::unfold(Some(answer), |answer| async move {
+        let mut answer = answer?;
+        match answer.chunk().await {
+            Ok(Some(piece)) => Some((Ok(piece), Some(answer))),
+            Ok(None) => None,
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    out.body(axum::body::Body::from_stream(pieces)).unwrap_or_else(|e| down(StatusCode::BAD_GATEWAY, Some(&e.to_string())))
+}
+
+/// The server did not answer: said in a line to the visitor without why, and why in the log.
+fn down(status: StatusCode, why: Option<&str>) -> Response {
+    if let Some(why) = why {
+        eprintln!("Next.js 服务器没有回答（{status}）：{why}");
+    }
+    let headers = [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "2")];
+    (status, headers, "这个页面由网站自己的服务器来做，它现在没有回答：请稍后再打开。").into_response()
+}
+
+/// In the preview, a page the project's server makes on each request (`path`, as the preview asks it): it is made
+/// only on the live site, from what is published. The preview says so, and asks no server: what it would show is
+/// the live release's, and a page's own server may write.
+pub fn in_preview(sys: &crate::System, conn: &crate::db::Connection, path: &str) -> Option<Response> {
+    if !crate::node::on(&sys.name) {
+        return None;
+    }
+    let rel = path.trim_start_matches('/');
+    let ends = crate::ends::load(conn, true);
+    let (end, asked) = match crate::ends::of(&ends, rel) {
+        Some(e) => (e.name.clone(), format!("/{}", rel.strip_prefix(e.name.as_str()).unwrap_or_default().trim_start_matches('/'))),
+        None => (String::new(), path.to_string()),
+    };
+    let (_, meta) = crate::node::bundle(conn, Mode::Preview, &sys.site_files(), &end)?;
+    let page = meta.pages.iter().any(|p| crate::node::matches(p, &asked)) && !crate::pages::candidates(rel).iter().any(|c| crate::site::exists(conn, Mode::Preview, c));
+    let note = "<!DOCTYPE html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>发布以后才有</title>\
+        <p style=\"font:16px/1.6 system-ui,sans-serif;max-width:36em;margin:3em auto\">这个页面每次有人打开时，由项目自己的 Next.js 服务器现做。\
+        预览里不运行它：发布以后，在线上的地址打开。</p></html>";
+    page.then(|| ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], note).into_response())
+}

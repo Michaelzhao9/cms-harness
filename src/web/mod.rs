@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod members;
+pub mod node;
 pub mod ops;
 pub mod people;
 pub mod lists;

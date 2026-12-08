@@ -45,6 +45,12 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     if crate::func::is_fn_path(req.uri().path().trim_start_matches('/')) {
         return super::func::live(app, req).await;
     }
+    // A page the wrapped Next.js project's own server makes on each request, where it runs here (`node`), and that
+    // project's server actions; a file at the address is sent instead.
+    let req = match super::node::page(&app, req).await {
+        Ok(resp) => return resp,
+        Err(req) => *req,
+    };
     // On a surface's own address, a page the surface does not have is the site's: links in its pages written for the site
     // (`/about`) still lead there.
     if let Some(super::address::Moved(from)) = req.extensions().get::<super::address::Moved>().cloned() {
@@ -324,6 +330,10 @@ async fn drafts(app: Shared, req: Request) -> Response {
         }
         if method != "GET" && method != "HEAD" {
             return (StatusCode::METHOD_NOT_ALLOWED, "预览里只能打开页面。").into_response();
+        }
+        // A page the project's own server makes on each request: only on the live site, from what is published.
+        if let Some(resp) = super::node::in_preview(&site, &conn, &path) {
+            return resp;
         }
         let base = format!("/_hc/preview/{token}");
         let v = Visit { app: &a, sys: &site, conn: &conn, writes: conn.writes(), mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
