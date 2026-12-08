@@ -2081,8 +2081,7 @@ fn read_script(path: &str, text: &str) -> Reading {
 
 /// Whether `_server/routes.json` has a Socket.IO route at `path` (`appdata`).
 fn socketio_route(routes: &[crate::appdata::Route], path: &str) -> bool {
-    // MERGE: r.socketio.is_some() once the route kind is in.
-    routes.iter().any(|r| r.stream.is_none() && r.socket.is_none() && r.path.trim_end_matches('/') == path.trim_end_matches('/'))
+    routes.iter().any(|r| r.socketio.is_some() && r.path.trim_end_matches('/') == path.trim_end_matches('/'))
 }
 
 /// The name a function answering `path` is told to have: the last two words of the address that are not `api`, a
