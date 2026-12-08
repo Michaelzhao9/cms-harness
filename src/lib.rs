@@ -33,6 +33,7 @@ pub mod assistant;
 pub mod skills;
 pub mod websearch;
 pub mod members;
+pub mod node;
 pub mod ops;
 pub mod pages;
 pub mod reach;

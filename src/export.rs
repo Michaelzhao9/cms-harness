@@ -979,6 +979,7 @@ fn readme(s: &Said) -> String {
             "_server/forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
             crate::recognize::LENS => "harness 在这个网站里认出来的东西（哪些页面是一类、它们的字段、图片和表单）。harness 以外没有程序读它；留着它，以后搬回 harness 时还找得到。",
             "_server/server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是函数收的请求最大多少 MB，`run` 是函数一次能跑多久（`time_ms`）、能做几次数据调用（`calls`）。",
+            _ if f.starts_with("_server/next/") => "Next.js 项目自己的服务器（构建里的 `.next/standalone`），原样：解开它，在 `server.js` 所在的文件夹（它和每次现做的页面写在里面的 `.hc-next.json`）运行 `PORT=3000 HOSTNAME=127.0.0.1 node server.js`，再把那些页面的地址和带 `Next-Action` 头的 POST 转给它；`standalone/server.mjs` 不运行它。",
             _ if f.starts_with("_server/migrations/") || crate::func::is_fn_path(f) => continue,
             _ => "这个系统放在后端文件夹里的文件，原样。",
         };

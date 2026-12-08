@@ -560,7 +560,9 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
             };
             let certs = std::sync::Arc::new(cms_harness::tls::Certs::new(settings, &app.data_dir));
             println!("cms-harness 已启动：{}（HTTPS 在 {https}，HTTP 在 {http}，证书自动申请）", app.origin);
-            return match cms_harness::tls::serve(app.clone(), api::router(app), certs, a, b, stop).await {
+            let served = cms_harness::tls::serve(app.clone(), api::router(app), certs, a, b, stop).await;
+            cms_harness::node::stop_all();
+            return match served {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("服务出错：{e}");
@@ -579,6 +581,7 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
         };
         println!("cms-harness 已启动：http://{addr}");
         cms_harness::serve::serve(listener, api::router(app), None, stop).await;
+        cms_harness::node::stop_all();
         ExitCode::SUCCESS
     })
 }

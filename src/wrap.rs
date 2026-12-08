@@ -3,7 +3,9 @@
 //! of the place it lives in is done when it is served (`pages`), and its back end grows at the addresses it calls.
 //! Nothing here knows a framework: it works from what the files say, and what it cannot put inside it names
 //! instead of refusing the project. One exception: where a Next.js build is (`.next/`), what it left for browsers is
-//! taken from inside it (`next_served`), since Next serves that folder under another name.
+//! taken from inside it (`next_served`), since Next serves that folder under another name; and its own server, where
+//! the build made one (`output: "standalone"`), is kept whole as one archive of the back end, which the harness runs
+//! for the pages Next made on each request where the server's environment turns that on (`node`).
 
 use crate::canvas::{attrs, tags, Tag};
 use crate::site::{self, is_script, Mode};
@@ -837,6 +839,8 @@ pub fn prepare(end: &str, bytes: &[u8], hosts: &Hosts) -> Result<Wrapped, String
 /// sizes that add up past what a number holds, or more than the disk has room for (a text counted twice). One whose files are not as long as it says is
 /// refused as it is read; what was written of it by then no row names, and goes in the next sweep after its grace.
 pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::path::Path>, hosts: &Hosts) -> Result<Wrapped, String> {
+    // Where binaries go beside the database: `files` is the files brought, further down.
+    let disk = files;
     let bad_zip = |e: zip::result::ZipError| format!("压缩包读不出来：{e}。请上传 zip 格式的压缩包。");
     let refused = |why: String| format!("这个压缩包没有放进来，网站上的文件一个都没动：{why}");
     // How many entries it says it has, before they are read: reading them takes memory for each.
@@ -856,6 +860,8 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
     // What a Next.js build left for browsers, and its mark and route lists (`next_part`): inside a dot folder, but read.
     let mut built: Vec<(usize, String, u64)> = vec![];
     let mut seen: HashSet<String> = HashSet::new();
+    // A Next.js build's own server (`output: "standalone"`), with its packages and links: kept whole (`node::pack`).
+    let mut standalone: Vec<(usize, String, u64)> = vec![];
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(bad_zip)?;
         // Archives made on Windows may separate folders with a backslash.
@@ -872,6 +878,9 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         if f.is_symlink() && (!junk(&name) || next) {
             return Err(refused(format!("“{name}”是一个链接，不是文件。")));
         }
+        if !f.is_dir() && in_next(&name).is_some_and(|(_, rest)| rest.starts_with("standalone/")) {
+            standalone.push((i, name.clone(), f.compressed_size()));
+        }
         if !f.is_dir() && !f.is_symlink() {
             match (junk(&name), next) {
                 (false, _) => entries.push((i, name, f.size())),
@@ -884,6 +893,20 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
     if entries.is_empty() && next.is_none() {
         return Err("压缩包里没有能放进来的文件。".into());
     }
+    // That build's server: its entries, as paths inside it, and where its `server.js` is (the shallowest, outside
+    // its packages: a project in a folder of a larger one has it in that folder).
+    let standalone: Vec<(usize, String, u64)> = match &next {
+        Some(project) => standalone.into_iter().filter_map(|(i, n, size)| n.strip_prefix(project.as_str())?.strip_prefix(".next/standalone/").filter(|r| !r.is_empty()).map(|r| (i, r.to_string(), size))).collect(),
+        None => vec![],
+    };
+    let server_js = standalone
+        .iter()
+        .map(|(_, r, _)| r)
+        .filter(|r| (r.as_str() == "server.js" || r.ends_with("/server.js")) && !r.split('/').any(|seg| seg == "node_modules"))
+        .min_by_key(|r| r.matches('/').count())
+        .cloned();
+    // What its archive takes of the disk: what its entries hold packed, and a header each.
+    let packed: u64 = if server_js.is_some() && files.is_some() { standalone.iter().map(|(_, _, n)| n.saturating_add(512)).fold(0u64, u64::saturating_add) } else { 0 };
     let (root, top) = match &next {
         // A Next.js build: its project folder holds what is served, from `.next` and `public` (`next_served`).
         Some(project) => (project.clone(), project.clone()),
@@ -966,8 +989,8 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
             }
             // A text takes the disk twice: kept aside until it is staged, then in its row.
             let room = crate::blobs::room(dir)?;
-            if binaries + 2 * texts > room {
-                return Err(refused(format!("里面的图片等文件共 {} MB、文本文件共 {} MB（要占两份），磁盘上还能放 {} MB（要留出 2 GB）。", mb(binaries), mb(texts), mb(room))));
+            if binaries.saturating_add(packed) + 2 * texts > room {
+                return Err(refused(format!("里面的图片等文件共 {} MB、文本文件共 {} MB（要占两份）、项目自己的服务器 {} MB，磁盘上还能放 {} MB（要留出 2 GB）。", mb(binaries), mb(texts), mb(packed), mb(room))));
             }
         }
         None => {
@@ -1111,7 +1134,32 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         None => (vec![], vec![]),
     };
     if !per_request.is_empty() {
-        notes.push(format!("这些页面原来是 Next 的服务器每次有人打开时现做的，构建里没有它们的 .html：{}。这里不运行项目的服务器端代码，做不出它们：打开这些地址时，应用自己管网址的由首页（index.html）回答，不然是 404。它们是 next.config 里 output: \"export\" 做不了的那些页面（地址里有 [参数] 又没有 generateStaticParams，或者用了 cookies、headers 这类每次请求才有的东西）。", per_request.join("、")));
+        notes.push(format!("这些页面原来是 Next 的服务器每次有人打开时现做的，构建里没有它们的 .html：{}。服务器的环境里设了 HC_NODE=<这个系统的名字> 时，这里运行项目自己的 Node 服务器（构建里的 .next/standalone，见 next.standalone）来做它们，发布以后才运行；没设、或者构建里没有它时，打开这些地址，应用自己管网址的由首页（index.html）回答，不然是 404。它们是 next.config 里 output: \"export\" 做不了的那些页面（地址里有 [参数] 又没有 generateStaticParams，或者用了 cookies、headers 这类每次请求才有的东西）。", per_request.join("、")));
+    }
+    // The build's own server, kept whole beside the back end: what runs those pages and the pages' server actions.
+    let bundle_at = crate::node::bundle_path(end);
+    let mut bundle: Option<site::Blob> = None;
+    if next.is_some() {
+        let action = "页面里的服务器动作（Server Actions：带 Next-Action 头的 POST）也只由它回答，它不运行时回答 405。";
+        match (&server_js, disk) {
+            (Some(server), Some(dir)) => {
+                let entries: Vec<(usize, String)> = standalone.iter().map(|(i, r, _)| (*i, r.clone())).collect();
+                let meta = crate::node::Meta { server: server.clone(), pages: per_request.clone() };
+                match crate::node::pack(&mut zip, &entries, &meta, dir).and_then(|w| crate::blobs::place(dir, vec![w])) {
+                    Ok(mut placed) => {
+                        bundle = placed.pop();
+                        notes.push(format!(
+                            "项目自己的服务器（.next/standalone，{} 个文件，压缩后 {} MB）存成了后端的 {bundle_at}：跟着发布、撤回、备份和拿出去走，访客打不开它。服务器的环境里设了 HC_NODE=<这个系统的名字> 时，发布以后，第一次有人打开要它做的页面时，这里用 node 运行它（node 要装在服务器上，或者用 HC_NODE_BIN 指明）；它的环境里只有 PATH、NODE_ENV、HOSTNAME、PORT，和服务器上设的 HC_NODE_ENV_<系统名>__<变量名>（比如数据库的地址）。{action}预览里不运行它：这些页面在预览里只说发布以后才有。",
+                            entries.len(),
+                            bundle.as_ref().map_or(0, |b| b.size.div_ceil(1 << 20))
+                        ));
+                    }
+                    Err(e) => notes.push(format!("项目自己的服务器（.next/standalone）没有存下来：{e}。{action}")),
+                }
+            }
+            (Some(_), None) => notes.push(format!("构建里有项目自己的服务器（.next/standalone），没有存下来：{}{action}", crate::blobs::closed("它要和图片一样放在磁盘上"))),
+            (None, _) => notes.push(format!("构建里没有项目自己的服务器（.next/standalone）：要这里运行它来做每次现做的页面，在 next.config 里写 output: \"standalone\"，重新 npm run build（next build），再连同 .next 文件夹一起打包上传。{action}")),
+        }
     }
     if !server_routes.is_empty() {
         notes.push(format!("原来由 Next 的服务器回答的地址有 {} 个（next.server_routes，已经写成 routes.json 的样子，[id] 成了 :id）：页面不改，在 _server/routes.json 里把它们一条条接住，每条写一个函数，回答的样子照前端读的字段；这些地址的原来的代码在没放进来的源码里（app/…/route.ts、pages/api/…），照着它的逻辑写。", server_routes.len()));
@@ -1140,7 +1188,12 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         "left_out": left_out, "left_out_more": left_more, "skipped": skipped, "skipped_more": skipped_more, "notes": notes,
     });
     if let Some(project) = &next {
-        report["next"] = json!({ "build": format!("{project}.next/"), "per_request_pages": per_request, "server_routes": server_routes });
+        report["next"] = json!({ "build": format!("{project}.next/"), "per_request_pages": per_request, "server_routes": server_routes,
+            "standalone": bundle.as_ref().map(|b| json!({ "file": bundle_at, "bytes": b.size, "server": server_js })) });
+    }
+    let mut files = files;
+    if let Some(b) = bundle {
+        files.push((bundle_at, Brought::Here(site::Stored::Blob(b))));
     }
     Ok(Wrapped { files, report, routes_itself, held_back })
 }
@@ -1224,6 +1277,12 @@ pub fn mark(conn: &Connection, actor: &crate::auth::Actor, end: &str, wrapped: &
     let un = Value::Object(un);
     if un != now && !(now.is_null() && un == json!({})) {
         save(site::UN_HELD, &un)?;
+    }
+    // A project that brings no server of its own leaves none of the one before behind: it would answer for pages
+    // and files that are no longer there.
+    let bundle = crate::node::bundle_path(end);
+    if !wrapped.files.iter().any(|(p, _)| *p == bundle) && site::exists(conn, Mode::Preview, &bundle) {
+        crate::changes::mark_deleted_in(conn, actor, &crate::changes::Target::File(bundle), note)?;
     }
     Ok(())
 }
