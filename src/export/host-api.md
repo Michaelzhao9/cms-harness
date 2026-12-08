@@ -601,7 +601,7 @@ harness 里，搭建系统的人可以**试运行**草稿里的函数，会员�
 为 Socket.IO 服务器写的前端（socket.io-client 3.x、4.x，说的是 Engine.IO 4 和 Socket.IO 5）不用改一个字，连这条路由就行。换环境时，用任何一个 Socket.IO 4 服务器（比如 Node 的 `socket.io` 包）在同一个 `path` 上照下面做。
 
 - `method` 不写（或写 `GET`）。`socketio` 是名字，规矩同 `signal` 的 `name`。`fn` 可以不写；写的话同普通路由的 `fn`，不能有 `?`。`path` 里不能有 `:名字` 和 `*` 的段。
-- **哪些请求归它**：地址是 `path`（结尾的 `/` 不算数）、或者在它下面，**并且**网址参数里有 `EIO`。没有 `EIO` 的请求不归它，照常找别的路由、页面和文件，所以 `path` 写 `/` 也行（`GET /` 照样是首页）。前端是 `io()`（默认 `path: "/socket.io/"`），或者 `io("/", { path: "/" })` 这样指定的。
+- **哪些请求归它**：地址是 `path`（结尾的 `/` 不算数）、或者在它下面，**并且**网址参数里有 `EIO`。没有 `EIO` 的请求不归它，照常找别的路由、页面和文件，所以 `path` 写 `/` 也行（`GET /` 照样是首页）。前端是 `io()`（默认 `path: "/socket.io/"`），或者 `io("/", { path: "/" })` 这样指定的。 端在网站地址的一个文件夹下（没有自己的域名）时，请求从哪个端的页面来，靠的是长轮询的 Referer 和会话的 `sid`：前端只用 WebSocket（`transports: ["websocket"]`）时分不出来，连到的是网站本身的路由。这样的前端要给端自己的域名，或者让它先轮询（socket.io-client 默认就是）。
 - 只说 Engine.IO 4：`EIO=4`。别的版本（socket.io-client 2.x 是 `EIO=3`）回答 400 `{"code":5,"message":"Unsupported protocol version"}`，和 Socket.IO 服务器一样。
 - 长轮询（`transport=polling`）和 WebSocket（`transport=websocket`）都接，先轮询再升级到 WebSocket 也行。握手说 `pingInterval` 25000、`pingTimeout` 20000、`maxPayload` {{web::func::MAX_MESSAGE}}；轮询握手的 `upgrades` 是 `["websocket"]`。请求带了 `Origin` 头、又不是这个网站自己的地址，回答 403 `{"code":4,"message":"Forbidden"}`。
 - 只有命名空间 `/`。连别的命名空间，回答 `44/<它>,{"message":"Invalid namespace"}`。
