@@ -23,8 +23,10 @@ http.createServer((req, res) => {
     }
     const said = JSON.stringify({ pid: process.pid, url: req.url, method: req.method, cookie: req.headers.cookie || '',
       auth: req.headers.authorization || '', host: req.headers.host || '', action: req.headers['next-action'] || '', body,
-      env: Object.keys(process.env).sort(), greeting: process.env.GREETING || '' });
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': ['hc_session=evil; Path=/', 'theme=dark; Path=/'] });
+      env: Object.keys(process.env).sort(), greeting: process.env.GREETING || '',
+      fwd: ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'forwarded'].map((h) => req.headers[h] || '') });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8',
+      'set-cookie': ['hc_session=evil; Path=/', 'hc_shield=\u00e9vil; Path=/', 'theme=dark; Path=/'] });
     res.write('<!-- first -->');
     setTimeout(() => res.end(said), 400);
   });
@@ -213,7 +215,7 @@ fn turned_on_the_project_s_own_server_makes_its_pages_and_ends_with_the_harness(
 
     // The page, from the project's server, as it streams: its first piece comes before the rest is made.
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(s, "GET /g/1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 Chrome/130.0\r\nCookie: hc_session=abc; theme=light\r\nAuthorization: Bearer hc_abc\r\nConnection: close\r\n\r\n").unwrap();
+    write!(s, "GET /g/1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 Chrome/130.0\r\nCookie: hc_session=abc; theme=light; name=café\r\nAuthorization: Bearer hc_abc\r\nX-Forwarded-For: 1.1.1.1, 6.6.6.6\r\nX-Forwarded-Host: evil.example\r\nX-Forwarded-Proto: https\r\nForwarded: for=7.7.7.7\r\nConnection: close\r\n\r\n").unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut seen = vec![];
     let mut buf = [0u8; 4096];
@@ -229,14 +231,17 @@ fn turned_on_the_project_s_own_server_makes_its_pages_and_ends_with_the_harness(
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     let got = said(body).unwrap_or_else(|| panic!("{text}"));
     assert_eq!(got["url"], "/g/1");
-    assert_eq!(got["cookie"], "theme=light", "the harness's own cookies are not the project's: {got}");
+    // Node reads a header's bytes one to a character: café's é is two of them.
+    assert_eq!(got["cookie"], "theme=light; name=caf\u{c3}\u{a9}", "the harness's own cookies are not the project's, its own all are: {got}");
+    let host = format!("127.0.0.1:{port}");
+    assert_eq!(got["fwd"], json!(["6.6.6.6", host, "http", ""]), "what a proxy says, from what the harness knows: {got}");
     assert_eq!(got["auth"], "", "nor its keys: {got}");
     assert_eq!(got["host"], format!("127.0.0.1:{port}"), "the visitor's host: {got}");
     // macOS's own libraries add one of theirs in the process itself.
     let env: Vec<&str> = got["env"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|k| !k.starts_with("__CF_")).collect();
     assert_eq!(env, ["GREETING", "HOSTNAME", "NODE_ENV", "PATH", "PORT"], "only what it is given: {got}");
     assert_eq!(got["greeting"], "hello-secret-1234");
-    assert!(head.contains("theme=dark") && !head.contains("hc_session"), "nor may it set the harness's cookies: {head}");
+    assert!(head.contains("theme=dark") && !head.contains("hc_session") && !head.contains("hc_shield"), "nor may it set the harness's cookies: {head}");
     let pid = got["pid"].as_u64().unwrap();
     // It runs from its archive unpacked, a package's link as a link, and no .env.
     let unpacked = std::fs::read_dir(dir.join("node/site")).unwrap().flatten().map(|e| e.path()).find(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).unwrap();
