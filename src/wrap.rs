@@ -1432,6 +1432,20 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     // The system's back end, drafted: a route there answers the address the front end calls, as it calls it.
     let routes = crate::appdata::routes(conn, false).ok().flatten().unwrap_or_default();
     let routed = |path: &str, method: &str| crate::appdata::find(&routes, method, path).is_some();
+    // A client's base (`axios.create({ baseURL: "/api" })`): the routes below it answer what it asks. So does a
+    // template's last `${…}`, which may stand for several parts (`/api/${path}`), unless a route below takes that
+    // part as one (`/api/games/:id/join`). One between fixed parts (`/api/games/:id/join`) is asked whole.
+    let beneath = |path: &str| {
+        let path = path.trim_end_matches('/');
+        let (base, at) = match path.strip_suffix("/:id") {
+            Some(base) if !base.contains("/:") => (base, Some(base.matches('/').count())),
+            _ if !path.contains("/:") => (path, None),
+            _ => return false,
+        };
+        let one = |r: &crate::appdata::Route| at.is_some_and(|i| r.path.trim_matches('/').split('/').nth(i).is_some_and(|s| s.starts_with(':')));
+        let below: Vec<_> = routes.iter().filter(|r| r.path.starts_with(&format!("{base}/"))).collect();
+        !below.is_empty() && !below.iter().any(|r| one(r))
+    };
     let answers = |path: &str| {
         let rel = path.trim_start_matches('/');
         already_here(&format!("/{rel}"))
@@ -1440,9 +1454,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             || (wrapped.is_some() && candidates(rel).iter().any(|c| all.contains(&format!("{folder}{c}"))))
             || crate::func::file_of(conn, Mode::Preview, path).is_some()
             || ["GET", "POST", "PUT", "PATCH", "DELETE"].iter().any(|m| routed(path, m))
-            // A client's base (`axios.create({ baseURL: "/api" })`): the routes below it answer what it asks. Never
-            // an address a template put together (`/api/games/:id`), which is asked whole.
-            || (!path.contains("/:") && routes.iter().any(|r| r.path.starts_with(&format!("{}/", path.trim_end_matches('/')))))
+            || beneath(path)
     };
     let allowed = script_origins(conn, true);
     let map = saved_map(conn, true).unwrap_or(Value::Null);

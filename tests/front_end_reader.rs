@@ -321,3 +321,29 @@ async fn what_a_page_really_asked_in_the_preview_is_kept_and_held_against_the_ba
     assert_ne!(report(&app, "/_hc/preview/00000000000000000000000000000000", json!([{ "by": "fetch", "method": "GET", "url": "/x", "page": "/" }])).await, axum::http::StatusCode::NO_CONTENT);
     assert_eq!(ok(&app, &b, "read_front_end", json!({}))["seen"], json!([]));
 }
+
+#[test]
+fn a_template_s_last_part_may_stand_for_several_and_the_routes_below_its_base_answer_it() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<!doctype html><html><body><script src=\"/app.js\"></script></body></html>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "app.js", "content": "const get = (p) => fetch(`/api/${p}`).then((r) => r.json());\nwindow.go = () => get(\"a/b\");", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/any.js", "content": "export default () => ({})", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": json!([{ "method": "GET", "path": "/api/a/b", "fn": "any" }]).to_string(), "note": "t" }));
+    let check = ok(&app, &b, "check_end", json!({}));
+    assert!(check["problems"].as_array().unwrap().iter().all(|p| p["kind"] != "backend"), "{check:#}");
+}
+
+#[tokio::test]
+async fn a_picture_a_next_page_asks_its_image_optimizer_for_shows_in_the_preview() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<!doctype html><html><body><img src=\"/_next/image?url=%2Flogo.svg&amp;w=64&amp;q=75\"></body></html>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "logo.svg", "content": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "note": "t" }));
+    let base = preview_of(&app).await;
+    let (status, headers, body) = get_with(&app, &format!("{base}/_next/image?url=%2Flogo.svg&w=64&q=75"), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(headers[axum::http::header::CONTENT_TYPE].to_str().unwrap().starts_with("image/svg+xml") && body.contains("<svg"), "{headers:?} {body}");
+    let (status, _, _) = get_with(&app, &format!("{base}/_next/image?url=%2F%2Fevil.example%2Fx.svg&w=64"), None).await;
+    assert_eq!(status, 404);
+}

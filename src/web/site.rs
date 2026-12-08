@@ -213,7 +213,12 @@ async fn drafts(app: Shared, req: Request) -> Response {
     } else {
         req
     };
-    let (_, query, _) = parts(&req);
+    // What Next's image optimizer is asked for is the picture it names, as live (`parts`).
+    let query: Vec<(String, String)> = axum::extract::Query::try_from_uri(req.uri()).map(|q| q.0).unwrap_or_default();
+    let (path, query) = match next_image(&path, &query) {
+        Some(picture) => (picture, vec![]),
+        None => (path, query),
+    };
     // Loaded into a frame (the admin's): the page's preview script is told a value good once (`with_once`).
     let framed = req.method() == Method::GET && req.headers().get("sec-fetch-dest").is_some_and(|d| d == "iframe");
     // Loaded by the admin itself (its own page sets the frame's address), not by a page in the sandbox (whose origin
