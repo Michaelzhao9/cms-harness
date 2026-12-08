@@ -83,7 +83,8 @@ fn calls_made_through_a_base_a_helper_or_pieces_are_found_too() {
     let ask = |method: &str, address: &str| find(&said, method, address).unwrap_or_else(|| panic!("{method} {address} is not listed: {said:#}"));
     // Straight calls, as before, a template's first part among them.
     assert_eq!(ask("GET", "/api/notes?limit=")["by"], "fetch");
-    assert_eq!(ask("GET", "/api/notes/")["joined"], false);
+    // A template is read whole, what it puts in written `:id`.
+    assert_eq!(ask("GET", "/api/notes/:id")["joined"], false);
     // What the project's own helper is handed, with the method it is handed: the sign-in is one of these.
     let login = ask("POST", "/auth/login");
     assert_eq!((&login["by"], &login["method_is"], &login["full"]), (&json!("helper"), &json!("sure"), &json!("/api/auth/login")), "{login}");
@@ -93,7 +94,8 @@ fn calls_made_through_a_base_a_helper_or_pieces_are_found_too() {
     assert_eq!(ask("GET", "/auth/me")["full"], "/api/auth/me");
     let avatar = ask("GET", "/avatar");
     assert_eq!((&avatar["joined"], &avatar["full"]), (&json!(true), &json!("/api/avatar")), "{avatar}");
-    assert_eq!(ask("GET", "/notes/")["joined"], true, "the template after its base");
+    let comments = ask("GET", "/notes/:id/comments");
+    assert_eq!((&comments["joined"], &comments["full"]), (&json!(true), &json!("/api/notes/:id/comments")), "the template after its base: {comments}");
     // What is joined to another server's address is asked of that server, as written; never of the base.
     let status = ask("GET", "/v1/status");
     assert_eq!((&status["host"], status.get("full")), (&json!("https://api.teamnotes.example"), None), "{status}");
@@ -181,6 +183,9 @@ var A="string"==typeof TURBOPACK_CHUNK_BASE_PATH?TURBOPACK_CHUNK_BASE_PATH:"/_ne
 const api=async(m,p,b)=>{const r=await fetch(p,{method:m,body:JSON.stringify(b)});return r.json()};
 export const guest=()=>api("POST","/api/v1/identity/guest");
 export const join=(id)=>api("POST",`/api/games/${id}/join`,{});
+export const game=(id,v)=>api("GET",`/api/games/${id}?after=${v}&wait=5`);
+export const unqueue=()=>api("POST","/api/v1/queue/cancel");
+export const unroom=()=>api("POST","/api/v1/rooms/cancel");
 export const feed=(tab)=>api("GET",`/api/social/v1/feed?tab=${tab}`);
 export const mine=()=>api("GET","/api/v1/content/posts");
 class S{connect(){return this.connected||(this.io.open(),"open"===this.io._readyState&&this.onopen()),this}}
@@ -205,16 +210,24 @@ fn a_bundled_front_ends_calls_and_socket_io_client_are_read_where_they_are_asked
 
     let check = ok(&app, &b, "check_end", json!({}));
     let problems: Vec<(String, String)> = check["problems"].as_array().unwrap().iter().map(|p| (p["kind"].as_str().unwrap().to_string(), p["at"].as_str().unwrap().to_string())).collect();
-    for (kind, at) in [("backend", "/api/v1/identity/guest"), ("backend", "/api/games"), ("backend", "/api/social/v1/feed"), ("socket", "/")] {
+    for (kind, at) in [("backend", "/api/v1/identity/guest"), ("backend", "/api/games/:id/join"), ("backend", "/api/games/:id"), ("backend", "/api/social/v1/feed"), ("socket", "/")] {
         assert!(problems.iter().any(|(k, a)| k == kind && a == at), "{kind} {at}: {problems:?}");
     }
+    // Two routes that end alike are not told to share one file.
+    let fix = |at: &str| check["problems"].as_array().unwrap().iter().find(|p| p["at"] == at).map(|p| p["fix"].as_str().unwrap().to_string()).unwrap_or_default();
+    assert!(fix("/api/v1/queue/cancel").contains("_fn/queue-cancel.js") && fix("/api/v1/rooms/cancel").contains("_fn/rooms-cancel.js") && fix("/api/games/:id/join").contains("_fn/games-join.js"), "{check:#}");
     assert!(problems.iter().all(|(_, a)| !a.starts_with("/_next/") && !a.contains('?') && a != "/open"), "{problems:?}");
     let socket = check["problems"].as_array().unwrap().iter().find(|p| p["kind"] == "socket").unwrap();
     assert!(socket["fix"].as_str().unwrap().contains("\"socketio\""), "{socket}");
 
     ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/any.js", "content": "export default () => ({})", "note": "t" }));
     let route = |m: &str, p: &str| json!({ "method": m, "path": p, "fn": "any" });
-    let routes = json!([route("POST", "/api/v1/identity/guest"), route("POST", "/api/games/:id/join"), route("GET", "/api/social/v1/feed"), { "path": "/", "socketio": "live", "fn": "any" }]);
+    let routes = json!([route("POST", "/api/v1/identity/guest"), route("POST", "/api/games/:id/join"), route("GET", "/api/social/v1/feed"), route("POST", "/api/v1/queue/cancel"), route("POST", "/api/v1/rooms/cancel"), { "path": "/", "socketio": "live", "fn": "any" }]);
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes.to_string(), "note": "t" }));
+    let check = ok(&app, &b, "check_end", json!({}));
+    let left: Vec<&str> = check["problems"].as_array().unwrap().iter().map(|p| p["at"].as_str().unwrap()).collect();
+    assert_eq!(left, ["/api/games/:id"], "a route for one address under /api/games/ does not answer another: {check:#}");
+    let routes = json!([routes.as_array().unwrap().clone(), vec![route("GET", "/api/games/:id")]].concat());
     ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes.to_string(), "note": "t" }));
     let check = ok(&app, &b, "check_end", json!({}));
     assert_eq!(check["problems"], json!([]), "{check:#}");

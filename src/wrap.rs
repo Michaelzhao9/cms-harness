@@ -587,6 +587,27 @@ struct Strings<'a> {
     /// What follows the `${…}` a template string opens with (`` `${API}/notes/${id}` `` gives `/notes/`): (offset,
     /// the text, the offset its template string starts at). It comes after something the code puts before it.
     pieces: Vec<(usize, &'a str, usize)>,
+    /// The whole address a template string puts together, by the offset of its part in `all` or `pieces`, where
+    /// each `${…}` stands for a whole part of the path: `` `/api/games/${id}/join` `` gives `/api/games/:id/join`.
+    shapes: HashMap<usize, String>,
+}
+
+/// The address a template's parts put together, each `${…}` written `:id`: only where each stands for a whole
+/// part of the path (after a `/`, before a `/`, a `?` or the end). What follows a `?` is the query, as it comes.
+fn shape(parts: &[&str]) -> Option<String> {
+    let (first, rest) = parts.split_first()?;
+    let mut out = first.to_string();
+    for part in rest {
+        if out.contains('?') {
+            break;
+        }
+        if !out.ends_with('/') || !(part.is_empty() || part.starts_with(['/', '?'])) {
+            return None;
+        }
+        out.push_str(":id");
+        out.push_str(part);
+    }
+    (!rest.is_empty() && out.len() <= MAX_LITERAL && !out.contains(['\\', '\n'])).then_some(out)
 }
 
 /// Reads a script with the parser that checked it on the way in, so a quote inside a regular expression, a
@@ -599,15 +620,18 @@ fn literals<'a>(path: &str, js: &'a str) -> Strings<'a> {
         spans: Vec<(usize, usize)>,
         imports: HashSet<usize>,
         pieces: Vec<(usize, usize, usize)>,
+        shapes: HashMap<usize, String>,
     }
     impl<'a> Visit<'a> for Seen {
         fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
             self.spans.push((it.span.start as usize + 1, (it.span.end as usize).saturating_sub(1)));
         }
         fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+            let parts: Vec<&str> = it.quasis.iter().map(|q| q.value.raw.as_str()).collect();
             if let Some(first) = it.quasis.first() {
                 let from = it.span.start as usize + 1;
                 self.spans.push((from, from + first.value.raw.len()));
+                self.shapes.extend(shape(&parts).map(|s| (from, s)));
             }
             // What follows a template's opening `${…}`: the address put after a base. What follows later ones goes on
             // an address already begun.
@@ -615,6 +639,7 @@ fn literals<'a>(path: &str, js: &'a str) -> Strings<'a> {
                 if first.value.raw.is_empty() {
                     let from = q.span.start as usize;
                     self.pieces.push((from, from + q.value.raw.len(), it.span.start as usize + 1));
+                    self.shapes.extend(shape(&parts[1..]).map(|s| (from, s)));
                 }
             }
             walk::walk_template_literal(self, it);
@@ -655,7 +680,7 @@ fn literals<'a>(path: &str, js: &'a str) -> Strings<'a> {
         .filter(|(_, text)| !text.contains(['\\', '\n']))
         .collect();
     let pieces = seen.pieces.into_iter().filter(|(from, to, _)| sound(*from, *to)).map(|(from, to, start)| (from, &js[from..to], start)).filter(|(_, text, _)| !text.contains(['\\', '\n'])).collect();
-    Strings { all, imports: seen.imports, pieces }
+    Strings { all, imports: seen.imports, pieces, shapes: seen.shapes }
 }
 
 /// An address that is not a pattern of the app's own router (`/users/:id`, `/files/*`) and not prose.
@@ -1345,8 +1370,9 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             || (wrapped.is_some() && candidates(rel).iter().any(|c| all.contains(&format!("{folder}{c}"))))
             || crate::func::file_of(conn, Mode::Preview, path).is_some()
             || ["GET", "POST", "PUT", "PATCH", "DELETE"].iter().any(|m| routed(path, m))
-            // A client's base (`axios.create({ baseURL: "/api" })`): the routes below it answer what it asks.
-            || routes.iter().any(|r| r.path.starts_with(&format!("{}/", path.trim_end_matches('/'))))
+            // A client's base (`axios.create({ baseURL: "/api" })`): the routes below it answer what it asks. Never
+            // an address a template put together (`/api/games/:id`), which is asked whole.
+            || (!path.contains("/:") && routes.iter().any(|r| r.path.starts_with(&format!("{}/", path.trim_end_matches('/')))))
     };
     let allowed = script_origins(conn, true);
     let map = saved_map(conn, true).unwrap_or(Value::Null);
@@ -1472,7 +1498,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             (None, n) if n > 1 => meant[1].clone(),
             _ => way.clone(),
         };
-        let name = at.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("api");
+        let name = fn_name(&at, "api");
         // What may as well be a page of the app's own router (`Asked::maybe_page`) is not said to be missing.
         if !a.maybe_page {
             p.near("backend", file, at.trim_end_matches('/'), format!("页面要调用的后端地址没有东西接：{} {at}", a.method), format!("页面不改，在系统的后端接住它：_server/routes.json 加一条 {{\"method\":\"{}\",\"path\":\"{at}\",\"fn\":\"{name}\"}}（地址里变化的部分写成 :id），写 _server/_fn/{name}.js，回答的样子照 near 里前端读的字段，再写进 _server/interface.md。", a.method), Some(&a.near));
@@ -1524,7 +1550,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
                 if said(&p, kind, path) || said(&p, kind, path.trim_end_matches('/')) {
                     continue;
                 }
-                let name = path.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("api");
+                let name = fn_name(&s.address, "api");
                 let fix = match by {
                     "socket" => format!("页面不改，在 _server/routes.json 加一条 socket 路由：{{\"path\":\"{path}\",\"socket\":\"名字\",\"fn\":\"收到消息时运行的函数\"}}。"),
                     _ => format!("页面不改，在系统的后端接住它：_server/routes.json 加一条 {{\"method\":\"{}\",\"path\":\"{}\",\"fn\":\"{name}\"}}，写 _server/_fn/{name}.js，回答的样子照前端读的字段，再写进 _server/interface.md。", s.method, s.address),
@@ -1647,7 +1673,7 @@ fn forms(p: &mut Problems, file: &str, html: &str, fn_hint: &str, answers: &dyn 
             continue;
         }
         let what = if post { format!("表单用 POST 提交到 {abs}，这里没有东西接：网站页面只接受 GET。") } else { format!("表单提交到的地址不存在：{abs}") };
-        let name = abs.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("form");
+        let name = fn_name(&abs, "form");
         let method = if post { "POST" } else { "GET" };
         p.add("form", file, &abs, what, format!("页面不改，在系统的后端接住它：_server/routes.json 加一条 {{\"method\":\"{method}\",\"path\":\"{abs}\",\"fn\":\"{name}\"}}，写 _server/_fn/{name}.js（表单的字段在 req.body 里，用 sql(…) 读写本系统的表，表用 _server/migrations/ 建），再写进 _server/interface.md。"));
     }
@@ -1747,7 +1773,7 @@ fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &st
             let fix = if crate::func::is_fn_path(abs.trim_matches('/')) {
                 format!("写出函数 {}.js 来接它：它下面的地址（比如 {abs}/12）也由这个函数接，用 req.path 和 req.method 分辨。它要存的数据建成集合。", abs.trim_matches('/'))
             } else {
-                let name = abs.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("api");
+                let name = fn_name(&abs, "api");
                 format!("页面不改，在系统的后端接住它：_server/routes.json 加一条把 {abs} 对到函数的路由（方法看 near 里怎么调；地址里变化的部分写成 :id），写 _server/_fn/{name}.js（用 sql(…) 读写本系统的表，表用 _server/migrations/ 建，回答的样子照 near 里前端读的字段），再写进 _server/interface.md。read_front_end 列出这个端要的全部地址。")
             };
             p.near("backend", file, &abs, format!("页面要调用的后端地址没有东西接：{abs}"), fix, Some(near));
@@ -2007,6 +2033,8 @@ fn read_script(path: &str, text: &str) -> Reading {
         }
         let b = before.trim_end();
         let after = &text[(at + lit.len()).min(text.len())..];
+        // What is asked: the whole address a template puts together, where it says one (`/api/games/:id/join`).
+        let asked = strings.shapes.get(&at).map_or(address, |s| s.split('#').next().unwrap_or_default());
         // A base other addresses are put after, not something asked by itself.
         let segments = way.trim_matches('/').split('/').count();
         if b.ends_with("baseURL:") || b.ends_with("baseUrl:") || (name.is_some_and(names_a_server) && segments <= 2 && !address.contains('?') && plain(way)) {
@@ -2033,14 +2061,14 @@ fn read_script(path: &str, text: &str) -> Reading {
                 (_, Some(m)) => (m.to_string(), "sure"),
                 _ => method_of(from, after),
             };
-            r.asks.push((method, address.to_string(), by, near(), sure, joined, after_what));
+            r.asks.push((method, asked.to_string(), by, near(), sure, joined, after_what));
         } else if !piece && [" path:", " endpoint:", " uri:", "{path:", ",path:", "{endpoint:", ",endpoint:"].iter().any(|k| b.ends_with(k)) {
             // One key of an object that names its method beside it: a generated client's call.
             if let Some(method) = method_beside(before, after) {
-                r.asks.push((method, address.to_string(), "client", near(), "sure", true, None));
+                r.asks.push((method, asked.to_string(), "client", near(), "sure", true, None));
             }
         } else if name.is_some_and(|n| names_an_address(n) || names_a_server(n)) && plain(way) {
-            r.asks.push(("GET".into(), address.to_string(), "client", near(), "guess", false, None));
+            r.asks.push(("GET".into(), asked.to_string(), "client", near(), "guess", false, None));
             if names_a_server(name.unwrap_or_default()) && !address.contains('?') {
                 r.long.push((way.trim_end_matches('/').to_string(), near(), name.unwrap_or_default().to_string()));
             }
@@ -2055,6 +2083,22 @@ fn read_script(path: &str, text: &str) -> Reading {
 fn socketio_route(routes: &[crate::appdata::Route], path: &str) -> bool {
     // MERGE: r.socketio.is_some() once the route kind is in.
     routes.iter().any(|r| r.stream.is_none() && r.socket.is_none() && r.path.trim_end_matches('/') == path.trim_end_matches('/'))
+}
+
+/// The name a function answering `path` is told to have: the last two words of the address that are not `api`, a
+/// version, a number or a part that varies (`/api/v1/queue/cancel` gives `queue-cancel`, `/api/games/:id/join`
+/// gives `games-join`), so two routes that end alike are not told to share one file; `or` where there is none.
+fn fn_name(path: &str, or: &str) -> String {
+    let words: Vec<&str> = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|w| !w.is_empty() && *w != "api" && !w.bytes().all(|b| b.is_ascii_digit()) && !w.strip_prefix('v').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|w| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .collect();
+    let name = words[words.len().saturating_sub(2)..].join("-");
+    if name.is_empty() { or.to_string() } else { name }
 }
 
 /// How a Socket.IO client at `path` is answered without changing the page.
