@@ -14,7 +14,7 @@ use tower::ServiceExt;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Where a front end like ChessVerse connects: `io('/?XTransformPort=3003', { path: '/' })`.
+/// Where some built front ends connect: `io('/?XTransformPort=3003', { path: '/' })`.
 const AT: &str = "/?XTransformPort=3003&EIO=4";
 
 fn write(app: &cms_harness::Shared, path: &str, content: &str) {
