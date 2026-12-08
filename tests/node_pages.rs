@@ -300,6 +300,40 @@ fn a_surface_on_its_own_address_has_its_own_server_asked_what_its_visitor_asked(
 }
 
 #[test]
+fn what_the_harness_answers_itself_and_a_closed_door_never_reach_the_project_s_server() {
+    if no_node("what_the_harness_answers_itself_and_a_closed_door_never_reach_the_project_s_server") {
+        return;
+    }
+    // A project whose server makes every address it has no file for; the same project in a surface only members enter.
+    let mut every = project(true);
+    for (name, data) in every.iter_mut().filter(|(n, _)| n.ends_with("app-path-routes-manifest.json")) {
+        *data = br#"{ "/page": "/", "/about/page": "/about", "/[...rest]/page": "/[...rest]" }"#.to_vec();
+        assert!(!name.is_empty());
+    }
+    let dir = data(|app| {
+        ok(app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&every), "note": "全包" }));
+        ok(app, &builder(), "wrap_project", json!({ "end": "club", "title": "会员", "zip_base64": zip_of(&project(true)), "note": "会员端" }));
+        ok(app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+        ok(app, &builder(), "set_end", json!({ "name": "club", "enter": "members", "note": "只给会员" }));
+        publish_all(app);
+    });
+    let (_harness, port, _) = serve(&dir, &[("HC_NODE", "site"), ("HC_END_SUBDOMAINS", "1")]);
+    let (status, _, body) = get(port, "/any/where");
+    assert!(status == 200 && said(&body).is_some_and(|g| g["url"] == "/any/where"), "{status} {body}");
+    for path in ["/sitemap.xml", "/robots.txt", "/llms.txt", "/account/login", "/_r/1"] {
+        let (status, _, body) = get(port, path);
+        assert!(said(&body).is_none(), "{path} is the harness's: {status} {body}");
+    }
+    assert!(get(port, "/robots.txt").2.contains("Sitemap:"), "robots.txt as the harness writes it");
+
+    let club = format!("club.127.0.0.1:{port}");
+    let (status, head, body) = ask(port, "GET", "/g/1", &[("Host", &club)], "");
+    assert!(status == 303 && head.contains("/account/login?next=%2Fclub%2Fg%2F1") && said(&body).is_none(), "a visitor goes to log in: {head}");
+    let (status, _, body) = ask(port, "POST", "/about", &[("Host", &club), ("Next-Action", "a1")], "[]");
+    assert!(status == 401 && said(&body).is_none(), "a server action behind the door: {status} {body}");
+}
+
+#[test]
 fn a_server_that_is_only_drafted_never_runs_and_the_preview_says_it_waits_for_publishing() {
     if no_node("a_server_that_is_only_drafted_never_runs_and_the_preview_says_it_waits_for_publishing") {
         return;

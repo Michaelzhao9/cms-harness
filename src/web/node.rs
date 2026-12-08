@@ -4,6 +4,7 @@
 //! through the kept pages (`pages`): the server's answer goes as it comes, piece by piece.
 
 use super::address::Moved;
+use crate::ends::Door;
 use crate::site::{Blob, Mode};
 use crate::Shared;
 use axum::extract::Request;
@@ -18,9 +19,10 @@ const HOP: [&str; 9] = ["connection", "keep-alive", "transfer-encoding", "te", "
 /// The most of a server action's body held to be sent on (Next's own limit is 1 MB unless the project raises it).
 const MAX_ACTION: usize = 16 << 20;
 /// The first part of an address that is the harness's own, never the project's server's.
-const NEVER: [&str; 7] = ["api", "admin", "_hc", "mcp", "uploads", "_server", "_fn"];
+const NEVER: [&str; 9] = ["api", "admin", "_hc", "mcp", "uploads", "_server", "_fn", "account", "_r"];
 
-/// The request answered by the project's server, or handed back when it is not that server's.
+/// The request answered by the project's server, or handed back when it is not that server's. Its surface's door
+/// first, as for its pages and functions: a visitor goes to log in, a member it does not let in is told so.
 pub async fn page(app: &Shared, req: Request) -> Result<Response, Box<Request>> {
     let sys = super::Sys::of(app, req.extensions());
     if !crate::node::on(&sys.name) {
@@ -41,19 +43,46 @@ pub async fn page(app: &Shared, req: Request) -> Result<Response, Box<Request>> 
     if NEVER.contains(&first) || crate::func::is_fn_path(asked.trim_start_matches('/')) || asked.starts_with("/_next/static/") || asked.starts_with("/_next/image") {
         return Err(Box::new(req));
     }
-    let (e, a) = (end.clone(), asked.clone());
+    let token = crate::auth::cookie_value(req.headers(), crate::members::COOKIE);
+    let (e, a, at) = (end.clone(), asked.clone(), stored.clone());
     let found = super::reading(sys.clone(), move |s, conn| {
         let (blob, meta) = crate::node::bundle(conn, Mode::Live, &s.site_files(), &e)?;
-        if action {
-            return Some((blob, meta));
+        let rel = at.trim_start_matches('/');
+        let member = token.filter(|_| crate::members::login_enabled(conn, false)).and_then(|t| crate::members::at(conn, &t, &at)).map(|m| crate::members::member_json(&m));
+        // What the harness answers itself, on the address the visitor asked (on a surface's own address, what the
+        // surface does not have is the site's).
+        if crate::pages::harness_answers(conn, &a, member.as_ref()) {
+            return None;
         }
-        let rel = stored.trim_start_matches('/');
-        let page = meta.pages.iter().any(|p| crate::node::matches(p, &a)) && !crate::pages::candidates(rel).iter().any(|c| crate::site::exists(conn, Mode::Live, c));
-        page.then_some((blob, meta))
+        if !action && !(meta.pages.iter().any(|p| crate::node::matches(p, &a)) && !crate::pages::candidates(rel).iter().any(|c| crate::site::exists(conn, Mode::Live, c))) {
+            return None;
+        }
+        Some(match crate::ends::door(conn, &crate::ends::load(conn, false), rel, member.as_ref()) {
+            Door::Open => Ok((blob, meta)),
+            closed => Err(closed),
+        })
     })
     .await;
-    let Ok(Some((blob, meta))) = found else { return Err(Box::new(req)) };
-    Ok(forward(app, &sys, &end, &blob, &meta, &asked, req).await)
+    match found {
+        Ok(Some(Ok((blob, meta)))) => Ok(forward(app, &sys, &end, &blob, &meta, &asked, req).await),
+        Ok(Some(Err(closed))) => Ok(door(closed, action, &stored, &req)),
+        _ => Err(Box::new(req)),
+    }
+}
+
+/// A surface's door closed to this request: as its pages answer (`pages::Visit::route`), or for a server action
+/// as its functions do (`calls::admit`).
+fn door(closed: Door, action: bool, path: &str, req: &Request) -> Response {
+    let (status, body) = match (closed, action) {
+        (Door::Login, true) => (StatusCode::UNAUTHORIZED, "请先登录。".to_string()),
+        (Door::Login, false) => {
+            let next: String = path.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            return (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/account/login?next={next}"))]).into_response();
+        }
+        (_, true) => (StatusCode::FORBIDDEN, "你的账号不能用这个功能。".to_string()),
+        (_, false) => (StatusCode::FORBIDDEN, crate::i18n::tr(crate::i18n::for_visitor(req.headers(), req.uri().query()), "你的账号不能进入这里。").into_owned()),
+    };
+    (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
 
 /// The request sent to the server and its answer sent back as it comes: its status, its headers (but a cookie of
