@@ -300,7 +300,7 @@ src/func.rs | pub const MAX_SET_BODY: usize = 512 * 1024 * 1024; | server.mjs: m
 src/web/mod.rs | put(h, header::HeaderName::from_static("permissions-policy"), HeaderValue::from_static("camera=(), microphone=(), geolocation=()")); | server.mjs DEFAULTS: the headers the harness puts on every answer
 src/export/server.mjs | : 500; | server.mjs: TIME_MS defaults to the harness's 500 ms
 src/export/server.mjs | Math.min(Number(SETTINGS.max_body_mb), 512) : 20) | server.mjs: MAX_BODY defaults to the harness's 20 MB, at most 512
-src/export/server.mjs | return staticFile(res, url.pathname, end); | README: server.mjs ignores the query (`?w=` gives the original)
+src/export/server.mjs | return staticFile(res, nextImage(url) ?? url.pathname, end); | README: server.mjs ignores the query (`?w=` gives the original); `/_next/image?url=` gives that picture
 src/export/server.mjs | [rel + '.html', rel + '/index.html'] | README: /<地址> is <地址>.html, /<地址>/ is <地址>/index.html, as server.mjs does
 src/export/server.mjs | const file = routed || strange || hidden ? null : fnFile(own); | README: server.mjs also runs /_fn/<名字> and /<端>/_fn/<名字>
 src/pages.rs | return Ok(self.finish((StatusCode::SEE_OTHER, [(header::LOCATION, format!("/account/login?next={next}"))]).into_response(), None)); | INTERFACE doors: pages and files answer 303 to /account/login?next=<address>
