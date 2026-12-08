@@ -975,6 +975,29 @@ fn zip_of(entries: &[(&str, &[u8])]) -> String {
 }
 
 #[tokio::test]
+async fn the_standalone_back_end_sends_the_picture_a_next_page_asks_its_image_optimizer_for() {
+    if !has_node("the_standalone_back_end_sends_the_picture_a_next_page_asks_its_image_optimizer_for") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<img src=\"/_next/image?url=%2Flogo.svg&amp;w=64&amp;q=75\">", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "logo.svg", "content": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("next-image");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let server = Standalone::start(&dir);
+    let (status, text) = exchange(server.port, "GET", "/_next/image?url=%2Flogo.svg&w=64&q=75", "");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("<svg"), "{text}");
+    for elsewhere in ["/_next/image?url=%2F%2Fevil.example%2Fx.svg", "/_next/image?url=https%3A%2F%2Fevil.example%2Fx.svg", "/_next/image?url=%2F%5Cevil.example"] {
+        let (status, text) = exchange(server.port, "GET", elsewhere, "");
+        assert!(status == 404 && !text.contains("<svg"), "{elsewhere}: {status} {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn the_standalone_back_end_answers_what_the_harness_answered() {
     if !has_node("the_standalone_back_end_answers_what_the_harness_answered") {
         return;

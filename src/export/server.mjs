@@ -6,7 +6,8 @@
 // - Serves `site/` as the harness served the site: `/a` is `a.html` or `a/index.html`, `/a/` is `a/index.html`,
 //   `/a.css` is that file. With no file there, an address whose last part has no `.` is answered by the `200.html`
 //   of its 端 (or of the site) when there is one; a file that is not there by a few words; anything else by
-//   `404.html` with 404.
+//   `404.html` with 404. A picture a Next.js page asks its image optimizer for (`/_next/image?url=/a.png&w=640`) is
+//   that picture, as it is.
 // - Serves the uploads as the harness sent them (`UPLOADS`): a picture, a sound or a video as what it is; a PDF and
 //   any other file only as a download, so a visitor's file never acts as a page of the site.
 // - A front end wrapped into a 端 as it came (`system.json`'s `as_is`) was built for the root of an address: each is
@@ -1378,6 +1379,15 @@ function body(req, max) {
   });
 }
 
+// What a Next.js page asks its server's image optimizer for (`/_next/image?url=%2Fhero.jpg&w=640&q=75`): the picture
+// of the site it names, sent as it is, as the harness sends it. Only a path of this site, never another host.
+function nextImage(url) {
+  if (!url.pathname.endsWith('/_next/image')) return null;
+  const picture = url.searchParams.get('url') ?? '';
+  if (!picture.startsWith('/') || picture.startsWith('//') || /[\\?#\0-\x1f]/.test(picture)) return null;
+  return url.pathname.slice(0, -'/_next/image'.length) + picture;
+}
+
 // `%xx` decoded where it is one, as the harness's shield decodes an address (anything else kept as it is).
 const loose = (s) => s.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
 
@@ -1416,7 +1426,7 @@ async function answer(req, res, end) {
   if (reading && url.pathname.startsWith(UPLOAD_URL)) return upload(res, url.pathname.slice(UPLOAD_URL.length));
   if (!found) {
     if (own.includes('_fn')) return send(res, 404, { error: '没有这个功能。' });
-    if (reading) return staticFile(res, url.pathname, end);
+    if (reading) return staticFile(res, nextImage(url) ?? url.pathname, end);
     return words(res, 405, '网站页面只接受 GET 请求。');
   }
   if (found.route?.stream || found.route?.socket) return send(res, 501, { error: 'standalone/server.mjs 不提供事件流和 WebSocket：见这个文件的开头。' });
