@@ -194,6 +194,91 @@ fn the_built_output_goes_in_and_the_rest_is_reported() {
     assert_eq!(out["left_out"].as_array().unwrap().iter().find(|l| l["path"] == "src/").unwrap()["files"], 2);
 }
 
+/// A Next.js project zipped with its build (`next build`, `.next` beside the sources).
+const NEXT_ROUTES: &str = r#"{
+  "/_global-error/page": "/_global-error",
+  "/_not-found/page": "/_not-found",
+  "/page": "/",
+  "/about/page": "/about",
+  "/g/[id]/page": "/g/[id]",
+  "/api/games/[id]/route": "/api/games/[id]",
+  "/api/files/[...rest]/route": "/api/files/[...rest]"
+}"#;
+
+fn next_project() -> Vec<(&'static str, &'static [u8])> {
+    vec![
+        ("chess/package.json", b"{\"scripts\":{\"build\":\"next build\"},\"dependencies\":{\"next\":\"16\"}}"),
+        ("chess/next.config.ts", b"export default { output: 'standalone' }"),
+        ("chess/.env", b"DATABASE_URL=file:./db"),
+        ("chess/src/app/page.tsx", b"export default function Page() {}"),
+        ("chess/src/app/api/games/[id]/route.ts", b"export async function GET() {}"),
+        ("chess/public/logo.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+        ("chess/public/404.html", b"<h1>public 404</h1>"),
+        ("chess/.next/BUILD_ID", b"b1"),
+        ("chess/.next/app-path-routes-manifest.json", NEXT_ROUTES.as_bytes()),
+        ("chess/.next/server/pages-manifest.json", b"{\"/404\": \"pages/404.html\", \"/_app\": \"pages/_app.js\"}"),
+        ("chess/.next/server/app/index.html", b"<!DOCTYPE html><html><body><h1>lobby</h1><script src=\"/_next/static/chunks/main.js\" async=\"\"></script></body></html>"),
+        ("chess/.next/server/app/about.html", b"<h1>about</h1>"),
+        ("chess/.next/server/app/_not-found.html", b"<h1>not found</h1>"),
+        ("chess/.next/server/app/_global-error.html", b"<h1>error</h1>"),
+        ("chess/.next/server/app/index.rsc", b"0:{}"),
+        ("chess/.next/server/app/page.js", b"const secret = process.env.DATABASE_URL"),
+        ("chess/.next/server/app/g/[id]/page.js", b"module.exports = {}"),
+        ("chess/.next/server/pages/404.html", b"<h1>pages 404</h1>"),
+        ("chess/.next/required-server-files.json", b"{\"config\":{}}"),
+        ("chess/.next/standalone/server.js", b"require('next')"),
+        ("chess/.next/cache/images/x.webp", b"RIFF"),
+        ("chess/.next/static/chunks/main.js", b"self.TURBOPACK_CHUNK_BASE_PATH = \"/_next/\";"),
+        // Asked for by the runtime under a name it puts together: no page names it.
+        ("chess/.next/static/chunks/lazy-3f2a.js", b"console.log('lazy')"),
+        ("chess/.next/static/b1/_buildManifest.js", b"self.__BUILD_MANIFEST = {}"),
+        ("chess/node_modules/next/.next/BUILD_ID", b"not this one"),
+    ]
+}
+
+#[tokio::test]
+async fn a_next_build_goes_in_as_next_served_it_and_its_server_is_named() {
+    let app = app();
+    let out = wrap(&app, "", None, &next_project());
+    let mut files: Vec<String> = ok(&app, &reader(), "list_site_files", json!({}))["items"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect();
+    files.sort();
+    assert_eq!(files, ["404.html", "_next/static/b1/_buildManifest.js", "_next/static/chunks/lazy-3f2a.js", "_next/static/chunks/main.js", "about.html", "index.html", "logo.svg"], "only what the build left for browsers, where Next served it: {out}");
+    assert_eq!(src(&app, "404.html"), "<h1>not found</h1>", "the build's own not-found page, not the one in public/: {out}");
+    assert!(out["skipped"].to_string().contains("public/404.html"), "the one left out is named: {out}");
+    assert!(out["unreached"].as_array().unwrap().iter().all(|u| !u["path"].as_str().unwrap().starts_with("_next/static/")), "what Next serves from static is for browsers: {out}");
+    let next = &out["next"];
+    assert_eq!(next["build"], "chess/.next/", "{out}");
+    assert_eq!(next["per_request_pages"], json!(["/g/[id]"]), "{out}");
+    assert_eq!(next["server_routes"], json!(["/api/files/*", "/api/games/:id"]), "{out}");
+    let left = out["left_out"].to_string();
+    assert!(left.contains("src/") && !left.contains(".next") && !left.contains("standalone"), "{left}");
+    let notes = out["notes"].to_string();
+    assert!(notes.contains("/g/[id]") && notes.contains("server_routes"), "{notes}");
+
+    publish_all(&app);
+    // Its image optimizer's address sends the picture as it is; never another host's.
+    assert_eq!(status_and_text(&app, "/_next/image?url=%2F%2Fevil.example%2Fx.svg&w=64&q=75").await.0, StatusCode::NOT_FOUND);
+    for (path, body) in [("/", "lobby"), ("/about", "about"), ("/_next/static/chunks/lazy-3f2a.js", "lazy"), ("/_next/image?url=%2Flogo.svg&w=64&q=75", "<svg")] {
+        let (status, text) = status_and_text(&app, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(text.contains(body), "{path}: {text}");
+    }
+}
+
+#[test]
+fn the_sources_of_a_next_project_say_to_build_it_first() {
+    let app = app();
+    let out = wrap(&app, "", None, &[
+        ("chess/package.json", b"{\"scripts\":{\"build\":\"next build\"}}"),
+        ("chess/next.config.ts", b"export default {}"),
+        ("chess/src/app/page.tsx", b"export default function Page() {}"),
+        ("chess/public/logo.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+    ]);
+    let notes = out["notes"].to_string();
+    assert!(notes.contains("next build") && notes.contains(".next"), "{notes}");
+    assert!(out.get("next").is_none_or(Value::is_null), "{out}");
+}
+
 #[tokio::test]
 async fn files_no_page_reaches_are_kept_but_held_back_until_made_public() {
     let app = app();

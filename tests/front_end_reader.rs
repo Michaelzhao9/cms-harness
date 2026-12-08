@@ -173,6 +173,53 @@ async function say(text) { return fetch(API + '/messages', { method: 'POST', bod
     assert!(c["problems"].as_array().unwrap().iter().all(|p| p["kind"] != "backend" || p["at"] == "/desk/reports/year/all"), "{c:#}");
 }
 
+/// A built app as Next's bundler leaves it: the folder of its own chunks kept under a name, a helper every call goes
+/// through (some of them under `/api/v1/`, as the project's own back end had them), and a Socket.IO client given a
+/// path of its own.
+const BUNDLED: &str = r#"
+var A="string"==typeof TURBOPACK_CHUNK_BASE_PATH?TURBOPACK_CHUNK_BASE_PATH:"/_next/";
+const api=async(m,p,b)=>{const r=await fetch(p,{method:m,body:JSON.stringify(b)});return r.json()};
+export const guest=()=>api("POST","/api/v1/identity/guest");
+export const join=(id)=>api("POST",`/api/games/${id}/join`,{});
+export const feed=(tab)=>api("GET",`/api/social/v1/feed?tab=${tab}`);
+export const mine=()=>api("GET","/api/v1/content/posts");
+class S{connect(){return this.connected||(this.io.open(),"open"===this.io._readyState&&this.onopen()),this}}
+function createTransport(a){let b=Object.assign({},this.opts.query);b.EIO=4,b.transport=a;return b}
+const defaults={path:"/engine.io",agent:!1,withCredentials:!1,upgrade:!0,timestampParam:"t"};
+export const sock=()=>io("/?XTransformPort=3003",{path:"/",transports:["websocket","polling"],reconnection:!0});
+"#;
+
+#[test]
+fn a_bundled_front_ends_calls_and_socket_io_client_are_read_where_they_are_asked() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<!doctype html><html><body><script src=\"/_next/static/chunks/app.js\" async></script></body></html>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_next/static/chunks/app.js", "content": BUNDLED, "note": "t" }));
+    let said = ok(&app, &b, "read_front_end", json!({}));
+    assert_eq!(said["bases"], json!([]), "where its own chunks are is no back end: {said:#}");
+    assert!(find(&said, "POST", "/api/v1/identity/guest").is_some(), "what the environment's API does not have is the project's own: {said:#}");
+    assert!(find(&said, "GET", "/api/v1/content/posts").is_none(), "what it has is the environment's: {said:#}");
+    assert_eq!(find(&said, "GET", "/").expect("the Socket.IO client")["by"], "socketio", "{said:#}");
+    let addresses: Vec<&str> = said["asks"].as_array().unwrap().iter().map(|a| a["address"].as_str().unwrap()).collect();
+    assert!(addresses.iter().all(|a| !a.contains("engine.io") && !a.contains("open")), "{addresses:?}");
+
+    let check = ok(&app, &b, "check_end", json!({}));
+    let problems: Vec<(String, String)> = check["problems"].as_array().unwrap().iter().map(|p| (p["kind"].as_str().unwrap().to_string(), p["at"].as_str().unwrap().to_string())).collect();
+    for (kind, at) in [("backend", "/api/v1/identity/guest"), ("backend", "/api/games"), ("backend", "/api/social/v1/feed"), ("socket", "/")] {
+        assert!(problems.iter().any(|(k, a)| k == kind && a == at), "{kind} {at}: {problems:?}");
+    }
+    assert!(problems.iter().all(|(_, a)| !a.starts_with("/_next/") && !a.contains('?') && a != "/open"), "{problems:?}");
+    let socket = check["problems"].as_array().unwrap().iter().find(|p| p["kind"] == "socket").unwrap();
+    assert!(socket["fix"].as_str().unwrap().contains("\"socketio\""), "{socket}");
+
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/any.js", "content": "export default () => ({})", "note": "t" }));
+    let route = |m: &str, p: &str| json!({ "method": m, "path": p, "fn": "any" });
+    let routes = json!([route("POST", "/api/v1/identity/guest"), route("POST", "/api/games/:id/join"), route("GET", "/api/social/v1/feed"), { "path": "/", "socketio": "live", "fn": "any" }]);
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes.to_string(), "note": "t" }));
+    let check = ok(&app, &b, "check_end", json!({}));
+    assert_eq!(check["problems"], json!([]), "{check:#}");
+}
+
 // ---- what a front end really asks, seen in the preview ----
 
 /// The preview's own address for the builder's session: `/_hc/preview/<token>`.

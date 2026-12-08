@@ -2,7 +2,8 @@
 //! the environment says by itself whether it fits (`check`). The front end is never changed to fit: what it needs
 //! of the place it lives in is done when it is served (`pages`), and its back end grows at the addresses it calls.
 //! Nothing here knows a framework: it works from what the files say, and what it cannot put inside it names
-//! instead of refusing the project.
+//! instead of refusing the project. One exception: where a Next.js build is (`.next/`), what it left for browsers is
+//! taken from inside it (`next_served`), since Next serves that folder under another name.
 
 use crate::canvas::{attrs, tags, Tag};
 use crate::site::{self, is_script, Mode};
@@ -473,6 +474,89 @@ fn root_of(names: &[&str]) -> String {
     }
 }
 
+/// The two lists of routes a Next.js build keeps, read for the report (`next_report`), never stored.
+const NEXT_MANIFESTS: [&str; 2] = ["app-path-routes-manifest.json", "server/pages-manifest.json"];
+
+/// Where a name lies inside a Next.js build: the project's folder (`""` or `…/`) and the rest after `.next/`. Never
+/// inside a project's packages or another dot folder.
+fn in_next(name: &str) -> Option<(&str, &str)> {
+    let at = name.match_indices(".next/").map(|(at, _)| at).find(|&at| at == 0 || name[..at].ends_with('/'))?;
+    let project = &name[..at];
+    (!junk(project.trim_end_matches('/')) || project.is_empty()).then(|| (project, &name[at + ".next/".len()..]))
+}
+
+/// Whether a name of the archive is part of a Next.js build that a wrap reads: its mark (`BUILD_ID`), its route lists
+/// (`NEXT_MANIFESTS`), or what it left for browsers (`next_served`).
+fn next_part(name: &str) -> bool {
+    in_next(name).is_some_and(|(project, rest)| rest == "BUILD_ID" || NEXT_MANIFESTS.contains(&rest) || next_served(project, name).is_some())
+}
+
+/// The project folder of the shallowest Next.js build in the archive (`…/.next/BUILD_ID`), when there is one.
+fn next_project<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    names.filter_map(|n| in_next(n).filter(|(_, rest)| *rest == "BUILD_ID").map(|(p, _)| p.to_string())).min_by_key(|p| p.matches('/').count())
+}
+
+/// Where a file of a Next.js project whose folder is `project` is served, as Next served it: the pages it made
+/// ahead (`.next/server/app/**.html`, `.next/server/pages/**.html`) at their own addresses, its not-found page as
+/// `404.html`, `.next/static` at `/_next/static/`, and `public/` at the root. Nothing else: the build's server code,
+/// its caches, `standalone` (the server with its packages) and the sources stay out.
+// ponytail: a page's `.rsc` (what Next's router fetches on a move within the app) is not taken, so such a move loads
+// the page whole; serve `<page>.rsc` for a request with `RSC: 1` if a moving app is too slow.
+fn next_served(project: &str, name: &str) -> Option<String> {
+    let rest = name.strip_prefix(project)?;
+    if let Some(file) = rest.strip_prefix("public/") {
+        return Some(file.to_string());
+    }
+    let built = rest.strip_prefix(".next/")?;
+    if let Some(file) = built.strip_prefix("static/") {
+        return Some(format!("_next/static/{file}"));
+    }
+    let page = built.strip_prefix("server/app/").or_else(|| built.strip_prefix("server/pages/")).filter(|p| p.ends_with(".html"))?;
+    match page {
+        "_not-found.html" => Some("404.html".into()),
+        "_global-error.html" => None,
+        _ => Some(page.to_string()),
+    }
+}
+
+/// A route of Next's as a route of `_server/routes.json` is written: `[id]` as `:id`, `[...rest]` and `[[...rest]]`
+/// as a last `*`.
+fn next_route(path: &str) -> String {
+    let parts: Vec<String> = path
+        .split('/')
+        .map(|seg| match seg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(inner) if inner.trim_start_matches('[').starts_with("...") => "*".to_string(),
+            Some(inner) => format!(":{inner}"),
+            None => seg.to_string(),
+        })
+        .collect();
+    parts.join("/")
+}
+
+/// What a Next.js build's route lists say (`NEXT_MANIFESTS`, as read): the pages Next made each time they were asked
+/// for (none of their `.html` is among `taken`), and the addresses its server answered (an `app/**/route` or a
+/// `pages/api/**`), each as a route of `_server/routes.json` is written.
+fn next_report(app_routes: Option<&str>, pages: Option<&str>, taken: &HashSet<String>) -> (Vec<String>, Vec<String>) {
+    let (mut per_request, mut server) = (vec![], vec![]);
+    let read = |text: Option<&str>| text.and_then(|t| serde_json::from_str::<BTreeMap<String, String>>(t).ok()).unwrap_or_default();
+    let html = |route: &str| if route == "/" { "index.html".to_string() } else { format!("{}.html", route.trim_start_matches('/')) };
+    for (key, route) in read(app_routes) {
+        if key.ends_with("/route") {
+            server.push(next_route(&route));
+        } else if key.ends_with("/page") && !route.starts_with("/_") && !taken.contains(&html(&route)) {
+            per_request.push(route);
+        }
+    }
+    for (route, file) in read(pages) {
+        if route == "/api" || route.starts_with("/api/") {
+            server.push(next_route(&route));
+        } else if !route.starts_with("/_") && file.ends_with(".js") && !taken.contains(&html(&route)) {
+            per_request.push(route);
+        }
+    }
+    (per_request, server)
+}
+
 /// Why a file of the project cannot be stored at `stored` (its path inside the surface's folder), in a few words;
 /// `None` when it can.
 fn why_not(path: &str, stored: &str, any_extension: bool) -> Option<String> {
@@ -581,8 +665,15 @@ fn plain(path: &str) -> bool {
 
 /// Addresses the environment answers itself, and functions: never moved.
 fn already_here(path: &str) -> bool {
-    ["/api/v1/", "/uploads/", "/account/", "/_hc/"].iter().any(|p| path.starts_with(p)) || crate::func::is_fn_path(path.trim_matches('/'))
+    let own_api = path.strip_prefix("/api/v1/").is_some_and(|rest| OWN_API.contains(&rest.split(['/', '?', '#']).next().unwrap_or_default()));
+    own_api || ["/uploads/", "/account/", "/_hc/"].iter().any(|p| path.starts_with(p)) || crate::func::is_fn_path(path.trim_matches('/'))
 }
+
+/// What the environment's own API answers under `/api/v1/` (`api::router`): anything else a page asks there was
+/// asked of its own back end, as a project wrapped as it came does (`/api/v1/rooms`).
+// ponytail: a project of its own whose back end used one of these names (`/api/v1/members`) is read as asking the
+// environment; its route in `_server/routes.json` still answers it.
+const OWN_API: [&str; 9] = ["assistant", "content", "ends", "media", "members", "search", "site", "tools", "uploads"];
 
 /// Whether a string in a script is plainly asked of the project's own back end: asked for with `fetch` or
 /// `XMLHttpRequest`, set as a client's base address, or under `/api` in any call. `.get("/about")` alone is not:
@@ -762,6 +853,8 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         return Err(refused("有两个文件同名。".into()));
     }
     let mut entries: Vec<(usize, String, u64)> = vec![];
+    // What a Next.js build left for browsers, and its mark and route lists (`next_part`): inside a dot folder, but read.
+    let mut built: Vec<(usize, String, u64)> = vec![];
     let mut seen: HashSet<String> = HashSet::new();
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(bad_zip)?;
@@ -775,33 +868,79 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
             return Err(refused(format!("“{name}”出现了两次。")));
         }
         // A link in what is passed over anyway (a project's node_modules/.bin) is never read.
-        if f.is_symlink() && !junk(&name) {
+        let next = junk(&name) && next_part(&name);
+        if f.is_symlink() && (!junk(&name) || next) {
             return Err(refused(format!("“{name}”是一个链接，不是文件。")));
         }
-        if !f.is_dir() && !f.is_symlink() && !junk(&name) {
-            entries.push((i, name, f.size()));
+        if !f.is_dir() && !f.is_symlink() {
+            match (junk(&name), next) {
+                (false, _) => entries.push((i, name, f.size())),
+                (true, true) => built.push((i, name, f.size())),
+                (true, false) => {}
+            }
         }
     }
-    if entries.is_empty() {
+    let next = next_project(built.iter().map(|(_, n, _)| n.as_str()));
+    if entries.is_empty() && next.is_none() {
         return Err("压缩包里没有能放进来的文件。".into());
     }
-    let root = root_of(&entries.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>());
-    // The project's own top folder: what lies in it beside the root is named in the report.
-    let top = root.trim_end_matches('/').rsplit_once('/').map_or_else(String::new, |(parent, _)| format!("{parent}/"));
-    let top = if BUILT.contains(&root.trim_end_matches('/').rsplit('/').next().unwrap_or_default()) { top } else { root.clone() };
+    let (root, top) = match &next {
+        // A Next.js build: its project folder holds what is served, from `.next` and `public` (`next_served`).
+        Some(project) => (project.clone(), project.clone()),
+        None => {
+            let root = root_of(&entries.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>());
+            // The project's own top folder: what lies in it beside the root is named in the report.
+            let top = root.trim_end_matches('/').rsplit_once('/').map_or_else(String::new, |(parent, _)| format!("{parent}/"));
+            let top = if BUILT.contains(&root.trim_end_matches('/').rsplit('/').next().unwrap_or_default()) { top } else { root.clone() };
+            (root, top)
+        }
+    };
+    // Where each file is served: inside the root, or where a Next.js build serves it. A build's pages and files come
+    // first (in the order of their names: its own pages before the pages router's), so that `public/` does not take
+    // their place.
+    built.sort_by(|a, b| a.1.cmp(&b.1));
+    let served = |name: &str| match &next {
+        Some(project) => next_served(project, name),
+        None => name.strip_prefix(&root).map(String::from),
+    };
+    let considered: Vec<&(usize, String, u64)> = match &next {
+        Some(_) => built.iter().chain(entries.iter()).collect(),
+        None => entries.iter().collect(),
+    };
+    // A build's route lists, read for the report and never stored.
+    let mut manifests: HashMap<&str, String> = HashMap::new();
+    if let Some(project) = &next {
+        for (i, name, size) in &built {
+            let Some(which) = NEXT_MANIFESTS.iter().find(|m| name.strip_prefix(project.as_str()).and_then(|r| r.strip_prefix(".next/")) == Some(m)) else { continue };
+            let mut text = String::new();
+            if *size <= MAX_TEXT as u64 && zip.by_index(*i).is_ok_and(|f| f.take(*size).read_to_string(&mut text).is_ok()) {
+                manifests.insert(which, text);
+            }
+        }
+    }
 
     let mut left: BTreeMap<String, usize> = BTreeMap::new();
     let mut skipped: Vec<Value> = vec![];
     let mut skip = |path: &str, why: String| skipped.push(json!({ "path": path, "why": why }));
     // What comes in, as its central directory says: (index, path, declared size).
     let mut wanted: Vec<(usize, String, u64)> = vec![];
-    for (i, name, size) in &entries {
-        let Some(path) = name.strip_prefix(&root) else {
+    let mut taken: HashSet<String> = HashSet::new();
+    for (i, name, size) in considered {
+        let Some(path) = served(name) else {
+            // A build's mark and route lists are read, not stored, nor named.
+            if junk(name) {
+                continue;
+            }
             let rel = name.strip_prefix(&top).unwrap_or(name);
             let key = rel.split_once('/').map_or_else(|| rel.to_string(), |(first, _)| format!("{first}/"));
             *left.entry(key).or_default() += 1;
             continue;
         };
+        let path = path.as_str();
+        if !taken.insert(path.to_string()) {
+            skip(path, format!("和构建出来的文件同名，用的是构建出来的那个（{name} 没有放进来）"));
+            continue;
+        }
         if let Some(why) = why_not(path, &stored(end, path), files.is_some()) {
             skip(path, why);
             continue;
@@ -940,7 +1079,10 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         Ok(site::Stored::Text(t)) if !site::is_binary(&files[i].0) => Some(t.clone()),
         _ => None,
     }, end, hosts, MAX_REACH_WORK);
-    let mut held_back: Vec<String> = none_reach.into_iter().map(|i| files[i].0.clone()).collect();
+    // What a Next.js build put in `static` is there for browsers: its runtime asks for chunks by names it puts
+    // together, which no reading finds.
+    let for_browsers = |p: &str| next.is_some() && inside(p).starts_with("_next/static/");
+    let mut held_back: Vec<String> = none_reach.into_iter().map(|i| files[i].0.clone()).filter(|p| !for_browsers(p)).collect();
     held_back.sort();
     let unused: Vec<(String, &str)> = held_back
         .iter()
@@ -957,9 +1099,22 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         .collect();
 
     let mut notes: Vec<String> = vec![];
-    let built = BUILT.contains(&root.trim_end_matches('/').rsplit('/').next().unwrap_or_default());
-    if !built && entries.iter().any(|(_, n, _)| n.strip_prefix(&top) == Some("package.json")) {
+    let has_build = next.is_some() || BUILT.contains(&root.trim_end_matches('/').rsplit('/').next().unwrap_or_default());
+    let at_top = |name: &str| entries.iter().any(|(_, n, _)| n.strip_prefix(&top) == Some(name));
+    if !has_build && ["next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"].iter().any(|n| at_top(n)) {
+        notes.push("这是 Next.js 项目的源码，里面没有构建结果：先在项目里运行 npm run build（next build），再把整个项目连同生成的 .next 文件夹一起打包上传（node_modules 不用带）。.next 里只取浏览器要的：预先做好的页面、_next/static 和 public，服务器端的代码不取。".into());
+    } else if !has_build && at_top("package.json") {
         notes.push("项目里有 package.json，但没有找到构建结果（dist、build、out）。它如果要先构建才能在浏览器里跑，构建以后把结果再包进来。".into());
+    }
+    let (per_request, server_routes) = match &next {
+        Some(_) => next_report(manifests.get(NEXT_MANIFESTS[0]).map(String::as_str), manifests.get(NEXT_MANIFESTS[1]).map(String::as_str), &taken),
+        None => (vec![], vec![]),
+    };
+    if !per_request.is_empty() {
+        notes.push(format!("这些页面原来是 Next 的服务器每次有人打开时现做的，构建里没有它们的 .html：{}。这里不运行项目的服务器端代码，做不出它们：打开这些地址时，应用自己管网址的由首页（index.html）回答，不然是 404。它们是 next.config 里 output: \"export\" 做不了的那些页面（地址里有 [参数] 又没有 generateStaticParams，或者用了 cookies、headers 这类每次请求才有的东西）。", per_request.join("、")));
+    }
+    if !server_routes.is_empty() {
+        notes.push(format!("原来由 Next 的服务器回答的地址有 {} 个（next.server_routes，已经写成 routes.json 的样子，[id] 成了 :id）：页面不改，在 _server/routes.json 里把它们一条条接住，每条写一个函数，回答的样子照前端读的字段；这些地址的原来的代码在没放进来的源码里（app/…/route.ts、pages/api/…），照着它的逻辑写。", server_routes.len()));
     }
     if !left.is_empty() {
         notes.push("没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。".into());
@@ -978,12 +1133,15 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
     let left_out: Vec<Value> = left.into_iter().take(MAX_LISTED).map(|(path, n)| json!({ "path": path, "files": n })).collect();
     skipped.truncate(MAX_LISTED);
     let unused: Vec<Value> = unused.into_iter().take(MAX_LISTED).map(|(p, why)| json!({ "path": p, "public": false, "why": why })).collect();
-    let report = json!({
+    let mut report = json!({
         "end": end, "path": format!("{base}/"), "root": root, "files": files.len(),
         "found": { "calls": calls, "inline_scripts": inline, "routes_itself": routes_itself },
         "unreached": unused, "unreached_more": unused_more,
         "left_out": left_out, "left_out_more": left_more, "skipped": skipped, "skipped_more": skipped_more, "notes": notes,
     });
+    if let Some(project) = &next {
+        report["next"] = json!({ "build": format!("{project}.next/"), "per_request_pages": per_request, "server_routes": server_routes });
+    }
     Ok(Wrapped { files, report, routes_itself, held_back })
 }
 
@@ -1145,7 +1303,8 @@ fn called(before: &str) -> bool {
 /// `xhr.open("GET", ` right before a string.
 fn opened(before: &str) -> bool {
     let tail = before.char_indices().rev().take(24).last().map_or("", |(i, _)| &before[i..]);
-    before.ends_with(',') && tail.contains(".open(")
+    // `xhr.open("GET", ` and not `this.io.open(), `: the call is still open.
+    before.ends_with(',') && tail.rfind(".open(").is_some_and(|at| !tail[at..].contains(')'))
 }
 
 /// An address a browser fetches as a file: its last part ends in an extension files have.
@@ -1180,7 +1339,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     let routed = |path: &str, method: &str| crate::appdata::find(&routes, method, path).is_some();
     let answers = |path: &str| {
         let rel = path.trim_start_matches('/');
-        ["api/v1/", "uploads/", "account/", "_hc/"].iter().any(|p| rel.starts_with(p))
+        already_here(&format!("/{rel}"))
             || all.contains(rel)
             || candidates(rel).iter().any(|c| all.contains(c))
             || (wrapped.is_some() && candidates(rel).iter().any(|c| all.contains(&format!("{folder}{c}"))))
@@ -1282,6 +1441,16 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
         if a.host.is_none() && (a.joined || a.by == "client" || a.by == "helper") {
             meant.extend(bases.iter().filter(|b| !way.starts_with(**b)).map(|b| format!("{b}{way}")));
         }
+        if a.by == "socketio-v2" {
+            p.near("socket", file, &way, format!("页面用的是旧版 socket.io-client（2.x，Engine.IO 第 3 版）连 {way}：这里的 Socket.IO 只接 3.x、4.x 的客户端。"), "前端不改就接不住：告诉用户这个前端的实时连接用不了，其余的照常接。用户愿意升级前端里的 socket.io-client 到 4.x、重新构建以后再包进来的，再按 socketio 路由接。".into(), Some(&a.near));
+            continue;
+        }
+        if a.by == "socketio" {
+            if !socketio_route(&routes, &way) {
+                p.near("socket", file, &way, format!("页面用 Socket.IO（socket.io-client）连 {way}（请求带 ?EIO=4），这里没有东西接。"), socketio_fix(&way), Some(&a.near));
+            }
+            continue;
+        }
         if a.by == "socket" {
             if !meant.iter().any(|m| crate::appdata::find(&routes, "GET", m).is_some_and(|(r, _)| r.socket.is_some())) {
                 p.near("socket", file, &way, format!("页面要开一条 WebSocket 连到 {way}，这里没有东西接。"), format!("页面不改，在 _server/routes.json 加一条 socket 路由：{{\"path\":\"{way}\",\"socket\":\"名字\",\"fn\":\"收到消息时运行的函数\"}}。函数里 req.method 是 \"MESSAGE\"，req.body 是收到的内容，返回值发回给发的人；signal(\"名字\", 数据) 发给所有连着的人。"), Some(&a.near));
@@ -1299,7 +1468,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             continue;
         }
         let at = match (&a.full, meant.len()) {
-            (Some(full), _) => full.clone(),
+            (Some(full), _) => full.split('?').next().unwrap_or_default().to_string(),
             (None, n) if n > 1 => meant[1].clone(),
             _ => way.clone(),
         };
@@ -1340,6 +1509,13 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             (Some(origin), _) if !hosts.contains(&origin) => {
                 if !said(&p, "outside_call", &origin) {
                     p.add("outside_call", &s.page, &origin, format!("预览里实际请求过：{page} 要连别的服务器 {origin}（{} {}），被浏览器拦下了。", s.method, s.example), format!("页面不改。{origin} 是这个前端原来的后端的话，在 _server/server.json 的 hosts 里写上它（{{\"hosts\": [\"{origin}\"]}}），再照它请求的地址加路由。是真要连的外面的服务的话，现在连不了：告诉用户，由函数用 services.call 去连。"));
+                }
+            }
+            // A Socket.IO client's request (`/?EIO=4&transport=websocket`): one route takes all of them.
+            (_, _) if s.example.contains("EIO=") => {
+                let way = s.address.split('?').next().unwrap_or("/").to_string();
+                if !said(&p, "socket", &way) && !socketio_route(&routes, &way) {
+                    p.add("socket", &s.page, &way, format!("预览里实际请求过：{page} 用 Socket.IO 连 {way}（{} 次），没有东西接。", s.times), socketio_fix(&way));
                 }
             }
             (origin, by) => {
@@ -1743,6 +1919,48 @@ struct Reading {
     long: Vec<(String, String, String)>,
     /// Other servers it asks, or keeps the address of to ask: (origin, the code around it, the name it is kept under).
     outside: Vec<(String, String, Option<String>)>,
+    /// The version of Engine.IO the script's socket.io-client speaks, when it holds one (`engine_io`).
+    engine_io: Option<u8>,
+    /// The `path` options it gives a Socket.IO client, with the code around each (`socketio_paths`).
+    socketio_paths: Vec<(String, String)>,
+}
+
+/// Whether a script holds socket.io-client (its Engine.IO part asks `?EIO=4&transport=…`), and which version of
+/// Engine.IO it speaks: 4 for socket.io-client 3 and 4, 3 for 2.
+fn engine_io(js: &str) -> Option<u8> {
+    if !js.contains("transport") {
+        return None;
+    }
+    js.match_indices("EIO").find_map(|(at, _)| {
+        let rest = js[at + 3..].trim_start().strip_prefix(['=', ':'])?.trim_start();
+        match rest.as_bytes().first() {
+            Some(b'4') => Some(4),
+            Some(b'3') => Some(3),
+            _ => None,
+        }
+    })
+}
+
+/// The `path` a script gives a Socket.IO client among its options (`io(url, {path: "/", transports: [...]})`):
+/// written beside another option only a Socket.IO client takes. Engine.IO's own default (`/engine.io`) is not one.
+fn socketio_paths(js: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for (at, _) in js.match_indices("path:") {
+        let rest = js[at + 5..].trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else { continue };
+        let Some(end) = rest[1..].find(quote) else { continue };
+        let path = &rest[1..1 + end];
+        let start = at.saturating_sub(200);
+        let start = (0..=start).rev().find(|i| js.is_char_boundary(*i)).unwrap_or(0);
+        let stop = (at + 300).min(js.len());
+        let stop = (stop..=js.len()).find(|i| js.is_char_boundary(*i)).unwrap_or(js.len());
+        let beside = &js[start..stop];
+        let socket_option = ["transports:", "reconnectionAttempts:", "reconnectionDelay:", "autoConnect:"].iter().any(|k| beside.contains(k));
+        if path.starts_with('/') && path != "/engine.io" && path.len() <= MAX_LITERAL && socket_option && !out.iter().any(|(p, _)| p == path) {
+            out.push((path.to_string(), around(js, at, path.len() + 7).to_string()));
+        }
+    }
+    out
 }
 
 /// The last part of a name the code reads something by: `API_BASE`, `this.baseURL` gives `baseURL`.
@@ -1828,7 +2046,20 @@ fn read_script(path: &str, text: &str) -> Reading {
             }
         }
     }
+    r.engine_io = engine_io(text);
+    r.socketio_paths = socketio_paths(text);
     r
+}
+
+/// Whether `_server/routes.json` has a Socket.IO route at `path` (`appdata`).
+fn socketio_route(routes: &[crate::appdata::Route], path: &str) -> bool {
+    // MERGE: r.socketio.is_some() once the route kind is in.
+    routes.iter().any(|r| r.stream.is_none() && r.socket.is_none() && r.path.trim_end_matches('/') == path.trim_end_matches('/'))
+}
+
+/// How a Socket.IO client at `path` is answered without changing the page.
+fn socketio_fix(path: &str) -> String {
+    format!("页面不改，在 _server/routes.json 加一条 Socket.IO 路由：{{\"path\":\"{path}\",\"socketio\":\"名字\",\"fn\":\"收到事件时运行的函数\"}}（path 就是前端给 socket.io-client 的 path，没给就是 /socket.io/；同一个地址上普通的打开页面照旧）。函数里 req.event 是事件名，req.body 是第一个参数，req.args 是全部参数；socket.join(房间)、socket.leave(房间) 进出房间，socket.emit(事件, 数据) 只发给这个连接；有人连上、断开时 req.event 是 \"connect\"、\"disconnect\"；返回值是给客户端的回执（ack）。别的函数里 signal(房间, 数据, {{event: \"事件名\"}}) 发给房间里的每个连接，rooms.size(房间) 是房间里有几个连接。")
 }
 
 /// One thing a front end asked for while it ran in the admin's preview: what its code really did, whatever the
@@ -1998,8 +2229,14 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
         list[at].3.extend(name);
     };
     let mut long: Vec<(String, String, String, String)> = vec![];
+    // Socket.IO: the Engine.IO version a script's client speaks, with its file; the paths it is given, with theirs.
+    let (mut engine, mut socketio): (Option<(u8, String, String)>, Vec<(String, String, String)>) = (None, vec![]);
     let mut script = |js_path: &str, text: &str, file: &str, add: &mut Take| {
         let read = read_script(js_path, text);
+        if let (Some(v), None) = (read.engine_io, &engine) {
+            engine = Some((v, file.to_string(), around(text, text.find("EIO").unwrap_or(0), 3).to_string()));
+        }
+        socketio.extend(read.socketio_paths.into_iter().map(|(path, near)| (path, near, file.to_string())));
         long.extend(read.long.into_iter().map(|(way, near, name)| (way, near, name, file.to_string())));
         for (method, address, by, near, sure, joined, after) in read.asks {
             add(method, address, by, file, near, sure, joined, after);
@@ -2052,6 +2289,22 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
             }
         }
     }
+    // A socket.io-client asks `<path>?EIO=…&transport=…`, at the path it is given, else at `/socket.io/`; Engine.IO 3
+    // (socket.io-client 2) is said apart (`socketio-v2`).
+    if let Some((version, file, near)) = engine {
+        let by = if version == 3 { "socketio-v2" } else { "socketio" };
+        let paths = if socketio.is_empty() { vec![("/socket.io".to_string(), near, file)] } else { socketio };
+        for (path, near, file) in paths {
+            let path = if path.ends_with('/') { path } else { format!("{path}/") };
+            add("GET".into(), path, by, &file, near, "sure", false, None);
+        }
+    }
+    // A name a script keeps the folder of its own files under (`TURBOPACK_CHUNK_BASE_PATH = "/_next/"`) puts no
+    // back end before an address.
+    bases.retain(|(base, ..)| {
+        let inside = format!("{}/", base.trim_matches('/'));
+        !paths.iter().any(|p| p.starts_with(&inside) || p.starts_with(&format!("{folder}{inside}")))
+    });
     // A long address kept under a name that addresses are joined to is their base, and not asked by itself.
     for (way, near, name, file) in long {
         if asks.iter().any(|a| a.joined && a.after.as_deref() == Some(name.as_str())) {

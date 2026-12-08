@@ -626,7 +626,22 @@ fn gone() -> Response {
 }
 
 fn parts(req: &Request) -> (String, Vec<(String, String)>, Option<String>) {
-    let query = axum::extract::Query::try_from_uri(req.uri()).map(|q| q.0).unwrap_or_default();
+    let query: Vec<(String, String)> = axum::extract::Query::try_from_uri(req.uri()).map(|q| q.0).unwrap_or_default();
     let inm = req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(String::from);
-    (req.uri().path().to_string(), query, inm)
+    let path = req.uri().path().to_string();
+    match next_image(&path, &query) {
+        Some(picture) => (picture, vec![], inm),
+        None => (path, query, inm),
+    }
+}
+
+/// What a Next.js page asks its server's image optimizer for (`/_next/image?url=%2Fhero.jpg&w=640&q=75`): the
+/// picture of the site it names, sent as it is (no smaller copy is made). Only a path of this site: never another
+/// host (`//…`, `/\…`).
+// ponytail: the picture as it is, whatever width is asked; make the sizes (`media`) if a page's pictures are too heavy.
+fn next_image(path: &str, query: &[(String, String)]) -> Option<String> {
+    let base = path.strip_suffix("/_next/image")?;
+    let url = &query.iter().find(|(k, _)| k == "url")?.1;
+    let local = url.starts_with('/') && !url.starts_with("//") && !url.contains(['\\', '?', '#']) && !url.chars().any(char::is_control);
+    local.then(|| format!("{base}{url}"))
 }
