@@ -40,9 +40,22 @@ const STEADY: Duration = Duration::from_secs(10);
 /// The longest of those waits.
 const MOST_WAIT: Duration = Duration::from_secs(60);
 /// The script every server is started with (`--require`), written beside the unpacked servers: it ends the server
-/// when its standard input does, which the harness holds open while it runs and the system closes when it ends.
+/// when its standard input does, which the harness holds open while it runs and the system closes when it ends; and
+/// it says on its standard output each port the server listens on (`LISTENING`), so that a port is known to be the
+/// server's own, not another program's that took it first.
 const WATCH: &str = "// cms-harness: this server ends when the harness that started it does (its standard input ends).\n\
-process.stdin.on('end', () => process.exit(0)).on('error', () => process.exit(0)).resume();\n";
+process.stdin.on('end', () => process.exit(0)).on('error', () => process.exit(0)).resume();\n\
+const net = require('net');\n\
+const listen = net.Server.prototype.listen;\n\
+net.Server.prototype.listen = function (...args) {\n\
+  this.once('listening', () => {\n\
+    const at = this.address();\n\
+    if (at && typeof at === 'object') process.stdout.write('cms-harness listening ' + at.port + '\\n');\n\
+  });\n\
+  return listen.apply(this, args);\n\
+};\n";
+/// What `WATCH` says before the port.
+const LISTENING: &str = "cms-harness listening ";
 
 /// Whether system `system`'s wrapped Next.js servers run here (`ON`).
 pub fn on(system: &str) -> bool {
@@ -265,7 +278,7 @@ fn unpack(home: &Path, system: &str, files: &Path, blob: &Blob) -> Result<PathBu
     Ok(at)
 }
 
-/// A server running.
+/// A server running; dropped, it is killed with its group.
 struct Run {
     hash: String,
     port: u16,
@@ -299,24 +312,23 @@ fn slot(system: &str, end: &str) -> Arc<Slot> {
     SLOTS.lock().unwrap_or_else(|e| e.into_inner()).entry((system.to_string(), end.to_string())).or_default().clone()
 }
 
-/// The server, and its group, killed.
-fn end(mut run: Run) {
-    #[cfg(unix)]
-    if let Some(pid) = run.child.id() {
-        // SAFETY: a plain call on a process group the harness started (`process_group(0)`: its id is the server's).
-        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+impl Drop for Run {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            // SAFETY: a plain call on a process group the harness started (`process_group(0)`: its id is the server's).
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = self.child.start_kill();
     }
-    let _ = run.child.start_kill();
 }
 
 /// Let go of: its server, if one runs and no start holds it, is killed now; a start that holds it kills what it
-/// started.
+/// started; else it is killed when the last request that holds the slot lets it go (`Run`'s drop).
 fn stop(slot: &Slot) {
     slot.gone.store(true, Ordering::SeqCst);
     if let Ok(mut s) = slot.state.try_lock() {
-        if let Some(run) = s.run.take() {
-            end(run);
-        }
+        drop(s.run.take());
     }
 }
 
@@ -346,18 +358,23 @@ pub async fn port(app: &crate::App, sys: &crate::System, end_name: &str, blob: &
             let again = if s.fails > 0 { format!("，{} 秒后再启动", wait_after(s.fails).as_secs()) } else { "，现在再启动".into() };
             eprintln!("{label}退出了（{status}）{again}。");
         }
-        end(run);
+        drop(run);
     }
     if let Some(at) = s.retry_at.filter(|at| *at > Instant::now()) {
         return Err(format!("它刚刚退出了，{} 秒后再启动。", at.duration_since(Instant::now()).as_secs() + 1));
+    }
+    // A request that held the system while it was deleted (`stop_system`) starts nothing: nothing would stop it.
+    let held = |app: &crate::App| app.system(&sys.name).is_some_and(|now| std::ptr::eq(&*now, sys));
+    if !held(app) {
+        return Err("这个系统刚刚删掉了。".into());
     }
     let names: Vec<String> = app.systems().iter().map(|s| s.name.clone()).collect();
     *slot.uses.lock().unwrap_or_else(|e| e.into_inner()) = blob.blob.as_str()[..16].to_string();
     match start(sys, &names, &label, blob, meta).await {
         Ok(run) => {
             let port = run.port;
-            if slot.gone.load(Ordering::SeqCst) {
-                end(run);
+            if slot.gone.load(Ordering::SeqCst) || !held(app) {
+                drop(run);
                 return Err("这个服务器刚刚停了。".into());
             }
             s.run = Some(run);
@@ -381,8 +398,8 @@ fn label(system: &str, end: &str) -> String {
     }
 }
 
-/// A port no one listens on now. ponytail: another program may take it before the server listens; the start then
-/// fails and is tried again after its wait.
+/// A port no one listens on now. ponytail: another program may take it before the server listens; the server then
+/// never says it listens there (`LISTENING`), the start fails and is tried again after its wait.
 fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| format!("找不到空着的端口：{e}"))
 }
@@ -396,7 +413,14 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
     let dir = tokio::task::spawn_blocking(move || {
         let dir = unpack(&home, &name, &files, &b)?;
         let watch = home.join("node").join("watch.cjs");
-        std::fs::write(&watch, WATCH).map_err(|e| format!("写不了“{}”：{e}", watch.display()))?;
+        // Whole or not at all, and only when it is not already: another server may be loading it this moment.
+        if std::fs::read(&watch).ok().as_deref() != Some(WATCH.as_bytes()) {
+            let tmp = watch.with_extension(format!("{:016x}", rand::random::<u64>()));
+            std::fs::write(&tmp, WATCH).and_then(|()| std::fs::rename(&tmp, &watch)).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("写不了“{}”：{e}", watch.display())
+            })?;
+        }
         // What is not this archive's, and not another surface's server's (`Slot::uses`): from a release before.
         let running: Vec<String> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|((s, _), _)| *s == name).map(|(_, slot)| slot.uses.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect();
         for e in std::fs::read_dir(folder(&home, &name)).into_iter().flatten().flatten() {
@@ -428,7 +452,7 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
         .env("PORT", port.to_string())
         .envs(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
@@ -444,19 +468,35 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
             }
         });
     }
+    // Ready once it says it listens on its port (`WATCH`); what else it writes there is read and let go.
+    let (said, mut listening) = tokio::sync::oneshot::channel::<()>();
+    if let Some(out) = child.stdout.take() {
+        let want = format!("{LISTENING}{port}");
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (mut lines, mut said) = (tokio::io::BufReader::new(out).lines(), Some(said));
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let (true, Some(said)) = (line.trim_end() == want, said.take()) {
+                    let _ = said.send(());
+                }
+            }
+        });
+    }
     let until = Instant::now() + READY;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("它没开始听端口就退出了（{status}），它说的在服务器的日志里。"));
         }
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            break;
+        match tokio::time::timeout(Duration::from_millis(25), &mut listening).await {
+            Ok(Ok(())) => break,
+            // It closed its standard output without saying so: it is ending.
+            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(_) => {}
         }
         if Instant::now() > until {
-            end(Run { hash: String::new(), port, child, at: Instant::now() });
+            drop(Run { hash: String::new(), port, child, at: Instant::now() });
             return Err(format!("它 {} 秒还没开始听端口 {port}。", READY.as_secs()));
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     eprintln!("{label}已启动：127.0.0.1:{port}（{}）。", &blob.blob.as_str()[..16]);
     Ok(Run { hash: blob.blob.as_str().to_string(), port, child, at: Instant::now() })
@@ -465,18 +505,15 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
 /// The servers of system `sys` that are not what runs here now: of an archive no longer live, or of a system no
 /// longer turned on (`ON`), killed. Asked by the harness's chores (`schedule::tick`).
 pub fn tidy(sys: &crate::System, conn: &crate::db::Connection) {
-    let mine: Vec<((String, String), Arc<Slot>)> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|((s, _), _)| *s == sys.name).map(|(k, v)| (k.clone(), v.clone())).collect();
-    for ((system, end_name), slot) in mine {
-        let Ok(s) = slot.state.try_lock() else { continue };
+    let mine: Vec<(String, Arc<Slot>)> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|((s, _), _)| *s == sys.name).map(|((_, end), slot)| (end.clone(), slot.clone())).collect();
+    for (end_name, slot) in mine {
+        // Looked at and killed under the slot's lock: a request that starts the live one waits for it, and finds none.
+        let Ok(mut s) = slot.state.try_lock() else { continue };
         let Some(hash) = s.run.as_ref().map(|r| r.hash.clone()) else { continue };
-        drop(s);
-        let live = on(&system).then(|| bundle(conn, Mode::Live, &sys.site_files(), &end_name)).flatten();
+        let live = on(&sys.name).then(|| bundle(conn, Mode::Live, &sys.site_files(), &end_name)).flatten();
         if live.is_none_or(|(b, _)| b.blob.as_str() != hash) {
-            let gone = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(system, end_name.clone()));
-            if let Some(slot) = gone {
-                stop(&slot);
-                eprintln!("{}已停：它不是现在上线的那一版了。", label(&sys.name, &end_name));
-            }
+            drop(s.run.take());
+            eprintln!("{}已停：它不是现在上线的那一版了。", label(&sys.name, &end_name));
         }
     }
 }

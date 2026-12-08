@@ -1180,7 +1180,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
                     Ok(mut placed) => {
                         bundle = placed.pop();
                         notes.push(format!(
-                            "项目自己的服务器（.next/standalone，{} 个文件，压缩后 {} MB）存成了后端的 {bundle_at}：跟着发布、撤回、备份和拿出去走，访客打不开它。服务器的环境里设了 HC_NODE=<这个系统的名字> 时，发布以后，第一次有人打开要它做的页面时，这里用 node 运行它（node 要装在服务器上，或者用 HC_NODE_BIN 指明）；它的环境里只有 PATH、NODE_ENV、HOSTNAME、PORT，和服务器上设的 HC_NODE_ENV_<系统名>__<变量名>（比如数据库的地址）。{action}预览里不运行它：这些页面在预览里只说发布以后才有。",
+                            "项目自己的服务器（.next/standalone，{} 个文件，压缩后 {} MB）存成了后端的 {bundle_at}：跟着发布、撤回、备份和拿出去走，访客打不开它。服务器的环境里设了 HC_NODE=<这个系统的名字> 时，发布以后，第一次有人打开要它做的页面时，这里用 node 运行它（node 要装在服务器上，或者用 HC_NODE_BIN 指明）。它以 harness 自己的用户运行、没有沙箱，项目的代码在服务器上能做 harness 能做的一切：只放信得过的项目。它的环境里只有 PATH、NODE_ENV、HOSTNAME、PORT，和服务器上设的 HC_NODE_ENV_<系统名>__<变量名>（比如数据库的地址）。{action}预览里不运行它：这些页面在预览里只说发布以后才有。",
                             entries.len(),
                             bundle.as_ref().map_or(0, |b| b.size.div_ceil(1 << 20))
                         ));
