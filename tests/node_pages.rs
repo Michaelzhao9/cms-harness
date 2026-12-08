@@ -51,6 +51,9 @@ fn project(server: bool) -> Vec<(String, Vec<u8>)> {
             ("chess/.next/standalone/package.json", b"{\"name\":\"chess\"}".as_slice()),
             ("chess/.next/standalone/.next/server/app/g/[id]/page.js", b"module.exports = {}".as_slice()),
             ("chess/.next/standalone/node_modules/next/package.json", b"{\"name\":\"next\"}".as_slice()),
+            // A package manager's link to a package, and what Next copies beside its server from the project.
+            ("chess/.next/standalone/node_modules/linked-next", b"link:next".as_slice()),
+            ("chess/.next/standalone/.env", b"DATABASE_URL=postgres://u:pw-in-env@h/db".as_slice()),
             // What this build has and the one without its server does not: the two go live together.
             ("chess/.next/static/chunks/actions.js", b"console.log('actions')".as_slice()),
         ]);
@@ -62,6 +65,10 @@ fn zip_of(entries: &[(String, Vec<u8>)]) -> String {
     let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     for (name, data) in entries {
+        if let Some(to) = data.strip_prefix(b"link:") {
+            w.add_symlink(name.as_str(), std::str::from_utf8(to).unwrap(), opts).unwrap();
+            continue;
+        }
         w.start_file(name.as_str(), opts).unwrap();
         w.write_all(data).unwrap();
     }
@@ -108,8 +115,9 @@ fn serve(dir: &Path, env: &[(&str, &str)]) -> (common::scratch::Running, u16, Pa
 fn ask(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String, String) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 Chrome/130.0 Safari/537.36\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
-    for (k, v) in headers {
+    let host = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map_or(format!("127.0.0.1:{port}"), |(_, v)| v.to_string());
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 Chrome/130.0 Safari/537.36\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("host")) {
         req += &format!("{k}: {v}\r\n");
     }
     write!(s, "{req}\r\n{body}").unwrap();
@@ -169,11 +177,12 @@ fn off_by_default_a_page_made_on_each_request_is_not_made_here() {
     let mut server = String::new();
     taken.by_name("server.js").unwrap().read_to_string(&mut server).unwrap();
     assert_eq!(server, SERVER);
+    assert!(taken.by_name(".env").is_err(), "what Next copied from the project's .env stays out");
     assert!(std::fs::read_to_string(out.join("README.md")).unwrap().contains("node server.js"));
     assert_eq!(report["next"]["standalone"]["file"], "_server/next/_site.zip", "{report}");
     assert_eq!(report["next"]["per_request_pages"], json!(["/g/[id]"]), "{report}");
     let notes = report["notes"].to_string();
-    assert!(notes.contains("HC_NODE=") && notes.contains("_server/next/_site.zip"), "{notes}");
+    assert!(notes.contains("HC_NODE=") && notes.contains("_server/next/_site.zip") && notes.contains(".env"), "{notes}");
     let (_harness, port, _) = serve(&dir, &[]);
     let (status, _, body) = get(port, "/g/1");
     assert_eq!(status, 404, "{body}");
@@ -229,6 +238,10 @@ fn turned_on_the_project_s_own_server_makes_its_pages_and_ends_with_the_harness(
     assert_eq!(got["greeting"], "hello-secret-1234");
     assert!(head.contains("theme=dark") && !head.contains("hc_session"), "nor may it set the harness's cookies: {head}");
     let pid = got["pid"].as_u64().unwrap();
+    // It runs from its archive unpacked, a package's link as a link, and no .env.
+    let unpacked = std::fs::read_dir(dir.join("node/site")).unwrap().flatten().map(|e| e.path()).find(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).unwrap();
+    assert_eq!(std::fs::read_link(unpacked.join("node_modules/linked-next")).unwrap(), Path::new("next"));
+    assert!(!unpacked.join(".env").exists());
 
     // Its router's requests, its redirects, and its server actions; a file wins over its page.
     let (status, _, body) = ask(port, "GET", "/g/2?_rsc=abc", &[("RSC", "1")], "");
@@ -263,6 +276,27 @@ fn turned_on_the_project_s_own_server_makes_its_pages_and_ends_with_the_harness(
     // The harness killed (no chance to stop it): the server ends by itself.
     drop(harness);
     until("the server gone with the harness", Duration::from_secs(10), || !alive(again));
+}
+
+#[test]
+fn a_surface_on_its_own_address_has_its_own_server_asked_what_its_visitor_asked() {
+    if no_node("a_surface_on_its_own_address_has_its_own_server_asked_what_its_visitor_asked") {
+        return;
+    }
+    let dir = data(|app| {
+        let out = ok(app, &builder(), "wrap_project", json!({ "end": "game", "title": "对局", "zip_base64": zip_of(&project(true)), "note": "端" }));
+        assert_eq!(out["next"]["standalone"]["file"], "_server/next/game.zip", "{out}");
+        publish_all(app);
+    });
+    let (_harness, port, _) = serve(&dir, &[("HC_NODE", "site"), ("HC_END_SUBDOMAINS", "1")]);
+    let host = format!("game.127.0.0.1:{port}");
+    let (status, _, body) = ask(port, "GET", "/g/1?x=1", &[("Host", &host)], "");
+    let got = said(&body).unwrap_or_else(|| panic!("{status} {body}"));
+    assert_eq!((got["url"].clone(), got["host"].clone()), (json!("/g/1?x=1"), json!(host)), "{got}");
+    let (status, _, body) = ask(port, "GET", "/g/known", &[("Host", &host)], "");
+    assert!(status == 200 && body.contains("known game") && said(&body).is_none(), "the surface's file wins: {body}");
+    let (status, _, body) = ask(port, "GET", "/g/1", &[], "");
+    assert!(status == 404 && said(&body).is_none(), "the site has no server of its own: {status} {body}");
 }
 
 #[test]

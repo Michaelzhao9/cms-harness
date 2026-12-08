@@ -899,6 +899,12 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         Some(project) => standalone.into_iter().filter_map(|(i, n, size)| n.strip_prefix(project.as_str())?.strip_prefix(".next/standalone/").filter(|r| !r.is_empty()).map(|r| (i, r.to_string(), size))).collect(),
         None => vec![],
     };
+    // The `.env` files Next copies beside its server: what is in them (a database's address and password) stays out
+    // of the archive and the take-out; the server's environment gives it (`node::ENV`).
+    let (env_files, standalone): (Vec<_>, Vec<_>) = standalone.into_iter().partition(|(_, r, _)| {
+        let file = r.rsplit('/').next().unwrap_or_default();
+        file == ".env" || file.starts_with(".env.")
+    });
     let server_js = standalone
         .iter()
         .map(|(_, r, _)| r)
@@ -1153,6 +1159,10 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
                             entries.len(),
                             bundle.as_ref().map_or(0, |b| b.size.div_ceil(1 << 20))
                         ));
+                        if !env_files.is_empty() {
+                            let names: Vec<&str> = env_files.iter().map(|(_, r, _)| r.as_str()).collect();
+                            notes.push(format!("构建抄在服务器旁边的 {} 没有放进去：里面常有数据库的地址和密码，不放进网站的文件、也不随拿出去带走。它要用的变量，在服务器的环境里设成 HC_NODE_ENV_<系统名>__<变量名>。", names.join("、")));
+                        }
                     }
                     Err(e) => notes.push(format!("项目自己的服务器（.next/standalone）没有存下来：{e}。{action}")),
                 }
