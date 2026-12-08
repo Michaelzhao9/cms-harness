@@ -469,15 +469,18 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
         });
     }
     // Ready once it says it listens on its port (`WATCH`); what else it writes there is read and let go.
-    let (said, mut listening) = tokio::sync::oneshot::channel::<()>();
+    let (said, listening) = tokio::sync::oneshot::channel::<()>();
+    let mut listening = Some(listening);
     if let Some(out) = child.stdout.take() {
         let want = format!("{LISTENING}{port}");
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let (mut lines, mut said) = (tokio::io::BufReader::new(out).lines(), Some(said));
             while let Ok(Some(line)) = lines.next_line().await {
-                if let (true, Some(said)) = (line.trim_end() == want, said.take()) {
-                    let _ = said.send(());
+                if line.trim_end() == want {
+                    if let Some(said) = said.take() {
+                        let _ = said.send(());
+                    }
                 }
             }
         });
@@ -487,11 +490,14 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("它没开始听端口就退出了（{status}），它说的在服务器的日志里。"));
         }
-        match tokio::time::timeout(Duration::from_millis(25), &mut listening).await {
-            Ok(Ok(())) => break,
-            // It closed its standard output without saying so: it is ending.
-            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(25)).await,
-            Err(_) => {}
+        match listening.as_mut() {
+            Some(said) => match tokio::time::timeout(Duration::from_millis(25), said).await {
+                Ok(Ok(())) => break,
+                // It closed its standard output without saying so: it is ending.
+                Ok(Err(_)) => listening = None,
+                Err(_) => {}
+            },
+            None => tokio::time::sleep(Duration::from_millis(25)).await,
         }
         if Instant::now() > until {
             drop(Run { hash: String::new(), port, child, at: Instant::now() });

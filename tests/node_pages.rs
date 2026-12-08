@@ -31,6 +31,8 @@ http.createServer((req, res) => {
     setTimeout(() => res.end(said), 400);
   });
 }).listen(Number(process.env.PORT), process.env.HOSTNAME, () => console.error('listening with ' + (process.env.GREETING || 'nothing')));
+// What Next writes on its standard output before the server listens.
+console.log('Next.js, starting');
 "#;
 
 const ROUTES: &str = r#"{ "/page": "/", "/about/page": "/about", "/g/[id]/page": "/g/[id]" }"#;
