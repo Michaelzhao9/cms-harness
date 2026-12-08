@@ -317,12 +317,16 @@ fn what_the_harness_answers_itself_and_a_closed_door_never_reach_the_project_s_s
         *data = br#"{ "/page": "/", "/about/page": "/about", "/[...rest]/page": "/[...rest]" }"#.to_vec();
         assert!(!name.is_empty());
     }
+    let mut token = String::new();
     let dir = data(|app| {
         ok(app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&every), "note": "全包" }));
         ok(app, &builder(), "wrap_project", json!({ "end": "club", "title": "会员", "zip_base64": zip_of(&project(true)), "note": "会员端" }));
         ok(app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
         ok(app, &builder(), "set_end", json!({ "name": "club", "enter": "members", "note": "只给会员" }));
         publish_all(app);
+        let site = app.site();
+        let conn = site.conn();
+        token = cms_harness::members::signup_finish(&conn, "m@example.com", &cms_harness::auth::hash_password("long-enough-1"), "小王", "club").unwrap();
     });
     let (_harness, port, _) = serve(&dir, &[("HC_NODE", "site"), ("HC_END_SUBDOMAINS", "1")]);
     let (status, _, body) = get(port, "/any/where");
@@ -338,6 +342,11 @@ fn what_the_harness_answers_itself_and_a_closed_door_never_reach_the_project_s_s
     assert!(status == 303 && head.contains("/account/login?next=%2Fclub%2Fg%2F1") && said(&body).is_none(), "a visitor goes to log in: {head}");
     let (status, _, body) = ask(port, "POST", "/about", &[("Host", &club), ("Next-Action", "a1")], "[]");
     assert!(status == 401 && said(&body).is_none(), "a server action behind the door: {status} {body}");
+    // A member it lets in reaches its server, which is not shown the member's session.
+    let cookie = format!("{}={token}; theme=light", cms_harness::members::COOKIE);
+    let (status, _, body) = ask(port, "GET", "/g/1", &[("Host", &club), ("Cookie", &cookie)], "");
+    let got = said(&body).unwrap_or_else(|| panic!("{status} {body}"));
+    assert_eq!(got["cookie"], "theme=light", "{got}");
 }
 
 #[test]

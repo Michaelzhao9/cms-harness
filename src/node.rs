@@ -461,9 +461,8 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
     if let Some(err) = child.stderr.take() {
         let (label, secrets) = (label.to_string(), secrets(&vars));
         tokio::spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let mut lines = tokio::io::BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = tokio::io::BufReader::new(err);
+            while let Some(line) = line_of(&mut lines).await {
                 eprintln!("{label}：{}", scrub(&line, &secrets));
             }
         });
@@ -474,9 +473,8 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
     if let Some(out) = child.stdout.take() {
         let want = format!("{LISTENING}{port}");
         tokio::spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let (mut lines, mut said) = (tokio::io::BufReader::new(out).lines(), Some(said));
-            while let Ok(Some(line)) = lines.next_line().await {
+            let (mut lines, mut said) = (tokio::io::BufReader::new(out), Some(said));
+            while let Some(line) = line_of(&mut lines).await {
                 if line.trim_end() == want {
                     if let Some(said) = said.take() {
                         let _ = said.send(());
@@ -506,6 +504,17 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
     }
     eprintln!("{label}已启动：127.0.0.1:{port}（{}）。", &blob.blob.as_str()[..16]);
     Ok(Run { hash: blob.blob.as_str().to_string(), port, child, at: Instant::now() })
+}
+
+/// The next line a server wrote, whatever bytes it holds; `None` once it closed the pipe. Read to the end, so the
+/// server never waits on a full one.
+async fn line_of(from: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = vec![];
+    match from.read_until(b'\n', &mut line).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8_lossy(&line).trim_end().to_string()),
+    }
 }
 
 /// The servers of system `sys` that are not what runs here now: of an archive no longer live, or of a system no

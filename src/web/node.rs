@@ -146,8 +146,11 @@ async fn forward(app: &Shared, sys: &Arc<crate::System>, end: &str, blob: &Blob,
     let secure = parts.extensions.get::<super::Address>().map_or(app.origin.starts_with("https://"), |a| a.secure());
     headers.insert("x-forwarded-proto", HeaderValue::from_static(if secure { "https" } else { "http" }));
     let mut ask = CLIENT.request(parts.method.clone(), format!("http://127.0.0.1:{port}{asked}{query}")).headers(headers);
+    // Held until the server has taken the body (its answer begins).
+    let mut _buffering = None;
     if parts.method == Method::POST {
-        let Ok(_buffering) = ACTIONS.clone().try_acquire_owned() else { return down(StatusCode::SERVICE_UNAVAILABLE, None) };
+        let Ok(permit) = ACTIONS.clone().try_acquire_owned() else { return down(StatusCode::SERVICE_UNAVAILABLE, None) };
+        _buffering = Some(permit);
         match tokio::time::timeout(WAIT, axum::body::to_bytes(body, MAX_ACTION)).await {
             Ok(Ok(bytes)) => ask = ask.body(bytes),
             Ok(Err(_)) => return (StatusCode::PAYLOAD_TOO_LARGE, format!("提交的内容太大：最多 {} MB。", MAX_ACTION >> 20)).into_response(),
@@ -161,6 +164,7 @@ async fn forward(app: &Shared, sys: &Arc<crate::System>, end: &str, blob: &Blob,
         Ok(Err(e)) => return down(StatusCode::BAD_GATEWAY, Some(&e.without_url().to_string())),
         Err(_) => return down(StatusCode::GATEWAY_TIMEOUT, Some(&format!("{} 秒没有开始回答", WAIT.as_secs()))),
     };
+    drop(_buffering);
     let mut out = Response::builder().status(answer.status());
     for (name, value) in answer.headers() {
         let cookie_of_ours = name == header::SET_COOKIE && crate::func::harness_cookie(&String::from_utf8_lossy(value.as_bytes().split(|b| *b == b'=').next().unwrap_or_default()));
