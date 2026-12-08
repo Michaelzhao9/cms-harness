@@ -160,14 +160,15 @@ impl App {
     pub fn admin_address(&self) -> Option<String> {
         use crate::db::OptionalExtension;
         let ledger = self.ledger();
+        let saved = |c: &db::Connection| c.query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok();
         match self.env_admin_origin.get() {
             Some(env) => env.clone(),
             // Asked on every request: as this server last read it, at most `cache::FRESH` ago and never before its
             // own last write, so a request does not wait on the database for it; as last read when it cannot be
-            // read now (every reader of the ledger out, or an error).
+            // read now (every reader of the ledger out, or an error), and waited for only the first time.
             None => self
                 .admin_origin
-                .last_or(ledger.cache.writes(), || ledger.read_now().and_then(|c| c.query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok()))
+                .last_or_wait(ledger.cache.writes(), || ledger.read_now().and_then(|c| saved(&c)), || saved(&ledger.read()))
                 .flatten(),
         }
     }

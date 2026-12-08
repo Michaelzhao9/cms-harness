@@ -188,7 +188,7 @@ pub fn on_subdomains(app: &crate::App) -> bool {
     match app.env_end_subdomains.get() {
         Some(on) => *on,
         // As this server last read it, never before the ledger's own last write (as `App::admin_address`).
-        None => app.end_subdomains.last_or(ledger.cache.writes(), || ledger.read_now().and_then(|ledger| saved_subdomains(&ledger))).unwrap_or(false),
+        None => app.end_subdomains.last_or_wait(ledger.cache.writes(), || ledger.read_now().and_then(|ledger| saved_subdomains(&ledger)), || saved_subdomains(&ledger.read())).unwrap_or(false),
     }
 }
 
@@ -349,7 +349,7 @@ pub fn find(app: &crate::App, name: &str) -> Option<(std::sync::Arc<crate::Syste
         return None;
     }
     app.systems().into_iter().find_map(|sys| {
-        let live = sys.ends.last_or(sys.cache.writes(), || sys.read_now().map(|c| load(&c, false))).unwrap_or_default();
+        let live = sys.ends.last_or_wait(sys.cache.writes(), || sys.read_now().map(|c| load(&c, false)), || Some(load(&sys.read(), false))).unwrap_or_default();
         let found = live.into_iter().find(|e| e.name == name);
         found.map(|e| (sys, e))
     })

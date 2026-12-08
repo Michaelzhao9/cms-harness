@@ -179,6 +179,13 @@ impl<T: Clone> Recent<T> {
         self.read_or(writes, read, true).map(|(v, _)| v)
     }
 
+    /// `last_or`, where nothing is no answer: before the first read, when `read` cannot be had now (every reader
+    /// out, as when a system just opened is asked by many requests at once), `wait` reads, waiting for a reader. Once
+    /// something was read, never waits. (Inside `at_once`, nothing waits: nothing, as `last_or`.)
+    pub fn last_or_wait(&self, writes: u64, read: impl FnOnce() -> Option<T>, wait: impl FnOnce() -> Option<T>) -> Option<T> {
+        self.last_or(writes, read).or_else(|| self.last_or(writes, wait))
+    }
+
     fn read_or(&self, writes: u64, read: impl FnOnce() -> Option<T>, last_if_not: bool) -> Option<(T, bool)> {
         if AT_ONCE.get().is_some() {
             let held = self.held(writes, last_if_not);

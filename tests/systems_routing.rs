@@ -231,3 +231,39 @@ async fn another_system_s_routes_answer_its_pages_and_its_account_pages_sign_in_
     assert_eq!(resp.status(), StatusCode::SEE_OTHER, "signed in, sent back to B's page");
     assert_eq!(resp.headers()[header::LOCATION], "/bend/");
 }
+
+/// A system just opened, its 端 not read yet, asked while every reader of it is out (many requests at once): the
+/// request still goes to the system whose 端 its path names, once a reader is back, never to `site` for want of one.
+#[test]
+fn an_end_is_found_while_its_system_s_readers_are_all_out_before_it_was_ever_read() {
+    let dir = common::scratch::root().join(format!("cms-harness-ends-cold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = || {
+        let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
+        let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+        cms_harness::systems::open_all(&app).unwrap();
+        app
+    };
+    {
+        let app = open();
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        ok(&app, &builder(), "create_system", json!({ "name": "shop", "title": "店", "note": "x" }));
+        ok(&app, &builder(), "set_end", json!({ "system": "shop", "name": "s", "title": "店面", "note": "x" }));
+        ok(&app, &builder(), "publish", json!({ "system": "shop", "note": "x" }));
+    }
+    let app = open();
+    let shop = app.system("shop").unwrap();
+    let out: Vec<_> = std::iter::from_fn(|| shop.read_now()).take(1000).collect();
+    assert!(shop.read_now().is_none(), "every reader of shop is out");
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| cms_harness::ends::find(&app, "s").map(|(sys, end)| (sys.name.clone(), end.name)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!asked.is_finished(), "it waits for a reader rather than answer that no system has the 端");
+        drop(out);
+        assert_eq!(asked.join().unwrap(), Some(("shop".to_string(), "s".to_string())));
+    });
+    drop(shop);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
