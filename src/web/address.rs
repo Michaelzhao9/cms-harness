@@ -154,8 +154,10 @@ pub fn system_for(app: &App, plan: &Plan, method: &Method, path: &str, query: Op
     }
     // An address no 端 names, asked by a page of another system's 端 (`fetch('/orders')` from `/bend/`): that system's,
     // when one of its routes answers it; else the site's (a link to the site's `/about`).
-    let theirs = of_end(&first_of(sent)).filter(|s| s.name != crate::systems::SITE).filter(|s| crate::appdata::find(&s.routes_now(), method.as_str(), path).is_some());
-    theirs.unwrap_or_else(|| app.site())
+    let theirs = of_end(&first_of(sent)).filter(|s| s.name != crate::systems::SITE).filter(|s| crate::appdata::find_asked(&s.routes_now(), method.as_str(), path, query).is_some());
+    // A Socket.IO client's upgrade to a WebSocket comes with no Referer: its session says whose it is.
+    let session = || param(query, "EIO").and(param(query, "sid")).and_then(|sid| super::socketio::system_of(&sid)).and_then(|name| app.system(&name));
+    theirs.or_else(session).unwrap_or_else(|| app.site())
 }
 
 /// One parameter of a query string, decoded.
