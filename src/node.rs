@@ -274,11 +274,13 @@ struct Run {
     at: Instant,
 }
 
-/// One surface's server: one start at a time, and whether it was let go (`stop`).
+/// One surface's server: one start at a time, whether it was let go (`stop`), and the folder (`unpack`) it
+/// started or is starting from, kept by a start of another surface that clears out old ones.
 #[derive(Default)]
 struct Slot {
     state: tokio::sync::Mutex<State>,
     gone: AtomicBool,
+    uses: Mutex<String>,
 }
 
 #[derive(Default)]
@@ -290,7 +292,8 @@ struct State {
 }
 
 /// Each surface's server, by (system, surface).
-static SLOTS: LazyLock<Mutex<HashMap<(String, String), Arc<Slot>>>> = LazyLock::new(Default::default);
+type Slots = HashMap<(String, String), Arc<Slot>>;
+static SLOTS: LazyLock<Mutex<Slots>> = LazyLock::new(Default::default);
 
 fn slot(system: &str, end: &str) -> Arc<Slot> {
     SLOTS.lock().unwrap_or_else(|e| e.into_inner()).entry((system.to_string(), end.to_string())).or_default().clone()
@@ -349,6 +352,7 @@ pub async fn port(app: &crate::App, sys: &crate::System, end_name: &str, blob: &
         return Err(format!("它刚刚退出了，{} 秒后再启动。", at.duration_since(Instant::now()).as_secs() + 1));
     }
     let names: Vec<String> = app.systems().iter().map(|s| s.name.clone()).collect();
+    *slot.uses.lock().unwrap_or_else(|e| e.into_inner()) = blob.blob.as_str()[..16].to_string();
     match start(sys, &names, &label, blob, meta).await {
         Ok(run) => {
             let port = run.port;
@@ -393,8 +397,8 @@ async fn start(sys: &crate::System, systems: &[String], label: &str, blob: &Blob
         let dir = unpack(&home, &name, &files, &b)?;
         let watch = home.join("node").join("watch.cjs");
         std::fs::write(&watch, WATCH).map_err(|e| format!("写不了“{}”：{e}", watch.display()))?;
-        // What is not this archive's, and not another surface's running server: from a release before.
-        let running: Vec<String> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|((s, _), _)| *s == name).filter_map(|(_, slot)| slot.state.try_lock().ok().and_then(|s| s.run.as_ref().map(|r| r.hash[..16].to_string()))).collect();
+        // What is not this archive's, and not another surface's server's (`Slot::uses`): from a release before.
+        let running: Vec<String> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|((s, _), _)| *s == name).map(|(_, slot)| slot.uses.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect();
         for e in std::fs::read_dir(folder(&home, &name)).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             if n != b.blob.as_str()[..16] && !n.starts_with('.') && !running.contains(&n) {

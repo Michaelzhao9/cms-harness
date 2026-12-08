@@ -49,7 +49,7 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     // project's server actions; a file at the address is sent instead.
     let req = match super::node::page(&app, req).await {
         Ok(resp) => return resp,
-        Err(req) => req,
+        Err(req) => *req,
     };
     // On a surface's own address, a page the surface does not have is the site's: links in its pages written for the site
     // (`/about`) still lead there.

@@ -21,14 +21,14 @@ const MAX_ACTION: usize = 16 << 20;
 const NEVER: [&str; 7] = ["api", "admin", "_hc", "mcp", "uploads", "_server", "_fn"];
 
 /// The request answered by the project's server, or handed back when it is not that server's.
-pub async fn page(app: &Shared, req: Request) -> Result<Response, Request> {
+pub async fn page(app: &Shared, req: Request) -> Result<Response, Box<Request>> {
     let sys = super::Sys::of(app, req.extensions());
     if !crate::node::on(&sys.name) {
-        return Err(req);
+        return Err(Box::new(req));
     }
     let action = req.method() == Method::POST && req.headers().contains_key(ACTION);
     if !action && !matches!(*req.method(), Method::GET | Method::HEAD) {
-        return Err(req);
+        return Err(Box::new(req));
     }
     let stored = req.uri().path().to_string();
     // On a surface's own address, the address as its front end asked it, and the surface. Under a folder of the
@@ -39,7 +39,7 @@ pub async fn page(app: &Shared, req: Request) -> Result<Response, Request> {
     };
     let first = asked.trim_start_matches('/').split('/').next().unwrap_or_default();
     if NEVER.contains(&first) || crate::func::is_fn_path(asked.trim_start_matches('/')) || asked.starts_with("/_next/static/") || asked.starts_with("/_next/image") {
-        return Err(req);
+        return Err(Box::new(req));
     }
     let (e, a) = (end.clone(), asked.clone());
     let found = super::reading(sys.clone(), move |s, conn| {
@@ -52,7 +52,7 @@ pub async fn page(app: &Shared, req: Request) -> Result<Response, Request> {
         page.then_some((blob, meta))
     })
     .await;
-    let Ok(Some((blob, meta))) = found else { return Err(req) };
+    let Ok(Some((blob, meta))) = found else { return Err(Box::new(req)) };
     Ok(forward(app, &sys, &end, &blob, &meta, &asked, req).await)
 }
 

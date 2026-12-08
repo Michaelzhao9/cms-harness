@@ -1158,7 +1158,8 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
                 }
             }
             (Some(_), None) => notes.push(format!("构建里有项目自己的服务器（.next/standalone），没有存下来：{}{action}", crate::blobs::closed("它要和图片一样放在磁盘上"))),
-            (None, _) => notes.push(format!("构建里没有项目自己的服务器（.next/standalone）：要这里运行它来做每次现做的页面，在 next.config 里写 output: \"standalone\"，重新 npm run build（next build），再连同 .next 文件夹一起打包上传。{action}")),
+            (None, _) if !per_request.is_empty() => notes.push(format!("构建里没有项目自己的服务器（.next/standalone）：要这里运行它来做每次现做的页面，在 next.config 里写 output: \"standalone\"，重新 npm run build（next build），再连同 .next 文件夹一起打包上传。{action}")),
+            (None, _) => {}
         }
     }
     if !server_routes.is_empty() {
@@ -2289,7 +2290,8 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
     };
     let mut long: Vec<(String, String, String, String)> = vec![];
     // Socket.IO: the Engine.IO version a script's client speaks, with its file; the paths it is given, with theirs.
-    let (mut engine, mut socketio): (Option<(u8, String, String)>, Vec<(String, String, String)>) = (None, vec![]);
+    let mut engine: Option<(u8, String, String)> = None;
+    let mut socketio: Vec<(String, String, String)> = vec![];
     let mut script = |js_path: &str, text: &str, file: &str, add: &mut Take| {
         let read = read_script(js_path, text);
         if let (Some(v), None) = (read.engine_io, &engine) {
