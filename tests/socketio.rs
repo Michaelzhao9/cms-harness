@@ -81,6 +81,18 @@ async fn poll(app: &cms_harness::Shared, at: &str) -> (StatusCode, String) {
     (s, b)
 }
 
+/// `n` packets a polling client is sent, in as many GETs as they come in: packets queued apart may be sent together
+/// or apart, as Engine.IO allows.
+async fn packets(app: &cms_harness::Shared, at: &str, n: usize) -> String {
+    let mut got: Vec<String> = vec![];
+    while got.len() < n {
+        let (status, batch) = poll(app, at).await;
+        assert_eq!(status, StatusCode::OK, "{batch}");
+        got.extend(batch.split('\x1e').map(String::from));
+    }
+    got.join("\x1e")
+}
+
 async fn push(app: &cms_harness::Shared, at: &str, packets: &str) -> (StatusCode, String) {
     let (s, _, b) = http(app, Request::post(at).header(header::CONTENT_TYPE, "text/plain;charset=UTF-8"), packets).await;
     (s, b)
@@ -253,17 +265,18 @@ async fn a_polling_client_batches_both_ways_and_upgrades() {
     assert_eq!(hs["upgrades"], json!(["websocket"]), "{hello}");
     let at = format!("{AT}&transport=polling&sid={}", hs["sid"].as_str().unwrap());
     assert_eq!(push(&app, &at, "40").await, (StatusCode::OK, "ok".to_string()));
-    let (_, got) = poll(&app, &at).await;
-    let (connect, hello) = got.split_once('\x1e').expect("the queue comes as one batch");
+    let got = packets(&app, &at, 2).await;
+    let (connect, hello) = got.split_once('\x1e').unwrap();
     let id: Value = serde_json::from_str(connect.strip_prefix("40").unwrap()).unwrap();
     assert_eq!(hello, format!(r#"42["hello","{}"]"#, id["sid"].as_str().unwrap()));
 
     // Several packets in one POST, several in one GET.
     assert_eq!(push(&app, &at, "42[\"join_game\",{\"room\":\"p\"}]\x1e420[\"ask\",3]").await.1, "ok");
-    assert_eq!(poll(&app, &at).await.1, "42[\"presence\",{\"count\":1}]\x1e430[{\"args\":1,\"got\":3}]");
+    assert_eq!(packets(&app, &at, 2).await, "42[\"presence\",{\"count\":1}]\x1e430[{\"args\":1,\"got\":3}]");
     post_json(&app, "/api/move", None, json!({ "room": "p", "move": "e4" })).await;
     post_json(&app, "/api/feed", None, json!({})).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Both queued before the GET: they come in it as one batch.
     assert_eq!(poll(&app, &at).await.1, "42[\"move_made\",\"e4\"]\x1e42[\"feed_changed\",{\"n\":1}]");
 
     // A GET with nothing queued waits; the probe of the upgrade answers it with a noop.
