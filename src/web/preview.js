@@ -273,7 +273,13 @@
     if (!LIVE || typeof u !== "string" || /^([a-z][a-z0-9+.-]*:|[\/#?])/i.test(u) || !u) return u;
     try { const abs = new URL(u, location.href); return abs.pathname + abs.search; } catch (e) { return u; }
   };
-  const inPreview = (v) => { const u = fromPage(v); return typeof u === "string" && BASE && SITE_PATH.test(u) ? BASE + u : u; };
+  // An address written whole on the page's own host is the site too: a Socket.IO client polls at one
+  // (`http://<host>/socket.io/?EIO=4…`).
+  const inPreview = (v) => {
+    const u = fromPage(v);
+    if (typeof u === "string" && /^https?:\/\//i.test(u)) return liveInPreview(u);
+    return typeof u === "string" && BASE && SITE_PATH.test(u) ? BASE + u : u;
+  };
   const realFetch = window.fetch;
 
   // What the page asks of a back end as it runs is told to the environment, which keeps it for the system's checks:

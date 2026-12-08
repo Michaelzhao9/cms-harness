@@ -755,7 +755,8 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     for a in asks["asks"].as_array().into_iter().flatten() {
         let method = a["method"].as_str().unwrap_or("GET");
         // The whole address where the front end puts a base before it (`wrap::read_front_end`).
-        let path = a["full"].as_str().or(a["address"].as_str()).unwrap_or_default().split(['?', '#']).next().unwrap_or_default();
+        let asked = a["full"].as_str().or(a["address"].as_str()).unwrap_or_default().split('#').next().unwrap_or_default();
+        let (path, query) = asked.split_once('?').map_or((asked, None), |(p, q)| (p, Some(q)));
         let address = if path.starts_with('/') { path.to_string() } else { format!("/{}", path.trim_start_matches("./")) };
         let files: Vec<String> = a["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| format!("site/{f}")).collect();
         let near = a["near"].as_str().unwrap_or_default().to_string();
@@ -765,7 +766,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
             }
             continue;
         }
-        let answer = match crate::appdata::find(&routes, method, &address) {
+        let answer = match crate::appdata::find_asked(&routes, method, &address, query) {
             Some((r, _)) => format!("原来由 `back-end/_server/routes.json` 的 `{} {}` 接住：{}", r.method, r.path, route_does(r, &back_end)),
             None => "原来就没有东西接它：`back-end/_server/routes.json` 里没有这个地址。".into(),
         };
@@ -785,8 +786,10 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         };
         own.push(c);
     }
+    // A Socket.IO server is said apart (`socketio` below): what its client asks is no address of the usual kind.
     let unasked: Vec<&crate::appdata::Route> =
-        routes.iter().filter(|r| !own.iter().any(|c| crate::appdata::find(std::slice::from_ref(*r), &c.method, &c.address).is_some())).collect();
+        routes.iter().filter(|r| r.socketio.is_none() && !own.iter().any(|c| crate::appdata::find(std::slice::from_ref(*r), &c.method, &c.address).is_some())).collect();
+    let socketio: Vec<&crate::appdata::Route> = routes.iter().filter(|r| r.socketio.is_some()).collect();
 
     let entry = |c: &Call, tail: &str| {
         let head = if c.method.is_empty() { c.address.clone() } else { format!("{} {}", c.method, c.address) };
@@ -805,6 +808,11 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     }
     doc += &format!("## 这个系统自己的后端地址（{} 个）\n\n前端文件里写着要请求的地址。回答的样子看调用处读了哪些字段。\n\n", own.len());
     doc.extend(own.iter().map(|c| entry(c, "")));
+    if !socketio.is_empty() {
+        doc += "## Socket.IO\n\n前端用 Socket.IO 连这个系统（socket.io-client 3 或 4 版，Engine.IO 4 协议）。拿出去以后用任何一个 Socket.IO 4 的服务器（比如 Node 的 `socket.io`）在同一个 `path` 上接住它，照 `HOST-API.md` 第 4.4 节把每个事件交给函数、把 `signal` 发到房间。\n\n";
+        doc.extend(socketio.iter().map(|r| format!("- `path: \"{}\"`：{}\n", r.path, route_does(r, &back_end))));
+        doc += "\n";
+    }
     if !unasked.is_empty() {
         doc += "## 后端有、前端里没找到调用的地址\n\n可能是脚本拼出来的地址，也可能已经没人用了。\n\n";
         doc.extend(unasked.iter().map(|r| format!("- `{} {}`：{}\n", r.method, r.path, route_does(r, &back_end))));
@@ -847,6 +855,13 @@ fn route_does(r: &crate::appdata::Route, back: &[String]) -> String {
         Some(p) => format!("函数 `{f}`（代码在 `back-end/{p}`）"),
         None => format!("函数 `{f}`（`back-end/_server/_fn/` 里没有它）"),
     };
+    if let Some(s) = &r.socketio {
+        let events = match r.func.is_empty() {
+            true => "没有函数，前端发来的事件不处理".to_string(),
+            false => format!("前端 `socket.emit` 的每个事件（还有连上 `connect`、断开 `disconnect`）交给{}，回调（ack）回答函数的返回值", code(&r.func)),
+        };
+        return format!("Socket.IO 服务，客户端的 `path` 是 `{}`（只有带 `EIO=` 的请求归它）；{events}；函数里的 `socket.join(房间)` 就是 `socket.join`，`signal('{s}', 数据, {{event}})` 就是 `io.emit(event, 数据)`，`signal(房间, 数据, {{event}})` 就是 `io.to(房间).emit(event, 数据)`，`rooms.size(房间)` 是房间里的连接数。细节见 `HOST-API.md` 第 4.4 节。", r.path);
+    }
     match (&r.stream, &r.socket) {
         (Some(s), _) => format!("事件流（SSE），推送函数里 `signal('{s}', …)` 发出的每条消息，格式见 `HOST-API.md`。"),
         (_, Some(s)) if r.func.is_empty() => format!("WebSocket，把函数里 `signal('{s}', …)` 发出的消息发给每个连着的人，格式见 `HOST-API.md`。"),
@@ -975,7 +990,7 @@ fn readme(s: &Said) -> String {
     );
     for f in s.back_end {
         let what = match f.as_str() {
-            "_server/routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`，在 `back-end/_server/_fn/` 里），哪些是事件流（`stream`）和 WebSocket（`socket`）。",
+            "_server/routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`，在 `back-end/_server/_fn/` 里），哪些是事件流（`stream`）、WebSocket（`socket`）和 Socket.IO（`socketio`）。",
             "_server/forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
             crate::recognize::LENS => "harness 在这个网站里认出来的东西（哪些页面是一类、它们的字段、图片和表单）。harness 以外没有程序读它；留着它，以后搬回 harness 时还找得到。",
             "_server/server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是函数收的请求最大多少 MB，`run` 是函数一次能跑多久（`time_ms`）、能做几次数据调用（`calls`）。",

@@ -22,6 +22,7 @@ pub mod sheet;
 pub mod shield;
 pub mod simple;
 pub mod site;
+pub mod socketio;
 pub mod toolbox;
 pub mod upgrade;
 
@@ -326,7 +327,7 @@ async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
 /// first, off this thread, unless every reader of it is out (`System::routes_now`). Which system the request is for is not known yet, and need not be: a route of any of
 /// them makes the address a back end's. Second: whether a route of some system names this very address (`names`),
 /// which only says whether to look further (`own`).
-async fn routed(app: &Shared, method: &Method, path: &str) -> (bool, bool) {
+async fn routed(app: &Shared, method: &Method, path: &str, query: Option<&str>) -> (bool, bool) {
     if crate::appdata::reserved(path) {
         return (false, false);
     }
@@ -335,7 +336,7 @@ async fn routed(app: &Shared, method: &Method, path: &str) -> (bool, bool) {
     if !stale.is_empty() {
         let _ = tokio::task::spawn_blocking(move || stale.iter().for_each(|s| drop(s.routes_now()))).await;
     }
-    let routed = systems.iter().any(|s| crate::appdata::find(&s.routes_seen().0, method.as_str(), path).is_some());
+    let routed = systems.iter().any(|s| crate::appdata::find_asked(&s.routes_seen().0, method.as_str(), path, query).is_some());
     let named = routed && systems.iter().any(|s| names(&s.routes_seen().0, method.as_str(), path));
     (routed, named)
 }
@@ -538,24 +539,37 @@ fn claimed(app: &Shared, req: &Request) -> impl std::future::Future<Output = Res
     let path = req.uri().path();
     let skip = req.extensions().get::<axum::extract::MatchedPath>().is_none() || req.extensions().get::<Aliased>().is_some() || crate::appdata::reserved(path) || path == crate::chatgpt::CALLBACK;
     // On an 端's own address the route is matched as its front end asked it, as `site::serve` does.
-    let asked = req.extensions().get::<address::Moved>().map_or_else(|| path.to_string(), |m| m.0.split(['?', '#']).next().unwrap_or("/").to_string());
+    let (asked, query) = asked(req);
     let (sys, method) = (Sys::of(app, req.extensions()), req.method().as_str().to_string());
     async move {
         if skip {
             return Ok(None);
         }
-        route_of(sys, method, asked).await
+        route_of(sys, method, asked, query).await
     }
 }
 
 /// A function a route names, with what the route's pattern took.
 type Claim = (String, serde_json::Map<String, serde_json::Value>);
 
-/// The function a route of `sys` names for `method` on `path`: from the routes held in memory while they are fresh,
-/// else read again (`reading`). The request is the system's own, so it waits for them rather than go by routes a
-/// publish may have changed, unless the system is too busy.
-pub(crate) async fn route_of(sys: std::sync::Arc<crate::System>, method: String, path: String) -> Result<Option<Claim>, Busy> {
-    let find = move |routes: &[crate::appdata::Route]| crate::appdata::find(routes, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p));
+/// The path and the query a request is matched to a route by: on an 端's own address, as its front end asked them
+/// (`address::Moved`).
+pub(crate) fn asked(req: &Request) -> (String, Option<String>) {
+    match req.extensions().get::<address::Moved>() {
+        Some(m) => {
+            let sent = m.0.split('#').next().unwrap_or("/");
+            let (path, query) = sent.split_once('?').map_or((sent, None), |(p, q)| (p, Some(q.to_string())));
+            (path.to_string(), query)
+        }
+        None => (req.uri().path().to_string(), req.uri().query().map(String::from)),
+    }
+}
+
+/// The function a route of `sys` names for `method` on `path` (with `query`, for Engine.IO's requests: `appdata::find_asked`):
+/// from the routes held in memory while they are fresh, else read again (`reading`). The request is the system's
+/// own, so it waits for them rather than go by routes a publish may have changed, unless the system is too busy.
+pub(crate) async fn route_of(sys: std::sync::Arc<crate::System>, method: String, path: String, query: Option<String>) -> Result<Option<Claim>, Busy> {
+    let find = move |routes: &[crate::appdata::Route]| crate::appdata::find_asked(routes, &method, &path, query.as_deref()).map(|(r, p)| (crate::appdata::func_path(r), p));
     if let Some(found) = crate::cache::at_once(|| find(&sys.routes_now())) {
         return Ok(found);
     }
@@ -673,7 +687,7 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     // the door's word alone, so one a client sent is dropped here.
     members::at_surface(req.headers_mut(), None);
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
-    let (routed, named) = routed(&app, req.method(), &path).await;
+    let (routed, named) = routed(&app, req.method(), &path, req.uri().query()).await;
     let named = named && crate::shield::probing(&path) && own(&app, req.method(), &path, req.uri().query(), &host, members::sent_from(req.headers())).await;
     // A call to the key API is looked up first: one without a valid key is any other call to the shield.
     // ponytail: a valid key is looked up twice, here and by its handler; hand the actor on if that ever shows.
