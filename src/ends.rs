@@ -593,6 +593,11 @@ pub fn delete(conn: &Connection, actor: &Actor, name: &str, note: &str) -> Resul
     for p in &paths {
         changes::mark_deleted(conn, actor, &Target::File(p.clone()), note)?;
     }
+    // Its project's own server (`node`), kept beside the back end: left behind, a later 端 of this name would run it.
+    let server = crate::node::bundle_path(name);
+    if crate::site::exists(conn, crate::site::Mode::Preview, &server) {
+        changes::mark_deleted(conn, actor, &Target::File(server), note)?;
+    }
     // What a wrap said of it goes with it: left behind, a later 端 of this name would start as one wrapped as it came.
     let said = changes::setting(conn, crate::site::AS_IS, true);
     if let Some(mut all) = said.as_object().filter(|o| o.contains_key(name)).cloned() {

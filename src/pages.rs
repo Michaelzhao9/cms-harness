@@ -176,6 +176,22 @@ pub(crate) fn kept_for(key: &str, bare: impl FnOnce() -> String, asked: bool, fi
 
 /// `login` or `signup` at the account pages' addresses: pages that read the query themselves, for whether they are
 /// there at all and where they lead after (`next`).
+/// Whether the harness itself answers live address `rel` though no file is there: its own addresses, the account
+/// pages, a record's link (`_r/`), the sitemap, robots.txt and llms.txt, a page in another of the site's languages,
+/// a record's page. A wrapped project's own server is never asked for these (`web::node`).
+pub(crate) fn harness_answers(conn: &Connection, rel: &str, member: Option<&Value>) -> bool {
+    let rel = rel.trim_matches('/');
+    let first = rel.split('/').next().unwrap_or_default();
+    if reserved(rel) || matches!(first, "account" | "_r") || matches!(rel, "sitemap.xml" | "robots.txt" | "llms.txt") || site::sitemap_part_at(rel).is_some() {
+        return true;
+    }
+    if crate::langs::load(conn, false).is_some_and(|l| l.list.iter().skip(1).any(|l| l.code == first)) {
+        return true;
+    }
+    let segments: Vec<String> = rel.split('/').map(crate::routes::decode).collect();
+    !rel.is_empty() && crate::routes::resolve_in(conn, Mode::Live, &segments, crate::access::Viewer::of(member), None).is_some()
+}
+
 fn account_address(rel: &str) -> Option<&str> {
     match rel.trim_end_matches('/').split('/').collect::<Vec<_>>().as_slice() {
         ["account", which @ ("login" | "signup")] => Some(which),

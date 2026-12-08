@@ -449,11 +449,13 @@ impl Plan {
     }
 }
 
-/// The `LIKE` patterns of the paths that go with 端 `end`: its folder's, and `_server/`'s with the own data (`app`).
+/// The `LIKE` patterns of the paths that go with 端 `end`: its folder's, and `_server/`'s with the own data (`app`),
+/// else of `_server/` only its project's own server (`node::bundle_path`).
 fn folders(end: &str, app: bool) -> Vec<String> {
     let mut folders = vec![format!("{}/%", end.replace('_', "\\_"))];
-    if app {
-        folders.push(format!("{}/%", crate::appdata::SERVER.replace('_', "\\_")));
+    match app {
+        true => folders.push(format!("{}/%", crate::appdata::SERVER.replace('_', "\\_"))),
+        false => folders.push(crate::node::bundle_path(end).replace('_', "\\_")),
     }
     folders
 }

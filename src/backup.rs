@@ -976,6 +976,7 @@ pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<Path
             settle(Some(sys), &held[i], &app.data_dir, &went_to[i])?;
         } else {
             app.remove_system(&sys.name);
+            crate::node::stop_system(&app.data_dir, &sys.name);
         }
     }
     for (_, _, conn) in &made {

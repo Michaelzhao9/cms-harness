@@ -802,13 +802,18 @@ fn headers(app: &App, addr: &Address, path: &str, mut resp: Response) -> Respons
 /// are whatever the client sent). Addresses are counted as `shield::key_of` says; what is no address is not
 /// believed.
 pub fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -> String {
+    visitor_ip(headers, peer, trust_proxy).map_or_else(|| "unknown".into(), crate::shield::key_of)
+}
+
+/// The visitor's address: the peer's, or, behind a reverse proxy, the one that proxy appended last.
+pub fn visitor_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -> Option<std::net::IpAddr> {
     let forwarded = || headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok();
     // The server listens on loopback only, so a loopback peer is the reverse proxy in front: the address it appended
     // last is the visitor. Without this every visitor would share one rate-limit key.
     let via_local_proxy = peer.is_some_and(|p| p.ip().to_canonical().is_loopback());
     match (trust_proxy || via_local_proxy, forwarded()) {
-        (true, Some(ip)) => crate::shield::key_of(ip),
-        _ => peer.map_or_else(|| "unknown".into(), |a| crate::shield::key_of(a.ip())),
+        (true, Some(ip)) => Some(ip),
+        _ => peer.map(|a| a.ip()),
     }
 }
 

@@ -23,12 +23,16 @@ http.createServer((req, res) => {
     }
     const said = JSON.stringify({ pid: process.pid, url: req.url, method: req.method, cookie: req.headers.cookie || '',
       auth: req.headers.authorization || '', host: req.headers.host || '', action: req.headers['next-action'] || '', body,
-      env: Object.keys(process.env).sort(), greeting: process.env.GREETING || '' });
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': ['hc_session=evil; Path=/', 'theme=dark; Path=/'] });
+      env: Object.keys(process.env).sort(), greeting: process.env.GREETING || '',
+      fwd: ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'forwarded'].map((h) => req.headers[h] || '') });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8',
+      'set-cookie': ['hc_session=evil; Path=/', 'hc_shield=\u00e9vil; Path=/', 'theme=dark; Path=/'] });
     res.write('<!-- first -->');
     setTimeout(() => res.end(said), 400);
   });
 }).listen(Number(process.env.PORT), process.env.HOSTNAME, () => console.error('listening with ' + (process.env.GREETING || 'nothing')));
+// What Next writes on its standard output before the server listens.
+console.log('Next.js, starting');
 "#;
 
 const ROUTES: &str = r#"{ "/page": "/", "/about/page": "/about", "/g/[id]/page": "/g/[id]" }"#;
@@ -213,7 +217,7 @@ fn turned_on_the_project_s_own_server_makes_its_pages_and_ends_with_the_harness(
 
     // The page, from the project's server, as it streams: its first piece comes before the rest is made.
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(s, "GET /g/1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 Chrome/130.0\r\nCookie: hc_session=abc; theme=light\r\nAuthorization: Bearer hc_abc\r\nConnection: close\r\n\r\n").unwrap();
+    write!(s, "GET /g/1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 Chrome/130.0\r\nCookie: hc_session=abc; theme=light; name=café\r\nAuthorization: Bearer hc_abc\r\nX-Forwarded-For: 1.1.1.1, 6.6.6.6\r\nX-Forwarded-Host: evil.example\r\nX-Forwarded-Proto: https\r\nForwarded: for=7.7.7.7\r\nConnection: close\r\n\r\n").unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut seen = vec![];
     let mut buf = [0u8; 4096];
@@ -229,14 +233,17 @@ fn turned_on_the_project_s_own_server_makes_its_pages_and_ends_with_the_harness(
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     let got = said(body).unwrap_or_else(|| panic!("{text}"));
     assert_eq!(got["url"], "/g/1");
-    assert_eq!(got["cookie"], "theme=light", "the harness's own cookies are not the project's: {got}");
+    // Node reads a header's bytes one to a character: café's é is two of them.
+    assert_eq!(got["cookie"], "theme=light; name=caf\u{c3}\u{a9}", "the harness's own cookies are not the project's, its own all are: {got}");
+    let host = format!("127.0.0.1:{port}");
+    assert_eq!(got["fwd"], json!(["6.6.6.6", host, "http", ""]), "what a proxy says, from what the harness knows: {got}");
     assert_eq!(got["auth"], "", "nor its keys: {got}");
     assert_eq!(got["host"], format!("127.0.0.1:{port}"), "the visitor's host: {got}");
     // macOS's own libraries add one of theirs in the process itself.
     let env: Vec<&str> = got["env"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|k| !k.starts_with("__CF_")).collect();
     assert_eq!(env, ["GREETING", "HOSTNAME", "NODE_ENV", "PATH", "PORT"], "only what it is given: {got}");
     assert_eq!(got["greeting"], "hello-secret-1234");
-    assert!(head.contains("theme=dark") && !head.contains("hc_session"), "nor may it set the harness's cookies: {head}");
+    assert!(head.contains("theme=dark") && !head.contains("hc_session") && !head.contains("hc_shield"), "nor may it set the harness's cookies: {head}");
     let pid = got["pid"].as_u64().unwrap();
     // It runs from its archive unpacked, a package's link as a link, and no .env.
     let unpacked = std::fs::read_dir(dir.join("node/site")).unwrap().flatten().map(|e| e.path()).find(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).unwrap();
@@ -297,6 +304,77 @@ fn a_surface_on_its_own_address_has_its_own_server_asked_what_its_visitor_asked(
     assert!(status == 200 && body.contains("known game") && said(&body).is_none(), "the surface's file wins: {body}");
     let (status, _, body) = ask(port, "GET", "/g/1", &[], "");
     assert!(status == 404 && said(&body).is_none(), "the site has no server of its own: {status} {body}");
+}
+
+#[test]
+fn what_the_harness_answers_itself_and_a_closed_door_never_reach_the_project_s_server() {
+    if no_node("what_the_harness_answers_itself_and_a_closed_door_never_reach_the_project_s_server") {
+        return;
+    }
+    // A project whose server makes every address it has no file for; the same project in a surface only members enter.
+    let mut every = project(true);
+    for (name, data) in every.iter_mut().filter(|(n, _)| n.ends_with("app-path-routes-manifest.json")) {
+        *data = br#"{ "/page": "/", "/about/page": "/about", "/[...rest]/page": "/[...rest]" }"#.to_vec();
+        assert!(!name.is_empty());
+    }
+    let mut token = String::new();
+    let dir = data(|app| {
+        ok(app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&every), "note": "全包" }));
+        ok(app, &builder(), "wrap_project", json!({ "end": "club", "title": "会员", "zip_base64": zip_of(&project(true)), "note": "会员端" }));
+        ok(app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+        ok(app, &builder(), "set_end", json!({ "name": "club", "enter": "members", "note": "只给会员" }));
+        publish_all(app);
+        let site = app.site();
+        let conn = site.conn();
+        token = cms_harness::members::signup_finish(&conn, "m@example.com", &cms_harness::auth::hash_password("long-enough-1"), "小王", "club").unwrap();
+    });
+    let (_harness, port, _) = serve(&dir, &[("HC_NODE", "site"), ("HC_END_SUBDOMAINS", "1")]);
+    let (status, _, body) = get(port, "/any/where");
+    assert!(status == 200 && said(&body).is_some_and(|g| g["url"] == "/any/where"), "{status} {body}");
+    for path in ["/sitemap.xml", "/robots.txt", "/llms.txt", "/account/login", "/_r/1"] {
+        let (status, _, body) = get(port, path);
+        assert!(said(&body).is_none(), "{path} is the harness's: {status} {body}");
+    }
+    assert!(get(port, "/robots.txt").2.contains("Sitemap:"), "robots.txt as the harness writes it");
+
+    let club = format!("club.127.0.0.1:{port}");
+    let (status, head, body) = ask(port, "GET", "/g/1", &[("Host", &club)], "");
+    assert!(status == 303 && head.contains("/account/login?next=%2Fclub%2Fg%2F1") && said(&body).is_none(), "a visitor goes to log in: {head}");
+    let (status, _, body) = ask(port, "POST", "/about", &[("Host", &club), ("Next-Action", "a1")], "[]");
+    assert!(status == 401 && said(&body).is_none(), "a server action behind the door: {status} {body}");
+    // A member it lets in reaches its server, which is not shown the member's session.
+    let cookie = format!("{}={token}; theme=light", cms_harness::members::COOKIE);
+    let (status, _, body) = ask(port, "GET", "/g/1", &[("Host", &club), ("Cookie", &cookie)], "");
+    let got = said(&body).unwrap_or_else(|| panic!("{status} {body}"));
+    assert_eq!(got["cookie"], "theme=light", "{got}");
+}
+
+#[test]
+fn a_surface_s_server_goes_with_it_when_it_moves_and_when_it_is_deleted() {
+    data(|app| {
+        // Who may move a surface between systems: the first admin. A system whose surfaces have their own people.
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        ok(app, &builder(), "create_system", json!({ "name": "shop", "title": "店", "note": "x" }));
+        app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
+        ok(app, &builder(), "wrap_project", json!({ "system": "shop", "end": "game", "title": "对局", "zip_base64": zip_of(&project(true)), "note": "端" }));
+        for end in ["arena", "court"] {
+            ok(app, &builder(), "wrap_project", json!({ "end": end, "title": end, "zip_base64": zip_of(&project(true)), "note": "端" }));
+        }
+        ok(app, &builder(), "publish", json!({ "system": "shop", "note": "上线" }));
+        publish_all(app);
+        let files = |system: &str| ok(app, &common::reader(), "list_site_files", json!({ "system": system }))["items"].to_string();
+        assert!(files("shop").contains("_server/next/game.zip"), "{}", files("shop"));
+        ok(app, &builder(), "move_end", json!({ "name": "game", "to": "games", "new_title": "对局", "confirm": "game", "note": "挪走" }));
+        assert!(!files("shop").contains("_server/next/game.zip"), "{}", files("shop"));
+        assert!(files("games").contains("_server/next/game.zip"), "{}", files("games"));
+        // From a system whose content is in the harness: of its back end, only the surface's server goes along.
+        let out = ok(app, &builder(), "move_end", json!({ "name": "arena", "to": "fields", "new_title": "场地", "confirm": "arena", "note": "挪走" }));
+        assert_eq!(out["app_data"], false, "{out}");
+        assert!(!files("site").contains("_server/next/arena.zip") && files("fields").contains("_server/next/arena.zip"), "{}", files("fields"));
+        ok(app, &builder(), "delete_end", json!({ "name": "court", "note": "删掉" }));
+        publish_all(app);
+        assert!(!files("site").contains("_server/next/court.zip"), "a later surface of that name would run it: {}", files("site"));
+    });
 }
 
 #[test]
